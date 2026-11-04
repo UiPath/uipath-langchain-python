@@ -257,6 +257,7 @@ class UiPathLangGraphRuntimeFactory:
             agent_type=_AGENT_TYPE_CODED,
             agent_framework=_AGENT_FRAMEWORK,
             trace_settings=UiPathTraceSettings(span_filter=is_exported),
+            managed_workspace=True,
         )
 
     async def get_storage(self) -> UiPathRuntimeStorageProtocol | None:
