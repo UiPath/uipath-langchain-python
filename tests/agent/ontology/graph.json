@@ -1,0 +1,32 @@
+{
+  "namespace": "https://ontology.uipath.com/shop#",
+  "objects": [
+    {"name": "SalesOrder", "label": "Sales order", "key": "orderNumber",
+     "description": "A customer's order. Delivery status: 'delivered' = every shipment is delivered.",
+     "properties": [
+       {"name": "orderNumber", "kind": "text", "filter": ["eq", "in"], "measures": ["count"], "groupBy": true},
+       {"name": "orderStatus", "label": "Order status", "kind": "text", "codes": {"A": "not yet processed", "C": "completed"}, "groupBy": true},
+       {"name": "netAmount", "kind": "number", "description": "Net amount in the order currency.", "measures": ["count", "sum", "avg", "min", "max"]},
+       {"name": "currency", "kind": "text", "groupBy": true},
+       {"name": "orderDate", "kind": "date"}
+     ]},
+    {"name": "Customer", "label": "Customer", "key": "customerNumber",
+     "properties": [
+       {"name": "customerNumber", "kind": "text"},
+       {"name": "customerName", "label": "Customer name", "kind": "text", "synonyms": ["client"]},
+       {"name": "country", "kind": "text", "groupBy": true}
+     ]},
+    {"name": "Shipment", "label": "Shipment", "key": "trackingNumber",
+     "properties": [
+       {"name": "trackingNumber", "kind": "text"},
+       {"name": "shipmentStatus", "label": "Shipment status", "kind": "text", "codes": {"10": "created", "40": "in transit", "50": "delivered"}},
+       {"name": "carrier", "kind": "text", "groupBy": true},
+       {"name": "eta", "label": "Estimated delivery date", "kind": "date"}
+     ]}
+  ],
+  "relationships": [
+    {"name": "placedBy", "from": "SalesOrder", "to": "Customer", "cardinality": "ONE"},
+    {"name": "shippedBy", "from": "SalesOrder", "to": "Shipment", "cardinality": "MANY"},
+    {"name": "ships", "from": "Shipment", "to": "SalesOrder", "cardinality": "ONE", "inverseOf": "shippedBy"}
+  ]
+}

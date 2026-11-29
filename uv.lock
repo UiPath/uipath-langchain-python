@@ -558,6 +558,18 @@ wheels = [
 ]
 
 [[package]]
+name = "bm25s"
+version = "0.3.16"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/95/de/f888ccc0787164b4cf60b318b2225dbc21519beaf099cf2cf7424ca6f616/bm25s-0.3.16.tar.gz", hash = "sha256:96301f99558c2318a889abfe1bc27cf53dc225f3860cdf03b0aaa5e72f8f4a2e", size = 81944, upload-time = "2026-10-28T18:49:06.05Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/dc/5f/73f19cc86ecfd4533f0a82e55e689d5cbc4b5f845526a191316c17d38ee6/bm25s-0.3.16-py3-none-any.whl", hash = "sha256:65d973bd496de883ae525955379e3e7cf90a12c3d54ed175036315ae677512c9", size = 76043, upload-time = "2026-10-28T18:49:04.47Z" },
+]
+
+[[package]]
 name = "boto3"
 version = "1.44.4"
 source = { registry = "https://pypi.org/simple" }
@@ -3070,6 +3082,15 @@ wheels = [
 ]
 
 [[package]]
+name = "networkx"
+version = "3.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/4f/ccdb8ad3a38e583f214547fd2f7ff1fc160c43a75af88e6aec213404b96a/networkx-3.5.tar.gz", hash = "sha256:d4c6f9cf81f52d69230866796b82afbccdec3db7ae4fbd1b65ea750feed50037", size = 2471065, upload-time = "2025-05-29T11:35:07.804Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/8d/776adee7bbf76365fdd7f2552710282c79a4ead5d2a46408c9043a2b70ba/networkx-3.5-py3-none-any.whl", hash = "sha256:0030d386a9a06dee3565298b4a734b68589749a544acbb6c412dc9e2489ec6ec", size = 2034406, upload-time = "2025-05-29T11:35:04.961Z" },
+]
+
+[[package]]
 name = "nodeenv"
 version = "1.10.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5067,7 +5088,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.21.5"
+version = "0.21.6"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5115,6 +5136,10 @@ code-interpreter = [
 fireworks = [
     { name = "uipath-langchain-client", extra = ["fireworks"] },
 ]
+ontology = [
+    { name = "bm25s" },
+    { name = "networkx" },
+]
 vertex = [
     { name = "uipath-langchain-client", extra = ["google"] },
 ]
@@ -5146,6 +5171,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "a2a-sdk", specifier = ">=1.1.2,<2.0.0" },
+    { name = "bm25s", marker = "extra == 'ontology'", specifier = ">=0.2.14,<0.4.0" },
     { name = "boto3-stubs", marker = "extra == 'bedrock'", specifier = ">=1.41.4" },
     { name = "datamodel-code-generator", specifier = ">=0.81.0" },
     { name = "deepagents", specifier = ">=0.7.13,<0.8.0" },
@@ -5161,6 +5187,7 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.2.14,<2.0.0" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=3.1.2,<4.0.0" },
     { name = "mcp", specifier = "==2.3.0" },
+    { name = "networkx", marker = "extra == 'ontology'", specifier = ">=3.5,<3.6" },
     { name = "openinference-instrumentation-langchain", specifier = ">=0.1.69,<0.2.0" },
     { name = "pillow", specifier = ">=13.0.0,<14.0.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
@@ -5180,7 +5207,7 @@ requires-dist = [
     { name = "uipath-platform", specifier = ">=0.3.16,<0.4.0" },
     { name = "uipath-runtime", specifier = ">=0.13.5,<0.14.0" },
 ]
-provides-extras = ["anthropic", "vertex", "bedrock", "fireworks", "code-interpreter", "video", "all"]
+provides-extras = ["anthropic", "vertex", "bedrock", "fireworks", "ontology", "code-interpreter", "video", "all"]
 
 [package.metadata.requires-dev]
 dev = [
