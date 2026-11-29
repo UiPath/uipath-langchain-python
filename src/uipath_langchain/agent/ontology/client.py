@@ -20,8 +20,6 @@ from uipath.platform.ontology import (
     OntologyProblem,
     OntologyService,
     RecordsAggregateQuery,
-    RecordsCount,
-    RecordsCountQuery,
     RecordsQuery,
     RecordsResult,
     SqlResult,
@@ -29,8 +27,21 @@ from uipath.platform.ontology import (
 
 Result = TypeVar("Result")
 
-#: (label, request body, accepted, refusal detail) for every request sent.
+#: (request line, request body, accepted, refusal) for every request sent or stopped. The request
+#: line is the method and the path under the ontology, ``POST records/SalesOrder``, as the Ontology
+#: runtime's /ontology/{id}/ routes take it; the refusal is the service's whole problem as JSON.
 Observer = Callable[[str, dict[str, Any], bool, str], None]
+
+
+def records_line(object_name: str) -> str:
+    return f"POST records/{object_name}"
+
+
+def aggregate_line(object_name: str) -> str:
+    return f"POST records/{object_name}/aggregate"
+
+
+SQL_LINE = "POST sql"
 
 
 class OntologyRefused(Exception):
@@ -72,10 +83,10 @@ class OntologyClient:
     def ontology_id(self) -> str:
         return self._ontology
 
-    def caught(self, label: str, body: dict[str, Any], detail: str) -> None:
+    def caught(self, line: str, body: dict[str, Any], detail: str) -> None:
         """Report a request the agent's own check stopped before it was sent: a name or an
         operator the ontology does not hold. It counts as a wrong request, never as a call."""
-        self._observer(f"checked/{label}", body, False, detail)
+        self._observer(f"checked/{line}", body, False, detail)
 
     def observed(self, observer: Observer) -> "OntologyClient":
         """The same client reporting to ``observer``; the service is shared."""
@@ -87,7 +98,7 @@ class OntologyClient:
         self, object_name: str, query: RecordsQuery, trace: bool = False
     ) -> RecordsResult:
         return await self._sent(
-            f"records/{object_name}",
+            records_line(object_name),
             query.body(),
             self._service.read_records_async(
                 self._ontology,
@@ -98,20 +109,11 @@ class OntologyClient:
             ),
         )
 
-    async def count(self, object_name: str, query: RecordsCountQuery) -> RecordsCount:
-        return await self._sent(
-            f"count/{object_name}",
-            query.body(),
-            self._service.count_records_async(
-                self._ontology, object_name, query, folder_key=self._folder_key
-            ),
-        )
-
     async def aggregate(
         self, object_name: str, query: RecordsAggregateQuery, trace: bool = False
     ) -> SqlResult:
         return await self._sent(
-            f"aggregate/{object_name}",
+            aggregate_line(object_name),
             query.body(),
             self._service.aggregate_records_async(
                 self._ontology,
@@ -124,7 +126,7 @@ class OntologyClient:
 
     async def sql(self, statement: str) -> SqlResult:
         return await self._sent(
-            "sql",
+            SQL_LINE,
             {"statement": statement},
             self._service.execute_sql_async(
                 self._ontology, statement, folder_key=self._folder_key
@@ -166,7 +168,7 @@ class OntologyClient:
                 label,
                 body,
                 False,
-                problem.detail or problem.code or str(problem.status),
+                problem.model_dump_json(by_alias=True, exclude_none=True),
             )
             raise OntologyRefused(label, problem) from error
         self._observer(label, body, True, "")

@@ -7,7 +7,6 @@ import pytest
 from uipath.platform.errors import EnrichedException
 from uipath.platform.ontology import (
     OntologyGraphView,
-    RecordsCount,
     RecordsResult,
     SqlResult,
 )
@@ -48,13 +47,6 @@ class FakeOntologyService:
     ):
         return RecordsResult.model_validate(
             self._answer("POST", f"records/{object_name}", query.body())
-        )
-
-    async def count_records_async(
-        self, ontology_id, object_name, query=None, *, folder_key=None
-    ):
-        return RecordsCount.model_validate(
-            self._answer("POST", f"records/{object_name}/count", query.body())
         )
 
     async def aggregate_records_async(

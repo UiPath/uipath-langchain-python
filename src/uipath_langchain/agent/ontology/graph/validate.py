@@ -12,7 +12,6 @@ from uipath.platform.ontology import (
     Conditions,
     FilterOperator,
     RecordsAggregateQuery,
-    RecordsCountQuery,
     RecordsQuery,
 )
 
@@ -35,7 +34,7 @@ class RequestValidator:
     def check(
         self,
         obj: str,
-        request: RecordsQuery | RecordsCountQuery | RecordsAggregateQuery,
+        request: RecordsQuery | RecordsAggregateQuery,
     ) -> list[Problem]:
         problems = self._conditions(obj, request.conditions())
         if isinstance(request, RecordsQuery):

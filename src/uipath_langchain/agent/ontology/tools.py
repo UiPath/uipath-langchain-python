@@ -19,12 +19,16 @@ from uipath.platform.ontology import (
     TEXT_MATCHES,
     Conditions,
     RecordsAggregateQuery,
-    RecordsCountQuery,
     RecordsPage,
     RecordsQuery,
 )
 
-from uipath_langchain.agent.ontology.client import OntologyClient, OntologyRefused
+from uipath_langchain.agent.ontology.client import (
+    OntologyClient,
+    OntologyRefused,
+    aggregate_line,
+    records_line,
+)
 from uipath_langchain.agent.ontology.graph.held import HeldOntology
 from uipath_langchain.agent.ontology.graph.join import JoinError, JoinPlanner
 from uipath_langchain.agent.ontology.graph.terms import ContextBuilder
@@ -103,19 +107,11 @@ class PlanReadArguments(_Arguments):
     limit: int = Field(50, description="At most this many records, up to 200.")
 
 
-class CountArguments(_Arguments):
-    """How many records of one object match."""
-
-    object_name: str = Field(description="The object counted.")
-    filter: Conditions = Field(default_factory=dict, description=CONDITIONS)
-    any_of: list[Conditions] = Field(default_factory=list, description=ALTERNATIVES)
-
-    def request(self) -> RecordsCountQuery:
-        return RecordsCountQuery(filter=self.filter, any_of=self.any_of)
-
-
 class AggregateArguments(_Arguments):
-    """Totals and groups of one object's records."""
+    """How many, totals and groups of one object's records."""
+
+    # POST /records/{object}/aggregate of the Ontology runtime (AggregateReader): its filter is
+    # read as a records read reads it, and a count is an aggregate with no group_by.
 
     object_name: str = Field(description="The object whose records are reduced.")
     group_by: list[str] = Field(
@@ -126,7 +122,9 @@ class AggregateArguments(_Arguments):
         "(describe_object lists each field's). Count records by the object's key."
     )
     filter: Conditions = Field(
-        default_factory=dict, description=CONDITIONS + " To-one paths only."
+        default_factory=dict,
+        description=CONDITIONS
+        + " As on a read, a to-many path keeps records with a match.",
     )
     any_of: list[Conditions] = Field(default_factory=list, description=ALTERNATIVES)
     limit: int = Field(50, description="At most this many groups, up to 200.")
@@ -288,18 +286,12 @@ class OntologyToolkit:
                 parsed.limit,
             )
         except JoinError as error:
-            self.client.caught(parsed.object_name, parsed.model_dump(), str(error))
+            # No request exists yet: the arguments the model gave plan_read are what was wrong.
+            self.client.caught(
+                f"plan_read {parsed.object_name}", parsed.model_dump(), str(error)
+            )
             return f"Not sent: {error}"
         return await self._read(parsed.object_name, request)
-
-    async def count_records(self, **arguments: Any) -> str:
-        parsed = CountArguments(**arguments)
-        request = parsed.request()
-        return self._refused(
-            parsed.object_name,
-            request.body(),
-            self.validator.check(parsed.object_name, request),
-        ) or await self._sent(self.client.count(parsed.object_name, request))
 
     async def aggregate_records(self, **arguments: Any) -> str:
         parsed = AggregateArguments(**arguments)
@@ -307,7 +299,7 @@ class OntologyToolkit:
         for adjuster in self.adjusters:
             request = adjuster.adjust(self.ontology, parsed.object_name, request)
         return self._refused(
-            parsed.object_name,
+            aggregate_line(parsed.object_name),
             request.body(),
             self.validator.check(parsed.object_name, request),
         ) or await self._sent(self.client.aggregate(parsed.object_name, request))
@@ -317,7 +309,9 @@ class OntologyToolkit:
 
     async def _read(self, object_name: str, request: RecordsQuery) -> str:
         refused = self._refused(
-            object_name, request.body(), self.validator.check(object_name, request)
+            records_line(object_name),
+            request.body(),
+            self.validator.check(object_name, request),
         )
         if refused:
             return refused
@@ -341,13 +335,13 @@ class OntologyToolkit:
         return compact(answer.model_dump(by_alias=True, exclude_none=True))
 
     def _refused(
-        self, object_name: str, body: dict[str, Any], problems: list[Problem]
+        self, line: str, body: dict[str, Any], problems: list[Problem]
     ) -> str | None:
         """The model's answer for a request the check stopped, reported as a wrong request."""
         if not problems:
             return None
         detail = " ".join(p.message for p in problems)
-        self.client.caught(object_name, body, detail)
+        self.client.caught(line, body, detail)
         return "Not sent; correct these from the ontology: " + detail
 
     # ---- as LangChain tools -------------------------------------------------------------------
@@ -378,7 +372,6 @@ class OntologyToolkit:
             ),
             tool(self.plan_read, PlanReadArguments, PlanReadArguments.__doc__ or ""),
             tool(self.read_records, ReadArguments, ReadArguments.__doc__ or ""),
-            tool(self.count_records, CountArguments, CountArguments.__doc__ or ""),
             tool(
                 self.aggregate_records,
                 AggregateArguments,

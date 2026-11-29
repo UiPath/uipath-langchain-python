@@ -57,4 +57,5 @@ def test_context_finds_a_code_the_question_names(ontology):
 def test_neighbourhood_reads_to_one_as_paths_and_to_many_as_lists(ontology):
     plan = Neighbourhood(ontology).plan("SalesOrder")
     assert any(s.startswith("placedBy.") for s in plan.read.select)
-    assert "shippedBy" in plan.read.expand
+    assert not plan.read.expand
+    assert any(f.startswith("shippedBy.") for f in plan.read.select)

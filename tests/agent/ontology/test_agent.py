@@ -79,7 +79,7 @@ async def test_investigation_walks_the_anchor_and_reads_incoming_records(
     reply = await agent(ontology, client, model).ask("why is order 4711 late")
     assert reply.route == "walk" and "in transit" in reply.text
     assert transport.sent[0][2]["filter"] == {"orderNumber": {"eq": "4711"}}
-    assert [s.label for s in reply.steps][0] == "records/SalesOrder"
+    assert [s.label for s in reply.steps][0] == "POST records/SalesOrder"
 
 
 async def test_conversation_asks_back_resumes_with_the_reply_and_remembers_the_turn(

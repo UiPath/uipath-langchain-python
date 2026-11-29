@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from uipath.platform.ontology import RecordsExpansion, RecordsPage, RecordsQuery
+from uipath.platform.ontology import RecordsPage, RecordsQuery
 
 from uipath_langchain.agent.ontology.graph.held import HeldOntology
 
@@ -70,19 +70,16 @@ class Neighbourhood:
         return [p.name for p in ranked[:limit]]
 
     def plan(self, obj: str, prefer: set[str] | None = None) -> NeighbourhoodPlan:
+        # Every relationship is named by field paths in the one select. The Ontology runtime writes
+        # each path out as the request tree it stands for (FieldPaths, ontology-inference
+        # query/records): a to-many path comes back as that relationship's list, so no expand
+        # block is written.
         select = self.state(obj, self.per_object)
-        expand: dict[str, RecordsExpansion] = {}
         reached = set()
         for rel in self.ontology.relationships_from(obj):
-            if rel.to_one:
-                select += [
-                    f"{rel.name}.{f}" for f in self.state(rel.target, self.per_related)
-                ]
-            else:
-                expand[rel.name] = RecordsExpansion(
-                    select=self.state(rel.target, self.per_list),
-                    page=RecordsPage(limit=20),
-                )
+            width = self.per_related if rel.to_one else self.per_list
+            select += [f"{rel.name}.{f}" for f in self.state(rel.target, width)]
+            if not rel.to_one:
                 reached.add(rel.target)
         incoming = [
             IncomingRead(
@@ -93,4 +90,4 @@ class Neighbourhood:
         ]
         prefer = prefer or set()
         incoming.sort(key=lambda each: (each.object not in prefer, each.object))
-        return NeighbourhoodPlan(RecordsQuery(select=select, expand=expand), incoming)
+        return NeighbourhoodPlan(RecordsQuery(select=select), incoming)

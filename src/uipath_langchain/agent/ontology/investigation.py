@@ -18,7 +18,11 @@ from typing import Any, Awaitable, Callable
 from pydantic import BaseModel, Field
 from uipath.platform.ontology import RecordsPage, RecordsQuery, RecordsResult
 
-from uipath_langchain.agent.ontology.client import OntologyClient, OntologyRefused
+from uipath_langchain.agent.ontology.client import (
+    OntologyClient,
+    OntologyRefused,
+    records_line,
+)
 from uipath_langchain.agent.ontology.framing import Frame
 from uipath_langchain.agent.ontology.graph.held import HeldOntology
 from uipath_langchain.agent.ontology.graph.validate import RequestValidator
@@ -89,9 +93,6 @@ class NeighbourhoodWalk:
                 ]
         involved = {obj, *(e.object for e in incoming)}
         involved |= {
-            t for t in (self.ontology.target(obj, rel) for rel in plan.read.expand) if t
-        }
-        involved |= {
             t
             for t in (
                 self.ontology.target(obj, s.split(".")[0])
@@ -128,7 +129,9 @@ class NeighbourhoodWalk:
             if problems:
                 # The anchor names something the ontology does not hold: a wrong request.
                 self.client.caught(
-                    obj, request.body(), " ".join(p.message for p in problems)
+                    records_line(obj),
+                    request.body(),
+                    " ".join(p.message for p in problems),
                 )
                 continue
             try:

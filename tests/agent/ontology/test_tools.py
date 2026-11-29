@@ -76,7 +76,6 @@ async def test_tools_are_typed_langchain_tools(ontology, client_for):
     assert {
         "plan_read",
         "read_records",
-        "count_records",
         "aggregate_records",
         "describe_object",
     } <= names
@@ -91,5 +90,25 @@ async def test_a_request_the_check_stops_is_reported_as_caught(ontology, client_
     await toolkit(ontology, observed).read_records(
         object_name="Shipment", select=["deliveryDate"]
     )
-    assert seen and seen[0][0] == "checked/Shipment" and seen[0][1] is False
+    assert (
+        seen and seen[0][0] == "checked/POST records/Shipment" and seen[0][1] is False
+    )
     assert "deliveryDate" in seen[0][2]
+
+
+async def test_a_refused_request_keeps_the_whole_problem(ontology, client_for):
+    refusal = {
+        "code": "SOURCE_REJECTED",
+        "detail": "Data Fabric answered HTTP 400",
+        "errors": [{"pointer": "/filter", "fix": "Filter on the order"}],
+    }
+    seen: list[tuple[str, dict, bool, str]] = []
+    client, _ = client_for(("records/Shipment", 400, refusal))
+    observed = client.observed(lambda *step: seen.append(step))
+    await toolkit(ontology, observed).read_records(
+        object_name="Shipment", select=["eta"], filter={"carrier": {"eq": "DHL"}}
+    )
+    line, body, accepted, detail = seen[0]
+    assert line == "POST records/Shipment" and not accepted
+    assert body["filter"] == {"carrier": {"eq": "DHL"}}
+    assert json.loads(detail)["errors"][0]["fix"] == "Filter on the order"

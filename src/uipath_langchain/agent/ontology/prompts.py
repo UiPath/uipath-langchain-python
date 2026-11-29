@@ -85,7 +85,8 @@ and the relationships between them, bound to live data. You reach it only throug
    as Object.field, the way the context names them, and writes the joins for you along the
    ontology's relationships. read_records takes field paths you write yourself: "{e.to_one}" in
    select returns the related record's field; "{e.to_many}" in filter keeps the records with a
-   related record that matches. How many: count_records. Totals and groups: aggregate_records.
+   related record that matches. How many, totals and groups: aggregate_records; with no group_by it
+   answers one row (count records by the object's key).
 3. Step by step only when needed: a refused request says what to fix; split it only when the
    service says the shape is not supported.
 4. Conclude with the values asked for and the records they come from; say so when a result was
@@ -115,7 +116,6 @@ read_records / plan_read on {e.root}, select ["{e.to_one}", "{e.to_many}"] retur
              "{e.to_many_relationship}": [{{"$id": "…", "{e.to_many.split(".")[-1]}": …}}]}}],
    "page": {{"returned": 1, "hasMore": false}}}}
   A to-one path comes back nested under its relationship; a to-many path as a list.
-count_records returns {{"count": 3}}.
 aggregate_records on {e.measure_object}, group_by ["{e.group_field}"], measures {{"total": {{"sum": "{e.measure_field}"}}}}
   returns {{"columns": [...], "rows": [{{"{e.group_field}": …, "total": …}}]}}; a to-one path in group_by
   comes back with its dots as underscores.
