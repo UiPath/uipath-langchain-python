@@ -124,8 +124,13 @@ class NeighbourhoodWalk:
             request = base.model_copy(
                 update={"filter": conditions, "page": RecordsPage(limit=ANCHOR_LIMIT)}
             )
-            if self.validator.check(obj, request):
-                continue  # names something the ontology does not hold
+            problems = self.validator.check(obj, request)
+            if problems:
+                # The anchor names something the ontology does not hold: a wrong request.
+                self.client.caught(
+                    obj, request.body(), " ".join(p.message for p in problems)
+                )
+                continue
             try:
                 answer = await self.client.read(obj, request)
             except OntologyRefused:

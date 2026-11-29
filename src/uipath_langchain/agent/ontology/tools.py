@@ -288,6 +288,7 @@ class OntologyToolkit:
                 parsed.limit,
             )
         except JoinError as error:
+            self.client.caught(parsed.object_name, parsed.model_dump(), str(error))
             return f"Not sent: {error}"
         return await self._read(parsed.object_name, request)
 
@@ -295,7 +296,9 @@ class OntologyToolkit:
         parsed = CountArguments(**arguments)
         request = parsed.request()
         return self._refused(
-            self.validator.check(parsed.object_name, request)
+            parsed.object_name,
+            request.body(),
+            self.validator.check(parsed.object_name, request),
         ) or await self._sent(self.client.count(parsed.object_name, request))
 
     async def aggregate_records(self, **arguments: Any) -> str:
@@ -304,14 +307,18 @@ class OntologyToolkit:
         for adjuster in self.adjusters:
             request = adjuster.adjust(self.ontology, parsed.object_name, request)
         return self._refused(
-            self.validator.check(parsed.object_name, request)
+            parsed.object_name,
+            request.body(),
+            self.validator.check(parsed.object_name, request),
         ) or await self._sent(self.client.aggregate(parsed.object_name, request))
 
     async def run_sql(self, statement: str) -> str:
         return await self._sent(self.client.sql(statement))
 
     async def _read(self, object_name: str, request: RecordsQuery) -> str:
-        refused = self._refused(self.validator.check(object_name, request))
+        refused = self._refused(
+            object_name, request.body(), self.validator.check(object_name, request)
+        )
         if refused:
             return refused
         try:
@@ -333,13 +340,15 @@ class OntologyToolkit:
             return refused_text(refusal)
         return compact(answer.model_dump(by_alias=True, exclude_none=True))
 
-    @staticmethod
-    def _refused(problems: list[Problem]) -> str | None:
+    def _refused(
+        self, object_name: str, body: dict[str, Any], problems: list[Problem]
+    ) -> str | None:
+        """The model's answer for a request the check stopped, reported as a wrong request."""
         if not problems:
             return None
-        return "Not sent; correct these from the ontology: " + " ".join(
-            p.message for p in problems
-        )
+        detail = " ".join(p.message for p in problems)
+        self.client.caught(object_name, body, detail)
+        return "Not sent; correct these from the ontology: " + detail
 
     # ---- as LangChain tools -------------------------------------------------------------------
 

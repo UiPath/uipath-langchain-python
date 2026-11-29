@@ -80,3 +80,16 @@ async def test_tools_are_typed_langchain_tools(ontology, client_for):
         "aggregate_records",
         "describe_object",
     } <= names
+
+
+async def test_a_request_the_check_stops_is_reported_as_caught(ontology, client_for):
+    seen: list[tuple[str, bool, str]] = []
+    client, _ = client_for()
+    observed = client.observed(
+        lambda label, body, ok, detail: seen.append((label, ok, detail))
+    )
+    await toolkit(ontology, observed).read_records(
+        object_name="Shipment", select=["deliveryDate"]
+    )
+    assert seen and seen[0][0] == "checked/Shipment" and seen[0][1] is False
+    assert "deliveryDate" in seen[0][2]

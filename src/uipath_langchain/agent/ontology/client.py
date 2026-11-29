@@ -72,6 +72,11 @@ class OntologyClient:
     def ontology_id(self) -> str:
         return self._ontology
 
+    def caught(self, label: str, body: dict[str, Any], detail: str) -> None:
+        """Report a request the agent's own check stopped before it was sent: a name or an
+        operator the ontology does not hold. It counts as a wrong request, never as a call."""
+        self._observer(f"checked/{label}", body, False, detail)
+
     def observed(self, observer: Observer) -> "OntologyClient":
         """The same client reporting to ``observer``; the service is shared."""
         return OntologyClient(
