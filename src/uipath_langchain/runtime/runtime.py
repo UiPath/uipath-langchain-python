@@ -33,6 +33,11 @@ from uipath.runtime.events import (
 from uipath.runtime.schema import UiPathRuntimeSchema
 
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
+from uipath_langchain.agent.tools.local_robot import (
+    LOCAL_ROBOT_CAPABLE,
+    exchange_local_robot_processes,
+    parse_local_robot_inputs,
+)
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
@@ -114,6 +119,7 @@ class UiPathLangGraphRuntime:
         self.chat = UiPathChatMessagesMapper(self.runtime_id, storage)
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
+        self._local_robot_capable = self._has_local_robot_tools()
         self._middleware_node_names: set[str] = self._detect_middleware_nodes()
 
     def _push_reference_context(self) -> "contextvars.Token[Any]":
@@ -401,7 +407,32 @@ class UiPathLangGraphRuntime:
             if messages and isinstance(messages, list):
                 graph_input["messages"] = self.chat.map_messages(messages)
         if options and options.resume:
+            if self._local_robot_capable:
+                await self.chat.load_local_robot_processes()
+                exchange_local_robot_processes.set(
+                    dict(self.chat.local_robot_processes)
+                )
+                logger.info(
+                    "[local-robot] Resuming; local robot tools: %s",
+                    list(self.chat.local_robot_processes),
+                )
             return Command(resume=graph_input)
+        if not self._local_robot_capable:
+            return graph_input
+        local_robot_processes = (
+            parse_local_robot_inputs(graph_input)
+            if isinstance(graph_input, dict)
+            else {}
+        )
+        logger.info(
+            "[local-robot] Job start; local robot tools: %s",
+            {
+                name: process["releaseKey"]
+                for name, process in local_robot_processes.items()
+            },
+        )
+        await self.chat.set_local_robot_processes(local_robot_processes)
+        exchange_local_robot_processes.set(local_robot_processes)
         return graph_input
 
     async def _get_graph_state(
@@ -609,6 +640,17 @@ class UiPathLangGraphRuntime:
             if schema is not None:
                 schemas[tool.name] = schema
         return schemas
+
+    def _has_local_robot_tools(self) -> bool:
+        """Whether any tool may run on the user's local robot.
+
+        Only conversational low-code agents' RPA process tools carry the flag, so every other
+        graph skips the local robot handling entirely.
+        """
+        return any(
+            (getattr(tool, "metadata", None) or {}).get(LOCAL_ROBOT_CAPABLE)
+            for tool in self._iter_graph_tools()
+        )
 
     def _get_client_side_tools(self) -> dict[str, ClientSideToolInfo]:
         """Build {tool_name: ClientSideToolInfo} for client-side tools."""
