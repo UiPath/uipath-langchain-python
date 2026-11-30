@@ -103,7 +103,8 @@ def create_client_side_tool(
 
         result = await execute_tool()
 
-        is_error = result.get("isError", False)
+        # The chat bridge returns the endToolCall fields by name (is_error), not by alias.
+        is_error = result.get("is_error", result.get("isError", False))
         output = result.get("output", result)
 
         if isinstance(output, dict):

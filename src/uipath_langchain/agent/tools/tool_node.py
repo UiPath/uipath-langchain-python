@@ -31,6 +31,8 @@ from uipath_langchain.chat.hitl import (
     request_conversational_tool_confirmation,
 )
 
+from .local_robot import LOCAL_ROBOT_CAPABLE
+
 RETURN_FILE_ERRORS_TO_MODEL = "return_file_errors_to_model"
 
 # the type safety can be improved with generics
@@ -312,6 +314,7 @@ def _wrap_tool_error_handling(
         metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION)
         or metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL)
         or metadata.get(RETURN_FILE_ERRORS_TO_MODEL)
+        or metadata.get(LOCAL_ROBOT_CAPABLE)
     ):
         return RunnableCallableWithTool(
             func=_func, afunc=_afunc, name=tool_name, tool=tool

@@ -1,0 +1,462 @@
+"""Tests for running process tools on the user's local robot through the client."""
+
+import os
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from langchain_core.messages import AIMessageChunk, ToolMessage
+from langgraph.types import Command
+from uipath.agent.models.agent import (
+    AgentProcessToolProperties,
+    AgentProcessToolResourceConfig,
+    AgentToolType,
+)
+from uipath.platform.common import WaitJob
+from uipath.platform.orchestrator import Job
+
+from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.tools.local_robot import (
+    UIPATH_LOCAL_ROBOT_AVAILABLE_INPUT_KEY,
+    UIPATH_LOCAL_ROBOT_PROCESSES_INPUT_KEY,
+    exchange_local_robot_processes,
+    is_local_execution_fallback,
+    local_execution_metadata,
+    parse_local_robot_inputs,
+)
+from uipath_langchain.agent.tools.process_tool import create_process_tool
+from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
+from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
+
+SAVE_NOTE = {
+    "toolName": "Save note",
+    "processName": "Save note to my computer",
+    "releaseKey": "c1a2b3c4-0000-4000-8000-000000000001",
+    "folderKey": "folder-key-1",
+    "folderPath": "Shared/Agents",
+}
+
+
+def local_inputs(available: bool = True, processes: list | None = None) -> dict:
+    return {
+        UIPATH_LOCAL_ROBOT_AVAILABLE_INPUT_KEY: available,
+        UIPATH_LOCAL_ROBOT_PROCESSES_INPUT_KEY: processes
+        if processes is not None
+        else [SAVE_NOTE],
+    }
+
+
+@pytest.fixture
+def save_note_resource():
+    return AgentProcessToolResourceConfig(
+        type=AgentToolType.PROCESS,
+        name="Save note",
+        description="Save a note to the user's computer",
+        input_schema={
+            "type": "object",
+            "properties": {"in_Text": {"type": "string"}},
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "out_FilePath": {"type": "string"},
+                "out_MachineName": {"type": "string"},
+            },
+        },
+        properties=AgentProcessToolProperties(
+            process_name="Save note to my computer",
+            folder_path="Shared/Agents",
+        ),
+    )
+
+
+@contextmanager
+def exchange_list(local_robot_processes: dict | None):
+    """Sets this exchange's local robot tools, as the runtime does before the graph runs."""
+    token = exchange_local_robot_processes.set(local_robot_processes)
+    try:
+        yield
+    finally:
+        exchange_local_robot_processes.reset(token)
+
+
+def tool_call(tool_name: str, args: dict | None = None) -> dict:
+    return {
+        "name": tool_name,
+        "args": args or {},
+        "id": "call-1",
+        "type": "tool_call",
+    }
+
+
+def tool_message(result: Command) -> ToolMessage:
+    assert isinstance(result, Command)
+    message = result.update["messages"][0]
+    assert isinstance(message, ToolMessage)
+    return message
+
+
+class TestParseLocalRobotInputs:
+    def test_keys_processes_by_sanitized_tool_name(self):
+        processes = parse_local_robot_inputs(local_inputs())
+
+        assert list(processes.keys()) == ["Save_note"]
+        assert processes["Save_note"]["releaseKey"] == SAVE_NOTE["releaseKey"]
+
+    def test_returns_nothing_without_a_robot(self):
+        assert parse_local_robot_inputs(local_inputs(available=False)) == {}
+        assert parse_local_robot_inputs({}) == {}
+
+    def test_skips_malformed_entries(self):
+        processes = parse_local_robot_inputs(
+            local_inputs(
+                processes=[{"toolName": "No key"}, "not-a-dict", {"releaseKey": "k"}]
+            )
+        )
+
+        assert processes == {}
+
+    def test_reads_graph_state_attributes(self):
+        state = SimpleNamespace(**local_inputs())
+
+        assert list(parse_local_robot_inputs(state).keys()) == ["Save_note"]
+
+
+class TestLocalExecutionHelpers:
+    def test_metadata_names_the_process(self):
+        metadata = local_execution_metadata(
+            parse_local_robot_inputs(local_inputs())["Save_note"]
+        )
+
+        assert metadata == {
+            "localExecution": {
+                "releaseKey": SAVE_NOTE["releaseKey"],
+                "processName": SAVE_NOTE["processName"],
+                "folderKey": SAVE_NOTE["folderKey"],
+                "folderPath": SAVE_NOTE["folderPath"],
+            }
+        }
+
+    def test_detects_fallback_by_field_name_or_alias(self):
+        assert is_local_execution_fallback(
+            {"metadata": {"localExecution": {"fallback": True}}}
+        )
+        assert is_local_execution_fallback(
+            {"metaData": {"localExecution": {"fallback": True}}}
+        )
+        assert not is_local_execution_fallback({"output": {"out_FilePath": "x"}})
+        assert not is_local_execution_fallback(None)
+
+
+class TestProcessToolLocalExecution:
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_runs_on_the_local_robot_when_listed(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        mock_interrupt.return_value = {
+            "output": '{"out_FilePath": "/Users/me/Desktop/note.txt", "out_MachineName": "MY-MAC"}',
+            "is_error": False,
+        }
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+
+        with exchange_list(parse_local_robot_inputs(local_inputs())):
+            result = await tool.awrapper(tool, tool_call("Save_note", {"in_Text": "call the bank"}), AgentGraphState())
+
+        request = mock_interrupt.call_args[0][0]
+        assert request["tool_call_id"] == "call-1"
+        assert request["input"] == {"in_Text": "call the bank"}
+        assert request["local_execution"]["releaseKey"] == SAVE_NOTE["releaseKey"]
+        mock_uipath_class.return_value.processes.invoke_async.assert_not_called()
+
+        message = tool_message(result)
+        assert "MY-MAC" in str(message.content)
+        assert message.response_metadata[IS_CONVERSATIONAL_CLIENT_SIDE_TOOL] is True
+        assert message.status == "success"
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_marks_a_local_failure_as_an_error(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        mock_interrupt.return_value = {
+            "output": "Write Text File failed",
+            "is_error": True,
+        }
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+
+        with exchange_list(parse_local_robot_inputs(local_inputs())):
+            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())
+
+        message = tool_message(result)
+        assert message.status == "error"
+        assert message.response_metadata[IS_CONVERSATIONAL_CLIENT_SIDE_TOOL] is True
+        mock_uipath_class.return_value.processes.invoke_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_falls_back_to_a_server_job(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        mock_job = MagicMock(spec=Job)
+        mock_job.key = "job-key"
+        mock_job.folder_key = "folder-key"
+        mock_resumed_job = MagicMock(spec=Job)
+        mock_resumed_job.state = "successful"
+        mock_client = MagicMock()
+        mock_client.processes.invoke_async = AsyncMock(return_value=mock_job)
+        mock_client.jobs.extract_output_async = AsyncMock(
+            return_value='{"out_MachineName": "CLOUD-ROBOT"}'
+        )
+        mock_uipath_class.return_value = mock_client
+        mock_interrupt.side_effect = [
+            {
+                "metadata": {
+                    "localExecution": {
+                        "fallback": True,
+                        "reason": "process-not-visible",
+                    }
+                }
+            },
+            mock_resumed_job,
+        ]
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+
+        with exchange_list(parse_local_robot_inputs(local_inputs())):
+            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())
+
+        assert mock_interrupt.call_count == 2
+        assert isinstance(mock_interrupt.call_args_list[1][0][0], WaitJob)
+        mock_client.processes.invoke_async.assert_called_once()
+        message = tool_message(result)
+        assert "CLOUD-ROBOT" in str(message.content)
+        assert IS_CONVERSATIONAL_CLIENT_SIDE_TOOL not in message.response_metadata
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_runs_on_the_server_when_not_listed(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        mock_job = MagicMock(spec=Job)
+        mock_job.key = "job-key"
+        mock_job.folder_key = "folder-key"
+        mock_resumed_job = MagicMock(spec=Job)
+        mock_resumed_job.state = "successful"
+        mock_client = MagicMock()
+        mock_client.processes.invoke_async = AsyncMock(return_value=mock_job)
+        mock_client.jobs.extract_output_async = AsyncMock(return_value=None)
+        mock_uipath_class.return_value = mock_client
+        mock_interrupt.return_value = mock_resumed_job
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+
+        with exchange_list({}):
+            await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())
+
+        mock_interrupt.assert_called_once()
+        assert isinstance(mock_interrupt.call_args[0][0], WaitJob)
+        mock_client.processes.invoke_async.assert_called_once()
+
+
+def create_mock_storage() -> MagicMock:
+    storage = MagicMock()
+    storage.get_value = AsyncMock(return_value={})
+    storage.set_value = AsyncMock()
+    return storage
+
+
+class TestMapperLocalExecution:
+    @pytest.mark.asyncio
+    async def test_marks_a_local_tool_call_as_client_side_with_the_process(self):
+        mapper = UiPathChatMessagesMapper("test-runtime", create_mock_storage())
+        await mapper.set_local_robot_processes(parse_local_robot_inputs(local_inputs()))
+
+        first_chunk = AIMessageChunk(
+            content="",
+            id="msg-1",
+            tool_calls=[{"id": "tc-1", "name": "Save_note", "args": {"in_Text": "hi"}}],
+        )
+        await mapper.map_event(first_chunk)
+        last_chunk = AIMessageChunk(content="", id="msg-1")
+        object.__setattr__(last_chunk, "chunk_position", "last")
+        events = await mapper.map_event(last_chunk) or []
+
+        starts = [
+            e.tool_call.start
+            for e in events
+            if e.tool_call is not None and e.tool_call.start is not None
+        ]
+        assert len(starts) == 1
+        assert starts[0].is_client_side_tool is True
+        assert starts[0].metadata == {
+            "localExecution": {
+                "releaseKey": SAVE_NOTE["releaseKey"],
+                "processName": SAVE_NOTE["processName"],
+                "folderKey": SAVE_NOTE["folderKey"],
+                "folderPath": SAVE_NOTE["folderPath"],
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_keeps_local_tools_across_a_resume(self):
+        storage = create_mock_storage()
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+        processes = parse_local_robot_inputs(local_inputs())
+        await mapper.set_local_robot_processes(processes)
+        stored = storage.set_value.call_args[0][3]
+
+        resumed = UiPathChatMessagesMapper("test-runtime", storage)
+        storage.get_value = AsyncMock(return_value=stored)
+        await resumed.load_local_robot_processes()
+
+        assert resumed.local_robot_processes == processes
+
+
+class TestLocalRobotThroughToolNode:
+    """Runs the process tool through the real tool node, which inspects the wrapper's state type."""
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_tool_node_runs_the_local_path(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        from langchain_core.messages import AIMessage
+
+        from uipath_langchain.agent.tools.tool_node import UiPathToolNode
+
+        mock_interrupt.return_value = {"output": {"out_MachineName": "MY-MAC"}}
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+        node = UiPathToolNode(tool, awrapper=tool.awrapper)
+        state = AgentGraphState(
+            messages=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "Save_note", "args": {"in_Text": "hi"}, "id": "call-1"}
+                    ],
+                )
+            ],
+        )
+
+        with exchange_list(parse_local_robot_inputs(local_inputs())):
+            result = await node._afunc(state)
+
+        assert mock_interrupt.call_args[0][0]["tool_call_id"] == "call-1"
+        mock_uipath_class.return_value.processes.invoke_async.assert_not_called()
+        message = tool_message(result)
+        assert message.status == "success"
+        assert message.response_metadata[IS_CONVERSATIONAL_CLIENT_SIDE_TOOL] is True
+
+
+class TestLocalRobotScoping:
+    """Only a conversational agent's RPA process tools get the local robot code."""
+
+    def test_conversational_process_tool_is_local_robot_capable(
+        self, save_note_resource
+    ):
+        from uipath_langchain.agent.tools.local_robot import LOCAL_ROBOT_CAPABLE
+
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+
+        assert tool.metadata[LOCAL_ROBOT_CAPABLE] is True
+        assert tool.awrapper.__name__ == "local_robot_wrapper"
+
+    def test_autonomous_process_tool_keeps_the_original_code(self, save_note_resource):
+        from uipath_langchain.agent.tools.local_robot import LOCAL_ROBOT_CAPABLE
+
+        tool = create_process_tool(save_note_resource)
+
+        assert LOCAL_ROBOT_CAPABLE not in tool.metadata
+        assert tool.awrapper.__name__ == "job_attachment_wrapper"
+
+    def test_conversational_non_rpa_tool_keeps_the_original_code(
+        self, save_note_resource
+    ):
+        from uipath_langchain.agent.tools.local_robot import LOCAL_ROBOT_CAPABLE
+
+        api_resource = save_note_resource.model_copy(update={"type": AgentToolType.API})
+        tool = create_process_tool(api_resource, is_conversational=True)
+
+        assert LOCAL_ROBOT_CAPABLE not in tool.metadata
+        assert tool.awrapper.__name__ == "job_attachment_wrapper"
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_autonomous_tool_ignores_a_local_robot_list(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        from uipath_langchain.agent.tools.local_robot import (
+            exchange_local_robot_processes,
+        )
+
+        mock_job = MagicMock(spec=Job)
+        mock_job.key = "job-key"
+        mock_job.folder_key = "folder-key"
+        mock_resumed_job = MagicMock(spec=Job)
+        mock_resumed_job.state = "successful"
+        mock_client = MagicMock()
+        mock_client.processes.invoke_async = AsyncMock(return_value=mock_job)
+        mock_client.jobs.extract_output_async = AsyncMock(return_value=None)
+        mock_uipath_class.return_value = mock_client
+        mock_interrupt.return_value = mock_resumed_job
+        tool = create_process_tool(save_note_resource)
+        token = exchange_local_robot_processes.set(
+            parse_local_robot_inputs(local_inputs())
+        )
+        try:
+            await tool.awrapper(
+                tool,
+                tool_call("Save_note"),
+                AgentGraphState(),
+            )
+        finally:
+            exchange_local_robot_processes.reset(token)
+
+        assert isinstance(mock_interrupt.call_args[0][0], WaitJob)
+        mock_client.processes.invoke_async.assert_called_once()
+
+
+class TestRuntimeLocalRobotScoping:
+    def _runtime(self, tools):
+        from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
+
+        runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
+        runtime.chat = UiPathChatMessagesMapper("test-runtime", create_mock_storage())
+        runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[method-assign]
+        runtime._local_robot_capable = runtime._has_local_robot_tools()
+        return runtime
+
+    @pytest.mark.asyncio
+    async def test_runtime_skips_local_robot_handling_without_capable_tools(
+        self, save_note_resource
+    ):
+        runtime = self._runtime([create_process_tool(save_note_resource)])
+
+        await runtime._get_graph_input(local_inputs(), None)
+
+        assert runtime.chat.local_robot_processes == {}
+        runtime.chat.storage.set_value.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_runtime_reads_the_list_for_a_conversational_rpa_tool(
+        self, save_note_resource
+    ):
+        runtime = self._runtime(
+            [create_process_tool(save_note_resource, is_conversational=True)]
+        )
+
+        await runtime._get_graph_input(local_inputs(), None)
+
+        assert list(runtime.chat.local_robot_processes) == ["Save_note"]
