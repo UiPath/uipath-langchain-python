@@ -409,21 +409,33 @@ class UiPathLangGraphRuntime:
         if options and options.resume:
             if self._local_robot_capable:
                 await self.chat.load_local_robot_processes()
-                exchange_local_robot_processes.set(
-                    dict(self.chat.local_robot_processes)
-                )
+                loaded = self.chat.local_robot_processes
+                filtered = {n: p for n, p in loaded.items() if n in self._local_robot_capable_tools}
+                exchange_local_robot_processes.set(filtered)
                 logger.info(
                     "[local-robot] Resuming; local robot tools: %s",
-                    list(self.chat.local_robot_processes),
+                    list(filtered),
                 )
             return Command(resume=graph_input)
         if not self._local_robot_capable:
             return graph_input
-        local_robot_processes = (
+        all_processes = (
             parse_local_robot_inputs(graph_input)
             if isinstance(graph_input, dict)
             else {}
         )
+        # Only keep entries whose tool name matches a LOCAL_ROBOT_CAPABLE tool in this graph.
+        local_robot_processes = {
+            name: process
+            for name, process in all_processes.items()
+            if name in self._local_robot_capable_tools
+        }
+        if len(local_robot_processes) < len(all_processes):
+            logger.info(
+                "[local-robot] Filtered %d entries not in this graph's capable tools: %s",
+                len(all_processes) - len(local_robot_processes),
+                [n for n in all_processes if n not in self._local_robot_capable_tools],
+            )
         logger.info(
             "[local-robot] Job start; local robot tools: %s",
             {
@@ -647,10 +659,12 @@ class UiPathLangGraphRuntime:
         Only conversational low-code agents' RPA process tools carry the flag, so every other
         graph skips the local robot handling entirely.
         """
-        return any(
-            (getattr(tool, "metadata", None) or {}).get(LOCAL_ROBOT_CAPABLE)
+        self._local_robot_capable_tools: set[str] = {
+            tool.name
             for tool in self._iter_graph_tools()
-        )
+            if (getattr(tool, "metadata", None) or {}).get(LOCAL_ROBOT_CAPABLE)
+        }
+        return bool(self._local_robot_capable_tools)
 
     def _get_client_side_tools(self) -> dict[str, ClientSideToolInfo]:
         """Build {tool_name: ClientSideToolInfo} for client-side tools."""
