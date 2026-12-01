@@ -276,6 +276,9 @@ def create_mock_storage() -> MagicMock:
 class TestMapperLocalExecution:
     @pytest.mark.asyncio
     async def test_marks_a_local_tool_call_as_client_side_with_the_process(self):
+        """The mapper sets isClientSideTool and localExecution metadata on startToolCall so the
+        client knows this tool call is for the local robot. executingToolCall is deferred to after
+        guardrails pass (emitted by the runtime, not the mapper)."""
         mapper = UiPathChatMessagesMapper("test-runtime", create_mock_storage())
         await mapper.set_local_robot_processes(parse_local_robot_inputs(local_inputs()))
 
@@ -304,6 +307,15 @@ class TestMapperLocalExecution:
                 "folderPath": SAVE_NOTE["folderPath"],
             }
         }
+
+        # executingToolCall is NOT emitted from the mapper for local robot tools — the runtime
+        # emits it after guardrails pass (same pattern as confirmation).
+        executing = [
+            e.tool_call.executing
+            for e in events
+            if e.tool_call is not None and e.tool_call.executing is not None
+        ]
+        assert len(executing) == 0
 
     @pytest.mark.asyncio
     async def test_keeps_local_tools_across_a_resume(self):
@@ -435,7 +447,8 @@ class TestRuntimeLocalRobotScoping:
         runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
         runtime.chat = UiPathChatMessagesMapper("test-runtime", create_mock_storage())
         runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[method-assign]
-        runtime._local_robot_capable = runtime._has_local_robot_tools()
+        runtime._local_robot_capable_tools = runtime._get_local_robot_capable_tool_names()
+        runtime._local_robot_capable = bool(runtime._local_robot_capable_tools)
         return runtime
 
     @pytest.mark.asyncio

@@ -533,10 +533,11 @@ class UiPathChatMessagesMapper:
                             )
                         )
 
-                        # Emit executingToolCall for tools without confirmation.
-                        # Confirmed tools get executingToolCall from the runtime
-                        # loop after the confirmation resumes.
-                        if not require_confirmation:
+                        # Emit executingToolCall for tools that don't need a deferred execution signal.
+                        # Confirmed tools get executingToolCall from the runtime loop after confirmation resumes.
+                        # Local robot tools get executingToolCall from the runtime when the graph suspends at
+                        # wait_for_local_robot (after guardrails).
+                        if not require_confirmation and local_process is None:
                             events.append(
                                 UiPathConversationMessageEvent(
                                     message_id=self.current_message.id,
