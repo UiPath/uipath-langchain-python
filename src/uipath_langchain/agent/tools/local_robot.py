@@ -9,7 +9,8 @@ it, in which case the tool starts the server job as usual.
 
 The extra fields travel in the existing event metadata:
 - startToolCall ``metaData.localExecution``: the process the client should run.
-- endToolCall ``metaData.localExecution.fallback``: the client didn't start it; run it on the server.
+- client tool-call meta event ``{ localExecution: { fallback: true, reason } }``: the client didn't start
+  it; CAS forwards this to URT as an endToolCall so the tool starts the server job.
 """
 
 import json
@@ -135,7 +136,7 @@ def local_execution_metadata(process: LocalRobotProcess) -> dict[str, Any]:
 
 
 def is_local_execution_fallback(resume_value: Any) -> bool:
-    """Whether the client's endToolCall says it couldn't start the job locally."""
+    """Whether the CAS-forwarded endToolCall indicates the client couldn't start the job locally."""
     if not isinstance(resume_value, Mapping):
         return False
     metadata = resume_value.get("metadata") or resume_value.get("metaData")
@@ -280,7 +281,7 @@ def _fallback_reason(result: Any) -> str:
 
 
 def _read_local_result(result: Any, local_execution: LocalExecutionContext) -> Any:
-    """Turn the client's endToolCall into the tool output, as a server job's output would be."""
+    """Turn the CAS-forwarded endToolCall into the tool output, as a server job's output would be."""
     if not isinstance(result, Mapping):
         return result
 

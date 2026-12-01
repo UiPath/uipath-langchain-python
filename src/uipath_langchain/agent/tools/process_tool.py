@@ -81,10 +81,10 @@ def create_process_tool(
     from uipath_langchain.agent.wrappers import get_job_attachment_wrapper
 
     tool_name: str = sanitize_tool_name(resource.name)
-    local_robot_capable = is_conversational and resource.type == AgentToolType.PROCESS
     process_name = resource.properties.process_name
     folder_path = get_execution_folder_path()
     entry_point_path = resource.properties.entry_point_path
+    local_robot_capable = is_conversational and resource.type == AgentToolType.PROCESS and not entry_point_path
 
     input_model: Any = create_model(resource.input_schema)
     output_model: Any = create_output_model(resource.output_schema, resource.name)
