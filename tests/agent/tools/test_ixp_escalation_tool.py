@@ -13,7 +13,11 @@ from uipath.agent.models.agent import (
     AgentQuickFormChannelProperties,
     AgentQuickFormEscalationChannel,
 )
-from uipath.platform.common import WaitDocumentExtractionValidation
+from uipath.platform.common import (
+    GenericResourceOverwrite,
+    WaitDocumentExtractionValidation,
+)
+from uipath.platform.common._bindings import _resource_overwrites
 from uipath.platform.documents import (
     ActionPriority,
     ExtractionResponseIXP,
@@ -487,6 +491,39 @@ class TestIxpEscalationToolExecution:
         assert info.title == "Storage bucket 'invoices-bucket' was not found"
         assert "validate_invoice" in info.detail
         assert exc_info.value.__cause__ is sdk_error
+
+    @pytest.mark.asyncio
+    @patch("uipath_langchain.agent.tools.ixp_escalation_tool.UiPath")
+    async def test_missing_storage_bucket_names_the_bound_bucket(
+        self,
+        mock_uipath_cls,
+        escalation_resource,
+        mock_extraction_response,
+    ):
+        """A deployment binding replaces the bucket, so the error names the bound one."""
+        mock_client = MagicMock()
+        mock_client.documents.create_validate_extraction_action_async = AsyncMock(
+            side_effect=RuntimeError("code: '[OrchestratorBucketNotFoundError]'")
+        )
+        mock_uipath_cls.return_value = mock_client
+
+        tool = create_ixp_escalation_tool(escalation_resource)
+        assert tool.metadata is not None
+        tool.metadata["extraction_result"] = mock_extraction_response
+
+        overwrite = GenericResourceOverwrite(
+            resource_type="bucket", name="deployed-bucket", folderPath="Shared"
+        )
+        token = _resource_overwrites.set({"bucket.invoices-bucket": overwrite})
+        try:
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await tool.ainvoke({})
+        finally:
+            _resource_overwrites.reset(token)
+
+        info = exc_info.value.error_info
+        assert info.title == "Storage bucket 'deployed-bucket' was not found"
+        assert "'deployed-bucket' (bound from 'invoices-bucket')" in info.detail
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.tools.ixp_escalation_tool.UiPath")
