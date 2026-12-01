@@ -23,6 +23,9 @@ streamable HTTP transport and provides a factory pattern for session ID tracking
 src/uipath_langchain/agent/tools/mcp/
 ├── __init__.py            # Public exports
 ├── mcp_client.py          # SessionInfoFactory, McpClient
+├── mcp_tasks.py           # MCP Tasks extension: claim + poll loop
+├── mcp_task_suspension.py # com.uipath/tasks: suspend the run on a long task
+├── mcp_service_call.py    # call_mcp_tool: the same, for a coded agent
 ├── mcp_tool.py            # Tool factory functions
 ├── protocol_strategy.py   # Per-era negotiation/recovery policy
 ├── session_tools.py       # MCP session -> LangChain tool conversion
@@ -33,6 +36,8 @@ src/uipath_langchain/agent/tools/mcp/
 
 ```python
 from .mcp_client import McpClient, SessionInfoFactory
+from .mcp_service_call import call_mcp_tool
+from .mcp_task_suspension import SuspensionSettings
 from .mcp_tool import (
     create_mcp_tools_and_clients,
     open_mcp_tools,
@@ -310,6 +315,270 @@ instances hold state no peer can rebuild should stay on `protocol_mode="legacy"`
 
 ---
 
+### mcp_tasks.py — The Tasks Extension (`io.modelcontextprotocol/tasks`)
+
+A `tools/call` the server answers with `resultType: "task"` is polled to
+completion inside `McpClient.call_tool`, so the caller always receives the
+final `CallToolResult` and agent definitions never see task semantics.
+
+It is built on the SDK's **extension/claim** seam rather than a hand-rolled
+branch in the tool layer:
+
+| Piece | Role |
+|-------|------|
+| `McpTasksExtension` | `ClientExtension` declaring the identifier and its one claim; also usable directly with the high-level `Client(extensions=[...])` |
+| `McpTaskHandle` | The claimed `resultType: "task"` shape (flat, per ext-tasks) |
+| `McpTaskSnapshot` | One `tasks/get` answer; `result`/`error` appear on terminal states |
+| `_resolve_task` | The claim resolver: the poll loop |
+| `session_extension_kwargs()` | Translates the extension into the two mappings `ClientSession` takes |
+| `resolve_claimed_result()` | Finishes a claimed result; passes an ordinary one through |
+
+**Why two seams instead of one.** The high-level `mcp.Client` resolves claims
+for you; `McpClient` drives the low-level `ClientSession`, which *parses* a
+claimed shape but raises `UnexpectedClaimedResult` unless the caller opts in.
+So `call_tool` passes `allow_claimed=True` and calls `resolve_claimed_result`,
+which mirrors what `Client.call_tool` does — including re-validating the output
+schema on a non-`isError` result. Do not drop that revalidation: it is the only
+thing keeping the claimed path's contract identical to the direct one.
+
+**An ordinary result never touches the session again.** `call_tool` returns a
+plain `CallToolResult` straight out of the retry, before `_ensure_session()`.
+Reaching for a session first would let a call that already succeeded fail on a
+concurrent session drop, for a session it has no further use for.
+
+**Resolution must not re-run `tools/call`.** `resolve_claimed_result(...)`
+runs *outside* `_execute_with_retry`. A task handle means the server already
+accepted the work and a job is running, so a failure while polling must
+propagate; recovery for polling belongs inside the poll loop, which keeps the
+task id and the original deadline. With both in the retried closure, one
+recoverable poll error re-ran `tools/call` and launched a **second job** for one
+tool call, on a restarted poll budget.
+
+Submission itself still goes through that retry, unchanged from before Tasks.
+Worth knowing what it assumes: a session the server *rejected* proves the call
+never ran, but a dropped transport proves only that the connection died — it may
+have died after the server started the job, and then the resend runs the tool
+twice. That is true of every tool call, not just task-shaped ones, and
+`test_dropped_connection_resumes_the_persisted_session` pins the current
+behavior deliberately, so narrowing it is its own change with its own
+discussion.
+
+**The era gate is free.** The SDK activates a claim (and advertises the
+extension that owns it) only on protocol versions that can carry claimed
+shapes. A legacy-era connection therefore neither advertises
+`io.modelcontextprotocol/tasks` nor can receive a task — no version check is
+written anywhere in this module, and
+`test_a_legacy_connection_never_advertises_the_extension` pins it.
+
+**Wire-shape caveat.** The models here mirror ext-tasks
+(`ttlMs`/`pollIntervalMs`), *not* the SDK's built-in `mcp.types.Task`, which
+still carries the superseded SEP-1686 names (`ttl`/`pollInterval`). Validating
+our wire against `mcp.types.Task` fails on the missing `ttl`. The SDK's
+`GetTaskRequest`/`GetTaskRequestParams` *are* reused — only the result models
+are local.
+
+**Rollout.** On by default, with two toggles on the SDK's shared
+`uipath.core.feature_flags.FeatureFlags` registry — settable programmatically
+by a host or injected as `UIPATH_FEATURE_<name>`:
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `DisableMcpTasksPolling` | `false` | Kill switch; `true` restores the pre-Tasks behavior exactly |
+| `McpTasksPollBudgetSeconds` | `840` | Bounds one call's polling, inside the host's execution window |
+
+The kill switch is phrased negatively to match the package's others
+(`DisableBatchTransformFromAttachment`, `DisableDeepRagFromAttachments`), so
+`tasks_polling_enabled()` negates it.
+
+`DisableMcpTasksPolling` is an **emergency opt-out, not a rollout gate** — a
+deployed runtime image carries a fixed package version, so there is no
+per-deployment rollback here. Whether tasks happen at all is the server's call:
+a server that does not advertise the extension can never answer with one. The
+budget exists because a tool that used to fail fast on an HTTP timeout must not
+silently consume the agent's whole run; on exhaustion the call raises
+`MCPError(REQUEST_TIMEOUT)` and the task keeps running server-side. The budget
+bounds **one call, not the run** — a run that starts its first task late, or
+makes several task-shaped calls, can still reach the host's execution window,
+and the host ends it there.
+
+**Every failure out of the resolver is an `MCPError`.** `mcp_tool.tool_fn`
+catches exactly that type and turns it into a categorized `AgentRuntimeError`;
+anything else — a bare `TimeoutError`, a pydantic `ValidationError` from a
+`completed` task carrying no usable result — walks straight past it and leaves
+the tool as an uncategorized exception. That is why budget exhaustion is
+`MCPError(REQUEST_TIMEOUT)` rather than `TimeoutError`, and why
+`_completed_result` converts a validation failure.
+
+**Cancellation is never sent.** Not on budget exhaustion, and not when the run
+itself is cancelled or killed mid-poll: the task is a real Orchestrator job, and
+the agent giving up on waiting is no reason to abort it. The cost is a dropped
+result, plus a second job if the model retries the tool; the task id is in the
+message so an operator can find the first one. Nothing here reaches
+`tasks/cancel` — a caller that wants a task cancelled has to do it through
+`McpService` in the platform SDK.
+
+The budget is a **deadline, not a per-request allowance**, and one poll is also
+capped at `MAX_POLL_REQUEST_SECONDS`: each `tasks/get` is sent with
+`request_read_timeout_seconds` set to `min(remaining, 30)`, and the clock is
+re-read *after* the inter-poll sleep as well as before. Without the deadline, a
+stalled or slow server answers after the budget has expired — and an answer of
+`completed` arriving then would be accepted. Without the cap, one black-holed
+socket costs the whole call: bounding a poll by the entire remaining budget made
+a fourteen-minute budget *less* resilient than a one-minute one, which is the
+opposite of what a longer budget should buy.
+
+A failed poll is the loop's to absorb, within limits: `INTERNAL_ERROR` (what a
+gateway's non-JSON 5xx or 429 becomes on the client transport) and
+`REQUEST_TIMEOUT` (one poll hitting its cap) are logged and re-polled on the
+next tick — same task id, same deadline — up to `MAX_POLL_FAILURES` consecutive
+times, after which the error itself is raised rather than buried by an eventual
+timeout. Once the deadline has passed, any poll failure becomes the one
+budget-exhaustion error instead. A `CONNECTION_CLOSED` is **not** absorbed: the
+resolver cannot rebuild a dead transport, and the client's session recovery
+deliberately no longer covers resolution, since that would resubmit the tool
+call.
+
+Terminal statuses map as: `completed` → the carried `CallToolResult`, or
+`MCPError` when it carries nothing a `CallToolResult` can be built from;
+`failed` → `MCPError` carrying the task's message **and its code in the text**,
+raised as `INTERNAL_ERROR`; `cancelled` → `MCPError`; `input_required` →
+`MCPError`, because the tool layer has no interactive party and parking would
+burn the budget.
+
+Why the failed task's own code is not re-raised as the error's code:
+`_map_mcp_error` asks `McpClient.is_session_error(error)` whether to tell the
+user the connection was terminated, and a tool is free to fail with a code that
+answers yes — `-32000` among them. Reporting the code in the message keeps it
+diagnosable without letting a tool failure impersonate a transport failure.
+
+---
+
+### mcp_task_suspension.py — Suspending the Run on a Long Task (`com.uipath/tasks`)
+
+`com.uipath/tasks` is the Tasks protocol under a UiPath name: same
+`resultType: "task"`, same `tasks/get`. A UiPath MCP server that serves it also
+names, in the task's `_meta["com.uipath/task"]`, the Orchestrator job behind the
+task (`jobKey`, `folderKey`). A run that is itself an Orchestrator job can then
+suspend on a Job-type resume trigger instead of staying awake to poll.
+
+`session_extension_kwargs()` declares the extension next to the standard one. It
+registers **no claim** for it: the task it answers with is the one
+`McpTasksExtension` already claims.
+
+The declaration lists the resume-trigger kinds a run can suspend on,
+`{"resumeTriggerTypes": ["Job"]}`, and the server names a job only to a client
+whose list includes `Job`. In the other direction, `task_job()` reads an
+annotation only at `version` 1 and only when `resumeTrigger.triggerType` is
+`Job`. A task annotated with any other trigger kind (one the server may add
+later, for a resume not implemented here) is polled, like a task with no
+annotation.
+
+**When it suspends.** Not at once: a resume costs a runtime start, so the task
+is polled first and the run suspends only if it is still working. One setting,
+on `SuspensionSettings`:
+
+| Setting | Flag (seconds) | Default | Meaning |
+|---------|----------------|---------|---------|
+| `min_polling_time_before_suspension` | `McpTasksMinPollingTimeBeforeSuspensionSeconds` | unset | Polled this long, then suspended if still working |
+
+The polling time is resolved per task by `polling_time_before_suspension()`:
+
+1. the caller's own setting above, when it is set (zero included);
+2. else the server's `suspendAfterMs` on the job annotation, bounded by the
+   poll budget (`McpTasksPollBudgetSeconds`) so the server cannot keep a run
+   awake longer than plain polling would;
+3. else 60 seconds.
+
+AgentHub fills `suspendAfterMs` from its own feature flag of the same name, so
+the usual way to tune this is on the server, per tenant. The flag on this side
+is an override for one run. A `suspendAfterMs` that is not a non-negative
+number is ignored; the job is still suspended on.
+
+A task with no annotation at all (a server without the extension) is polled
+exactly as before. Deciding from an estimate of the job's run time — never
+suspending on a short job, not polling a long one — is a follow-up
+(PRODEV-2089); the server sends no estimate today. `DisableMcpTasksSuspension` is the kill switch; as with
+polling, the rollout gate is the server's (`McpUiPathTasks` in AgentHub).
+
+**How it survives the resume.** On resume the tool node runs again from its
+first line, so `call_with_suspension` is a chain of `@durable_interrupt` steps:
+
+1. `submit` — sends `tools/call` once. For a task it saves the **task handle**
+   (task id, poll interval, the job annotation, the send time). That is all a
+   new process on a new connection needs to go on polling.
+2. `park` — only for a task that names a job. Polls for what is left of the
+   polling time, takes one last look at the task, and if it is still working
+   returns `WaitJobRaw` for the job. All of it is *inside* the step so that a
+   replay skips it together with the suspend.
+3. `collect` — polls the task to its end: after the resume (`poll_first=True`),
+   or from the start for a task that names no job.
+
+**Where the result is saved (`save_results`).** Whichever step ends the call
+saves the result with it, through `TaskCall.dump_result` / `load_result`. A
+coded node (`call_mcp_tool`) needs that: it can make this call and then suspend
+on something else, the node is replayed from its first line, and the replay must
+get the result back without sending the call or polling the task again — by
+then the server may no longer keep the task. A tool node runs one call and
+nothing after it, so `tool_fn` passes `save_results=False`: only the handle goes
+into the checkpoint and a result, which can be large, is not stored a second
+time. A replay that finds a step without its result fails with `STATE_ERROR`
+rather than sending the call.
+
+After the resume the task is read with `tasks/get`, `poll_first=True`. The
+trigger only says when to look; the result still comes through the server and
+its guardrail screening.
+
+Rules to keep when changing it:
+
+- **`WaitJobRaw`, not `WaitJob`.** The plain one reads the job's output on resume
+  and faults the run when the job did not succeed. The result must come from
+  `tasks/get`, which reports a faulted or stopped job the way the tool layer
+  expects.
+- **The schema check belongs to `submit`.** `_SessionTaskCall.submit` runs
+  `_refresh_tool_schema` itself. Run before the step, a resumed call would check
+  the schema again and could answer "retry" for a task whose job already ran.
+- **The annotation is server input that reaches a resume trigger.** `task_job`
+  accepts only a GUID `jobKey` *and* a GUID `folderKey`, on a `_meta` that is an
+  object; anything else yields no job, which costs the suspend and never the
+  call. The folder is required because the resume reads the job there; without
+  it the read would go to the run's own folder. The platform SDK parses the same
+  annotation as `McpTask.job` (from 0.3.19); switch to it when the floor allows.
+- **It suspends only in the tool's own node.** `tool_fn` asks
+  `runs_in_own_tool_node(tool)` (set by `UiPathToolNode`) and
+  `durable_call_in_play()`.
+  Reached from a bridge — the code interpreter runs tools inside the `eval`
+  tool's node — the task is polled. That is why MCP tools do **not** carry
+  `SUSPENDS_RUN` and stay available to such callers;
+  `test_suspends_run_metadata.py` checks the guard instead of the stamp.
+- **Step order is fixed.** `park` is reached only when the saved handle names a
+  job, so a replay takes the same path as the first pass.
+- **The kill switch never moves a call that is under way off these steps.**
+  Callers ask `durable_call_in_play()`, not `suspension_enabled()`: with the
+  switch on, a node being replayed with saved step values still goes through
+  `call_with_suspension`, because one of those values may be this call's task.
+  The plain path would send `tools/call` again for a job that is already
+  running. Inside the flow the switch only stops `park` from starting a new
+  suspend; it polls to the end instead.
+- **The poller giving up is not the polling time being over.** `_resolve_task`
+  raises as soon as its next poll would not fit — at once, when the server's
+  poll interval is longer than the polling time. `park` waits out what is left
+  and then looks once (`peek`) before it suspends.
+- **A step value that is not ours fails the call; it is never a reason to send
+  it.** `@durable_interrupt` counts its steps from the start of the node and
+  LangGraph's own `interrupt()` is not in that count, so a coded node that calls
+  `interrupt()` *before* `call_mcp_tool` cannot resume the call. It raises
+  `AgentRuntimeError(STATE_ERROR)`. The limit is the decorator's, shared by every
+  tool built on it, and is documented on `call_mcp_tool`.
+
+`TaskCall` is the seam between the flow and the client that carries the call.
+`_SessionTaskCall` (`mcp_tool.py`) drives `McpClient`; `_ServiceTaskCall`
+(`mcp_service_call.py`) drives the platform SDK's stateless `McpService` for
+`call_mcp_tool`, the coded-agent entry point. `McpService` declares
+`com.uipath/tasks` from `uipath-platform` 0.3.19; with an older one the server
+never names a job and `call_mcp_tool` polls.
+
+---
+
 ### session_tools.py — Session-to-LangChain Tool Conversion
 
 `load_mcp_tools(session)` paginates `tools/list` and returns `StructuredTool`s
@@ -390,6 +659,9 @@ MCP connections for tool invocations with **two distinct initialization phases**
 │  ──────────────                                             │
 │  + list_tools(force_refresh=False) -> ListToolsResult       │
 │  + call_tool(name, arguments) -> CallToolResult             │
+│  + submit_tool_call(name, arguments) -> result | task handle│
+│  + resolve_task(name, handle, budget_seconds, poll_first)   │
+│  + peek_task(name, handle) -> CallToolResult | None         │
 │  + dispose() -> None  # UiPathDisposableProtocol            │
 │  + get_session_id() -> str | None                           │
 │  + is_client_initialized: bool (property)                   │

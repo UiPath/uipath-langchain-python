@@ -947,6 +947,91 @@ class TestEscalateAction:
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
+    async def test_post_execution_reviewed_tool_call_without_args_keeps_original_args(
+        self, mock_interrupt
+    ):
+        """A reviewed tool call with "args": null used to fault the agent (MST-18256)."""
+        action = _make_default_action()
+        guardrail = _make_default_guardrail()
+
+        reviewed_outputs = {"tool_calls": [{"name": "test_tool", "args": None}]}
+        mock_escalation_result = MagicMock()
+        mock_escalation_result.action = "Approve"
+        mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_outputs)}
+        mock_interrupt.return_value = mock_escalation_result
+
+        create_task_name, _, _, interrupt_fn = _get_action_nodes(
+            action, guardrail, GuardrailScope.LLM, ExecutionStage.POST_EXECUTION
+        )
+
+        original_args = {"content": {"original": "tool_input"}}
+        ai_message = AIMessage(
+            content="Original content",
+            tool_calls=[{"name": "test_tool", "args": original_args, "id": "call_1"}],
+        )
+        state = _make_state_with_task_info(
+            messages=[HumanMessage(content="Previous input"), ai_message],
+            create_task_name=create_task_name,
+        )
+
+        result = await interrupt_fn(state)
+
+        assert isinstance(result, Command)
+        assert result.update is not None
+        updated_message = result.update["messages"][1]
+        assert updated_message.tool_calls[0]["args"] == original_args
+        # The review JSON must not replace the assistant's own text.
+        assert updated_message.content == "Original content"
+
+    @pytest.mark.asyncio
+    @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
+    async def test_post_execution_reviewed_tool_calls_skip_entries_that_are_not_tool_calls(
+        self, mock_interrupt
+    ):
+        """An entry without a tool name is ignored; the named one is still applied."""
+        action = _make_default_action()
+        guardrail = _make_default_guardrail()
+
+        reviewed_args = {"content": {"reviewed": "tool_input"}}
+        reviewed_outputs = {
+            "tool_calls": [
+                "not a tool call",
+                {"name": "test_tool", "args": reviewed_args},
+            ]
+        }
+        mock_escalation_result = MagicMock()
+        mock_escalation_result.action = "Approve"
+        mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_outputs)}
+        mock_interrupt.return_value = mock_escalation_result
+
+        create_task_name, _, _, interrupt_fn = _get_action_nodes(
+            action, guardrail, GuardrailScope.LLM, ExecutionStage.POST_EXECUTION
+        )
+
+        ai_message = AIMessage(
+            content="Original content",
+            tool_calls=[
+                {
+                    "name": "test_tool",
+                    "args": {"content": {"original": "tool_input"}},
+                    "id": "call_1",
+                }
+            ],
+        )
+        state = _make_state_with_task_info(
+            messages=[HumanMessage(content="Previous input"), ai_message],
+            create_task_name=create_task_name,
+        )
+
+        result = await interrupt_fn(state)
+
+        assert isinstance(result, Command)
+        assert result.update is not None
+        updated_message = result.update["messages"][1]
+        assert updated_message.tool_calls[0]["args"] == reviewed_args
+
+    @pytest.mark.asyncio
+    @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
     async def test_agent_post_execution_updates_agent_result(
         self, mock_interrupt
     ) -> None:
@@ -1534,37 +1619,6 @@ class TestEscalateAction:
     # ── Content extraction (pure function tests – no change needed) ───────
 
     @pytest.mark.asyncio
-    async def test_extract_tool_content_pre_execution(self):
-        """Extract TOOL content PreExecution: returns JSON array of tool call args."""
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _extract_tool_escalation_content,
-        )
-
-        ai_message = AIMessage(
-            content="",
-            tool_calls=[
-                {
-                    "name": "test_tool",
-                    "args": {"input": "test", "param": 123},
-                    "id": "call_1",
-                },
-                {
-                    "name": "another_tool",
-                    "args": {"data": "value"},
-                    "id": "call_2",
-                },
-            ],
-        )
-
-        result = _extract_tool_escalation_content(
-            ai_message, ExecutionStage.PRE_EXECUTION, "test_tool"
-        )
-
-        assert isinstance(result, str)
-        parsed = json.loads(result)
-        assert parsed == {"input": "test", "param": 123}
-
-    @pytest.mark.asyncio
     async def test_extract_tool_content_post_execution(self):
         """Extract TOOL content PostExecution: returns tool message content."""
         from uipath_langchain.agent.guardrails.actions.escalate_action import (
@@ -1576,26 +1630,9 @@ class TestEscalateAction:
             tool_call_id="call_1",
         )
 
-        result = _extract_tool_escalation_content(
-            tool_message, ExecutionStage.POST_EXECUTION, "test_tool"
-        )
+        result = _extract_tool_escalation_content(tool_message)
 
         assert result == "Tool execution result"
-
-    @pytest.mark.asyncio
-    async def test_extract_tool_content_pre_execution_non_ai_message(self):
-        """Extract TOOL content PreExecution with non-AIMessage: returns empty string."""
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _extract_tool_escalation_content,
-        )
-
-        message = HumanMessage(content="Not an AI message")
-
-        result = _extract_tool_escalation_content(
-            message, ExecutionStage.PRE_EXECUTION, "test_tool"
-        )
-
-        assert result == ""
 
     @pytest.mark.asyncio
     async def test_extract_tool_content_post_execution_non_tool_message(self):
@@ -1606,24 +1643,7 @@ class TestEscalateAction:
 
         message = AIMessage(content="Not a tool message")
 
-        result = _extract_tool_escalation_content(
-            message, ExecutionStage.POST_EXECUTION, "test_tool"
-        )
-
-        assert result == ""
-
-    @pytest.mark.asyncio
-    async def test_extract_tool_content_pre_execution_no_tool_calls(self):
-        """Extract TOOL content PreExecution with no tool calls: returns empty array JSON."""
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _extract_tool_escalation_content,
-        )
-
-        ai_message = AIMessage(content="No tool calls")
-
-        result = _extract_tool_escalation_content(
-            ai_message, ExecutionStage.PRE_EXECUTION, "test_tool"
-        )
+        result = _extract_tool_escalation_content(message)
 
         assert result == ""
 
@@ -3310,3 +3330,80 @@ class TestEscalationFilesResume:
         )
         review = excinfo.value.escalation_review_data  # type: ignore[attr-defined]
         assert review["reviewed_inputs"] == "e"
+
+
+def _analyze_call(call_id: str, file_name: str, tool_name: str = "test_tool"):
+    return {
+        "name": tool_name,
+        "args": {
+            "attachments": [{"ID": call_id, "FullName": file_name}],
+            "analysisTask": "Summarise",
+        },
+        "id": call_id,
+    }
+
+
+class TestEscalationTaskToolCallUnderReview:
+    """One LLM turn with several tool calls: each task shows its own call's args."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first_tool", ["test_tool", "other_tool"])
+    async def test_pre_execution_shows_the_args_of_the_second_call(self, first_tool):
+        first = _analyze_call("call_1", "a.txt", tool_name=first_tool)
+        second = _analyze_call("call_2", "b.txt")
+        state = AgentGuardrailsGraphState(
+            messages=[
+                AIMessage(content="", tool_calls=[first, second]),
+                ToolMessage(content="summary of a", tool_call_id="call_1"),
+            ],
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_validation_details="PII detected",
+                guardrail_attachments=[_attachment("b.txt", _FILE_ID_2)],
+            ),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.TOOL, ExecutionStage.PRE_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"])["Input"] == second["args"]
+        assert data["ToolInputs"] == data["Inputs"]
+
+    @pytest.mark.asyncio
+    async def test_pre_execution_shows_the_args_of_the_first_call(self):
+        first = _analyze_call("call_1", "a.txt")
+        second = _analyze_call("call_2", "b.txt")
+        state = AgentGuardrailsGraphState(
+            messages=[AIMessage(content="", tool_calls=[first, second])],
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_validation_details="PII detected"
+            ),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.TOOL, ExecutionStage.PRE_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"]) == first["args"]
+
+    @pytest.mark.asyncio
+    async def test_post_execution_shows_the_args_of_the_answered_call(self):
+        first = _analyze_call("call_1", "a.txt")
+        second = _analyze_call("call_2", "b.txt")
+        state = AgentGuardrailsGraphState(
+            messages=[
+                AIMessage(content="", tool_calls=[first, second]),
+                ToolMessage(content="summary of a", tool_call_id="call_1"),
+                ToolMessage(content="summary of b", tool_call_id="call_2"),
+            ],
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_validation_details="PII detected"
+            ),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.TOOL, ExecutionStage.POST_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"]) == second["args"]
+        assert data["Outputs"] == "summary of b"

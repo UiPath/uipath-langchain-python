@@ -11,7 +11,9 @@ import pytest
 from langchain_core.messages import HumanMessage, convert_to_openai_data_block
 from PIL import Image
 from pytest_httpx import HTTPXMock
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.multimodal.invoke import (
     build_file_content_blocks_for,
     file_part_filename,
@@ -24,6 +26,7 @@ from uipath_langchain.agent.multimodal.utils import (
     encode_streamed_base64,
     is_text,
     is_unlabeled_pdf,
+    is_unlabeled_text,
     normalize_mime_type,
 )
 
@@ -278,8 +281,12 @@ class TestBuildFileContentBlocksFor:
         httpx_mock.add_response(url=FILE_URL, content=oversized_content)
         file_info = FileInfo(url=FILE_URL, name="huge.pdf", mime_type="application/pdf")
 
-        with pytest.raises(ValueError, match="exceeds"):
+        with pytest.raises(AgentRuntimeError, match="exceeds") as exc_info:
             await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "File attachment too large"
+        assert info.category == UiPathErrorCategory.USER
 
     async def test_rejects_file_exceeding_custom_limit(
         self, httpx_mock: HTTPXMock
@@ -289,7 +296,7 @@ class TestBuildFileContentBlocksFor:
         httpx_mock.add_response(url=FILE_URL, content=content)
         file_info = FileInfo(url=FILE_URL, name="big.png", mime_type="image/png")
 
-        with pytest.raises(ValueError, match="exceeds"):
+        with pytest.raises(AgentRuntimeError, match="exceeds"):
             await build_file_content_blocks_for(file_info, max_size=10)
 
     async def test_file_within_custom_limit_succeeds(
@@ -339,9 +346,9 @@ class TestBuildFileContentBlocksFor:
     async def test_empty_mime_type_defaults_to_octet_stream(
         self, httpx_mock: HTTPXMock
     ) -> None:
-        """An attachment with no MIME type defaults to octet-stream and is passed
-        through as a file block (delegated to the LLM)."""
-        content = b"data"
+        """A binary attachment with no MIME type defaults to octet-stream and is
+        passed through as a file block (delegated to the LLM)."""
+        content = b"\x00\x01\x02"
         httpx_mock.add_response(url=FILE_URL, content=content)
         file_info = FileInfo(url=FILE_URL, name="blob.bin", mime_type="")
 
@@ -352,15 +359,118 @@ class TestBuildFileContentBlocksFor:
         assert blocks[0]["mime_type"] == "application/octet-stream"
 
     async def test_error_includes_filename(self, httpx_mock: HTTPXMock) -> None:
-        """ValueError from download includes the filename for debuggability."""
+        """A download error names the file."""
         content = b"x" * 200
         httpx_mock.add_response(url=FILE_URL, content=content)
         file_info = FileInfo(
             url=FILE_URL, name="report.pdf", mime_type="application/pdf"
         )
 
-        with pytest.raises(ValueError, match="report.pdf"):
+        with pytest.raises(AgentRuntimeError, match="report.pdf"):
             await build_file_content_blocks_for(file_info, max_size=100)
+
+    @pytest.mark.parametrize(
+        "name, mime_type",
+        [
+            ("empty.pdf", "application/pdf"),
+            ("empty.tif", "image/tiff"),
+            ("empty.tiff", "image/tiff"),
+            ("empty.tif", "image/x-tiff"),
+            ("empty.tiff", ""),
+        ],
+    )
+    async def test_empty_file_is_a_user_file_error(
+        self, httpx_mock: HTTPXMock, name: str, mime_type: str
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, content=b"")
+        file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment is empty"
+        assert info.category == UiPathErrorCategory.USER
+        assert f"'{name}'" in info.detail
+
+    @pytest.mark.parametrize(
+        "status_code, category",
+        [
+            (403, UiPathErrorCategory.SYSTEM),
+            (404, UiPathErrorCategory.USER),
+            (410, UiPathErrorCategory.USER),
+            (500, UiPathErrorCategory.SYSTEM),
+            (503, UiPathErrorCategory.SYSTEM),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "name, mime_type", [("doc.pdf", "application/pdf"), ("scan.tiff", "image/tiff")]
+    )
+    async def test_failed_download_is_a_file_error_with_the_status(
+        self,
+        httpx_mock: HTTPXMock,
+        status_code: int,
+        category: UiPathErrorCategory,
+        name: str,
+        mime_type: str,
+    ) -> None:
+        httpx_mock.add_response(
+            url=FILE_URL,
+            status_code=status_code,
+            text="The specified blob does not exist.",
+        )
+        file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be downloaded"
+        assert info.category == category
+        assert info.status == status_code
+        assert f"'{name}'" in info.detail
+        assert f"HTTP {status_code}" in info.detail
+        assert FILE_URL not in info.detail
+        assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    async def test_download_error_without_a_reason_phrase_has_no_empty_parentheses(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, status_code=499)
+        file_info = FileInfo(url=FILE_URL, name="doc.pdf", mime_type="application/pdf")
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        assert "()" not in exc_info.value.error_info.detail
+        assert "HTTP 499." in exc_info.value.error_info.detail
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.ReadTimeout("timed out"),
+            httpx.ConnectError("refused"),
+            httpx.RemoteProtocolError("peer closed connection"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "name, mime_type", [("doc.pdf", "application/pdf"), ("scan.tiff", "image/tiff")]
+    )
+    async def test_transport_failure_is_a_system_file_error(
+        self, httpx_mock: HTTPXMock, error: Exception, name: str, mime_type: str
+    ) -> None:
+        httpx_mock.add_exception(error, url=FILE_URL)
+        file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be downloaded"
+        assert info.category == UiPathErrorCategory.SYSTEM
+        assert f"'{name}'" in info.detail
+        assert type(error).__name__ in info.detail
+        assert exc_info.value.__cause__ is error
 
     async def test_csv_declared_as_excel_is_sent_as_text_csv(
         self, httpx_mock: HTTPXMock
@@ -473,7 +583,7 @@ class TestBuildFileContentBlocksFor:
         httpx_mock.add_response(url=FILE_URL, content=tiff_bytes)
         file_info = FileInfo(url=FILE_URL, name="big.tiff", mime_type="image/tiff")
 
-        with pytest.raises(ValueError, match="exceeds"):
+        with pytest.raises(AgentRuntimeError, match="exceeds"):
             await build_file_content_blocks_for(file_info, max_size=10)
 
     async def test_tiff_error_includes_filename(self, httpx_mock: HTTPXMock) -> None:
@@ -481,8 +591,77 @@ class TestBuildFileContentBlocksFor:
         httpx_mock.add_response(url=FILE_URL, content=tiff_bytes)
         file_info = FileInfo(url=FILE_URL, name="report.tiff", mime_type="image/tiff")
 
-        with pytest.raises(ValueError, match="report.tiff"):
+        with pytest.raises(AgentRuntimeError, match="report.tiff"):
             await build_file_content_blocks_for(file_info, max_size=10)
+
+    async def test_tiff_that_cannot_be_decoded_is_a_user_file_error(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, content=b"not a tiff")
+        file_info = FileInfo(url=FILE_URL, name="scan.tiff", mime_type="image/tiff")
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be read"
+        assert info.category == UiPathErrorCategory.USER
+        assert "'scan.tiff'" in info.detail
+
+    @pytest.mark.parametrize("cut", [8, 40, 100])
+    async def test_truncated_tiff_is_a_user_file_error(
+        self, httpx_mock: HTTPXMock, cut: int
+    ) -> None:
+        tiff_bytes = _make_tiff(num_pages=2, width=16, height=16)
+        httpx_mock.add_response(url=FILE_URL, content=tiff_bytes[:cut])
+        file_info = FileInfo(url=FILE_URL, name="scan.tiff", mime_type="image/tiff")
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be read"
+        assert info.category == UiPathErrorCategory.USER
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            TypeError("bad tag"),
+            KeyError("compression"),
+            SyntaxError("bad tag data"),
+            ValueError("tile cannot extend outside image"),
+            Image.DecompressionBombError("too many pixels"),
+        ],
+    )
+    async def test_any_tiff_decode_failure_is_a_user_file_error(
+        self, httpx_mock: HTTPXMock, error: Exception
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, content=_make_tiff())
+        file_info = FileInfo(url=FILE_URL, name="scan.tiff", mime_type="image/tiff")
+
+        with patch.object(Image, "open", side_effect=error):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await build_file_content_blocks_for(file_info)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be read"
+        assert info.category == UiPathErrorCategory.USER
+        assert "'scan.tiff'" in info.detail
+        assert exc_info.value.__cause__ is error
+
+    async def test_tiff_decompression_bomb_is_a_user_file_error(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        bomb = io.BytesIO()
+        Image.new("1", (20000, 20000)).save(bomb, format="TIFF", compression="group4")
+        httpx_mock.add_response(url=FILE_URL, content=bomb.getvalue())
+        file_info = FileInfo(url=FILE_URL, name="bomb.tiff", mime_type="image/tiff")
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        assert exc_info.value.error_info.title == "Attachment could not be read"
+        assert isinstance(exc_info.value.__cause__, Image.DecompressionBombError)
 
     async def test_tiff_png_blocks_contain_valid_base64(
         self, httpx_mock: HTTPXMock
@@ -653,6 +832,41 @@ class TestIsUnlabeledPdf:
         assert not is_unlabeled_pdf("application/octet-stream", "!!!")
 
 
+class TestIsUnlabeledText:
+    @pytest.mark.parametrize(
+        "mime_type", ["application/octet-stream", "", "Application/Octet-Stream"]
+    )
+    def test_text_bytes_with_a_useless_type(self, mime_type: str) -> None:
+        data = base64.b64encode(b"client\r\ndev tun\n\tremote vpn 1194\f").decode()
+        assert is_unlabeled_text(mime_type, data)
+
+    @pytest.mark.parametrize("mime_type", ["text/csv", "application/pdf"])
+    def test_declared_type_is_trusted(self, mime_type: str) -> None:
+        data = base64.b64encode(b"a,b\n").decode()
+        assert not is_unlabeled_text(mime_type, data)
+
+    def test_nul_bytes(self) -> None:
+        data = base64.b64encode(b"client\x00dev tun\n").decode()
+        assert not is_unlabeled_text("application/octet-stream", data)
+
+    def test_control_heavy_bytes(self) -> None:
+        data = base64.b64encode(b"\x01\x02\x03\x7fabcdefgh" * 10).decode()
+        assert not is_unlabeled_text("application/octet-stream", data)
+
+    def test_a_few_control_characters_are_tolerated(self) -> None:
+        log = b"\x1b[31mERROR\x1b[0m disk full\x07\n" + b"x" * 200
+        assert is_unlabeled_text("", base64.b64encode(log).decode())
+
+    def test_utf16_with_a_bom(self) -> None:
+        data = base64.b64encode("client\ndev tun\n".encode("utf-16")).decode()
+        assert is_unlabeled_text("", data)
+
+    def test_empty_or_invalid_data(self) -> None:
+        assert not is_unlabeled_text("application/octet-stream", "")
+        assert not is_unlabeled_text("application/octet-stream", "!!!")
+        assert not is_unlabeled_text("application/octet-stream", "abc")
+
+
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode()
 
@@ -721,6 +935,9 @@ _CSV_DOCUMENT = {
     "source": {"type": "text", "media_type": "text/plain", "data": "a,b\n"},
     "title": "Budget.csv",
 }
+
+
+_OVPN = b"client\r\ndev tun\r\nproto udp\r\nremote vpn.example.com 1194\r\n"
 
 
 class TestBuildFileContentBlocksForPdfOnlyModels:
@@ -864,10 +1081,64 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         )
 
+    @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
+    async def test_unlabeled_text_is_sent_as_text_plain(self, mime_type: str) -> None:
+        file = FileInfo(url="https://blob/x", name="client.ovpn", mime_type=mime_type)
+        with patch(_DOWNLOAD, return_value=_b64(_OVPN)):
+            blocks = await build_file_content_blocks_for(file)
+
+        assert blocks[0]["type"] == "file"
+        assert blocks[0]["mime_type"] == "text/plain"
+
+    @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
+    async def test_unlabeled_text_becomes_a_text_document(self, mime_type: str) -> None:
+        file = FileInfo(url="https://blob/x", name="client.ovpn", mime_type=mime_type)
+        with patch(_DOWNLOAD, return_value=_b64(_OVPN)):
+            blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
+
+        assert blocks == [
+            {
+                "type": "document",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": _OVPN.decode(),
+                },
+                "title": "client.ovpn",
+            }
+        ]
+
+    async def test_unlabeled_text_keeps_its_extension_type(self) -> None:
+        file = FileInfo(
+            url="https://blob/x",
+            name="Budget.docx",
+            mime_type="application/octet-stream",
+        )
+        with patch(_DOWNLOAD, return_value=_b64(b"plain words")):
+            blocks = await build_file_content_blocks_for(file)
+
+        assert blocks[0]["mime_type"] == (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+
+    @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
+    @pytest.mark.parametrize("pdf_only_documents", [True, False])
+    async def test_unlabeled_binary_stays_octet_stream(
+        self, mime_type: str, pdf_only_documents: bool
+    ) -> None:
+        file = FileInfo(url="https://blob/x", name="blob.bin", mime_type=mime_type)
+        with patch(_DOWNLOAD, return_value=_b64(b"\x7fELF\x02\x01\x01\x00\x00")):
+            blocks = await build_file_content_blocks_for(
+                file, pdf_only_documents=pdf_only_documents
+            )
+
+        assert blocks[0]["type"] == "file"
+        assert blocks[0]["mime_type"] == "application/octet-stream"
+
     async def test_text_document_reaches_anthropic_unchanged(self) -> None:
         from langchain_anthropic.chat_models import _format_messages
 
-        _, formatted = _format_messages([await self._csv_message()])
+        _, formatted = _format_messages([await self._csv_message()], model=None)
 
         assert formatted[0]["content"][1] == _CSV_DOCUMENT
 
@@ -955,7 +1226,7 @@ class TestAttachmentTagsForPdfOnlyModels:
                     file, pdf_only_documents=True
                 )
 
-        _, formatted = _format_messages([HumanMessage(content=content)])
+        _, formatted = _format_messages([HumanMessage(content=content)], model=None)
 
         payload = json.dumps(formatted)
         assert "uipath_" not in payload

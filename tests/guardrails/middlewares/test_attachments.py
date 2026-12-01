@@ -62,6 +62,8 @@ from uipath_langchain.guardrails.middlewares._attachments import (
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
+from ._llm_hooks import call_model_hook, model_hook, model_request
+
 _HELD_ID = "7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10"
 _OTHER_ID = "0d9b3a52-6c1f-4e8b-a0f2-5b7c9d1e3f40"
 _THIRD_ID = "3c5e7a91-2b4d-4f6a-8c0e-1d3f5a7b9c20"
@@ -477,9 +479,7 @@ class TestMessageHooks:
         text = f"compare {_block(_wire(), _wire(_OTHER_ID, 'b.csv', 'text/csv'))}"
         middleware = _pii([GuardrailScope.LLM], stage=_PRE)
 
-        await _hook(middleware, "before_model").abefore_model(
-            {"messages": [HumanMessage(content=text)]}, MagicMock()
-        )
+        await call_model_hook(middleware, {"messages": [HumanMessage(content=text)]})
 
         (call,) = evaluate.call_args_list
         assert call.args[0] == text
@@ -583,24 +583,54 @@ class TestMessageHooks:
         state: AgentState[Any] = {
             "messages": [
                 HumanMessage(content=f"compare {_block(_wire(), _wire(_OTHER_ID))}"),
-                AIMessage(
-                    content="Analyzing the second file.",
-                    tool_calls=[
-                        {
-                            "name": "analyze",
-                            "args": {"attachments": [{"ID": _OTHER_ID}]},
-                            "id": "tc1",
-                        }
-                    ],
-                ),
             ]
         }
+        reply = AIMessage(
+            content="Analyzing the second file.",
+            tool_calls=[
+                {
+                    "name": "analyze",
+                    "args": {"attachments": [{"ID": _OTHER_ID}]},
+                    "id": "tc1",
+                }
+            ],
+        )
         middleware = _pii([GuardrailScope.LLM], stage=_POST)
 
-        await _hook(middleware, "after_model").aafter_model(state, MagicMock())
+        await call_model_hook(middleware, state, reply)
 
         (call,) = evaluate.call_args_list
         assert call.args[0] == "Analyzing the second file."
+        assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
+
+    async def test_llm_post_finds_files_held_outside_the_model_request(
+        self, evaluate: MagicMock
+    ) -> None:
+        # An earlier middleware trimmed the request: the message holding the
+        # file is only in the state.
+        held = HumanMessage(content=f"compare {_block(_wire(), _wire(_OTHER_ID))}")
+        latest = HumanMessage(content="and now?")
+        state: AgentState[Any] = {"messages": [held, latest]}
+        reply = AIMessage(
+            content="Analyzing the second file.",
+            tool_calls=[
+                {
+                    "name": "analyze",
+                    "args": {"attachments": [{"ID": _OTHER_ID}]},
+                    "id": "tc1",
+                }
+            ],
+        )
+
+        async def handler(request: Any) -> AIMessage:
+            return reply
+
+        middleware = _pii([GuardrailScope.LLM], stage=_POST)
+        await model_hook(middleware).awrap_model_call(
+            model_request([latest], state), handler
+        )
+
+        (call,) = evaluate.call_args_list
         assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
 
     async def test_agent_post_forwards_the_files_the_structured_response_references(
@@ -635,7 +665,7 @@ class TestMessageHooks:
         await _hook(middleware, "after_agent").aafter_agent(state, MagicMock())
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {"attachments": []}
+        assert _file_options(call) == {"attachments": []}
 
     async def test_text_scope_never_forwards(self, evaluate: MagicMock) -> None:
         middleware = _pii(
@@ -648,7 +678,7 @@ class TestMessageHooks:
         )
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {}
+        assert _file_options(call) == {}
         assert [
             (p.id, p.value)
             for p in call.args[1].validator_parameters
@@ -664,7 +694,7 @@ class TestMessageHooks:
         )
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {}
+        assert _file_options(call) == {}
         assert all(p.id != "detectionScope" for p in call.args[1].validator_parameters)
 
     async def test_a_text_scope_parameter_never_forwards(
@@ -678,7 +708,7 @@ class TestMessageHooks:
         )
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {}
+        assert _file_options(call) == {}
 
     @pytest.mark.parametrize(
         ("detection_scope", "kwargs"),
@@ -706,7 +736,7 @@ class TestMessageHooks:
 
         (call,) = evaluate.call_args_list
         assert call.args == ("screen this", middleware._guardrail)
-        assert call.kwargs == kwargs
+        assert _file_options(call) == kwargs
 
     async def test_a_files_scope_parameter_sends_an_empty_list(
         self, evaluate: MagicMock
@@ -718,7 +748,7 @@ class TestMessageHooks:
         )
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {"attachments": []}
+        assert _file_options(call) == {"attachments": []}
 
     async def test_a_poisoned_state_evaluates_without_files(
         self, evaluate: MagicMock
@@ -738,7 +768,7 @@ class TestMessageHooks:
         assert call.args[0].startswith("hi ")
         # Says nothing about files: an explicit [] would let a Files-only guardrail
         # pass without judging the text.
-        assert call.kwargs == {}
+        assert _file_options(call) == {}
 
 
 class TestToolHook:
@@ -791,7 +821,7 @@ class TestToolHook:
         )
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {"attachments": []}
+        assert _file_options(call) == {"attachments": []}
 
     async def test_pre_without_a_mention_sends_an_empty_attachment_list(
         self, evaluate: MagicMock
@@ -799,7 +829,7 @@ class TestToolHook:
         await self._run(_PRE, {"question": "summarise"}, self._held_state())
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {"attachments": []}
+        assert _file_options(call) == {"attachments": []}
 
     async def test_pre_tolerates_a_request_without_state(
         self, evaluate: MagicMock
@@ -807,7 +837,7 @@ class TestToolHook:
         await self._run(_PRE, {"document": {"ID": _HELD_ID}}, None)
 
         (call,) = evaluate.call_args_list
-        assert call.kwargs == {"attachments": []}
+        assert _file_options(call) == {"attachments": []}
 
     async def test_post_forwards_a_file_the_tool_returned(
         self, evaluate: MagicMock
@@ -829,7 +859,7 @@ class TestToolHook:
 
         (call,) = evaluate.call_args_list
         assert call.args[0] == {"output": "all good"}
-        assert call.kwargs == {"attachments": []}
+        assert _file_options(call) == {"attachments": []}
 
 
 def _rejection(status: int) -> EnrichedException:
@@ -838,6 +868,18 @@ def _rejection(status: int) -> EnrichedException:
     return EnrichedException(
         httpx.HTTPStatusError(str(status), request=request, response=response)
     )
+
+
+_ENFORCEMENT_OPTIONS = ("scope", "execution_stage", "action_type")
+
+
+def _file_options(call: Any) -> dict[str, Any]:
+    """A validate call's keyword arguments, without the check's enforcement fields."""
+    return {
+        key: value
+        for key, value in call.kwargs.items()
+        if key not in _ENFORCEMENT_OPTIONS
+    }
 
 
 def _reject_files_then(
@@ -855,8 +897,14 @@ _FAILED = GuardrailValidationResult(
     result=GuardrailValidationResultType.VALIDATION_FAILED, reason="email found"
 )
 _MESSAGE_HOOKS = [
-    pytest.param(GuardrailScope.AGENT, "before_agent", "abefore_agent", id="agent"),
-    pytest.param(GuardrailScope.LLM, "before_model", "abefore_model", id="llm"),
+    pytest.param(
+        GuardrailScope.AGENT,
+        lambda middleware, state: _hook(middleware, "before_agent").abefore_agent(
+            state, MagicMock()
+        ),
+        id="agent",
+    ),
+    pytest.param(GuardrailScope.LLM, call_model_hook, id="llm"),
 ]
 
 
@@ -864,22 +912,21 @@ class TestAttachmentRejection:
     """A validate call whose attachment references the backend rejects (HTTP 400)
     is re-evaluated on the text alone, so a file never disables the guardrail."""
 
-    @pytest.mark.parametrize(("scope", "suffix", "method"), _MESSAGE_HOOKS)
+    @pytest.mark.parametrize(("scope", "run_input_check"), _MESSAGE_HOOKS)
     async def test_message_hook_applies_the_text_only_verdict(
         self,
         evaluate: MagicMock,
         caplog: pytest.LogCaptureFixture,
         scope: GuardrailScope,
-        suffix: str,
-        method: str,
+        run_input_check: Any,
     ) -> None:
         evaluate.side_effect = _reject_files_then(_FAILED)
         text = f"mail me at a@b.com {_block(_wire())}"
         middleware = _pii([scope], stage=_PRE, action=BlockAction())
 
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await getattr(_hook(middleware, suffix), method)(
-                {"messages": [HumanMessage(content=text)]}, MagicMock()
+            await run_input_check(
+                middleware, {"messages": [HumanMessage(content=text)]}
             )
 
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
@@ -888,8 +935,49 @@ class TestAttachmentRejection:
         with_files, text_only = evaluate.call_args_list
         assert _forwarded(with_files) == [(_HELD_ID, "cv.pdf", "application/pdf")]
         assert text_only.args == (text, middleware._guardrail)
-        assert text_only.kwargs == {}
+        assert _file_options(text_only) == {}
         assert "rejected the attachment references" in caplog.text
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param(f"hi {_block(_wire())}", id="with-files"),
+            pytest.param("hi", id="text-only"),
+        ],
+    )
+    async def test_message_hook_stops_on_a_centralized_block_without_retrying(
+        self, evaluate: MagicMock, content: str
+    ) -> None:
+        request = httpx.Request(
+            "POST",
+            "https://cloud.uipath.com/org/tenant/agentsruntime_/api/execution/guardrails/validate",
+        )
+        response = httpx.Response(
+            400,
+            request=request,
+            headers={"X-UiPath-LlmGateway-ErrorCode": "3040"},
+            json={
+                "message": "Request rejected due to Centralized guardrails Harmful content: a@b.com",
+                "problem": {"errorCode": "Agent.CentralizedGuardrailBlocked"},
+            },
+        )
+        status_error = httpx.HTTPStatusError("400", request=request, response=response)
+        blocked = EnrichedException(status_error)
+        blocked.__cause__ = status_error  # as the SDK's `raise ... from e` does
+        evaluate.side_effect = blocked
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=LogAction())
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await call_model_hook(
+                middleware, {"messages": [HumanMessage(content=content)]}
+            )
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+        )
+        assert "Harmful content" in exc_info.value.error_info.detail
+        assert "a@b.com" not in exc_info.value.error_info.detail
+        assert evaluate.call_count == 1
 
     @pytest.mark.parametrize(
         ("status", "content"),
@@ -909,8 +997,8 @@ class TestAttachmentRejection:
         middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=BlockAction())
 
         with caplog.at_level(logging.ERROR):
-            await _hook(middleware, "before_model").abefore_model(
-                {"messages": [HumanMessage(content=content)]}, MagicMock()
+            await call_model_hook(
+                middleware, {"messages": [HumanMessage(content=content)]}
             )
 
         assert evaluate.call_count == 1
@@ -953,7 +1041,7 @@ class TestAttachmentRejection:
         with_files, text_only = evaluate.call_args_list
         assert with_files.kwargs["attachments"]
         assert text_only.args == (with_files.args[0], middleware._guardrail)
-        assert text_only.kwargs == {}
+        assert _file_options(text_only) == {}
 
     async def test_tool_hook_hands_a_400_without_files_to_the_error_handler(
         self, evaluate: MagicMock, caplog: pytest.LogCaptureFixture
@@ -1118,7 +1206,7 @@ class TestAgentRun:
         for call in evaluate.call_args_list:
             assert len(call.args) == 2
             assert call.args[1] is middleware._guardrail
-            assert call.kwargs == {}
+            assert _file_options(call) == {}
 
     async def test_a_run_forwards_the_files_each_hook_may_see(
         self, evaluate: MagicMock

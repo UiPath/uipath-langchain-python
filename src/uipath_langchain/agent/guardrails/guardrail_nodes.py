@@ -4,7 +4,6 @@ import logging
 import re
 from typing import Any, Callable
 
-from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 from uipath.core.guardrails import (
     DeterministicGuardrail,
@@ -32,18 +31,18 @@ from uipath_langchain.agent.guardrails.types import (
     GuardrailEnforcementContext,
 )
 from uipath_langchain.agent.guardrails.utils import (
-    _extract_tool_args_from_message,
     _extract_tool_output_data,
     _extract_tools_args_from_message,
+    current_tool_call_args,
     get_message_content,
 )
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
-from uipath_langchain.agent.react.utils import (
-    extract_current_tool_call_index,
-    find_latest_ai_message,
-)
 
-from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ..exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    centralized_guardrail_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +125,10 @@ async def _evaluate_builtin_guardrail(
         )
         return result, attachments
     except EnrichedException as exc:
-        # A 400 with attachments means the references were rejected; a file must never
-        # fail the run, so evaluate the text alone.
+        if (blocked := centralized_guardrail_error(exc)) is not None:
+            raise blocked from exc
+        # Any other 400 with attachments means the references were rejected; a file
+        # must never fail the run, so evaluate the text alone.
         if not attachments or exc.status_code != 400:
             raise
         logger.warning(
@@ -493,13 +494,6 @@ def create_agent_terminate_guardrail_node(
     )
 
 
-def _tool_call_field(tool_call: Any, field: str) -> Any:
-    """Read ``field`` from a tool call given as a dict or an object."""
-    if isinstance(tool_call, dict):
-        return tool_call.get(field)
-    return getattr(tool_call, field, None)
-
-
 def create_tool_guardrail_node(
     guardrail: BaseGuardrail,
     execution_stage: ExecutionStage,
@@ -527,49 +521,7 @@ def create_tool_guardrail_node(
     """
 
     def _current_call_args(state: AgentGuardrailsGraphState) -> dict[str, Any]:
-        """Arguments of the tool call this evaluation is about.
-
-        One AI message can carry several calls to the same tool, executed one after
-        another with a ToolMessage appended after each. The call under evaluation is
-        therefore not "the first call named ``tool_name``" but, before execution, the
-        first one without a ToolMessage yet (the same selection the tool node makes),
-        and after execution, the one the last ToolMessage answers. Falls back to the
-        first matching call when the history has no ToolMessage bookkeeping.
-        """
-        messages = state.messages
-        if not messages:
-            return {}
-
-        ai_message = find_latest_ai_message(messages)
-        if ai_message is None or not ai_message.tool_calls:
-            return {}
-
-        selected: Any = None
-        if execution_stage == ExecutionStage.PRE_EXECUTION:
-            try:
-                index = extract_current_tool_call_index(messages, tool_name)
-            except AgentRuntimeError:
-                index = None
-            if index is not None and index < len(ai_message.tool_calls):
-                selected = ai_message.tool_calls[index]
-        else:  # POST_EXECUTION
-            last_message = messages[-1]
-            if isinstance(last_message, ToolMessage):
-                selected = next(
-                    (
-                        call
-                        for call in ai_message.tool_calls
-                        if _tool_call_field(call, "id") == last_message.tool_call_id
-                    ),
-                    None,
-                )
-
-        if selected is None:
-            return _extract_tool_args_from_message(ai_message, tool_name)
-
-        return _extract_tool_args_from_message(
-            AIMessage(content="", tool_calls=[selected]), tool_name
-        )
+        return current_tool_call_args(state.messages, tool_name, execution_stage)
 
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
         """Extract tool call arguments for the specified tool name.
@@ -619,4 +571,5 @@ def create_tool_guardrail_node(
             if execution_stage == ExecutionStage.PRE_EXECUTION
             else _tool_result
         ),
+        enforcement_context=enforcement_context,
     )

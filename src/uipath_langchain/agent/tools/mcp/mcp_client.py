@@ -17,12 +17,19 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
     ListToolsResult,
+    Result,
 )
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.runtime.base import UiPathDisposableProtocol
 
 from uipath_langchain._utils import get_execution_folder_path
 
+from .mcp_tasks import (
+    McpTaskHandle,
+    peek_claimed_task,
+    resolve_claimed_result,
+    session_extension_kwargs,
+)
 from .protocol_strategy import (
     ProtocolMode,
     ProtocolStrategy,
@@ -300,8 +307,14 @@ class McpClient(UiPathDisposableProtocol):
                         )
                     )
                     read_stream, write_stream = streams
+                    # The Tasks extension is era-aware by construction: the SDK
+                    # advertises it and activates its claim only on protocol
+                    # versions that deliver claimed shapes, so legacy-era
+                    # connections keep their wire byte-for-byte.
                     self._session = await connection_stack.enter_async_context(
-                        ClientSession(read_stream, write_stream)
+                        ClientSession(
+                            read_stream, write_stream, **session_extension_kwargs()
+                        )
                     )
                     await self._initialize_session()
                 except BaseException as error:
@@ -547,6 +560,10 @@ class McpClient(UiPathDisposableProtocol):
     ) -> CallToolResult:
         """Call an MCP tool by name.
 
+        A server that answers with a durable task handle (the MCP Tasks
+        extension, modern era only) has its task polled to completion here, so
+        the caller always receives the final ``CallToolResult``.
+
         Args:
             name: The name of the tool to call.
             arguments: Optional arguments to pass to the tool.
@@ -554,10 +571,96 @@ class McpClient(UiPathDisposableProtocol):
         Returns:
             The tool call result.
         """
+
+        submitted = await self.submit_tool_call(name, arguments)
+
+        # An ordinary result is finished business: return it without touching
+        # the session. Reaching for one first would let a call that already
+        # succeeded fail on a concurrent session drop, for a session it has no
+        # further use for.
+        if isinstance(submitted, CallToolResult):
+            return submitted
+
+        return await self.resolve_task(name, submitted)
+
+    async def submit_tool_call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> CallToolResult | Result:
+        """Send ``tools/call`` and return whatever the server answers with.
+
+        The first half of :meth:`call_tool`, for a caller that decides for
+        itself how to wait on a task: an ordinary ``CallToolResult``, or the
+        task handle (``McpTaskHandle``) to pass to :meth:`resolve_task`.
+
+        Args:
+            name: The name of the tool to call.
+            arguments: Optional arguments to pass to the tool.
+        """
+        # Submission keeps the client's session-recovery retry, unchanged and
+        # predating Tasks. Note what that retry does *not* prove: a session the
+        # server rejected means the call never ran, but a dropped transport
+        # means only that the connection died -- possibly after the server
+        # received `tools/call` and started a job, in which case the resend
+        # runs the tool twice. That applies to every tool call, task-shaped or
+        # not, so narrowing it is a decision for `_execute_with_retry` and its
+        # own tests (`test_dropped_connection_resumes_the_persisted_session`
+        # pins today's behavior), not something to slip in here.
+        # allow_claimed lets the claimed task shape reach us instead of raising.
         return await self._execute_with_retry(
-            lambda session: session.call_tool(name, arguments=arguments),
+            lambda session: session.call_tool(
+                name, arguments=arguments, allow_claimed=True
+            ),
             f"call_tool({name})",
         )
+
+    async def resolve_task(
+        self,
+        name: str,
+        handle: Result,
+        *,
+        budget_seconds: float | None = None,
+        poll_first: bool = False,
+    ) -> CallToolResult:
+        """Poll a task handle from :meth:`submit_tool_call` to its result.
+
+        Works on a connection other than the one the call was sent on -- a task
+        is known by its id alone -- which is what lets a run that was suspended
+        and resumed in a new process pick its task up again.
+
+        Args:
+            name: The tool the task belongs to.
+            handle: The task handle.
+            budget_seconds: How long to poll; defaults to the poll budget flag.
+            poll_first: Ask for the task before the first sleep.
+
+        Raises:
+            McpTaskPollBudgetExhausted: The budget ran out with the task still
+                working.
+            MCPError: The task failed, was cancelled, or needs input.
+        """
+        # Resolution stays *outside* the submission retry. A task handle means
+        # the server already accepted the work -- a job is running -- so a
+        # failure while polling must propagate rather than re-run tools/call
+        # and start a second job on a fresh poll budget. Any recovery for
+        # polling itself belongs inside the poll loop, which keeps the task id
+        # and the original deadline.
+        session = await self._ensure_session()
+        return await resolve_claimed_result(
+            session,
+            name,
+            handle,
+            budget_seconds=budget_seconds,
+            poll_first=poll_first,
+        )
+
+    async def peek_task(
+        self, name: str, handle: McpTaskHandle
+    ) -> CallToolResult | None:
+        """Ask for a task once: its result, or ``None`` while it is still working."""
+        session = await self._ensure_session()
+        return await peek_claimed_task(session, name, handle)
 
     async def dispose(self) -> None:
         """Dispose of the client and release all resources.

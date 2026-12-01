@@ -148,7 +148,7 @@ def test_rejected_pdfs_are_not_told_to_convert_to_pdf() -> None:
     assert "password-protected" in info.detail
 
 
-def test_content_filter_rejection_uses_the_generic_mapping() -> None:
+def test_content_filter_rejection_is_not_a_file_error() -> None:
     """Azure OpenAI's content filter is about policy, not the file's format."""
     body: dict[str, object] = {
         "error": {
@@ -157,11 +157,25 @@ def test_content_filter_rejection_uses_the_generic_mapping() -> None:
             "Azure OpenAI's content management policy.",
         }
     }
-    raised = _raised(_api_error(400, body))
+    info = _raised(_api_error(400, body)).error_info
 
-    assert raised.error_info.code.endswith(
-        AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST.value
-    )
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST.value)
+    assert info.category == UiPathErrorCategory.USER
+    assert info.title == "The model provider's content filter blocked the request"
+    assert "Budget.csv" not in info.detail
+
+
+def test_schema_error_naming_content_filter_is_still_a_file_error() -> None:
+    body: dict[str, object] = {
+        "error": {
+            "code": "invalid_request_error",
+            "message": "Invalid schema for function 'content_filter_check'.",
+        }
+    }
+    info = _raised(_api_error(400, body)).error_info
+
+    assert info.title == "The model could not read the attached files"
+    assert "Budget.csv" in info.detail
 
 
 @pytest.mark.parametrize("detail", ["", "   "])
@@ -204,3 +218,29 @@ def test_named_file_limit_keeps_its_specific_error(message: str, title: str) -> 
     info = raised.error_info
     assert info.code.endswith(AgentRuntimeErrorCode.FILE_ERROR.value)
     assert info.title == title
+
+
+def test_centralized_guardrail_block_is_not_a_file_error() -> None:
+    """The gateway's AI Trust Layer policy blocked the request, not the model."""
+    message = (
+        "Request rejected due to Centralized guardrails harmful_content: Content "
+        "safety violations detected: Violence found with a severity level of 4 >= "
+        "configured threshold of 2 (inspected together with the attached file "
+        "Budget-csv)"
+    )
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://llm-gateway/completions"),
+        json={"error": {"message": message}},
+        headers={"X-UiPath-LlmGateway-ErrorCode": "3040"},
+    )
+    raised = _raised(UiPathAPIError.from_response(response))
+
+    info = raised.error_info
+    assert info.code.endswith(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION.value
+    )
+    assert info.title == "Guardrail violation"
+    assert "AI Trust Layer" in info.detail
+    assert info.detail.endswith("Centralized guardrails harmful_content")
+    assert isinstance(raised.__cause__, UiPathAPIError)
