@@ -512,7 +512,7 @@ class TestIxpEscalationToolExecution:
         tool.metadata["extraction_result"] = mock_extraction_response
 
         overwrite = GenericResourceOverwrite(
-            resource_type="bucket", name="deployed-bucket", folderPath="Shared"
+            resource_type="bucket", name="deployed-bucket", folder_path="Shared"
         )
         token = _resource_overwrites.set({"bucket.invoices-bucket": overwrite})
         try:
