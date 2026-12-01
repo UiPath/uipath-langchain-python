@@ -13,6 +13,7 @@ from uipath.agent.models.agent import (
 from uipath.eval.mocks import mockable
 from uipath.platform import UiPath
 from uipath.platform.common import WaitDocumentExtractionValidation
+from uipath.platform.common._bindings import _resource_overwrites
 from uipath.platform.documents import (
     ActionPriority,
     ExtractionResponseIXP,
@@ -46,6 +47,12 @@ from .utils import (
 
 # Error code Document Understanding returns when the storage bucket is missing.
 _BUCKET_NOT_FOUND_CODE = "OrchestratorBucketNotFoundError"
+
+
+def _bound_bucket_name(storage_bucket_name: str) -> str:
+    """Return the bucket the SDK sends: a deployment binding can replace the configured one."""
+    overwrite = (_resource_overwrites.get() or {}).get(f"bucket.{storage_bucket_name}")
+    return overwrite.resource_identifier if overwrite else storage_bucket_name
 
 
 class StructuredToolWithWrapper(StructuredToolWithOutputType, ToolWrapperMixin):
@@ -123,12 +130,19 @@ def create_ixp_escalation_tool(
                 # carrying the Document Understanding error, so match on its code.
                 if _BUCKET_NOT_FOUND_CODE not in str(e):
                     raise
+                # Name the bucket that was actually requested, not the design-time one.
+                bucket = _bound_bucket_name(storage_bucket_name)
+                bound_from = (
+                    f" (bound from '{storage_bucket_name}')"
+                    if bucket != storage_bucket_name
+                    else ""
+                )
                 raise AgentRuntimeError(
                     code=AgentRuntimeErrorCode.STORAGE_BUCKET_NOT_FOUND,
-                    title=f"Storage bucket '{storage_bucket_name}' was not found",
+                    title=f"Storage bucket '{bucket}' was not found",
                     detail=(
                         f"Escalation '{resource.name}' stores its validation data in "
-                        f"storage bucket '{storage_bucket_name}', which does not exist. "
+                        f"storage bucket '{bucket}'{bound_from}, which does not exist. "
                         "Create the bucket or select an existing one in the "
                         "escalation's settings."
                     ),
