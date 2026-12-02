@@ -160,9 +160,10 @@ class EscalationMemoryRetriever:
                         folder_path=self.folder_path,
                     )
                 except ValidationError:
-                    # Some existing escalation memories store `answer` as a
-                    # JSON string that the SDK response model rejects. The
-                    # raw API payload is still usable and parsed below.
+                    # The SDK parses `answer` from its stored JSON string, but
+                    # rejects one that is not valid JSON. The raw API payload
+                    # is still read below, so one bad memory doesn't fail the
+                    # escalation.
                     response = await self._raw_escalation_search(sdk, request)
 
                 results = _read_value(response, "results") or []

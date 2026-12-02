@@ -870,16 +870,43 @@ class TestCheckEscalationMemoryCache:
     ) -> None:
         mock_sdk = MagicMock()
         mock_uipath_cls.return_value = mock_sdk
-        validation_error: Exception | None = None
-        try:
-            EscalationMemorySearchResponse.model_validate(
+        mock_sdk.memory.escalation_search_async = AsyncMock(
+            return_value=EscalationMemorySearchResponse.model_validate(
                 {
                     "results": [
                         {
-                            "answer": '{"output": {"approved": true}, "outcome": "approved"}'
+                            "answer": '{"Output": {"approved": true}, "Outcome": "approved"}'
                         }
                     ]
                 }
+            )
+        )
+        mock_sdk.memory.request_async = AsyncMock()
+
+        result = await _check_escalation_memory_cache(
+            "space-123",
+            {"Content": "Is the sky blue?"},
+            folder_path="/Memory/Folder",
+        )
+
+        assert result is not None
+        assert result.output == {"approved": True}
+        assert result.outcome == "approved"
+        mock_sdk.memory.request_async.assert_not_awaited()
+        mock_record_metric.assert_called_once_with(MEMORY_CACHE_HIT_METRIC, "space-123")
+
+    @pytest.mark.asyncio
+    @patch("uipath_langchain.agent.tools.escalation_memory._record_custom_metric")
+    @patch("uipath_langchain.agent.tools.escalation_memory.UiPath")
+    async def test_falls_back_to_raw_search_when_sdk_rejects_answer(
+        self, mock_uipath_cls: MagicMock, mock_record_metric: MagicMock
+    ) -> None:
+        mock_sdk = MagicMock()
+        mock_uipath_cls.return_value = mock_sdk
+        validation_error: Exception | None = None
+        try:
+            EscalationMemorySearchResponse.model_validate(
+                {"results": [{"answer": "not json"}]}
             )
         except Exception as error:
             validation_error = error
@@ -889,7 +916,7 @@ class TestCheckEscalationMemoryCache:
         )
         mock_sdk.memory._escalation_search_spec.return_value = SimpleNamespace(
             method="POST",
-            endpoint="/llmopstenant_/api/Agent/memory/space-123/escalation/search",
+            endpoint="/llmopstenant_/api/Memory/space-123/search",
             headers={"x-uipath-folderkey": "folder-key"},
         )
         mock_response = MagicMock()
