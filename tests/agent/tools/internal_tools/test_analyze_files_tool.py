@@ -567,6 +567,30 @@ class TestCreateAnalyzeFileTool:
     @patch(
         "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
     )
+    async def test_unparseable_argument_path_is_ignored_for_empty_analysis_task(
+        self, mock_get_wrapper, resource_config, mock_llm
+    ):
+        resource_config.argument_properties = {
+            "$[": AgentToolStaticArgumentProperties(value="", is_sensitive=False)
+        }
+        tool = create_analyze_file_tool(resource_config, mock_llm)
+
+        result = await tool.ainvoke(
+            tool_call(
+                name=tool.name,
+                args={"analysisTask": "", "attachments": [_ATTACHMENT_ARG]},
+                id="call-1",
+            )
+        )
+
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert "Argument 'analysisTask' is empty" in result.content
+        mock_llm.ainvoke.assert_not_awaited()
+
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
     @pytest.mark.parametrize(
         "path",
         ["$['analysisTask']", "$.analysisTask", '$["analysisTask"]', "analysisTask"],
