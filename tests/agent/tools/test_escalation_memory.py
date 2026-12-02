@@ -937,6 +937,9 @@ class TestCheckEscalationMemoryCache:
         assert result.output == {"approved": True}
         assert result.outcome == "approved"
         mock_sdk.memory.request_async.assert_awaited_once()
+        sent_body = mock_sdk.memory.request_async.await_args.kwargs["json"]
+        assert sent_body["memoryType"] == 1
+        assert sent_body["fields"][0]["value"] == "Is the sky blue?"
         mock_record_metric.assert_called_once_with(MEMORY_CACHE_HIT_METRIC, "space-123")
 
     @pytest.mark.asyncio

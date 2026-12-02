@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 MEMORY_CACHE_HIT_METRIC = "MemoryCacheHit"
 MEMORY_CACHE_MISS_METRIC = "MemoryCacheMiss"
 ESCALATION_MEMORY_STRATEGY = "EscalationMemoryCache"
+# LLMOps memoryType for escalation memories on the shared Memory search route.
+_ESCALATION_MEMORY_TYPE = 1
 
 _metric_counters: dict[str, Any] = {}
 _MISSING_VALUE = object()
@@ -229,7 +231,10 @@ class EscalationMemoryRetriever:
         response = await sdk.memory.request_async(
             spec.method,
             spec.endpoint,
-            json=request.model_dump(by_alias=True, exclude_none=True),
+            json={
+                **request.model_dump(by_alias=True, exclude_none=True),
+                "memoryType": _ESCALATION_MEMORY_TYPE,
+            },
             headers=spec.headers,
         )
         return response.json()
