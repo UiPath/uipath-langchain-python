@@ -41,6 +41,24 @@ llm = UiPathChatGoogleGenerativeAI(model="gemini-2.5-flash")
 The provider-specific classes (`UiPathAzureChatOpenAI`, `UiPathChatAnthropicBedrock`, `UiPathChatGoogleGenerativeAI`) are passthrough: requests and responses go directly to the provider API, so you get the provider's full, native feature set. `UiPathChat` is normalized: it exposes a single unified interface across providers at the cost of provider-specific capabilities. We recommend the passthrough classes.
 ///
 
+## Bring your own model
+
+To call a model configured as an [LLM configuration](https://docs.uipath.com/automation-cloud/automation-cloud/latest/admin-guide/configuring-llms) in AI Trust Layer, pass its **LLM Name** as `model`. The **LLM identifier** of the configuration is not passed in code.
+
+```python
+from uipath_langchain.chat import UiPathAzureChatOpenAI, get_chat_model
+
+# Let the SDK select the chat model class
+llm = get_chat_model(model="my-custom-model")
+
+# Or build the chat model class directly
+llm = UiPathAzureChatOpenAI(model="my-custom-model", api_flavor="chat-completions")
+```
+
+`get_chat_model` looks up the provider and API of the model and returns the matching chat model class. When you build a class directly, use the class that matches the provider and API of the configuration, as listed in [Available models](#available-models).
+
+`byo_connection_id` is optional in both forms. It takes the ID of the Integration Service connection set as the **Connection** of the configuration. When set, only a configuration that uses that connection matches.
+
 ## UiPathAzureChatOpenAI
 
 `UiPathAzureChatOpenAI` can be used as a drop in replacement for `ChatOpenAI` or `AzureChatOpenAI`.
