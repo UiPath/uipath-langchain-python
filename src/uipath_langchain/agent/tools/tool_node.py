@@ -291,6 +291,12 @@ def _wrap_tool_error_handling(
 
     tool = getattr(tool_node, "tool", None)
 
+    # For compiled guardrail subgraphs, the direct .tool is absent. Recover the
+    # underlying tool from the subgraph's builder node so metadata (confirmation,
+    # client-side markers, local robot capability) is preserved for runtime discovery.
+    if tool is None:
+        tool = _resolve_tool_from_subgraph(tool_node, tool_name)
+
     # Preserve tool ref so the runtime can discover tool metadata
     # (confirmation requirements, client-side markers, etc.)
     metadata = getattr(tool, "metadata", None) or {}
@@ -304,6 +310,28 @@ def _wrap_tool_error_handling(
         )
 
     return RunnableCallable(func=_func, afunc=_afunc, name=tool_name)
+
+
+def _resolve_tool_from_subgraph(
+    tool_node: RunnableCallable, tool_name: str
+) -> BaseTool | None:
+    """Recover the underlying BaseTool from a compiled guardrail subgraph.
+
+    When a tool-scope guardrail wraps a process tool, the resulting compiled subgraph
+    has no direct .tool attribute. The original tool node lives inside the subgraph's
+    builder as the node named after the tool.
+    """
+    builder = getattr(tool_node, "builder", None)
+    if builder is None:
+        return None
+    nodes = getattr(builder, "nodes", None)
+    if not isinstance(nodes, Mapping) or tool_name not in nodes:
+        return None
+    inner_spec = nodes[tool_name]
+    # StateGraph.nodes stores NodeSpec objects; the actual runnable is in .data
+    inner_node = getattr(inner_spec, "data", inner_spec)
+    tool = getattr(inner_node, "tool", None)
+    return tool if isinstance(tool, BaseTool) else None
 
 
 class RunnableCallableWithTool(RunnableCallable):

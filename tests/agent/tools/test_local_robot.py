@@ -3,6 +3,7 @@
 import os
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -38,7 +39,7 @@ SAVE_NOTE = {
 }
 
 
-def local_inputs(available: bool = True, processes: list | None = None) -> dict:
+def local_inputs(available: bool = True, processes: list[Any] | None = None) -> dict[str, Any]:
     return {
         UIPATH_LOCAL_ROBOT_AVAILABLE_INPUT_KEY: available,
         UIPATH_LOCAL_ROBOT_PROCESSES_INPUT_KEY: processes
@@ -72,7 +73,7 @@ def save_note_resource():
 
 
 @contextmanager
-def exchange_list(local_robot_processes: dict | None):
+def exchange_list(local_robot_processes: dict[str, Any] | None):
     """Sets this exchange's local robot tools, as the runtime does before the graph runs."""
     token = exchange_local_robot_processes.set(local_robot_processes)
     try:
@@ -81,7 +82,7 @@ def exchange_list(local_robot_processes: dict | None):
         exchange_local_robot_processes.reset(token)
 
 
-def tool_call(tool_name: str, args: dict | None = None) -> dict:
+def tool_call(tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "name": tool_name,
         "args": args or {},
@@ -90,8 +91,9 @@ def tool_call(tool_name: str, args: dict | None = None) -> dict:
     }
 
 
-def tool_message(result: Command) -> ToolMessage:
+def tool_message(result: Any) -> ToolMessage:
     assert isinstance(result, Command)
+    assert result.update is not None
     message = result.update["messages"][0]
     assert isinstance(message, ToolMessage)
     return message
@@ -164,7 +166,7 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(tool, tool_call("Save_note", {"in_Text": "call the bank"}), AgentGraphState())
+            result = await tool.awrapper(tool, tool_call("Save_note", {"in_Text": "call the bank"}), AgentGraphState())  # type: ignore[attr-defined]
 
         request = mock_interrupt.call_args[0][0]
         assert request["tool_call_id"] == "call-1"
@@ -191,7 +193,7 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())
+            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
 
         message = tool_message(result)
         assert message.status == "error"
@@ -230,7 +232,7 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())
+            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
 
         assert mock_interrupt.call_count == 2
         assert isinstance(mock_interrupt.call_args_list[1][0][0], WaitJob)
@@ -259,7 +261,7 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list({}):
-            await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())
+            await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
 
         mock_interrupt.assert_called_once()
         assert isinstance(mock_interrupt.call_args[0][0], WaitJob)
@@ -348,7 +350,7 @@ class TestLocalRobotThroughToolNode:
 
         mock_interrupt.return_value = {"output": {"out_MachineName": "MY-MAC"}}
         tool = create_process_tool(save_note_resource, is_conversational=True)
-        node = UiPathToolNode(tool, awrapper=tool.awrapper)
+        node = UiPathToolNode(tool, awrapper=tool.awrapper)  # type: ignore[attr-defined]
         state = AgentGraphState(
             messages=[
                 AIMessage(
@@ -380,16 +382,18 @@ class TestLocalRobotScoping:
 
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
+        assert tool.metadata is not None
         assert tool.metadata[LOCAL_ROBOT_CAPABLE] is True
-        assert tool.awrapper.__name__ == "local_robot_wrapper"
+        assert tool.awrapper.__name__ == "local_robot_wrapper"  # type: ignore[attr-defined]
 
     def test_autonomous_process_tool_keeps_the_original_code(self, save_note_resource):
         from uipath_langchain.agent.tools.local_robot import LOCAL_ROBOT_CAPABLE
 
         tool = create_process_tool(save_note_resource)
 
+        assert tool.metadata is not None
         assert LOCAL_ROBOT_CAPABLE not in tool.metadata
-        assert tool.awrapper.__name__ == "job_attachment_wrapper"
+        assert tool.awrapper.__name__ == "job_attachment_wrapper"  # type: ignore[attr-defined]
 
     def test_conversational_non_rpa_tool_keeps_the_original_code(
         self, save_note_resource
@@ -399,8 +403,9 @@ class TestLocalRobotScoping:
         api_resource = save_note_resource.model_copy(update={"type": AgentToolType.API})
         tool = create_process_tool(api_resource, is_conversational=True)
 
+        assert tool.metadata is not None
         assert LOCAL_ROBOT_CAPABLE not in tool.metadata
-        assert tool.awrapper.__name__ == "job_attachment_wrapper"
+        assert tool.awrapper.__name__ == "job_attachment_wrapper"  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
     @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
@@ -428,7 +433,7 @@ class TestLocalRobotScoping:
             parse_local_robot_inputs(local_inputs())
         )
         try:
-            await tool.awrapper(
+            await tool.awrapper(  # type: ignore[attr-defined]
                 tool,
                 tool_call("Save_note"),
                 AgentGraphState(),
@@ -440,12 +445,54 @@ class TestLocalRobotScoping:
         mock_client.processes.invoke_async.assert_called_once()
 
 
+class TestReadLocalResult:
+    """Tests for _read_local_result — turning the client's reply into tool output."""
+
+    def test_cancelled_result_returns_error_message(self):
+        from uipath_langchain.agent.tools.local_robot import (
+            LocalExecutionContext,
+            _read_local_result,
+        )
+
+        ctx = LocalExecutionContext(processes={})
+        output = _read_local_result({"cancelled": True}, ctx)
+
+        assert "cancelled" in output.lower()
+        assert ctx.is_error is True
+
+    def test_json_string_output_is_parsed(self):
+        from uipath_langchain.agent.tools.local_robot import (
+            LocalExecutionContext,
+            _read_local_result,
+        )
+
+        ctx = LocalExecutionContext(processes={})
+        output = _read_local_result(
+            {"output": '{"key": "value"}', "is_error": False}, ctx
+        )
+
+        assert output == {"key": "value"}
+        assert ctx.is_error is False
+
+    def test_non_mapping_result_is_returned_as_is(self):
+        from uipath_langchain.agent.tools.local_robot import (
+            LocalExecutionContext,
+            _read_local_result,
+        )
+
+        ctx = LocalExecutionContext(processes={})
+        assert _read_local_result("plain string", ctx) == "plain string"
+
+
+_UNSET = object()
+
+
 class TestRuntimeLocalRobotScoping:
-    def _runtime(self, tools):
+    def _runtime(self, tools, storage=_UNSET):
         from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
         runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
-        runtime.chat = UiPathChatMessagesMapper("test-runtime", create_mock_storage())
+        runtime.chat = UiPathChatMessagesMapper("test-runtime", create_mock_storage() if storage is _UNSET else storage)
         runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[method-assign]
         runtime._local_robot_capable_tools = runtime._get_local_robot_capable_tool_names()
         runtime._local_robot_capable = bool(runtime._local_robot_capable_tools)
@@ -473,3 +520,120 @@ class TestRuntimeLocalRobotScoping:
         await runtime._get_graph_input(local_inputs(), None)
 
         assert list(runtime.chat.local_robot_processes) == ["Save_note"]
+
+    @pytest.mark.asyncio
+    async def test_storage_none_skips_local_routing(self, save_note_resource):
+        runtime = self._runtime(
+            [create_process_tool(save_note_resource, is_conversational=True)],
+            storage=None,
+        )
+
+        with exchange_list(None):
+            result = await runtime._get_graph_input(local_inputs(), None)
+
+            # Should return the input unmodified — no local robot processes stored
+            assert isinstance(result, dict)
+            runtime.chat.storage is None  # noqa: B015
+            assert exchange_local_robot_processes.get() is None
+
+    @pytest.mark.asyncio
+    async def test_filter_drops_non_capable_tools(self, save_note_resource):
+        runtime = self._runtime(
+            [create_process_tool(save_note_resource, is_conversational=True)]
+        )
+        # Include an extra tool not in this graph
+        processes = parse_local_robot_inputs(local_inputs())
+        processes["NonExistent_tool"] = {
+            "toolName": "NonExistent tool",
+            "processName": "ghost",
+            "releaseKey": "key-999",
+            "folderKey": None,
+            "folderPath": None,
+        }
+
+        filtered = runtime._filter_local_robot_processes(processes)
+
+        assert "Save_note" in filtered
+        assert "NonExistent_tool" not in filtered
+
+
+class TestPeekMessageIdForToolCall:
+    """Tests for peek_message_id_for_tool_call — non-consuming lookup."""
+
+    @pytest.mark.asyncio
+    async def test_peek_reads_without_deleting(self):
+        storage = create_mock_storage()
+        storage.get_value = AsyncMock(return_value={"tc-1": "msg-1", "tc-2": "msg-1"})
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+
+        message_id = await mapper.peek_message_id_for_tool_call("tc-1")
+
+        assert message_id == "msg-1"
+        # set_value should NOT have been called (no deletion/write-back)
+        storage.set_value.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_peek_returns_none_for_missing_tool_call(self):
+        storage = create_mock_storage()
+        storage.get_value = AsyncMock(return_value={"tc-other": "msg-1"})
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+
+        assert await mapper.peek_message_id_for_tool_call("tc-missing") is None
+
+    @pytest.mark.asyncio
+    async def test_peek_returns_none_without_storage(self):
+        mapper = UiPathChatMessagesMapper("test-runtime", None)
+
+        assert await mapper.peek_message_id_for_tool_call("tc-1") is None
+
+    @pytest.mark.asyncio
+    async def test_get_still_deletes_after_peek(self):
+        """peek then get: peek leaves the mapping, get removes it."""
+        tool_map = {"tc-1": "msg-1"}
+        storage = create_mock_storage()
+        storage.get_value = AsyncMock(return_value=tool_map)
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+
+        peek_result = await mapper.peek_message_id_for_tool_call("tc-1")
+        assert peek_result == "msg-1"
+
+        get_result, is_last = await mapper.get_message_id_for_tool_call("tc-1")
+        assert get_result == "msg-1"
+        assert is_last is True
+        # get should have written back the map with tc-1 removed
+        written_map = storage.set_value.call_args[0][3]
+        assert "tc-1" not in written_map
+
+
+class TestResolveToolFromSubgraph:
+    """Tests for _resolve_tool_from_subgraph — recovering tool from compiled guardrail subgraphs."""
+
+    def test_returns_none_for_plain_runnable(self):
+        from uipath_langchain.agent.tools.tool_node import _resolve_tool_from_subgraph
+
+        node = MagicMock(spec=[])  # no .builder attribute
+        assert _resolve_tool_from_subgraph(node, "my_tool") is None
+
+    def test_returns_none_when_tool_name_not_in_builder_nodes(self):
+        from uipath_langchain.agent.tools.tool_node import _resolve_tool_from_subgraph
+
+        node = MagicMock()
+        node.builder.nodes = {"other_tool": MagicMock()}
+        assert _resolve_tool_from_subgraph(node, "my_tool") is None
+
+    def test_recovers_tool_from_builder_node_spec(self):
+        from langchain_core.tools import BaseTool
+
+        from uipath_langchain.agent.tools.tool_node import _resolve_tool_from_subgraph
+
+        mock_tool = MagicMock(spec=BaseTool)
+        inner_node = MagicMock()
+        inner_node.tool = mock_tool
+        node_spec = MagicMock()
+        node_spec.data = inner_node
+
+        compiled = MagicMock()
+        compiled.builder.nodes = {"my_tool": node_spec}
+
+        result = _resolve_tool_from_subgraph(compiled, "my_tool")
+        assert result is mock_tool

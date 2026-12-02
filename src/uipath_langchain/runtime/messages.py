@@ -631,6 +631,24 @@ class UiPathChatMessagesMapper:
         )
         self.local_robot_processes = processes if isinstance(processes, dict) else {}
 
+    async def peek_message_id_for_tool_call(self, tool_call_id: str) -> str | None:
+        """Look up the message ID for a tool call without removing it from storage.
+
+        Used by _emit_local_robot_executing_events, which needs the message ID to emit
+        executingToolCall but must leave the mapping intact for the final tool completion.
+        """
+        if self.storage is None:
+            return None
+        async with self._storage_lock:
+            tool_call_id_to_message_id_map: dict[str, str] = await self.storage.get_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP,
+            )
+            if tool_call_id_to_message_id_map is None:
+                return None
+            return tool_call_id_to_message_id_map.get(tool_call_id)
+
     async def get_message_id_for_tool_call(
         self, tool_call_id: str
     ) -> tuple[str | None, bool]:
