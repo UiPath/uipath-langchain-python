@@ -39,7 +39,9 @@ SAVE_NOTE = {
 }
 
 
-def local_inputs(available: bool = True, processes: list[Any] | None = None) -> dict[str, Any]:
+def local_inputs(
+    available: bool = True, processes: list[Any] | None = None
+) -> dict[str, Any]:
     return {
         UIPATH_LOCAL_ROBOT_AVAILABLE_INPUT_KEY: available,
         UIPATH_LOCAL_ROBOT_PROCESSES_INPUT_KEY: processes
@@ -166,7 +168,11 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(tool, tool_call("Save_note", {"in_Text": "call the bank"}), AgentGraphState())  # type: ignore[attr-defined]
+            result = await tool.awrapper(
+                tool,
+                tool_call("Save_note", {"in_Text": "call the bank"}),
+                AgentGraphState(),
+            )  # type: ignore[attr-defined]
 
         request = mock_interrupt.call_args[0][0]
         assert request["tool_call_id"] == "call-1"
@@ -193,7 +199,9 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
+            result = await tool.awrapper(
+                tool, tool_call("Save_note"), AgentGraphState()
+            )  # type: ignore[attr-defined]
 
         message = tool_message(result)
         assert message.status == "error"
@@ -232,7 +240,9 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
+            result = await tool.awrapper(
+                tool, tool_call("Save_note"), AgentGraphState()
+            )  # type: ignore[attr-defined]
 
         assert mock_interrupt.call_count == 2
         assert isinstance(mock_interrupt.call_args_list[1][0][0], WaitJob)
@@ -492,9 +502,13 @@ class TestRuntimeLocalRobotScoping:
         from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
         runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
-        runtime.chat = UiPathChatMessagesMapper("test-runtime", create_mock_storage() if storage is _UNSET else storage)
+        runtime.chat = UiPathChatMessagesMapper(
+            "test-runtime", create_mock_storage() if storage is _UNSET else storage
+        )
         runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[method-assign]
-        runtime._local_robot_capable_tools = runtime._get_local_robot_capable_tool_names()
+        runtime._local_robot_capable_tools = (
+            runtime._get_local_robot_capable_tool_names()
+        )
         runtime._local_robot_capable = bool(runtime._local_robot_capable_tools)
         return runtime
 
@@ -603,6 +617,117 @@ class TestPeekMessageIdForToolCall:
         # get should have written back the map with tc-1 removed
         written_map = storage.set_value.call_args[0][3]
         assert "tc-1" not in written_map
+
+
+class TestEmitLocalRobotExecutingEvents:
+    """Tests for _emit_local_robot_executing_events — deferred executingToolCall after guardrails."""
+
+    def _runtime_with_mapper(self):
+        from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
+
+        storage = create_mock_storage()
+        storage.get_value = AsyncMock(return_value={"tc-1": "msg-1"})
+        runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
+        runtime.chat = UiPathChatMessagesMapper("test-runtime", storage)
+        return runtime
+
+    def _suspended_result(self, interrupts: dict):
+        from uipath.runtime import UiPathRuntimeResult, UiPathRuntimeStatus
+
+        return UiPathRuntimeResult(
+            status=UiPathRuntimeStatus.SUSPENDED, output=interrupts
+        )
+
+    @pytest.mark.asyncio
+    async def test_emits_executing_event_for_local_robot_interrupt(self):
+        runtime = self._runtime_with_mapper()
+        result = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-1",
+                    "tool_name": "Save_note",
+                    "input": {"in_Text": "hello"},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+
+        events = await runtime._emit_local_robot_executing_events(result)
+
+        assert len(events) == 1
+        payload = events[0].payload
+        assert payload.tool_call is not None
+        assert payload.tool_call.tool_call_id == "tc-1"
+        assert payload.tool_call.executing is not None
+        assert payload.tool_call.executing.input == {"in_Text": "hello"}
+        assert payload.message_id == "msg-1"
+
+    @pytest.mark.asyncio
+    async def test_skips_non_local_robot_interrupts(self):
+        runtime = self._runtime_with_mapper()
+        result = self._suspended_result(
+            {
+                "__interrupt__0": {"some_other_interrupt": True},
+                "__interrupt__1": "not a mapping",
+            }
+        )
+
+        events = await runtime._emit_local_robot_executing_events(result)
+
+        assert len(events) == 0
+
+    @pytest.mark.asyncio
+    async def test_skips_when_message_id_not_found(self):
+        runtime = self._runtime_with_mapper()
+        # Override storage to return empty map
+        runtime.chat.storage.get_value = AsyncMock(return_value={})
+        result = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-unknown",
+                    "tool_name": "Save_note",
+                    "input": {},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+
+        events = await runtime._emit_local_robot_executing_events(result)
+
+        assert len(events) == 0
+
+    @pytest.mark.asyncio
+    async def test_uses_peek_not_get(self):
+        """Verify the mapping is NOT deleted — peek is used, not get."""
+        runtime = self._runtime_with_mapper()
+        result = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-1",
+                    "tool_name": "Save_note",
+                    "input": {},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+
+        await runtime._emit_local_robot_executing_events(result)
+
+        # set_value should NOT have been called (peek doesn't write back)
+        runtime.chat.storage.set_value.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_for_non_dict_output(self):
+        from uipath.runtime import UiPathRuntimeResult, UiPathRuntimeStatus
+
+        runtime = self._runtime_with_mapper()
+        result = UiPathRuntimeResult(
+            status=UiPathRuntimeStatus.SUSPENDED, output="not a dict"
+        )
+
+        events = await runtime._emit_local_robot_executing_events(result)
+
+        assert events == []
 
 
 class TestResolveToolFromSubgraph:
