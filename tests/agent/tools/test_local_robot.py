@@ -168,11 +168,11 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(
+            result = await tool.awrapper(  # type: ignore[attr-defined]
                 tool,
                 tool_call("Save_note", {"in_Text": "call the bank"}),
                 AgentGraphState(),
-            )  # type: ignore[attr-defined]
+            )
 
         request = mock_interrupt.call_args[0][0]
         assert request["tool_call_id"] == "call-1"
@@ -199,9 +199,9 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(
+            result = await tool.awrapper(  # type: ignore[attr-defined]
                 tool, tool_call("Save_note"), AgentGraphState()
-            )  # type: ignore[attr-defined]
+            )
 
         message = tool_message(result)
         assert message.status == "error"
@@ -240,9 +240,9 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         with exchange_list(parse_local_robot_inputs(local_inputs())):
-            result = await tool.awrapper(
+            result = await tool.awrapper(  # type: ignore[attr-defined]
                 tool, tool_call("Save_note"), AgentGraphState()
-            )  # type: ignore[attr-defined]
+            )
 
         assert mock_interrupt.call_count == 2
         assert isinstance(mock_interrupt.call_args_list[1][0][0], WaitJob)
@@ -631,7 +631,7 @@ class TestEmitLocalRobotExecutingEvents:
         runtime.chat = UiPathChatMessagesMapper("test-runtime", storage)
         return runtime
 
-    def _suspended_result(self, interrupts: dict):
+    def _suspended_result(self, interrupts: dict[str, Any]):
         from uipath.runtime import UiPathRuntimeResult, UiPathRuntimeStatus
 
         return UiPathRuntimeResult(
