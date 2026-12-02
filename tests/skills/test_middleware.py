@@ -78,7 +78,7 @@ def test_same_skill_name_in_two_bundles_keeps_both_under_qualified_names(
     )
     assert by_name["ops/vendor-lookup"]["path"] == "/skills/ops/vendor-lookup/SKILL.md"
     assert by_name["ops/vendor-lookup"]["description"].startswith("(ops copy)")
-    assert "skills_load_errors" not in update
+    assert update["skills_load_errors"] == []
 
 
 async def test_async_listing_matches_sync(workspace: Path, skill_set: SkillSet) -> None:
@@ -100,6 +100,23 @@ async def test_async_second_turn_does_not_relist(
     middleware = _middleware(workspace, skill_set)
     state: SkillsState = {"messages": [], "skills_metadata": []}
     assert await middleware.abefore_agent(state, None, {}) is None  # type: ignore[arg-type]
+
+
+async def test_none_in_state_lists_again_and_clears_old_errors(
+    workspace: Path, skill_set: SkillSet
+) -> None:
+    middleware = _middleware(workspace, skill_set)
+    state: SkillsState = {
+        "messages": [],
+        "skills_metadata": None,
+        "skills_load_errors": ["an earlier error"],
+    }
+    sync_update = middleware.before_agent(state, None, {})  # type: ignore[arg-type]
+    async_update = await middleware.abefore_agent(state, None, {})  # type: ignore[arg-type]
+    for update in (sync_update, async_update):
+        assert update is not None
+        assert len(update["skills_metadata"]) == 3
+        assert update["skills_load_errors"] == []
 
 
 def test_missing_bundle_folder_is_reported_and_other_bundles_still_listed(

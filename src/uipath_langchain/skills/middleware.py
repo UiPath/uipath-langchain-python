@@ -104,15 +104,19 @@ class UiPathSkillsMiddleware(SkillsMiddleware[Any, Any]):
     ) -> SkillsStateUpdate | None:
         """List every bundle's skills under qualified names, once per session.
 
+        Setting ``skills_metadata`` to ``None`` asks for a new listing, as in
+        deepagents.
+
         Args:
             state: Current agent state.
             runtime: Runtime context.
             config: Runnable config.
 
         Returns:
-            The listing, or ``None`` when ``skills_metadata`` is already in state.
+            The listing and its load errors, or ``None`` when ``skills_metadata``
+            already holds a listing.
         """
-        if "skills_metadata" in state:
+        if state.get("skills_metadata") is not None:
             return None
         skills: list[SkillMetadata] = []
         errors: list[str] = []
@@ -127,7 +131,7 @@ class UiPathSkillsMiddleware(SkillsMiddleware[Any, Any]):
         self, state: SkillsState, runtime: Runtime[Any], config: RunnableConfig
     ) -> SkillsStateUpdate | None:
         """Async ``before_agent``."""
-        if "skills_metadata" in state:
+        if state.get("skills_metadata") is not None:
             return None
         skills: list[SkillMetadata] = []
         errors: list[str] = []
@@ -155,12 +159,10 @@ def _merge(
 
 
 def _state_update(skills: list[SkillMetadata], errors: list[str]) -> SkillsStateUpdate:
-    update = SkillsStateUpdate(skills_metadata=skills)
     if errors:
         # Logged even when the prompt fragment is suppressed, as deepagents does.
         logger.warning("Skills load errors: %s", errors)
-        update["skills_load_errors"] = errors
-    return update
+    return SkillsStateUpdate(skills_metadata=skills, skills_load_errors=errors)
 
 
 def create_skills_middleware(
