@@ -210,6 +210,24 @@ def test_tool_cuts_a_long_file_so_the_response_fits_the_limit(
     assert len(out) <= 200
 
 
+def test_tool_cuts_a_long_error_so_the_response_fits_the_limit(
+    skill_set: SkillSet,
+) -> None:
+    path = "x" * 65_000
+    out = create_load_skill_tool(skill_set).invoke(
+        {"name": "finance/invoice-triage", "path": path}
+    )
+    error = (
+        f"Skill 'finance/invoice-triage' has no file '{path}'. "
+        "Files: SKILL.md, reference/vendors.md"
+    )
+    shown = module.MAX_OUTPUT_CHARS - module._TRUNCATION_NOTE_CHARS
+    assert out == (
+        f"{error[:shown]}\n\n[truncated: showing {shown} of {len(error)} characters]"
+    )
+    assert len(out) <= module.MAX_OUTPUT_CHARS
+
+
 def test_tool_keeps_the_file_list_after_a_long_skill_md(
     skill_set: SkillSet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -253,16 +271,37 @@ def test_tool_names_too_long_to_list_are_counted(
     assert out == "Unknown skill 'finance/nope'. Available: 3 (names too long to list)"
 
 
-def test_tool_refuses_a_binary_file(skill_set: SkillSet) -> None:
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"PK\x03\x04\x00\x00binary",
+        b"\xff\xd8\xff\xd9",
+        "Café au lait".encode("cp1252"),
+        b"a" * 9_000 + b"\xe9",
+    ],
+    ids=["nul-byte", "not-utf8-without-nul", "legacy-encoding", "not-utf8-after-8-kib"],
+)
+def test_tool_refuses_a_file_that_is_not_utf8_text(
+    skill_set: SkillSet, content: bytes
+) -> None:
     vendors = _file(skill_set, "finance/invoice-triage", "reference/vendors.md")
-    vendors.write_bytes(b"PK\x03\x04\x00\x00binary")
+    vendors.write_bytes(content)
     out = create_load_skill_tool(skill_set).invoke(
         {"name": "finance/invoice-triage", "path": "reference/vendors.md"}
     )
     assert out == (
-        "Skill 'finance/invoice-triage' file 'reference/vendors.md' is not a text "
-        "file and cannot be shown."
+        "Skill 'finance/invoice-triage' file 'reference/vendors.md' is not a UTF-8 "
+        "text file and cannot be shown."
     )
+
+
+def test_tool_shows_utf8_text_beyond_ascii(skill_set: SkillSet) -> None:
+    vendors = _file(skill_set, "finance/invoice-triage", "reference/vendors.md")
+    vendors.write_text("Café au lait: 4,50 €", encoding="utf-8")
+    out = create_load_skill_tool(skill_set).invoke(
+        {"name": "finance/invoice-triage", "path": "reference/vendors.md"}
+    )
+    assert out.endswith("Café au lait: 4,50 €")
 
 
 def test_tool_name_and_metadata(skill_set: SkillSet) -> None:

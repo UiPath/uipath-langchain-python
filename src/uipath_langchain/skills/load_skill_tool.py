@@ -14,6 +14,8 @@ from uipath.platform.skills import Skill, SkillBundle, SkillSet
 _SKILL_MD = "SKILL.md"
 _TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _BINARY_SNIFF_CHARS = 8 * 1024
+_REPLACEMENT_CHAR = "�"
+"""What the SDK puts in place of bytes that are not UTF-8."""
 
 MAX_OUTPUT_CHARS = 64_000
 """Longest response the tool returns; a longer file is cut and marked as truncated."""
@@ -91,6 +93,11 @@ def _truncate(text: str, limit: int) -> str:
     return f"{text[:shown]}\n\n[truncated: showing {shown} of {len(text)} characters]"
 
 
+def _error(message: str) -> ToolException:
+    """A tool error whose text is cut to ``MAX_OUTPUT_CHARS``."""
+    return ToolException(_truncate(message, MAX_OUTPUT_CHARS))
+
+
 def create_load_skill_tool(
     skill_set: SkillSet, *, tool_name: str = "load_skill"
 ) -> StructuredTool:
@@ -103,9 +110,11 @@ def create_load_skill_tool(
     ``error`` and a text it can act on; nothing is raised past the tool.
     ``path`` is read relative to the skill folder; a leading ``/`` or
     ``/skills/<bundle>/<skill>/``, as a skill's own text may write it, is
-    dropped. A response is at most ``MAX_OUTPUT_CHARS`` long: a longer file
-    is cut, and a list of names is cut at ``MAX_LIST_CHARS``. Non-text files
-    are refused. Reading a ``SKILL.md`` records the SDK's ``Skill load`` span.
+    dropped. A response, an error included, is at most ``MAX_OUTPUT_CHARS``
+    long: a longer file or error is cut, and a list of names is cut at
+    ``MAX_LIST_CHARS``. A file that is not UTF-8 text is refused: one with a
+    NUL byte in its first 8 KiB, or with bytes that are not UTF-8 anywhere.
+    Reading a ``SKILL.md`` records the SDK's ``Skill load`` span.
 
     Args:
         skill_set: The skills bound to the agent, materialized to disk.
@@ -146,7 +155,7 @@ def create_load_skill_tool(
     def load(name: str, path: str = _SKILL_MD) -> str:
         hit = skill_set.find(name)
         if hit is None:
-            raise ToolException(
+            raise _error(
                 f"Unknown skill '{name}'. Available: {_name_list(names) or 'none'}"
             )
         bundle, skill = hit
@@ -154,19 +163,20 @@ def create_load_skill_tool(
         try:
             text = skill_set.read(name, path)
         except KeyError as e:
-            raise ToolException(
+            raise _error(
                 f"Skill '{name}' has no file '{path}'. Files: {_name_list(skill.files)}"
             ) from e
         except RuntimeError as e:
-            raise ToolException(f"Skill '{name}' is not available any more: {e}") from e
+            raise _error(f"Skill '{name}' is not available any more: {e}") from e
         except OSError as e:
             # strerror only: the exception's own text carries the local file path.
-            raise ToolException(
+            raise _error(
                 f"Skill '{name}' could not be read: {e.strerror or type(e).__name__}"
             ) from e
-        if "\x00" in text[:_BINARY_SNIFF_CHARS]:
-            raise ToolException(
-                f"Skill '{name}' file '{path}' is not a text file and cannot be shown."
+        if "\x00" in text[:_BINARY_SNIFF_CHARS] or _REPLACEMENT_CHAR in text:
+            raise _error(
+                f"Skill '{name}' file '{path}' is not a UTF-8 text file and cannot "
+                "be shown."
             )
         return _render(bundle, skill, path, text)
 
