@@ -204,6 +204,7 @@ class UiPathLangGraphRuntime:
     ) -> UiPathRuntimeResult:
         """Execute the graph with the provided input and configuration."""
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -226,6 +227,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def stream(
@@ -262,6 +264,7 @@ class UiPathLangGraphRuntime:
             LangGraphRuntimeError: If execution fails
         """
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -392,6 +395,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def get_schema(self) -> UiPathRuntimeSchema:
@@ -776,7 +780,7 @@ class UiPathLangGraphRuntime:
             if not tool_call_id:
                 continue
 
-            message_id, _ = await self.chat.get_message_id_for_tool_call(tool_call_id)
+            message_id = await self.chat.peek_message_id_for_tool_call(tool_call_id)
             if not message_id:
                 logger.warning(
                     "[local-robot] Could not find message id for tool call %s; skipping executingToolCall",
