@@ -640,7 +640,9 @@ class UiPathChatMessagesMapper:
         if self.storage is None:
             return None
         async with self._storage_lock:
-            tool_call_id_to_message_id_map: dict[str, str] = await self.storage.get_value(
+            tool_call_id_to_message_id_map: dict[
+                str, str
+            ] = await self.storage.get_value(
                 self.runtime_id,
                 STORAGE_NAMESPACE_EVENT_MAPPER,
                 STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP,

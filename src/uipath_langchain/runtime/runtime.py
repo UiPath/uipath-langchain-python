@@ -329,7 +329,10 @@ class UiPathLangGraphRuntime:
             # When the graph suspends for a local robot interrupt, emit executingToolCall so the client
             # knows to run Robot.js. This fires after guardrails (the interrupt is inside the tool execution),
             # unlike the mapper's executingToolCall which fires before guardrails for non-confirmed tools.
-            if self._local_robot_capable and result.status == UiPathRuntimeStatus.SUSPENDED:
+            if (
+                self._local_robot_capable
+                and result.status == UiPathRuntimeStatus.SUSPENDED
+            ):
                 for event in await self._emit_local_robot_executing_events(result):
                     yield event
 
@@ -428,16 +431,24 @@ class UiPathLangGraphRuntime:
         if options and options.resume:
             if self._local_robot_capable:
                 await self.chat.load_local_robot_processes()
-                processes = self._filter_local_robot_processes(self.chat.local_robot_processes)
+                processes = self._filter_local_robot_processes(
+                    self.chat.local_robot_processes
+                )
                 exchange_local_robot_processes.set(processes)
-                logger.info("[local-robot] Resuming; local robot tools: %s", list(processes))
+                logger.info(
+                    "[local-robot] Resuming; local robot tools: %s", list(processes)
+                )
             return Command(resume=graph_input)
         if not self._local_robot_capable:
             return graph_input
         if self.chat.storage is None:
             logger.info("[local-robot] No storage; running process tools on the server")
             return graph_input
-        parsed = parse_local_robot_inputs(graph_input) if isinstance(graph_input, dict) else {}
+        parsed = (
+            parse_local_robot_inputs(graph_input)
+            if isinstance(graph_input, dict)
+            else {}
+        )
         local_robot_processes = self._filter_local_robot_processes(parsed)
         logger.info(
             "[local-robot] Job start; local robot tools: %s",
@@ -669,7 +680,9 @@ class UiPathLangGraphRuntime:
         self, processes: dict[str, Any]
     ) -> dict[str, Any]:
         """Keep only entries whose tool name matches a LOCAL_ROBOT_CAPABLE tool in this graph."""
-        filtered = {n: p for n, p in processes.items() if n in self._local_robot_capable_tools}
+        filtered = {
+            n: p for n, p in processes.items() if n in self._local_robot_capable_tools
+        }
         dropped = len(processes) - len(filtered)
         if dropped:
             logger.info(
