@@ -214,7 +214,12 @@ def test_dispatch_withheld_when_a_subagent_inherits_a_suspending_tool() -> None:
     """
     shared = [_tool("search"), _tool("escalate", suspends=True)]
     assert not subagent_dispatch_is_replay_safe([_subagent("worker")], shared)
-    assert not subagent_dispatch_is_replay_safe([], shared)
+    assert not subagent_dispatch_is_replay_safe(None, shared)
+
+
+def test_dispatch_withheld_when_no_subagents_are_configured() -> None:
+    """An empty list means no subagents and no ``task`` tool to dispatch to."""
+    assert not subagent_dispatch_is_replay_safe([], [_tool("search")])
 
 
 def test_dispatch_withheld_when_a_subagent_declares_a_suspending_tool() -> None:

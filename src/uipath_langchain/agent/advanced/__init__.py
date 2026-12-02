@@ -7,6 +7,7 @@ from .agent import (
     create_advanced_agent,
     create_advanced_agent_graph,
     create_conversational_advanced_agent_graph,
+    harness_profile_key,
 )
 from .built_in_tools import (
     DEFAULT_BUILT_IN_TOOLS,
@@ -51,6 +52,7 @@ __all__ = [
     "create_advanced_agent_graph",
     "create_conversational_advanced_agent_graph",
     "create_state_with_input",
+    "harness_profile_key",
     "ptc_tool_names",
     "resolve_built_in_tools",
     "subagent_dispatch_is_replay_safe",

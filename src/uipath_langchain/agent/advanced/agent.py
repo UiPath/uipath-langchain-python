@@ -11,8 +11,11 @@ from deepagents import (
     AsyncSubAgent,
     AsyncSubAgentMiddleware,
     CompiledSubAgent,
+    GeneralPurposeSubagentProfile,
+    HarnessProfile,
     SubAgent,
     SubAgentMiddleware,
+    register_harness_profile,
 )
 from deepagents import create_deep_agent as _create_deep_agent
 from deepagents.backends import BackendProtocol, FilesystemBackend
@@ -137,6 +140,7 @@ class _RuntimeSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
 
 
 _SUBAGENT_ITERATIONS_KEY = "uipath__subagent_iterations"
+_ITERATION_BUDGET_MIDDLEWARE_NAME = "UiPathIterationBudgetMiddleware"
 _TASK_TOOL_NAME = "task"
 
 
@@ -235,6 +239,10 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
             "MaxIterationsState", (AgentState,), {"__annotations__": annotations}
         )
 
+    @property
+    def name(self) -> str:
+        return _ITERATION_BUDGET_MIDDLEWARE_NAME
+
     def _spent(self, state: Any) -> int:
         initial_count = (
             cast("int | None", state.get(self.initial_message_count_key)) or 0
@@ -297,6 +305,10 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
 
     def __init__(self, budget: _IterationBudget) -> None:
         self.budget = budget
+
+    @property
+    def name(self) -> str:
+        return _ITERATION_BUDGET_MIDDLEWARE_NAME
 
     def wrap_model_call(
         self,
@@ -555,8 +567,55 @@ def _reject_unfiltered_subagents(
     )
 
 
-def _resolve_subagent_specs(
+def harness_profile_key(model: BaseChatModel) -> str | None:
+    """Return the key deepagents resolves a pre-built model's profile under.
+
+    A canonical ``provider:model`` identifier is used as-is; a bare identifier is
+    combined with the provider. Returns ``None`` otherwise — never a provider-only
+    key, which would over-apply the override to every model of that provider, and
+    ``None`` when deepagents no longer exposes its model helpers.
+    """
+    try:
+        from deepagents._models import get_model_identifier, get_model_provider
+    except ImportError:
+        return None
+    identifier = get_model_identifier(model)
+    provider = get_model_provider(model)
+    if identifier and ":" in identifier:
+        return identifier
+    if provider and identifier:
+        return f"{provider}:{identifier}"
+    return None
+
+
+def _disable_implicit_general_purpose(
+    model: BaseChatModel,
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent],
+) -> None:
+    if any(spec.get("name") == GENERAL_PURPOSE_SUBAGENT["name"] for spec in subagents):
+        return
+    key = harness_profile_key(model)
+    if key is None:
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_AGENT_CONFIG,
+            title="Configured subagents cannot be applied",
+            detail=(
+                f"No harness profile key for model {type(model).__name__}, so "
+                "deepagents would add its own general-purpose subagent next to "
+                "the configured ones."
+            ),
+            category=UiPathErrorCategory.SYSTEM,
+        )
+    register_harness_profile(
+        key,
+        HarnessProfile(
+            general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False)
+        ),
+    )
+
+
+def _resolve_subagent_specs(
+    subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None,
     shared_tools: Sequence[BaseTool],
     skills: Sequence[str] | None,
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
@@ -564,14 +623,19 @@ def _resolve_subagent_specs(
 ) -> list[SubAgent | CompiledSubAgent | AsyncSubAgent]:
     """Pin the shared tool list and middleware on every subagent spec.
 
+    ``None`` means the caller did not configure subagents, so the implicit
+    ``general-purpose`` subagent is appended. A list, empty included, is used as
+    is: an empty list declares no subagents. ``create_advanced_agent`` stops
+    deepagents from auto-adding its own ``general-purpose`` next to a list
+    through the harness profile (``GeneralPurposeSubagentProfile(enabled=False)``).
+
     deepagents hands a subagent the parent's ``tools`` unless its spec declares its
     own (``graph.py``: ``spec.get("tools") if "tools" in spec else tools``).
 
     The auto-added ``general-purpose`` subagent is replaced with an explicit spec,
     since it would otherwise inherit the parent list too. Supplying a spec under
-    that name suppresses the built-in one. That branch is also the only reader of
-    ``profile.general_purpose_subagent``, so its ``enabled`` / ``description`` /
-    ``system_prompt`` overrides do not apply here. ``skills`` has to be repeated into the
+    that name suppresses the built-in one, so the profile's ``description`` and
+    ``system_prompt`` overrides do not apply to it. ``skills`` has to be repeated into the
     spec: the built-in branch reads the top-level ``skills`` argument, while a
     caller-supplied spec reads ``spec["skills"]``, so omitting it silently drops
     skills from that subagent.
@@ -583,7 +647,7 @@ def _resolve_subagent_specs(
     (``graph_id``) subagent takes neither list.
     """
     resolved: list[SubAgent | CompiledSubAgent | AsyncSubAgent] = []
-    for spec in subagents:
+    for spec in subagents or ():
         # A compiled or remote subagent brings its own graph; nothing to add to it.
         if _is_opaque(spec):
             resolved.append(spec)
@@ -600,7 +664,7 @@ def _resolve_subagent_specs(
             }
         )
 
-    if not any(
+    if subagents is None and not any(
         spec.get("name") == GENERAL_PURPOSE_SUBAGENT["name"] for spec in resolved
     ):
         gp: dict[str, Any] = {
@@ -618,7 +682,7 @@ def create_advanced_agent(
     model: BaseChatModel,
     system_prompt: str | SystemMessage | None = "",
     tools: Sequence[BaseTool] = (),
-    subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] = (),
+    subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     backend: BackendProtocol | None = None,
     response_format: ResponseFormat[Any] | None = None,
     memory: Sequence[str] = (),
@@ -657,6 +721,9 @@ def create_advanced_agent(
     drops ``memory``, which the model writes with them. A compiled or remote
     subagent, or a ``SubAgentMiddleware`` in ``middleware``, is rejected while
     ``built_in_tools`` is given: its subagents keep their own tools.
+
+    ``subagents`` ``None`` keeps the implicit ``general-purpose`` subagent; a list
+    is the exact set of subagents (see ``_resolve_subagent_specs``).
     """
     tools = [
         tool.with_workspace(backend)
@@ -673,10 +740,12 @@ def create_advanced_agent(
     ]
     tool_filter: list[AgentMiddleware[Any, Any]] = []
     if built_in_tools is not None:
-        _reject_unfiltered_subagents(subagents, middleware)
+        _reject_unfiltered_subagents(subagents or (), middleware)
         tool_filter = [BuiltInToolFilterMiddleware(built_in_tools)]
         if not built_in_tools.supports_memory:
             memory = ()
+    if subagents is not None:
+        _disable_implicit_general_purpose(model, subagents)
     main_budget, subagent_budget = _iteration_budget_middleware(
         max_iterations, initial_message_count_key
     )
@@ -720,6 +789,7 @@ def create_advanced_agent_graph(
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that maps typed I/O to/from messages.
 
@@ -754,6 +824,7 @@ def create_advanced_agent_graph(
     inner_graph = create_advanced_agent(
         model=model,
         tools=tools,
+        subagents=subagents,
         system_prompt=runtime_prompt.static_prompt,
         backend=backend,
         response_format=response_format,
@@ -879,6 +950,7 @@ def create_conversational_advanced_agent_graph(
     max_iterations: int | None = None,
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that speaks the conversational contract.
 
@@ -914,6 +986,7 @@ def create_conversational_advanced_agent_graph(
     inner_graph = create_advanced_agent(
         model=model,
         tools=tools,
+        subagents=subagents,
         system_prompt=runtime_prompt.static_prompt,
         backend=backend,
         memory=memory_sources,
