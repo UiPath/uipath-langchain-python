@@ -112,6 +112,8 @@ class _GroupingState:
         # Parent span id -> its open container. One at a time: starting a
         # stage's container ends the other stage's one under the same parent.
         self.containers: dict[int, _Container] = {}
+        # Containers under an ended span, by that span's parent id.
+        self.deferred: dict[int, list[_Container]] = {}
         # Re-entrant: starting a container runs the closer's on_start, which
         # takes it again on the same thread.
         self.lock = threading.RLock()
@@ -122,6 +124,47 @@ class _GroupingState:
 
 
 _state = _GroupingState()
+
+GuardrailParentResolver = Callable[
+    [GuardrailScope | None, GuardrailExecutionStage | None, str | None, str | None],
+    Span | None,
+]
+"""(scope, stage, tool name, tool call id) -> parent span, or ``None``."""
+
+_parent_resolver: GuardrailParentResolver | None = None
+
+
+def register_guardrail_parent_resolver(
+    resolver: GuardrailParentResolver | None,
+) -> None:
+    """Let the runtime choose where a check's container goes."""
+    global _parent_resolver
+    _parent_resolver = resolver
+
+
+def close_deferred_guardrail_containers(parent: Span) -> None:
+    """End the containers waiting under ``parent``'s ended calls."""
+    _end_deferred(parent.get_span_context().span_id)
+
+
+def _end_deferred(parent_span_id: int) -> None:
+    with _state.lock:
+        waiting = _state.deferred.pop(parent_span_id, [])
+        for container in waiting:
+            call = getattr(container.span, "parent", None)
+            if call is not None and _state.containers.get(call.span_id) is container:
+                del _state.containers[call.span_id]
+    for container in waiting:
+        container.end(container.last_check_end or None)
+
+
+def close_guardrail_container_under(span: Span) -> None:
+    """End the open container under ``span`` now."""
+    with _state.lock:
+        container = _state.containers.pop(span.get_span_context().span_id, None)
+    if container is not None:
+        container.end(time.time_ns())
+
 
 _current_container: ContextVar[Span | None] = ContextVar(
     "uipath_guardrail_container", default=None
@@ -179,6 +222,8 @@ def guardrail_stage(
     stage: GuardrailExecutionStage | None,
     *,
     beside_node: bool = False,
+    component: str | None = None,
+    call_id: str | None = None,
 ) -> Generator[None]:
     """Run one check inside its stage's shared container.
 
@@ -188,7 +233,7 @@ def guardrail_stage(
     the model span when the model starts.
     """
     try:
-        container = _shared_container(scope, stage, beside_node)
+        container = _shared_container(scope, stage, beside_node, component, call_id)
     except Exception:
         logger.warning("Could not group a guardrail check", exc_info=True)
         container = None
@@ -223,17 +268,47 @@ def _shared_container(
     scope: GuardrailScope | None,
     stage: GuardrailExecutionStage | None,
     beside_node: bool = False,
+    component: str | None = None,
+    call_id: str | None = None,
 ) -> _Container | None:
     """Get the stage's open container, or start one. ``None`` if not grouped."""
     stage_spans = _STAGES.get((scope, stage))  # type: ignore[arg-type]
     if not _state.enabled or stage_spans is None:
         return None
-    place = _container_place(scope, beside_node)
+    resolved = _resolved_place(scope, stage, component, call_id)
+    place = resolved or _container_place(scope, beside_node)
     if place is None:
         return None
     node, parent = place
-    awaits_model = beside_node and (scope, stage) == (GuardrailScope.LLM, _PRE)
-    return _open_container(stage_spans, parent, node, awaits_model=awaits_model)
+    awaits_model = (
+        resolved is None
+        and beside_node
+        and (scope, stage) == (GuardrailScope.LLM, _PRE)
+    )
+    container = _open_container(stage_spans, parent, node, awaits_model=awaits_model)
+    grandparent = getattr(node, "parent", None)
+    if resolved is not None and not node.is_recording() and grandparent is not None:
+        with _state.lock:
+            waiting = _state.deferred.setdefault(grandparent.span_id, [])
+            if container not in waiting:
+                waiting.append(container)
+    return container
+
+
+def _resolved_place(
+    scope: GuardrailScope | None,
+    stage: GuardrailExecutionStage | None,
+    component: str | None,
+    call_id: str | None,
+) -> tuple[Span, SpanContext] | None:
+    """The runtime's choice of parent, if any."""
+    if _parent_resolver is None:
+        return None
+    span = _parent_resolver(scope, stage, component, call_id)
+    if span is None:
+        return None
+    parent = span.get_span_context()
+    return (span, parent) if _can_group_under(parent) else None
 
 
 def _container_place(
@@ -357,6 +432,8 @@ class GuardrailStageCloser(SpanProcessor):
         container.end(span.start_time)
 
     def on_end(self, span: ReadableSpan) -> None:
+        if span.context is not None and _state.deferred:
+            _end_deferred(span.context.span_id)
         if not _state.containers or span.context is None:
             return
         with _state.lock:
@@ -373,7 +450,14 @@ class GuardrailStageCloser(SpanProcessor):
             if _state.trace_manager is self.trace_manager:
                 _state.trace_manager = None
             still_open = list(_state.containers.values())
+            still_open += [
+                c
+                for waiting in _state.deferred.values()
+                for c in waiting
+                if c not in still_open
+            ]
             _state.containers.clear()
+            _state.deferred.clear()
         for container in still_open:
             container.end(None)
 

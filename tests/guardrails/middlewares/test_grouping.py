@@ -54,9 +54,12 @@ from uipath_langchain.guardrails.middlewares import (
     _grouping,
 )
 from uipath_langchain.guardrails.middlewares._grouping import (
+    close_deferred_guardrail_containers,
+    close_guardrail_container_under,
     enable_guardrail_grouping,
     guardrail_stage,
     is_exported,
+    register_guardrail_parent_resolver,
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
@@ -1162,3 +1165,96 @@ class TestRealAgent:
         # runs in the hidden node after the model, its container beside it.
         assert sorted(parents) == ["LangGraph", "model"]
         assert not [s for s in spans if "checkpointed" in s.name]
+
+
+class TestParentResolver:
+    @pytest.fixture(autouse=True)
+    def _no_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_grouping, "_parent_resolver", None)
+
+    async def test_the_container_goes_under_the_resolved_span(
+        self, graph: _Graph
+    ) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        seen: list[Any] = []
+
+        def resolve(*args: Any) -> Span:
+            seen.append(args)
+            return call
+
+        register_guardrail_parent_resolver(resolve)
+        with graph.node("tools"):
+            with guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                component="lookup",
+                call_id="call-1",
+            ):
+                pass
+            close_guardrail_container_under(call)
+        call.end()
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool input guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == call.get_span_context().span_id
+        assert seen == [
+            (GuardrailScope.TOOL, GuardrailExecutionStage.PRE, "lookup", "call-1")
+        ]
+        assert _grouping._state.containers == {}
+
+    async def test_no_resolved_span_keeps_the_default_place(
+        self, graph: _Graph
+    ) -> None:
+        _pii()
+        register_guardrail_parent_resolver(lambda *_: None)
+        with graph.node("tools") as node:
+            with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.PRE):
+                pass
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool input guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == node.get_span_context().span_id
+
+    async def test_a_container_under_an_ended_call_waits_for_the_next_step(
+        self, graph: _Graph
+    ) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        call.end()
+        register_guardrail_parent_resolver(lambda *_: call)
+        with graph.node("tools"):
+            with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.POST):
+                pass
+
+        assert _grouping._state.deferred
+        close_deferred_guardrail_containers(graph.span)
+        assert _grouping._state.deferred == {}
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool output guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == call.get_span_context().span_id
+
+    async def test_a_waiting_container_ends_with_its_parent(
+        self, graph: _Graph
+    ) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        call.end()
+        register_guardrail_parent_resolver(lambda *_: call)
+        with graph.node("tools"):
+            with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.POST):
+                pass
+        spans = graph.finish()
+
+        assert _named(spans, "Tool output guardrail check")
+        assert _grouping._state.deferred == {}
