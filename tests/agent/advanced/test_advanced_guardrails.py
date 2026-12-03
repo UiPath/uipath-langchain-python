@@ -2,11 +2,9 @@
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from deepagents.backends import FilesystemBackend
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -24,10 +22,8 @@ from uipath.core.guardrails.guardrails import FieldReference, FieldSource
 from uipath.platform.guardrails import GuardrailScope
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
-from uipath_langchain._utils.durable_interrupt.decorator import SUSPENDS_RUN
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
-    build_code_interpreter_middleware,
     create_advanced_agent,
 )
 from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
@@ -511,133 +507,6 @@ def test_prompt_injection_checks_the_user_message_once(
     assert [t for _, t in evaluated].count("hello") == 1
 
 
-def _eval(code: str) -> AIMessage:
-    return AIMessage(
-        content="", tool_calls=[{"name": "eval", "args": {"code": code}, "id": "e1"}]
-    )
-
-
-def _run_eval(
-    guardrails: list[AgentGuardrail],
-    script: list[AIMessage],
-    tools: list[BaseTool],
-    tmp_path: Path,
-) -> dict[str, Any]:
-    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
-    converted = build_advanced_agent_guardrails(guardrails, tools)
-    sandbox = build_code_interpreter_middleware(
-        tools,
-        exclude_from_ptc=converted.guarded_tools,
-        allow_subagent_dispatch=not converted.subagents,
-    )
-    model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
-    graph = create_advanced_agent(
-        model=model,
-        tools=tools,
-        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
-        middleware=[*converted.main, *sandbox],
-        subagent_middleware=converted.subagents,
-    )
-    return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
-
-
-def _eval_output(result: dict[str, Any]) -> str:
-    return " ".join(
-        str(m.content) for m in result["messages"] if getattr(m, "name", "") == "eval"
-    )
-
-
-def test_converter_reports_guarded_tools() -> None:
-    converted = build_advanced_agent_guardrails(
-        [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])],
-        [_lookup_tool([])],
-    )
-
-    assert converted.guarded_tools == frozenset({"lookup"})
-
-
-def test_guarded_tool_cannot_be_called_from_eval(
-    evaluated: list[tuple[str, str]], tmp_path: Path
-) -> None:
-    calls: list[str] = []
-    result = _run_eval(
-        [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])],
-        [_eval(f'await tools.lookup({{ query: "mail {_FLAG}" }})')],
-        [_lookup_tool(calls)],
-        tmp_path,
-    )
-
-    assert calls == []
-    assert "not a function" in _eval_output(result)  # not bridged into the sandbox
-
-
-def test_unguarded_tool_still_works_from_eval(
-    evaluated: list[tuple[str, str]], tmp_path: Path
-) -> None:
-    calls: list[str] = []
-    result = _run_eval(
-        [_guardrail("llm", ["Llm"], _LOG)],
-        [_eval('await tools.lookup({ query: "weather" })')],
-        [_lookup_tool(calls)],
-        tmp_path,
-    )
-
-    assert calls == ["weather"]
-    assert "result for weather" in _eval_output(result)
-
-
-def test_task_is_withheld_from_eval_when_subagents_carry_guardrails(
-    evaluated: list[tuple[str, str]], tmp_path: Path
-) -> None:
-    result = _run_eval(
-        [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])],
-        [_eval("typeof task")],
-        [_lookup_tool([])],
-        tmp_path,
-    )
-
-    assert "undefined" in _eval_output(result)
-
-
-def test_task_stays_in_eval_without_subagent_guardrails(
-    evaluated: list[tuple[str, str]], tmp_path: Path
-) -> None:
-    result = _run_eval(
-        [_guardrail("agent", ["Agent"], _LOG)],  # main agent only
-        [_eval("typeof task")],
-        [_lookup_tool([])],
-        tmp_path,
-    )
-
-    assert "function" in _eval_output(result)
-
-
-def test_a_guarded_tool_that_suspends_still_withholds_task_from_eval(
-    tmp_path: Path,
-) -> None:
-    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
-    approve = StructuredTool.from_function(
-        func=lambda query: "ok", name="approve", description="Needs approval."
-    )
-    approve.metadata = {SUSPENDS_RUN: True}
-    sandbox = build_code_interpreter_middleware(
-        [approve, _lookup_tool([])], exclude_from_ptc={"approve"}
-    )
-    model = _Model(messages=iter([_eval("typeof task"), AIMessage(content="done")]))
-    graph = create_advanced_agent(
-        model=model,
-        tools=[approve, _lookup_tool([])],
-        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
-        middleware=sandbox,
-    )
-
-    result = asyncio.run(
-        graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
-    )
-
-    assert "undefined" in _eval_output(result)
-
-
 def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
     unknown_action = _guardrail("odd", ["Llm"], _LOG).model_copy(
         update={"action": object()}
@@ -653,7 +522,6 @@ def test_tool_scope_without_tool_names_is_skipped() -> None:
     converted = build_advanced_agent_guardrails([_guardrail("pii", ["Tool"], _LOG)])
 
     assert converted.main == []
-    assert converted.guarded_tools == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -729,26 +597,3 @@ def test_an_mcp_tool_selected_by_display_name_is_checked(
         _run([guardrail], [call], tool)
 
     assert calls == []
-    converted = build_advanced_agent_guardrails([guardrail], [tool])
-    assert "server_search" in converted.guarded_tools
-
-
-def test_an_excluded_filesystem_tool_is_not_in_eval(tmp_path: Path) -> None:
-    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
-    tool = _lookup_tool([])
-    sandbox = build_code_interpreter_middleware([tool], exclude_from_ptc={"read_file"})
-    model = _Model(
-        messages=iter([_eval("typeof tools.readFile"), AIMessage(content="done")])
-    )
-    graph = create_advanced_agent(
-        model=model,
-        tools=[tool],
-        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
-        middleware=sandbox,
-    )
-
-    result = asyncio.run(
-        graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
-    )
-
-    assert "undefined" in _eval_output(result)

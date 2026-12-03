@@ -61,14 +61,10 @@ _SEVERITY_LEVELS = {
 
 
 class AdvancedAgentGuardrails(NamedTuple):
-    """Guardrail middleware for the main agent and subagents.
-
-    ``guarded_tools`` must be kept out of the code interpreter.
-    """
+    """Guardrail middleware for the main agent and subagents."""
 
     main: list[AgentMiddleware[Any, Any]]
     subagents: list[AgentMiddleware[Any, Any]]
-    guarded_tools: frozenset[str] = frozenset()
 
 
 def build_advanced_agent_guardrails(
@@ -89,7 +85,6 @@ def build_advanced_agent_guardrails(
     """
     main: list[AgentMiddleware[Any, Any]] = []
     subagents: list[AgentMiddleware[Any, Any]] = []
-    guarded_tools: set[str] = set()
     needs_agent_input = False
     for index, guardrail in enumerate(guardrails or []):
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
@@ -100,7 +95,6 @@ def build_advanced_agent_guardrails(
         hooks, reads_agent_input = converted
         main.extend(hooks.main)
         subagents.extend(hooks.subagents)
-        guarded_tools.update(hooks.guarded_tools)
         needs_agent_input = needs_agent_input or reads_agent_input
     if needs_agent_input:
         main.append(AgentInputStateMiddleware())
@@ -109,7 +103,6 @@ def build_advanced_agent_guardrails(
     return AdvancedAgentGuardrails(
         main=main,
         subagents=subagents,
-        guarded_tools=frozenset(guarded_tools),
     )
 
 
@@ -139,9 +132,6 @@ def _convert_guardrail(
     hooks = AdvancedAgentGuardrails(
         main=hooks_for(scopes),
         subagents=hooks_for(subagent_scopes) if subagent_scopes else [],
-        guarded_tools=frozenset(
-            tool_names or () if GuardrailScope.TOOL in scopes else ()
-        ),
     )
     return hooks, _reads_agent_input(guardrail)
 

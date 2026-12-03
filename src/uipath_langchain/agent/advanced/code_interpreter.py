@@ -19,7 +19,7 @@ Requires the ``code-interpreter`` extra::
 import atexit
 import functools
 import logging
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any, Literal, get_args
 
 from deepagents import CompiledSubAgent, FsToolName, SubAgent
@@ -27,7 +27,6 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.tools import BaseTool
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -195,8 +194,6 @@ def build_code_interpreter_middleware(
     subagents: Sequence[SubAgent | CompiledSubAgent] = (),
     mode: PersistenceMode = "thread",
     timeout: float = DEFAULT_EVAL_TIMEOUT_SECONDS,
-    allow_subagent_dispatch: bool = True,
-    exclude_from_ptc: Collection[str] = (),
 ) -> list[AgentMiddleware[Any, Any]]:
     """The code-interpreter middleware for ``tools``, ready to pass as ``middleware``.
 
@@ -213,26 +210,14 @@ def build_code_interpreter_middleware(
             inside the REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
-        allow_subagent_dispatch: ``False`` withholds ``task()``.
-        exclude_from_ptc: Tool names not to expose in the REPL.
 
     Raises:
         ImportError: If the ``code-interpreter`` extra is not installed.
     """
     middleware_cls = _code_interpreter_middleware_cls()
     warm_code_interpreter()
-    excluded = {sanitize_tool_name(name) for name in exclude_from_ptc}
-    exposed = [
-        name
-        for name in ptc_tool_names(tools)
-        if sanitize_tool_name(name) not in excluded
-    ]
-    filesystem = [
-        n for n in PTC_FILESYSTEM_TOOLS if sanitize_tool_name(n) not in excluded
-    ]
-    dispatch = allow_subagent_dispatch and subagent_dispatch_is_replay_safe(
-        subagents, tools
-    )
+    exposed = ptc_tool_names(tools)
+    dispatch = subagent_dispatch_is_replay_safe(subagents, tools)
     logger.info(
         "Code interpreter enabled: %d of %d agent tools exposed for PTC, "
         "task() %s in the REPL",
@@ -241,7 +226,7 @@ def build_code_interpreter_middleware(
         "offered" if dispatch else "withheld",
     )
     middleware = middleware_cls(
-        ptc=[*exposed, *filesystem],
+        ptc=[*exposed, *PTC_FILESYSTEM_TOOLS],
         mode=mode,
         subagents=dispatch,
         timeout=timeout,
