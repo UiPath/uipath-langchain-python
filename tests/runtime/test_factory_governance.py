@@ -14,6 +14,7 @@ from uipath.runtime import UiPathRuntimeContext
 
 from uipath_langchain.chat.chat_model_factory import _TraceContextHeadersCallback
 from uipath_langchain.governance import GovernanceCallbackHandler
+from uipath_langchain.guardrails.escalate_action import EscalateAction
 from uipath_langchain.runtime.factory import UiPathLangGraphRuntimeFactory
 
 
@@ -96,6 +97,23 @@ class TestEvaluatorWiring:
         assert handler._evaluator is evaluator
         assert handler._agent_name == "ep"
         assert handler._session_id == "rt-1"
+        assert handler._escalation is None
+        await factory.dispose()
+
+    async def test_governance_escalation_is_passed_to_handler(
+        self, factory: UiPathLangGraphRuntimeFactory
+    ) -> None:
+        escalation = EscalateAction(app_name="GovApp", app_folder_path="Shared")
+        await factory._get_memory()
+        runtime = await factory._create_runtime_instance(
+            compiled_graph=_build_graph().compile(),
+            runtime_id="rt-1",
+            entrypoint="ep",
+            evaluator=MagicMock(spec=EvaluatorProtocol),
+            governance_escalation=escalation,
+        )
+        (handler,) = _governance_handlers(runtime)
+        assert handler._escalation is escalation
         await factory.dispose()
 
     async def test_handler_built_per_runtime_instance(
