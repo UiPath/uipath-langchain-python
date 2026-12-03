@@ -501,6 +501,26 @@ def _convert_agent_custom_guardrail_to_deterministic(
     )
 
 
+def _require_tool_scope(guardrail: DeterministicGuardrail) -> None:
+    """Raise if a deterministic guardrail has any scope other than TOOL."""
+    non_tool_scopes = [
+        scope
+        for scope in (
+            guardrail.selector.scopes if guardrail.selector is not None else []
+        )
+        if scope != GuardrailScope.TOOL
+    ]
+    if non_tool_scopes:
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+            title="Invalid guardrail scope",
+            detail=f"Deterministic guardrail '{guardrail.name}' can only be used with TOOL scope. "
+            f"Found invalid scopes: {[scope.name for scope in non_tool_scopes]}. "
+            f"Please configure this guardrail to use only TOOL scope.",
+            category=UiPathErrorCategory.USER,
+        )
+
+
 def build_guardrails_with_actions(
     guardrails: Sequence[AgentGuardrail] | None, tools: list[BaseTool]
 ) -> list[tuple[BaseGuardrail, GuardrailAction]]:
@@ -525,26 +545,7 @@ def build_guardrails_with_actions(
             converted_guardrail = _convert_agent_custom_guardrail_to_deterministic(
                 guardrail, tools
             )
-            # Validate that DeterministicGuardrails only have TOOL scope
-            non_tool_scopes = [
-                scope
-                for scope in (
-                    converted_guardrail.selector.scopes
-                    if converted_guardrail.selector is not None
-                    else []
-                )
-                if scope != GuardrailScope.TOOL
-            ]
-
-            if non_tool_scopes:
-                raise AgentStartupError(
-                    code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
-                    title="Invalid guardrail scope",
-                    detail=f"Deterministic guardrail '{converted_guardrail.name}' can only be used with TOOL scope. "
-                    f"Found invalid scopes: {[scope.name for scope in non_tool_scopes]}. "
-                    f"Please configure this guardrail to use only TOOL scope.",
-                    category=UiPathErrorCategory.USER,
-                )
+            _require_tool_scope(converted_guardrail)
         else:
             converted_guardrail = guardrail
             _sanitize_selector_tool_names(converted_guardrail.selector)
