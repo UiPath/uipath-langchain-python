@@ -104,10 +104,7 @@ class _GroupingState:
         # Parent span id -> its open container. One at a time: starting a
         # stage's container ends the other stage's one under the same parent.
         self.containers: dict[int, _Container] = {}
-        # Containers under a span that already ended (an output check after its
-        # LLM or tool call), by that span's parent id. Nothing starts beside an
-        # ended span, so the runtime closes them at its next step under that
-        # parent (close_deferred_guardrail_containers), or the parent's end does.
+        # Containers under an ended span, by that span's parent id.
         self.deferred: dict[int, list[_Container]] = {}
         # Re-entrant: starting a container runs the closer's on_start, which
         # takes it again on the same thread.
@@ -124,11 +121,7 @@ GuardrailParentResolver = Callable[
     [GuardrailScope | None, GuardrailExecutionStage | None, str | None, str | None],
     Span | None,
 ]
-"""Returns the span a check's container goes under, or ``None`` to use the default.
-
-Called with the check's scope, stage and, for a tool check, the tool name and the
-tool call id, which tells parallel calls of one step apart.
-"""
+"""(scope, stage, tool name, tool call id) -> parent span, or ``None``."""
 
 _parent_resolver: GuardrailParentResolver | None = None
 
@@ -136,23 +129,13 @@ _parent_resolver: GuardrailParentResolver | None = None
 def register_guardrail_parent_resolver(
     resolver: GuardrailParentResolver | None,
 ) -> None:
-    """Let the runtime choose where a check's container goes.
-
-    A runtime whose own spans don't follow LangGraph nodes (one LLM call span per
-    model call, one tool call span per tool call) knows better than the current
-    span where a check belongs. ``None`` removes it.
-    """
+    """Let the runtime choose where a check's container goes."""
     global _parent_resolver
     _parent_resolver = resolver
 
 
 def close_deferred_guardrail_containers(parent: Span) -> None:
-    """End the output-check containers waiting under ``parent``'s ended calls.
-
-    For a runtime that starts its next LLM or tool call under ``parent``: the
-    checks of the calls before it are over. Each container ends at its last
-    check, so when this runs doesn't change their length.
-    """
+    """End the containers waiting under ``parent``'s ended calls."""
     _end_deferred(parent.get_span_context().span_id)
 
 
@@ -168,12 +151,7 @@ def _end_deferred(parent_span_id: int) -> None:
 
 
 def close_guardrail_container_under(span: Span) -> None:
-    """End the open container under ``span`` now.
-
-    For a runtime that starts a call's span before the call itself: when the
-    call starts, its input checks are over, so their container ends there
-    rather than with the call.
-    """
+    """End the open container under ``span`` now."""
     with _state.lock:
         container = _state.containers.pop(span.get_span_context().span_id, None)
     if container is not None:
@@ -302,7 +280,7 @@ def _resolved_place(
     component: str | None,
     call_id: str | None,
 ) -> tuple[Span, SpanContext] | None:
-    """The runtime's choice of parent, if it registered a resolver and has one."""
+    """The runtime's choice of parent, if any."""
     if _parent_resolver is None:
         return None
     span = _parent_resolver(scope, stage, component, call_id)

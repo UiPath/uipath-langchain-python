@@ -32,11 +32,6 @@ logger = logging.getLogger(__name__)
 class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
     """One ``agent.json`` built-in validator guardrail, as middleware hooks.
 
-    The checks, actions and spans are the shared middleware's. This class only
-    picks the scopes and the stages the standard path runs the validator at, and
-    makes the run's input visible to an Escalate action with an argument
-    recipient.
-
     Args:
         guardrail: The guardrail as ``agent.json`` declares it.
         action: The middleware action its ``agent.json`` action maps to.
@@ -72,11 +67,6 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         """Iterate over the hooks, so the instance can be unpacked into a list."""
         return iter(self._middleware_instances)
 
-    # --- The run's input, for argument recipients ---
-    #
-    # Every hook reads its state through ``_attachments_for`` before it checks,
-    # except the LLM output action, which runs from the state of its own node.
-
     def _attachments_for(
         self,
         *,
@@ -103,7 +93,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
 
 
 def _stage_for(validator_type: str) -> GuardrailExecutionStage:
-    """The stages the standard path runs this validator at."""
+    """The stages this validator runs at."""
     allowed = _VALIDATOR_ALLOWED_STAGES.get(
         validator_type, {ExecutionStage.PRE_EXECUTION, ExecutionStage.POST_EXECUTION}
     )

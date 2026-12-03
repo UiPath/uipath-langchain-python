@@ -1,8 +1,4 @@
-"""``agent.json`` guardrails on an advanced agent, main agent and subagent.
-
-The guardrail service is replaced by a fake that fails any text containing
-``FLAG``; everything else runs through a real deep agent graph.
-"""
+"""``agent.json`` guardrails on an advanced agent, main agent and subagent."""
 
 import asyncio
 import json
@@ -69,7 +65,6 @@ def _guardrail(
     selector: dict[str, Any] = {"scopes": scopes}
     if match_names is not None:
         selector["matchNames"] = match_names
-    # AgentGuardrail is an Annotated union, which mypy rejects as a type here.
     adapter: TypeAdapter[Any] = TypeAdapter(AgentGuardrail)  # type: ignore[arg-type]
     return adapter.validate_python(
         {
@@ -175,9 +170,6 @@ def _run(
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": user}]}))
 
 
-# --- Conversion ---
-
-
 def test_subagents_get_llm_and_tool_scope_only() -> None:
     converted = build_advanced_agent_guardrails(
         [
@@ -189,7 +181,7 @@ def test_subagents_get_llm_and_tool_scope_only() -> None:
 
     main = sorted(m.name for m in converted.main)
     subagents = sorted(m.name for m in converted.subagents)
-    assert len(main) == 4  # before_agent, after_agent, model hook, tool hook
+    assert len(main) == 4
     assert all(not n.startswith("agent_only") for n in subagents)
     assert len(subagents) == 2
 
@@ -277,7 +269,6 @@ def test_filter_removes_output_fields_after_the_tool_runs(
 
     tool_message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
     assert json.loads(str(tool_message.content)) == {"answer": "sunny"}
-    # Before the tool ran, only the input fields applied, and nothing was flagged.
     assert received == [{"query": "weather", "note": "clean"}]
 
 
@@ -306,9 +297,6 @@ def test_evals_drop_guardrails_disabled_for_evals() -> None:
     assert build_advanced_agent_guardrails([guardrail]).main != []
 
 
-# --- Enforcement ---
-
-
 def test_clean_run_checks_main_and_subagent(evaluated: list[tuple[str, str]]) -> None:
     calls: list[str] = []
     result = _run(
@@ -325,7 +313,6 @@ def test_clean_run_checks_main_and_subagent(evaluated: list[tuple[str, str]]) ->
     assert calls == ["weather"]
     scopes = {scope for scope, _ in evaluated}
     assert scopes == {"Agent", "Llm", "Tool"}
-    # The subagent's own model call sees the brief as its input.
     assert any(s == "Llm" and "brief for the subagent" in t for s, t in evaluated)
 
 
@@ -361,9 +348,6 @@ def test_tool_block_inside_subagent_ends_the_run(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
     )
     assert calls == []
-
-
-# --- Other guardrail types ---
 
 
 def _word_rule(source: str, path: str, value: str) -> dict[str, Any]:
@@ -426,7 +410,6 @@ def test_custom_guardrail_runs_on_tools_only() -> None:
 
 @pytest.mark.parametrize("scope", ["Llm", "Agent"])
 def test_custom_guardrail_with_another_scope_fails_startup(scope: str) -> None:
-    """As on the standard path: custom rules are Tool scope only."""
     with pytest.raises(AgentStartupError) as raised:
         build_advanced_agent_guardrails(
             [
@@ -529,9 +512,6 @@ def test_custom_rule_that_does_not_match_lets_the_run_finish() -> None:
     assert result["messages"][-1].content == "done"
 
 
-# --- Prompt injection: untrusted input only ---
-
-
 def _pi(action: dict[str, Any] = _BLOCK) -> AgentGuardrail:
     return _guardrail("pi", ["Llm"], action, validator_type="prompt_injection")
 
@@ -542,12 +522,6 @@ def test_prompt_injection_checks_the_user_message_once(
     _run([_pi()], [_lookup("a"), _lookup("b")], _lookup_tool([]), user="hello")
 
     assert [t for _, t in evaluated].count("hello") == 1
-
-
-# --- Payloads ---
-
-
-# --- Code sandbox (eval) ---
 
 
 def _eval(code: str) -> AIMessage:
@@ -562,8 +536,6 @@ def _run_eval(
     tools: list[BaseTool],
     tmp_path: Path,
 ) -> dict[str, Any]:
-    """Build as uipath-agents does: guarded tools out of eval, task() withheld
-    when subagents carry guardrails."""
     converted = build_advanced_agent_guardrails(guardrails, tools)
     sandbox = build_code_interpreter_middleware(
         tools,
@@ -607,7 +579,7 @@ def test_guarded_tool_cannot_be_called_from_eval(
         tmp_path,
     )
 
-    assert calls == []  # it never ran without its guardrail
+    assert calls == []
     assert "not a function" in _eval_output(result)  # not bridged into the sandbox
 
 
@@ -629,8 +601,6 @@ def test_unguarded_tool_still_works_from_eval(
 def test_task_is_withheld_from_eval_when_subagents_carry_guardrails(
     evaluated: list[tuple[str, str]], tmp_path: Path
 ) -> None:
-    """A subagent's Block would come back to the model as an eval error, and an
-    escalation would replay the eval: no task() in the sandbox."""
     result = _run_eval(
         [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])],
         [_eval("typeof task")],
@@ -657,8 +627,6 @@ def test_task_stays_in_eval_without_subagent_guardrails(
 def test_a_guarded_tool_that_suspends_still_withholds_task_from_eval(
     tmp_path: Path,
 ) -> None:
-    """Leaving a guarded tool out of the sandbox must not hide that subagents
-    inherit it: one that suspends the run makes task() unsafe in eval."""
     approve = StructuredTool.from_function(
         func=lambda query: "ok", name="approve", description="Needs approval."
     )

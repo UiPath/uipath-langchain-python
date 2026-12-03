@@ -213,13 +213,8 @@ def build_code_interpreter_middleware(
             inside the REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
-        allow_subagent_dispatch: ``False`` withholds ``task()`` whatever the
-            specs say, for a caller whose subagents carry middleware the specs
-            don't show (guardrails).
-        exclude_from_ptc: Tool names not to expose in the REPL, though the
-            agent has them (tools a guardrail checks, which no hook sees inside
-            ``eval``). They still count for the ``task()`` replay check: a
-            subagent inherits them.
+        allow_subagent_dispatch: ``False`` withholds ``task()``.
+        exclude_from_ptc: Tool names not to expose in the REPL.
 
     Raises:
         ImportError: If the ``code-interpreter`` extra is not installed.

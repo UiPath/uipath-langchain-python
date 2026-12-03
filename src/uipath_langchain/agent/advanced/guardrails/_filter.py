@@ -22,17 +22,7 @@ from uipath_langchain.guardrails._action_context import current_action_context
 
 
 class FilterAction(GuardrailAction):
-    """Remove the guardrail's fields from a tool call's arguments or result.
-
-    As on the standard path: before the tool runs, the input fields are removed
-    from its arguments; after it runs, the output fields are removed from its
-    result. Only top-level fields are removed, and a result that isn't a JSON
-    object is left as it is. On any scope other than Tool, a violation ends the
-    run with ``TERMINATION_GUARDRAIL_ERROR``.
-
-    The class is named ``FilterAction`` because spans and the enforcement
-    contract name an action after its class ("Filter").
-    """
+    """Remove top-level fields from a tool call's arguments or result."""
 
     def __init__(self, fields: list[FieldReference] | None = None) -> None:
         """Keep the fields to remove."""

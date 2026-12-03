@@ -660,8 +660,7 @@ def create_advanced_agent(
     subagent, or a ``SubAgentMiddleware`` in ``middleware``, is rejected while
     ``built_in_tools`` is given: its subagents keep their own tools.
 
-    ``subagent_middleware`` goes on every declarative subagent, ahead of the
-    shared middleware, so a guardrail Block is not turned into a tool error.
+    ``subagent_middleware`` goes on every declarative subagent.
     """
     tools = [
         tool.with_workspace(backend)
@@ -782,7 +781,6 @@ def create_advanced_agent_graph(
         get_job_attachment_paths(input_schema) if input_schema is not None else []
     )
     state_fields[JOB_ATTACHMENTS_STATE_KEY] = (dict[str, dict[str, Any]], {})
-    # A guardrail escalating to an argument recipient reads the run's input.
     keeps_agent_input = any(
         isinstance(m, AgentInputStateMiddleware) for m in middleware
     )

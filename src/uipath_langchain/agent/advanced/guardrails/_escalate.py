@@ -40,9 +40,6 @@ from uipath_langchain.guardrails.escalate_action import EscalateAction
 logger = logging.getLogger(__name__)
 
 
-# --- Escalate ---
-
-# Title the standard path gives guardrail escalation tasks.
 _ESCALATION_TITLE = "Agents Guardrail Task"
 
 _RESOLVED_UP_FRONT = (
@@ -52,21 +49,14 @@ _RESOLVED_UP_FRONT = (
     CustomAssigneesRecipient,
 )
 
-# Read when the escalation fires: an asset can change between runs, and an
-# argument recipient comes from the run's input.
 _RESOLVED_AT_RUN_TIME = (
     AssetRecipient,
     ArgumentEmailRecipient,
     ArgumentGroupNameRecipient,
 )
 
-# --- The agent's input, for argument recipients ---
-
+# Not private, so deepagents passes it to subagents.
 AGENT_INPUT_STATE_KEY = "uipath_guardrail_agent_input"
-"""State key holding the run's input arguments, for argument recipients.
-
-Not private, so deepagents passes it on to every subagent.
-"""
 
 
 class _AgentInputState(AgentState[Any]):
@@ -74,11 +64,7 @@ class _AgentInputState(AgentState[Any]):
 
 
 class AgentInputStateMiddleware(AgentMiddleware[Any, Any]):
-    """Declare the state key that holds the run's input arguments.
-
-    The advanced agent wrapper fills it when the agent's middleware includes this
-    one, so the main agent and its subagents can resolve argument recipients.
-    """
+    """Declare the state key holding the run's input, for argument recipients."""
 
     state_schema = _AgentInputState
 
@@ -89,31 +75,14 @@ _agent_input: ContextVar[Mapping[str, Any] | None] = ContextVar(
 
 
 def _publish_agent_input(state: Mapping[str, Any] | None) -> None:
-    """Make the run's input arguments in ``state`` visible to the escalate action.
-
-    Called by a guardrail hook before it checks. Each hook runs in its own
-    LangGraph task, with its own copy of the context, so the value doesn't
-    outlive the hook.
-    """
+    """Make the run's input visible to the escalate action."""
     if state is not None:
         _agent_input.set(state.get(AGENT_INPUT_STATE_KEY))
 
 
 @dataclass
 class AgentJsonEscalateAction(EscalateAction):
-    """The middleware ``EscalateAction``, for an ``agent.json`` recipient.
-
-    An asset recipient is read each time an escalation fires: the action is shared
-    by the main agent, the subagents and later runs, and the asset may change. An
-    argument recipient is read from the run's input arguments, which the guardrail
-    hooks publish from state (``AGENT_INPUT_STATE_KEY``).
-
-    If the escalation can't be prepared (the asset can't be read, or the
-    argument has no value),
-    the run ends with ``TERMINATION_ESCALATION_ERROR`` instead of the content
-    going through unreviewed. The middleware would otherwise log the error and
-    carry on.
-    """
+    """``EscalateAction`` that resolves asset and argument recipients when it fires."""
 
     agent_recipient: Any = None
 
@@ -151,8 +120,7 @@ class AgentJsonEscalateAction(EscalateAction):
         )
 
 
-# Spans and the enforcement contract name an action after its class ("Escalate"),
-# so this subclass keeps the base class's name.
+# Spans name actions after their class.
 AgentJsonEscalateAction.__name__ = EscalateAction.__name__
 AgentJsonEscalateAction.__qualname__ = EscalateAction.__qualname__
 
@@ -165,7 +133,6 @@ def _convert_escalate_action(
     if isinstance(action.recipient, _RESOLVED_UP_FRONT):
         recipient = _resolve_without_io(action.recipient)
     elif not isinstance(action.recipient, _RESOLVED_AT_RUN_TIME):
-        # Tool-output recipients: unassigned, as on the standard path.
         logger.info(
             "Guardrail '%s' escalates to a %s recipient; its escalations are "
             "created unassigned.",
@@ -174,7 +141,6 @@ def _convert_escalate_action(
         )
     return AgentJsonEscalateAction(
         app_name=action.app.name,
-        # A solution-local placeholder means the app is resolved just in time.
         app_folder_path=None
         if folder in SOLUTION_LOCAL_FOLDER_PLACEHOLDERS
         else folder,

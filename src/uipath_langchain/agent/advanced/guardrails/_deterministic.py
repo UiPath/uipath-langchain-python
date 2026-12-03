@@ -18,8 +18,7 @@ from uipath_langchain.guardrails.middlewares._enforcement import EnforcementCont
 
 from ._middleware import AgentJsonGuardrailMiddleware
 
-# The running tool call's arguments, for an output rule, which the mixin hands
-# only the tool's output. Read in the worker thread: ``to_thread`` copies it.
+# Tool call arguments, for output rules.
 _tool_call_args: ContextVar[dict[str, Any] | None] = ContextVar(
     "uipath_guardrail_tool_call_args", default=None
 )
@@ -29,7 +28,7 @@ class AgentJsonDeterministicGuardrailMiddleware(AgentJsonGuardrailMiddleware):
     """One ``agent.json`` custom guardrail: Tool scope, rules evaluated locally."""
 
     _guardrail: DeterministicGuardrail  # type: ignore[assignment]
-    detection_scope = DetectionScope.TEXT  # rules read fields, never files
+    detection_scope = DetectionScope.TEXT
 
     def _enforcement(
         self,

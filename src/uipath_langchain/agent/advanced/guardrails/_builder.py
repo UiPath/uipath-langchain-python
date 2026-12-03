@@ -61,14 +61,9 @@ _SEVERITY_LEVELS = {
 
 
 class AdvancedAgentGuardrails(NamedTuple):
-    """Guardrail middleware for the main agent and for every subagent.
+    """Guardrail middleware for the main agent and subagents.
 
-    ``guarded_tools`` names the tools a Tool-scope guardrail checks; the code
-    interpreter must not call them from ``eval``, where no tool hook runs.
-    When ``subagents`` is not empty, ``task()`` must not be offered in ``eval``:
-    the sandbox's task bridge returns a subagent's error to the model as an eval
-    error, which would turn a Block into a retry, and an escalation would suspend
-    inside ``eval``, which replays the whole ``eval`` on resume.
+    ``guarded_tools`` must be kept out of the code interpreter.
     """
 
     main: list[AgentMiddleware[Any, Any]]
@@ -86,20 +81,17 @@ def build_advanced_agent_guardrails(
 
     Args:
         guardrails: The agent definition's guardrails.
-        tools: The agent's tools; a custom guardrail's rules resolve against them.
-        for_evals: Whether the run is an evaluation, which drops guardrails with
-            ``enabled_for_evals`` off.
+        tools: The agent's tools.
+        for_evals: Whether the run is an evaluation.
 
     Returns:
-        The main agent's middleware and the subagents' middleware.
+        The main agent's and the subagents' middleware.
     """
     main: list[AgentMiddleware[Any, Any]] = []
     subagents: list[AgentMiddleware[Any, Any]] = []
     guarded_tools: set[str] = set()
     needs_agent_input = False
     for index, guardrail in enumerate(guardrails or []):
-        # Before conversion, as on the standard path: a guardrail left out of
-        # evaluations doesn't fail an evaluation's startup.
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
             continue
         converted: BuiltInValidatorGuardrail | DeterministicGuardrail
@@ -110,7 +102,6 @@ def build_advanced_agent_guardrails(
             converted = _convert_agent_custom_guardrail_to_deterministic(
                 guardrail, list(tools)
             )
-            # Custom rules apply to tools only: any other scope fails startup.
             _require_tool_scope(converted)
             middleware_class = AgentJsonDeterministicGuardrailMiddleware
         else:
@@ -128,8 +119,6 @@ def build_advanced_agent_guardrails(
         ):
             needs_agent_input = True
         scopes = list(converted.selector.scopes) if converted.selector else []
-        # Hook names come from the guardrail name; the index keeps two guardrails
-        # with the same name from colliding, which create_agent refuses.
         hook_name = f"{_node_safe(guardrail.name)}_{index}"
         subagent_scopes = [s for s in scopes if s in _SUBAGENT_SCOPES]
         main.extend(middleware_class(converted, action, scopes, hook_name))
@@ -143,7 +132,6 @@ def build_advanced_agent_guardrails(
                 middleware_class(converted, action, subagent_scopes, hook_name)
             )
     if needs_agent_input:
-        # The run's input, for argument recipients; subagents inherit it.
         main.append(AgentInputStateMiddleware())
         if subagents:
             subagents.append(AgentInputStateMiddleware())
@@ -155,11 +143,7 @@ def build_advanced_agent_guardrails(
 
 
 def _node_safe(name: str) -> str:
-    """A guardrail name usable in node names.
-
-    LangGraph reserves ':' and '|' there; cleaned as the standard path cleans its
-    guardrail node names.
-    """
+    """A guardrail name usable in node names."""
     return re.sub(r"\W+", "_", name).strip("_") or "guardrail"
 
 

@@ -1,10 +1,4 @@
-"""Escalate on an advanced agent, main agent and subagent.
-
-A real advanced agent runs with a checkpointer, the real middleware
-``EscalateAction`` and a fake guardrail service that fails any text containing
-``FLAG``. The escalation suspends the run with ``interrupt``; the tests resume it
-and count model and tool calls to see what, if anything, runs twice.
-"""
+"""Escalate on an advanced agent, main agent and subagent."""
 
 import asyncio
 from typing import Any
@@ -106,7 +100,6 @@ def _pii(scopes: list[str], action: dict[str, Any] | None = None) -> Any:
     selector: dict[str, Any] = {"scopes": scopes}
     if "Tool" in scopes:
         selector["matchNames"] = ["lookup", "other"]
-    # AgentGuardrail is an Annotated union, which mypy rejects as a type here.
     adapter: TypeAdapter[Any] = TypeAdapter(AgentGuardrail)  # type: ignore[arg-type]
     return adapter.validate_python(
         {
@@ -147,8 +140,6 @@ def _tools(calls: dict[str, list[str]]) -> list[BaseTool]:
     def make(name: str) -> BaseTool:
         def run(query: str) -> str:
             calls.setdefault(name, []).append(query)
-            # No echo of the input: a flagged input would flag the output too,
-            # and the Tool output check would escalate a second time.
             return f"{name} result"
 
         return StructuredTool.from_function(func=run, name=name, description=name)
@@ -220,9 +211,6 @@ _APPROVE = {"action": "Approve", "data": {}}
 _REJECT = {"action": "Reject", "data": {"Reason": "no"}}
 
 
-# --- Main agent ---
-
-
 def test_main_agent_tool_escalation_suspends_and_resumes_once() -> None:
     run = _Run(
         [_ai(_call("lookup", f"mail {_FLAG}", "c1"))],
@@ -232,7 +220,7 @@ def test_main_agent_tool_escalation_suspends_and_resumes_once() -> None:
     first = run.start()
 
     assert "__interrupt__" in first
-    assert run.calls == {}  # suspended before the tool ran
+    assert run.calls == {}
     assert len(run.interrupts()) == 1
     model_calls_before = len(run.model.seen)
 
@@ -240,7 +228,7 @@ def test_main_agent_tool_escalation_suspends_and_resumes_once() -> None:
 
     assert final["messages"][-1].content == "done"
     assert run.calls == {"lookup": [f"mail {_FLAG}"]}  # ran once, after approval
-    assert len(run.model.seen) == model_calls_before + 1  # only the call after it
+    assert len(run.model.seen) == model_calls_before + 1
 
 
 def test_main_agent_tool_escalation_rejected_ends_the_run() -> None:
@@ -253,9 +241,6 @@ def test_main_agent_tool_escalation_rejected_ends_the_run() -> None:
     with pytest.raises(AgentRuntimeError):
         run.resume(_REJECT)
     assert run.calls == {}
-
-
-# --- Subagent ---
 
 
 def test_subagent_tool_escalation_suspends_the_whole_run() -> None:
@@ -291,9 +276,8 @@ def test_subagent_tool_escalation_resume_does_not_rerun_finished_work() -> None:
 
     assert final["messages"][-1].content == "done"
     assert run.calls == {"other": ["first"], "lookup": [f"mail {_FLAG}"]}
-    # Every model call after the resume is new: none of the earlier ones repeat.
     assert run.model.seen[: len(seen_before)] == seen_before
-    assert len(run.model.seen) == len(seen_before) + 2  # subagent report, main answer
+    assert len(run.model.seen) == len(seen_before) + 2
 
 
 def test_subagent_tool_escalation_rejected_ends_the_run() -> None:
@@ -306,9 +290,6 @@ def test_subagent_tool_escalation_rejected_ends_the_run() -> None:
     with pytest.raises(AgentRuntimeError):
         run.resume(_REJECT)
     assert run.calls == {}
-
-
-# --- Two at once ---
 
 
 def test_two_parallel_escalations_resume_together() -> None:
@@ -326,9 +307,6 @@ def test_two_parallel_escalations_resume_together() -> None:
     assert run.calls == {"lookup": [f"a {_FLAG}"], "other": [f"b {_FLAG}"]}
 
 
-# --- Findings ---
-
-
 @pytest.mark.parametrize("scope", ["Agent", "Llm"])
 def test_reject_without_a_reason_still_ends_the_run(scope: str) -> None:
     run = _Run([], _escalate([scope], subagents=False))
@@ -342,9 +320,6 @@ def test_reject_without_a_reason_still_ends_the_run(scope: str) -> None:
 def test_a_passing_check_keeps_later_slots_aligned_on_resume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two escalating guardrails on one tool: the first passes, the second
-    escalates. On resume the first reads "passed" from its slot and the second
-    gets the decision."""
 
     def only_escalates(
         self: BuiltInGuardrailMiddlewareMixin,
@@ -390,9 +365,6 @@ def test_a_passing_check_keeps_later_slots_aligned_on_resume(
     assert run.calls == {"lookup": [f"mail {_FLAG}"]}
 
 
-# --- Tool output escalation (deferred to the next step) ---
-
-
 def _leak_tools(calls: dict[str, list[str]]) -> list[BaseTool]:
     """Tools whose output is flagged, counting their calls."""
 
@@ -430,9 +402,6 @@ def test_tool_output_escalation_rejected_ends_the_run() -> None:
     with pytest.raises(AgentRuntimeError):
         run.resume(_REJECT)
     assert run.model.seen == ["hi"]  # never shown the rejected output
-
-
-# --- Escalate mapping from agent.json ---
 
 
 def _converted_action(action: dict[str, Any]) -> AgentJsonEscalateAction:
@@ -605,7 +574,7 @@ def test_asset_recipient_is_read_when_the_escalation_fires(
         ).main,
     )
     run.graph.checkpointer = InMemorySaver()
-    assert reads == []  # nothing read at build time
+    assert reads == []
 
     run.start(user=f"mail {_FLAG}")
 
@@ -625,9 +594,6 @@ def test_escalation_task_carries_the_mapped_app_and_recipient() -> None:
     assert task.recipient.value == "reviewer@example.com"
 
 
-# --- Several guardrails on one tool call ---
-
-
 def _named(name: str, action: dict[str, Any]) -> Any:
     guardrail = _pii(["Tool"], action)
     guardrail.name = name
@@ -637,8 +603,6 @@ def _named(name: str, action: dict[str, Any]) -> Any:
 def test_another_guardrails_block_on_the_same_output_still_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An outer Escalate hook defers only its own failures: an inner Block on
-    the same tool call still raises, and isn't turned into an escalation."""
 
     def evaluate(
         self: BuiltInGuardrailMiddlewareMixin,
@@ -677,9 +641,6 @@ def test_another_guardrails_block_on_the_same_output_still_blocks(
     assert run.interrupts() == []
 
 
-# --- An escalation that can't be prepared fails closed ---
-
-
 @pytest.fixture
 def asset_down(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def broken(name: str, folder: str | None) -> str:
@@ -706,7 +667,7 @@ def test_unresolvable_recipient_ends_an_agent_escalation(
 
     with pytest.raises(AgentRuntimeError, match="could not be resolved"):
         run.start(user=f"mail {_FLAG}")
-    assert run.model.seen == []  # the flagged input never reached the model
+    assert run.model.seen == []
 
 
 def test_unresolvable_recipient_ends_a_tool_input_escalation(
@@ -755,17 +716,11 @@ def test_unresolvable_recipient_ends_a_deferred_tool_output_escalation(
     assert run.model.seen == ["hi"]  # the flagged output never reached the model
 
 
-# --- Reviewer edits reach the real messages ---
-
-
 def _edit(text: str) -> dict[str, Any]:
     return {
         "action": "Approve",
         "data": {"ReviewedOutputs": text, "ReviewedInputs": text},
     }
-
-
-# --- Deferred tool output: every exit, and before model input checks ---
 
 
 def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
@@ -792,9 +747,6 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
     assert "__interrupt__" not in result  # the model input check read the edit
 
 
-# --- Second review: edits on every input shape, fail closed, output slots ---
-
-
 def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
     run = _Run([], _escalate(["Agent"], subagents=False))
     run.start(user=f"mail {_FLAG}")
@@ -802,9 +754,6 @@ def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
     run.resume(_edit("mail redacted"))
 
     assert run.model.seen[0] == "mail redacted"
-
-
-# --- Third review ---
 
 
 def test_a_blocked_message_stays_blocked_when_another_follows() -> None:
@@ -863,9 +812,8 @@ def test_a_single_value_resume_answers_only_the_check_that_escalated(
     first_round = run.start()
     assert len(first_round["__interrupt__"]) == 1
 
-    final = run.resume(_APPROVE)  # one value, as `uipath run --resume` sends it
+    final = run.resume(_APPROVE)
 
-    # The clean check was evaluated, not handed the first one's decision.
     assert "__interrupt__" not in final
     assert "second" in checked
     assert run.calls == {"lookup": [f"mail {_FLAG}"]}
