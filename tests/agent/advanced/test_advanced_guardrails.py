@@ -674,10 +674,11 @@ def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) ->
 def test_agent_post_checks_a_structured_answer(
     evaluated: list[tuple[str, str]],
 ) -> None:
+    guardrails = [_guardrail("agent", ["Agent"], _BLOCK)]
+    answer = {"reply": f"mail {_FLAG}"}
+
     with pytest.raises(AgentRuntimeError):
-        _run_structured(
-            [_guardrail("agent", ["Agent"], _BLOCK)], {"reply": f"mail {_FLAG}"}
-        )
+        _run_structured(guardrails, answer)
 
     assert ("Agent", json.dumps({"reply": f"mail {_FLAG}"})) in evaluated
 
