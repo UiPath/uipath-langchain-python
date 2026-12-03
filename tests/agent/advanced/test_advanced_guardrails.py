@@ -16,6 +16,7 @@ from uipath.agent.models.agent import (
     AgentGuardrail,
 )
 from uipath.core.guardrails import (
+    DeterministicGuardrailsService,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -495,6 +496,35 @@ def test_custom_output_rule_blocks_after_the_tool_ran() -> None:
     assert calls == ["weather"]
 
 
+def test_custom_post_rule_sees_the_filtered_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, Any]] = []
+    original = DeterministicGuardrailsService.evaluate_post_deterministic_guardrail
+
+    def record(self: Any, input_data: dict[str, Any], **kwargs: Any) -> Any:
+        seen.append(input_data)
+        return original(self, input_data=input_data, **kwargs)
+
+    monkeypatch.setattr(
+        DeterministicGuardrailsService, "evaluate_post_deterministic_guardrail", record
+    )
+    received: list[dict[str, Any]] = []
+    guardrail = _guardrail(
+        "rule",
+        ["Tool"],
+        _filter(("note", "input")),
+        match_names=["notes"],
+        guardrail_type="custom",
+        rules=[_word_rule("input", "note", _FLAG)],
+    )
+
+    _run([guardrail], [_notes("weather", f"mail {_FLAG}")], _notes_tool(received))
+
+    assert received == [{"query": "weather", "note": ""}]
+    assert seen and all("note" not in args for args in seen)
+
+
 def test_custom_rule_that_does_not_match_lets_the_run_finish() -> None:
     calls: list[str] = []
     result = _run(
@@ -660,3 +690,12 @@ def test_agent_post_passes_a_clean_structured_answer(
     )
 
     assert result["structured_response"] == {"reply": "clean"}
+
+
+def test_agent_post_checks_an_empty_structured_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    result = _run_structured([_guardrail("agent", ["Agent"], _BLOCK)], {})
+
+    assert result["structured_response"] == {}
+    assert ("Agent", "{}") in evaluated

@@ -68,9 +68,18 @@ class AgentJsonDeterministicGuardrailMiddleware(AgentJsonGuardrailMiddleware):
     async def _run_tool_guardrail(
         self, request: ToolCallRequest, handler: Any
     ) -> ToolMessage | Command[Any]:
-        args = self._extract_tool_input_data(request)
-        token = _tool_call_args.set(args if isinstance(args, dict) else None)
+        token = _tool_call_args.set(_call_args(request))
+
+        async def run_tool(forwarded: ToolCallRequest) -> ToolMessage | Command[Any]:
+            _tool_call_args.set(_call_args(forwarded))
+            return await handler(forwarded)
+
         try:
-            return await super()._run_tool_guardrail(request, handler)
+            return await super()._run_tool_guardrail(request, run_tool)
         finally:
             _tool_call_args.reset(token)
+
+
+def _call_args(request: ToolCallRequest) -> dict[str, Any] | None:
+    args = request.tool_call.get("args")
+    return args if isinstance(args, dict) else None

@@ -109,7 +109,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
         structured = state.get("structured_response")
-        if not structured:
+        if structured is None:
             return super()._check_agent_output(state)
         if isinstance(structured, BaseModel):
             data = structured.model_dump(mode="json")
