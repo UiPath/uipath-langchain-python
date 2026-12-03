@@ -528,7 +528,13 @@ class TestCreateAgentPromptCaching:
 
 class TestCreateAgentUnknownTool:
     @pytest.mark.asyncio
-    async def test_model_gets_a_tool_error_and_the_run_continues(self) -> None:
+    @pytest.mark.parametrize(
+        ("called_name", "replayed_name"),
+        [("slack_notifier", "slack_notifier"), ("Slack Notifier", "Slack_Notifier")],
+    )
+    async def test_model_gets_a_tool_error_and_the_run_continues(
+        self, called_name: str, replayed_name: str
+    ) -> None:
         model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
         model.model_details = {}
         model.bind_tools = Mock(return_value=model)
@@ -536,9 +542,7 @@ class TestCreateAgentUnknownTool:
             side_effect=[
                 AIMessage(
                     content="",
-                    tool_calls=[
-                        create_tool_call(name="Slack Notifier", args={}, id="c1")
-                    ],
+                    tool_calls=[create_tool_call(name=called_name, args={}, id="c1")],
                 ),
                 AIMessage(
                     content="",
@@ -558,9 +562,12 @@ class TestCreateAgentUnknownTool:
         ).compile()
 
         assert await graph.ainvoke({}) == {"answer": "Lisbon"}
-        tool_message = model.ainvoke.call_args_list[1].args[0][-1]
+        *_, replayed_call, tool_message = model.ainvoke.call_args_list[1].args[0]
+        assert isinstance(replayed_call, AIMessage)
+        assert replayed_call.tool_calls[0]["name"] == replayed_name
         assert isinstance(tool_message, ToolMessage)
         assert tool_message.tool_call_id == "c1"
+        assert tool_message.name == replayed_name
         assert tool_message.status == "error"
-        assert "Slack Notifier is not a valid tool" in tool_message.content
+        assert f"{called_name} is not a valid tool" in tool_message.content
         assert "end_execution" in tool_message.content
