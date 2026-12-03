@@ -1,5 +1,6 @@
 """The ``agent.json`` Filter action, as a middleware action."""
 
+import json
 from contextvars import ContextVar
 from typing import Any
 
@@ -66,4 +67,6 @@ class FilterAction(GuardrailAction):
         if source == FieldSource.OUTPUT and not tool_output_is_object.get():
             return None
         kept = {key: value for key, value in data.items() if key not in removed}
-        return kept if len(kept) != len(data) else None
+        if len(kept) == len(data):
+            return None
+        return json.dumps(kept) if source == FieldSource.OUTPUT else kept

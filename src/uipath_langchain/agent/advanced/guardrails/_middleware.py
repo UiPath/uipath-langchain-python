@@ -7,8 +7,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
+from pydantic import BaseModel
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import (
     BuiltInValidatorGuardrail,
@@ -105,6 +106,41 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
     ) -> dict[str, Any] | None:
         _publish_agent_input(state)
         return super()._run_output_action(state, hook_name)
+
+    def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        structured = state.get("structured_response")
+        if not structured:
+            return super()._check_agent_output(state)
+        if isinstance(structured, BaseModel):
+            data = structured.model_dump(mode="json")
+        else:
+            data = structured
+        text = json.dumps(data)
+        answer = AIMessage(content=text)
+        self._check_messages(
+            [answer],
+            scope=GuardrailScope.AGENT,
+            stage=GuardrailExecutionStage.POST,
+            input_text=self._last_input_text(state.get("messages", [])),
+            attachments=self._attachments_for(
+                scope=GuardrailScope.AGENT,
+                stage=GuardrailExecutionStage.POST,
+                state=state,
+            ),
+        )
+        if answer.content == text:
+            return None
+        try:
+            reviewed = json.loads(str(answer.content))
+        except ValueError:
+            logger.warning(
+                "Guardrail '%s': the reviewed output is not JSON; kept the original.",
+                self._name,
+            )
+            return None
+        if isinstance(structured, BaseModel):
+            reviewed = type(structured).model_validate(reviewed)
+        return {"structured_response": reviewed}
 
 
 def _is_object(content: Any) -> bool:

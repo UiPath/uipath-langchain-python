@@ -5,6 +5,7 @@ import json
 from typing import Any, cast
 
 import pytest
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -269,6 +270,26 @@ def test_filter_removes_output_fields_after_the_tool_runs(
     tool_message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
     assert json.loads(str(tool_message.content)) == {"answer": "sunny"}
     assert received == [{"query": "weather", "note": "clean"}]
+
+
+def test_filter_keeps_the_structure_of_an_output_result(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    result = _run(
+        [
+            _guardrail(
+                "filter",
+                ["Tool"],
+                _filter(("secret", "output")),
+                match_names=["notes"],
+            )
+        ],
+        [_notes("weather", "clean")],
+        _notes_tool([], result=json.dumps({"output": "safe", "secret": _FLAG})),
+    )
+
+    tool_message = next(m for m in result["messages"] if isinstance(m, ToolMessage))
+    assert json.loads(str(tool_message.content)) == {"output": "safe"}
 
 
 def test_filter_on_a_scope_other_than_tool_ends_the_run(
@@ -597,3 +618,45 @@ def test_an_mcp_tool_selected_by_display_name_is_checked(
         _run([guardrail], [call], tool)
 
     assert calls == []
+
+
+def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) -> Any:
+    converted = build_advanced_agent_guardrails(guardrails)
+    final = AIMessage(
+        content="",
+        tool_calls=[{"name": "answer", "args": answer, "id": "a1"}],
+    )
+    model = _Model(messages=iter([final]))
+    graph = create_advanced_agent(
+        model=model,
+        middleware=converted.main,
+        response_format=ToolStrategy(
+            {
+                "title": "answer",
+                "type": "object",
+                "properties": {"reply": {"type": "string"}},
+            }
+        ),
+    )
+    return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}))
+
+
+def test_agent_post_checks_a_structured_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    with pytest.raises(AgentRuntimeError):
+        _run_structured(
+            [_guardrail("agent", ["Agent"], _BLOCK)], {"reply": f"mail {_FLAG}"}
+        )
+
+    assert ("Agent", json.dumps({"reply": f"mail {_FLAG}"})) in evaluated
+
+
+def test_agent_post_passes_a_clean_structured_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    result = _run_structured(
+        [_guardrail("agent", ["Agent"], _BLOCK)], {"reply": "clean"}
+    )
+
+    assert result["structured_response"] == {"reply": "clean"}
