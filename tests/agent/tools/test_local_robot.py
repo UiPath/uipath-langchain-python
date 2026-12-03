@@ -514,7 +514,6 @@ class TestRuntimeLocalRobotScoping:
         runtime._local_robot_capable_tools = (
             runtime._get_local_robot_capable_tool_names()
         )
-        runtime._local_robot_capable = bool(runtime._local_robot_capable_tools)
         return runtime
 
     @pytest.mark.asyncio
