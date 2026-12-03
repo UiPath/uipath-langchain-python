@@ -615,7 +615,7 @@ def _resolve_subagent_specs(
     return resolved
 
 
-def create_advanced_agent(  # NOSONAR
+def create_advanced_agent(
     model: BaseChatModel,
     system_prompt: str | SystemMessage | None = "",
     tools: Sequence[BaseTool] = (),

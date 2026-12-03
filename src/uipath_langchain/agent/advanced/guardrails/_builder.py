@@ -94,25 +94,14 @@ def build_advanced_agent_guardrails(
     for index, guardrail in enumerate(guardrails or []):
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
             continue
-        if not isinstance(
-            guardrail, (AgentBuiltInValidatorGuardrail, AgentCustomGuardrail)
-        ):
-            logger.warning("Guardrail has an unknown type; skipped.")
+        converted = _convert_guardrail(guardrail, index, tools)
+        if converted is None:
             continue
-        converted, middleware_class = _prepare(guardrail, tools)
-        action = _convert_action(guardrail)
-        if action is None:
-            continue
-        needs_agent_input = needs_agent_input or _reads_agent_input(guardrail)
-        scopes = list(converted.selector.scopes) if converted.selector else []
-        hook_name = f"{_node_safe(guardrail.name)}_{index}"
-        subagent_scopes = [s for s in scopes if s in _SUBAGENT_SCOPES]
-        main.extend(middleware_class(converted, action, scopes, hook_name))
-        guarded_tools.update(_guarded_tool_names(converted, scopes))
-        if subagent_scopes:
-            subagents.extend(
-                middleware_class(converted, action, subagent_scopes, hook_name)
-            )
+        hooks, reads_agent_input = converted
+        main.extend(hooks.main)
+        subagents.extend(hooks.subagents)
+        guarded_tools.update(hooks.guarded_tools)
+        needs_agent_input = needs_agent_input or reads_agent_input
     if needs_agent_input:
         main.append(AgentInputStateMiddleware())
         if subagents:
@@ -122,6 +111,32 @@ def build_advanced_agent_guardrails(
         subagents=subagents,
         guarded_tools=frozenset(guarded_tools),
     )
+
+
+def _convert_guardrail(
+    guardrail: AgentGuardrail, index: int, tools: Sequence[BaseTool]
+) -> tuple[AdvancedAgentGuardrails, bool] | None:
+    """One guardrail's hooks, and whether it reads the run's input."""
+    if not isinstance(
+        guardrail, (AgentBuiltInValidatorGuardrail, AgentCustomGuardrail)
+    ):
+        logger.warning("Guardrail has an unknown type; skipped.")
+        return None
+    converted, middleware_class = _prepare(guardrail, tools)
+    action = _convert_action(guardrail)
+    if action is None:
+        return None
+    scopes = list(converted.selector.scopes) if converted.selector else []
+    subagent_scopes = [s for s in scopes if s in _SUBAGENT_SCOPES]
+    hook_name = f"{_node_safe(guardrail.name)}_{index}"
+    hooks = AdvancedAgentGuardrails(
+        main=list(middleware_class(converted, action, scopes, hook_name)),
+        subagents=list(middleware_class(converted, action, subagent_scopes, hook_name))
+        if subagent_scopes
+        else [],
+        guarded_tools=frozenset(_guarded_tool_names(converted, scopes)),
+    )
+    return hooks, _reads_agent_input(guardrail)
 
 
 def _prepare(
