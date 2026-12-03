@@ -26,6 +26,7 @@ from uipath_langchain.agent.react.types import (
     AgentGraphConfig,
     AgentGraphNode,
 )
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 
 def _make_mock_model() -> MagicMock:
@@ -95,6 +96,20 @@ class TestCreateAgent:
     @pytest.fixture
     def messages(self):
         return [SystemMessage(content="You are a helpful assistant.")]
+
+    def test_user_tool_named_like_recovery_node_does_not_collide(
+        self, mock_model, messages
+    ):
+        """Should build the graph when a user tool is named unknown-tool."""
+        assert AgentGraphNode.UNKNOWN_TOOL.value != sanitize_tool_name(
+            AgentGraphNode.UNKNOWN_TOOL.value
+        )
+        result: StateGraph[Any] = create_agent(
+            mock_model, [_make_mock_tool("unknown-tool")], messages
+        )
+        graph = result.compile().get_graph()
+        assert "unknown-tool" in graph.nodes
+        assert AgentGraphNode.UNKNOWN_TOOL in graph.nodes
 
     @_patch("create_route_agent_conversational")
     @_patch("create_route_agent")
