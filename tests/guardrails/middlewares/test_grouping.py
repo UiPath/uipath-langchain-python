@@ -21,7 +21,7 @@ from openinference.instrumentation.langchain import (
     get_current_span,
 )
 from opentelemetry import trace
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -67,6 +67,9 @@ from ._llm_hooks import model_hook, model_request
 
 _FAILED = GuardrailValidationResult(
     result=GuardrailValidationResultType.VALIDATION_FAILED, reason="found"
+)
+_PASSED = GuardrailValidationResult(
+    result=GuardrailValidationResultType.PASSED, reason=""
 )
 _STATE = {"messages": [HumanMessage(content="mail me at a@b.com")]}
 _OPENINFERENCE = "openinference.instrumentation.langchain"
@@ -425,6 +428,144 @@ class TestModel:
         [container] = _named(spans, "LLM input guardrail check")
         assert container.status.status_code == StatusCode.ERROR
         assert _named(spans, "Model run") == []
+
+    async def test_an_input_check_before_the_model_moves_inside_the_model_span(
+        self, graph: _Graph
+    ) -> None:
+        # Any action but Log is checked in the hidden node before the model.
+        pii = _pii(stage=GuardrailExecutionStage.PRE, action=BlockAction())
+        hook = model_hook(pii)
+
+        with patch.object(pii, "_evaluate_guardrail", return_value=_PASSED):
+            with graph.node(f"{hook.name}.before_model"):
+                await hook.abefore_model(_STATE, MagicMock())
+            with graph.node("model") as model:
+                await hook.awrap_model_call(
+                    model_request(), self._model_run(graph, model)
+                )
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM input guardrail check")
+        [model_run] = _named(spans, "Model run")
+        assert container.parent is not None
+        assert container.parent.span_id == model.get_span_context().span_id
+        assert container.end_time == model_run.start_time
+        assert container.status.status_code == StatusCode.OK
+        assert _grouping._state.containers == {}
+
+    async def test_an_input_container_before_the_model_uploads_only_when_it_ends(
+        self, graph: _Graph
+    ) -> None:
+        # Its parent changes when the model starts: a live upload at its start
+        # would show it beside the node.
+        uploaded_at_start: list[str] = []
+
+        class LiveUpload(SpanProcessor):
+            def on_start(self, span: Any, parent_context: Any = None) -> None:
+                if is_exported(span):
+                    uploaded_at_start.append(span.name)
+
+        graph.exporter.provider.add_span_processor(LiveUpload())  # type: ignore[attr-defined]
+        pii = _pii(stage=GuardrailExecutionStage.PRE, action=BlockAction())
+        hook = model_hook(pii)
+
+        with patch.object(pii, "_evaluate_guardrail", return_value=_PASSED):
+            with graph.node(f"{hook.name}.before_model"):
+                await hook.abefore_model(_STATE, MagicMock())
+            with graph.node("model") as model:
+                await hook.awrap_model_call(
+                    model_request(), self._model_run(graph, model)
+                )
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM input guardrail check")
+        assert uploaded_at_start == ["model", "Model run"]
+        assert is_exported(container)
+
+    async def test_input_checks_before_and_inside_the_model_share_a_container(
+        self, graph: _Graph
+    ) -> None:
+        blocking = _pii(
+            name="Blocking PII",
+            stage=GuardrailExecutionStage.PRE,
+            action=BlockAction(),
+        )
+        logging_pii = _pii(stage=GuardrailExecutionStage.PRE)
+        before, inside = model_hook(blocking), model_hook(logging_pii)
+
+        with (
+            patch.object(blocking, "_evaluate_guardrail", return_value=_PASSED),
+            patch.object(logging_pii, "_evaluate_guardrail", return_value=_FAILED),
+        ):
+            with graph.node(f"{before.name}.before_model"):
+                await before.abefore_model(_STATE, MagicMock())
+            with graph.node("model") as model:
+                await inside.awrap_model_call(
+                    model_request(), self._model_run(graph, model)
+                )
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM input guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == model.get_span_context().span_id
+        assert _children(spans, container) == ["Log"]
+
+    async def test_another_hook_before_the_model_keeps_the_input_container_open(
+        self, graph: _Graph
+    ) -> None:
+        pii = _pii(stage=GuardrailExecutionStage.PRE, action=BlockAction())
+        hook = model_hook(pii)
+
+        with patch.object(pii, "_evaluate_guardrail", return_value=_PASSED):
+            with graph.node(f"{hook.name}.before_model"):
+                await hook.abefore_model(_STATE, MagicMock())
+            with graph.node("SummarizationMiddleware.before_model"):
+                pass
+            with graph.node("model") as model:
+                model_start = model.start_time  # type: ignore[attr-defined]
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM input guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == model.get_span_context().span_id
+        assert (container.end_time or 0) >= model_start
+
+    async def test_a_blocked_input_stays_beside_its_node(self, graph: _Graph) -> None:
+        # The model never runs, so there is no model span to move into.
+        pii = _pii(stage=GuardrailExecutionStage.PRE, action=BlockAction())
+        hook = model_hook(pii)
+
+        with (
+            patch.object(pii, "_evaluate_guardrail", return_value=_FAILED),
+            pytest.raises(AgentRuntimeError),
+            graph.node(f"{hook.name}.before_model"),
+        ):
+            await hook.abefore_model(_STATE, MagicMock())
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM input guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == graph.span.get_span_context().span_id
+        assert container.status.status_code == StatusCode.ERROR
+        assert _children(spans, container) == ["Block"]
+
+    async def test_a_node_that_is_not_the_model_ends_the_input_container_beside_it(
+        self, graph: _Graph
+    ) -> None:
+        pii = _pii(stage=GuardrailExecutionStage.PRE, action=BlockAction())
+        hook = model_hook(pii)
+
+        with patch.object(pii, "_evaluate_guardrail", return_value=_PASSED):
+            with graph.node(f"{hook.name}.before_model"):
+                await hook.abefore_model(_STATE, MagicMock())
+            with graph.node("tools") as tools:
+                tools_start = tools.start_time  # type: ignore[attr-defined]
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM input guardrail check")
+        assert container.parent is not None
+        assert container.parent.span_id == graph.span.get_span_context().span_id
+        assert container.end_time == tools_start
 
 
 class TestTools:
@@ -912,6 +1053,50 @@ class TestRealAgent:
             ):
                 assert (after.start_time or 0) >= (llm_run.end_time or 0) - tick
                 assert (before.end_time or 0) <= (after.start_time or 0)
+
+    async def test_input_checks_that_can_block_group_inside_the_model_span(
+        self, exporter: InMemorySpanExporter, instrumented: None
+    ) -> None:
+        model = _ToolCallingModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "t0",
+                                "name": "get_weather",
+                                "args": {"city": "Rome"},
+                            }
+                        ],
+                    ),
+                    AIMessage("ok"),
+                ]
+            )
+        )
+        agent = create_agent(
+            model,
+            tools=[get_weather],
+            middleware=[*_pii(stage=GuardrailExecutionStage.PRE, action=BlockAction())],
+        )
+        with patch.object(
+            _base.BuiltInGuardrailMiddlewareMixin,
+            "_evaluate_guardrail",
+            return_value=_PASSED,
+        ):
+            await agent.ainvoke({"messages": [HumanMessage("a@b.com weather")]})
+        spans = list(exporter.get_finished_spans())
+        by_id = {s.context.span_id: s for s in spans}
+
+        self._assert_well_formed(spans)
+        parents = [
+            by_id[c.parent.span_id]
+            for c in _named(spans, "LLM input guardrail check")
+            if c.parent is not None
+        ]
+        # One container per model call, each inside that call's span.
+        assert [p.name for p in parents] == ["model", "model"]
+        assert len({p.context.span_id for p in parents}) == 2
 
     async def test_concurrent_runs_keep_their_own_containers(
         self, exporter: InMemorySpanExporter, instrumented: None
