@@ -84,9 +84,10 @@ def create_route_agent_conversational(
             current_tool_call = last_message.tool_calls[current_index]
             current_tool_name = current_tool_call["name"]
 
+            if tool_names is not None and current_tool_name not in tool_names:
+                return AgentGraphNode.UNKNOWN_TOOL
+
             if valid_targets is not None and current_tool_name not in valid_targets:
-                if tool_names is not None and current_tool_name not in tool_names:
-                    return AgentGraphNode.UNKNOWN_TOOL
                 raise AgentRuntimeError(
                     code=AgentRuntimeErrorCode.ROUTING_ERROR,
                     title="Agent routed to an unknown destination",
