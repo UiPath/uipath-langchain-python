@@ -297,6 +297,31 @@ class TestRouteAgentTargetValidation:
         )
         assert exc_info.value.error_info.category == UiPathErrorCategory.SYSTEM
 
+    def test_call_named_like_graph_node_routes_to_unknown_tool(self):
+        """Should route an unadvertised call named like a graph node to recovery."""
+        route_func = create_route_agent(
+            valid_targets=[
+                AgentGraphNode.AGENT,
+                AgentGraphNode.TERMINATE,
+                AgentGraphNode.UNKNOWN_TOOL,
+                "real_tool",
+            ],
+            tool_names=["real_tool"],
+        )
+        ai_message = AIMessage(
+            content="routing",
+            tool_calls=[
+                {
+                    "name": AgentGraphNode.TERMINATE.value,
+                    "args": {},
+                    "id": "call_1",
+                }
+            ],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
+
+        assert route_func(state) == AgentGraphNode.UNKNOWN_TOOL
+
     def test_known_target_returns_tool_name(self):
         """Should return the tool name when it is in the valid target set."""
         route_func = create_route_agent(
