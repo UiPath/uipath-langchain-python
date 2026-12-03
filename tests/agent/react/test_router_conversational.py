@@ -281,6 +281,37 @@ class TestRouteAgentConversationalTargetValidation:
 
         assert route_func(state) == "real_tool"
 
+    def test_tool_not_given_to_model_routes_to_unknown_tool(self):
+        """Should route a call to a tool the model was not given to UNKNOWN_TOOL."""
+        route_func = create_route_agent_conversational(
+            valid_targets=[AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, "real_tool"],
+            tool_names=["real_tool"],
+        )
+        ai_message = AIMessage(
+            content="routing",
+            tool_calls=[{"name": "Slack Notifier", "args": {}, "id": "call_1"}],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
+
+        assert route_func(state) == AgentGraphNode.UNKNOWN_TOOL
+
+    def test_given_tool_without_node_raises_routing_error(self):
+        """Should raise ROUTING_ERROR (SYSTEM) for a given tool that has no node."""
+        route_func = create_route_agent_conversational(
+            valid_targets=[AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, "real_tool"],
+            tool_names=["real_tool", "unwired_tool"],
+        )
+        ai_message = AIMessage(
+            content="routing",
+            tool_calls=[{"name": "unwired_tool", "args": {}, "id": "call_1"}],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            route_func(state)
+
+        assert exc_info.value.error_info.category == UiPathErrorCategory.SYSTEM
+
     def test_default_valid_targets_skips_guard(self):
         """Should skip the destination guard when valid_targets is left unset.
 

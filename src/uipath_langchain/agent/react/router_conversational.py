@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 def create_route_agent_conversational(
     valid_targets: Container[str] | None = None,
     with_generate_output_node: bool = False,
+    tool_names: Container[str] | None = None,
 ):
     """Create a routing function for conversational agents. It routes between agent and tool calls until
     the agent response has no tool calls, then it routes to either the
@@ -36,6 +37,8 @@ def create_route_agent_conversational(
             GENERATE_CONVERSATIONAL_OUTPUT node so the structured output can
             be extracted before TERMINATE. When False, route straight to
             TERMINATE.
+        tool_names: Names of the tools given to the model. A call to another
+            name routes to UNKNOWN_TOOL, which answers it with a tool error.
     Returns:
         Routing function for LangGraph conditional edges
     """
@@ -52,7 +55,8 @@ def create_route_agent_conversational(
 
         Routing logic:
         - If the latest AIMessage has tool calls
-            - If pending tools, route to the next pending tool node.
+            - If pending tools, route to the next pending tool node, or to
+            UNKNOWN_TOOL for a tool not given to the model.
             - Otherwise: route to AGENT as all tool calls completed.
         - Otherwise:
             - If schema declares custom output fields: route to
@@ -81,6 +85,8 @@ def create_route_agent_conversational(
             current_tool_name = current_tool_call["name"]
 
             if valid_targets is not None and current_tool_name not in valid_targets:
+                if tool_names is not None and current_tool_name not in tool_names:
+                    return AgentGraphNode.UNKNOWN_TOOL
                 raise AgentRuntimeError(
                     code=AgentRuntimeErrorCode.ROUTING_ERROR,
                     title="Agent routed to an unknown destination",

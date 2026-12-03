@@ -74,6 +74,7 @@ class AgentGraphNode(StrEnum):
     GENERATE_CONVERSATIONAL_OUTPUT = "generate-conversational-output"
     VERIFY_OUTPUT_FILES = "verify-output-files"
     TERMINATE = "terminate"
+    UNKNOWN_TOOL = "unknown-tool"
     GUARDED_TERMINATE = "guarded-terminate"
     MEMORY_RECALL = "memory_recall"
 

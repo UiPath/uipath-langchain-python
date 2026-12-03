@@ -51,6 +51,7 @@ from .types import (
     AgentGraphState,
     MemoryConfig,
 )
+from .unknown_tool_node import create_unknown_tool_node
 from .utils import (
     create_state_with_input,
     has_custom_conversational_output_fields,
@@ -220,11 +221,17 @@ def create_agent(
     builder.add_node(AgentGraphNode.AGENT, llm_with_guardrails_subgraph)
     builder.add_edge(AgentGraphNode.INIT, AgentGraphNode.AGENT)
 
+    llm_tool_names = [tool.name for tool in llm_tools]
+    builder.add_node(
+        AgentGraphNode.UNKNOWN_TOOL, create_unknown_tool_node(llm_tool_names)
+    )
+
     tool_node_names = list(tool_nodes_with_guardrails.keys())
 
     if config.is_conversational:
         target_node_names: list[str] = [
             *tool_node_names,
+            AgentGraphNode.UNKNOWN_TOOL,
             AgentGraphNode.TERMINATE,
         ]
         if with_conversational_output_node:
@@ -232,11 +239,13 @@ def create_agent(
         route_agent = create_route_agent_conversational(
             valid_targets=target_node_names,
             with_generate_output_node=with_conversational_output_node,
+            tool_names=llm_tool_names,
         )
     else:
         target_node_names = [
             AgentGraphNode.AGENT,
             *tool_node_names,
+            AgentGraphNode.UNKNOWN_TOOL,
             AgentGraphNode.TERMINATE,
         ]
         if output_file_fields:
@@ -244,6 +253,7 @@ def create_agent(
         route_agent = create_route_agent(
             valid_targets=target_node_names,
             verify_output_files=bool(output_file_fields),
+            tool_names=llm_tool_names,
         )
 
     builder.add_conditional_edges(
@@ -255,8 +265,8 @@ def create_agent(
     if config.is_conversational:
         target_node_names.append(AgentGraphNode.AGENT)
 
-    for tool_name in tool_node_names:
-        builder.add_conditional_edges(tool_name, route_agent, target_node_names)
+    for node_name in [*tool_node_names, AgentGraphNode.UNKNOWN_TOOL]:
+        builder.add_conditional_edges(node_name, route_agent, target_node_names)
     builder.add_edge(AgentGraphNode.TERMINATE, END)
 
     return builder
