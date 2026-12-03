@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from deepagents.backends import FilesystemBackend
@@ -65,7 +65,7 @@ def _guardrail(
     selector: dict[str, Any] = {"scopes": scopes}
     if match_names is not None:
         selector["matchNames"] = match_names
-    adapter: TypeAdapter[Any] = TypeAdapter(AgentGuardrail)  # type: ignore[arg-type]
+    adapter: TypeAdapter[Any] = TypeAdapter(cast(Any, AgentGuardrail))
     return adapter.validate_python(
         {
             "$guardrailType": guardrail_type,

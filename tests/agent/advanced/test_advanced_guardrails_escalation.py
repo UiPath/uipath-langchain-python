@@ -1,7 +1,7 @@
 """Escalate on an advanced agent, main agent and subagent."""
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -100,7 +100,7 @@ def _pii(scopes: list[str], action: dict[str, Any] | None = None) -> Any:
     selector: dict[str, Any] = {"scopes": scopes}
     if "Tool" in scopes:
         selector["matchNames"] = ["lookup", "other"]
-    adapter: TypeAdapter[Any] = TypeAdapter(AgentGuardrail)  # type: ignore[arg-type]
+    adapter: TypeAdapter[Any] = TypeAdapter(cast(Any, AgentGuardrail))
     return adapter.validate_python(
         {
             "$guardrailType": "builtInValidator",
