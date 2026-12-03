@@ -26,6 +26,16 @@ itself. This module just hooks the framework callbacks, extracts the
 data, and calls ``evaluator.evaluate_*``; block exceptions propagate,
 everything else is logged and swallowed so a governance bug never
 breaks an agent run.
+
+ESCALATE (enforce mode only — the evaluator demotes it to AUDIT in audit
+mode) is the one verdict acted on here: when an ``escalation`` action is
+configured, the violation is handed to
+:class:`~uipath_langchain.guardrails.escalate_action.EscalateAction`, which
+suspends the run with ``interrupt(CreateEscalation(...))`` so an Action
+Center task is created. Approve continues the run unchanged (a callback
+cannot rewrite the prompt or tool arguments); Reject raises
+:class:`GovernanceBlockException`. LangGraph's ``GraphBubbleUp`` (the
+interrupt signal) always propagates.
 """
 
 from __future__ import annotations
@@ -42,8 +52,22 @@ from langchain_core.outputs import (
     GenerationChunk,
     LLMResult,
 )
+from langgraph.errors import GraphBubbleUp
 from uipath.core.adapters import EvaluatorProtocol
 from uipath.core.governance.exceptions import GovernanceBlockException
+from uipath.core.governance.models import Action, AuditRecord
+from uipath.core.guardrails import (
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
+from uipath.platform.guardrails.decorators import GuardrailBlockException
+
+from uipath_langchain.guardrails._action_context import (
+    GuardrailActionContext,
+    _action_context,
+)
+from uipath_langchain.guardrails.enums import GuardrailExecutionStage, GuardrailScope
+from uipath_langchain.guardrails.escalate_action import EscalateAction
 
 GenerationLike = Generation | ChatGeneration | GenerationChunk | ChatGenerationChunk
 
@@ -81,10 +105,22 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
         evaluator: EvaluatorProtocol,
         agent_name: str,
         session_id: str,
+        escalation: EscalateAction | None = None,
     ) -> None:
+        """Initialize the handler.
+
+        Args:
+            evaluator: Policy evaluator called on every model / tool hook.
+            agent_name: Agent name reported to the evaluator.
+            session_id: Runtime id reported to the evaluator.
+            escalation: Action used to escalate an ESCALATE verdict to an
+                Action Center task. When ``None``, ESCALATE is logged and the
+                run continues.
+        """
         self._evaluator = evaluator
         self._agent_name = agent_name
         self._session_id = session_id
+        self._escalation = escalation
         # ``trace_id`` is intentionally NOT held here. Trace correlation
         # is owned by the layer below: OTel-backed sinks read the live
         # span via ``trace.get_current_span()`` on the caller's thread;
@@ -95,6 +131,67 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
         # Tool name lookup keyed by LangChain ``run_id`` so ``on_tool_end``
         # can report the actual tool name to AFTER_TOOL evaluation.
         self._tool_runs: dict[str, str] = {}
+
+    # ----- Escalation ------------------------------------------------------
+
+    def _escalate_if_needed(
+        self,
+        record: object,
+        *,
+        data: str | dict[str, Any],
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        component: str | None = None,
+    ) -> None:
+        """Escalate an ESCALATE verdict to an Action Center task.
+
+        Suspends the run via ``EscalateAction`` (``interrupt`` raises
+        ``GraphInterrupt``, which the caller must let propagate). On resume
+        Approve returns and the run continues; Reject is re-raised as
+        :class:`GovernanceBlockException` so it terminates like a DENY.
+        """
+        if (
+            not isinstance(record, AuditRecord)
+            or record.final_action != Action.ESCALATE
+        ):
+            return
+        matched = [
+            e for e in record.evaluations if e.matched and e.action == Action.ESCALATE
+        ] or [e for e in record.evaluations if e.matched]
+        rule = matched[0] if matched else None
+        rule_id = rule.rule_id if rule else "POLICY"
+        rule_name = rule.rule_name if rule else "Governance Policy"
+        if self._escalation is None:
+            logger.warning(
+                "Governance rule '%s' requires escalation but no escalation "
+                "app is configured; continuing.",
+                rule_name,
+            )
+            return
+        result = GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED,
+            reason=(rule.detail if rule else "") or "Governance policy violation",
+        )
+        token = _action_context.set(
+            GuardrailActionContext(
+                scope=scope,
+                execution_stage=stage,
+                component=component,
+                description=rule.description if rule else None,
+            )
+        )
+        try:
+            self._escalation.handle_validation_result(result, data, rule_name)
+        except GuardrailBlockException as e:
+            raise GovernanceBlockException(
+                f"Governance escalation for rule '{rule_name}' was rejected: "
+                f"{e.detail}",
+                audit_record=record,
+                rule_id=rule_id,
+                rule_name=rule_name,
+            ) from e
+        finally:
+            _action_context.reset(token)
 
     # ----- LLM callbacks ---------------------------------------------------
 
@@ -117,12 +214,19 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
                 self._session_state.get("llm_calls", 0) + 1
             )
             for prompt in prompts:
-                self._evaluator.evaluate_before_model(
-                    model_input=prompt[:_BEFORE_MODEL_TEXT_CAP],
+                model_input = prompt[:_BEFORE_MODEL_TEXT_CAP]
+                record = self._evaluator.evaluate_before_model(
+                    model_input=model_input,
                     agent_name=self._agent_name,
                     runtime_id=self._session_id,
                 )
-        except GovernanceBlockException:
+                self._escalate_if_needed(
+                    record,
+                    data=model_input,
+                    scope=GuardrailScope.LLM,
+                    stage=GuardrailExecutionStage.PRE,
+                )
+        except (GovernanceBlockException, GraphBubbleUp):
             raise
         except Exception as e:
             logger.warning("on_llm_start governance check failed (continuing): %s", e)
@@ -157,12 +261,19 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
                 self._session_state.get("llm_calls", 0) + 1
             )
             for message_list in messages:
-                self._evaluator.evaluate_before_model(
-                    model_input=self._latest_message_input(message_list),
+                model_input = self._latest_message_input(message_list)
+                record = self._evaluator.evaluate_before_model(
+                    model_input=model_input,
                     agent_name=self._agent_name,
                     runtime_id=self._session_id,
                 )
-        except GovernanceBlockException:
+                self._escalate_if_needed(
+                    record,
+                    data=model_input,
+                    scope=GuardrailScope.LLM,
+                    stage=GuardrailExecutionStage.PRE,
+                )
+        except (GovernanceBlockException, GraphBubbleUp):
             raise
         except Exception as e:
             logger.warning(
@@ -239,12 +350,18 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
         """
         try:
             model_output = self._collect_generations_text(response)
-            self._evaluator.evaluate_after_model(
+            record = self._evaluator.evaluate_after_model(
                 model_output=model_output,
                 agent_name=self._agent_name,
                 runtime_id=self._session_id,
             )
-        except GovernanceBlockException:
+            self._escalate_if_needed(
+                record,
+                data=model_output,
+                scope=GuardrailScope.LLM,
+                stage=GuardrailExecutionStage.POST,
+            )
+        except (GovernanceBlockException, GraphBubbleUp):
             raise
         except Exception as e:
             logger.warning("on_llm_end governance check failed (continuing): %s", e)
@@ -349,14 +466,21 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
             if run_id_str is not None:
                 self._tool_runs[run_id_str] = tool_name
             tool_args = inputs or {"input": input_str}
-            self._evaluator.evaluate_tool_call(
+            record = self._evaluator.evaluate_tool_call(
                 tool_name=tool_name,
                 tool_args=tool_args,
                 agent_name=self._agent_name,
                 runtime_id=self._session_id,
                 session_state=self._session_state,
             )
-        except GovernanceBlockException:
+            self._escalate_if_needed(
+                record,
+                data=tool_args,
+                scope=GuardrailScope.TOOL,
+                stage=GuardrailExecutionStage.PRE,
+                component=tool_name,
+            )
+        except (GovernanceBlockException, GraphBubbleUp):
             # Tool will not run → no on_tool_end is coming. Drop the
             # mapping so it does not accumulate across blocked turns.
             if run_id_str is not None:
@@ -373,13 +497,20 @@ class GovernanceCallbackHandler(BaseCallbackHandler):
             if run_id is not None:
                 tool_name = self._tool_runs.pop(str(run_id), "unknown")
             tool_result = str(output) if output is not None else ""
-            self._evaluator.evaluate_after_tool(
+            record = self._evaluator.evaluate_after_tool(
                 tool_name=tool_name,
                 tool_result=tool_result,
                 agent_name=self._agent_name,
                 runtime_id=self._session_id,
             )
-        except GovernanceBlockException:
+            self._escalate_if_needed(
+                record,
+                data=tool_result,
+                scope=GuardrailScope.TOOL,
+                stage=GuardrailExecutionStage.POST,
+                component=tool_name,
+            )
+        except (GovernanceBlockException, GraphBubbleUp):
             raise
         except Exception as e:
             logger.warning("on_tool_end governance check failed (continuing): %s", e)

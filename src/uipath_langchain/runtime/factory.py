@@ -286,6 +286,8 @@ class UiPathLangGraphRuntimeFactory:
                 ``evaluator`` (``EvaluatorProtocol``) — when present, the
                 factory builds a :class:`GovernanceCallbackHandler` and
                 hands it to the runtime via its ``callbacks`` arg.
+                ``governance_escalation`` (``EscalateAction``) — optional;
+                the app a governance ESCALATE verdict is escalated to.
 
         Returns:
             Configured runtime instance
@@ -304,6 +306,7 @@ class UiPathLangGraphRuntimeFactory:
                     evaluator=evaluator,
                     agent_name=entrypoint,
                     session_id=runtime_id,
+                    escalation=kwargs.get("governance_escalation"),
                 )
             )
 
@@ -344,6 +347,8 @@ class UiPathLangGraphRuntimeFactory:
                 ``evaluator`` (``EvaluatorProtocol``) — when present, the
                 factory wires a :class:`GovernanceCallbackHandler` into
                 the runtime's callback list.
+                ``governance_escalation`` (``EscalateAction``) — optional;
+                the app a governance ESCALATE verdict is escalated to.
 
         Returns:
             Configured runtime instance with compiled graph
