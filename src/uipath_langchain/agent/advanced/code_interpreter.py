@@ -221,10 +221,14 @@ def build_code_interpreter_middleware(
     """
     middleware_cls = _code_interpreter_middleware_cls()
     warm_code_interpreter()
+    excluded = {sanitize_tool_name(name) for name in exclude_from_ptc}
     exposed = [
         name
         for name in ptc_tool_names(tools)
-        if sanitize_tool_name(name) not in set(exclude_from_ptc)
+        if sanitize_tool_name(name) not in excluded
+    ]
+    filesystem = [
+        n for n in PTC_FILESYSTEM_TOOLS if sanitize_tool_name(n) not in excluded
     ]
     dispatch = allow_subagent_dispatch and subagent_dispatch_is_replay_safe(
         subagents, tools
@@ -237,7 +241,7 @@ def build_code_interpreter_middleware(
         "offered" if dispatch else "withheld",
     )
     middleware = middleware_cls(
-        ptc=[*exposed, *PTC_FILESYSTEM_TOOLS],
+        ptc=[*exposed, *filesystem],
         mode=mode,
         subagents=dispatch,
         timeout=timeout,

@@ -129,12 +129,19 @@ def _convert_guardrail(
     scopes = list(converted.selector.scopes) if converted.selector else []
     subagent_scopes = [s for s in scopes if s in _SUBAGENT_SCOPES]
     hook_name = f"{_node_safe(guardrail.name)}_{index}"
+    tool_names = _tool_names(converted, tools)
+
+    def hooks_for(hook_scopes: list[GuardrailScope]) -> list[AgentMiddleware[Any, Any]]:
+        return list(
+            middleware_class(converted, action, hook_scopes, hook_name, tool_names)
+        )
+
     hooks = AdvancedAgentGuardrails(
-        main=list(middleware_class(converted, action, scopes, hook_name)),
-        subagents=list(middleware_class(converted, action, subagent_scopes, hook_name))
-        if subagent_scopes
-        else [],
-        guarded_tools=frozenset(_guarded_tool_names(converted, scopes)),
+        main=hooks_for(scopes),
+        subagents=hooks_for(subagent_scopes) if subagent_scopes else [],
+        guarded_tools=frozenset(
+            tool_names or () if GuardrailScope.TOOL in scopes else ()
+        ),
     )
     return hooks, _reads_agent_input(guardrail)
 
@@ -164,14 +171,23 @@ def _reads_agent_input(
     )
 
 
-def _guarded_tool_names(
+def _tool_names(
     guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
-    scopes: Sequence[GuardrailScope],
-) -> set[str]:
-    """The tools a Tool-scope guardrail checks."""
-    if GuardrailScope.TOOL not in scopes or not guardrail.selector:
-        return set()
-    return {sanitize_tool_name(n) for n in guardrail.selector.match_names or ()}
+    tools: Sequence[BaseTool],
+) -> list[str] | None:
+    """The selector's tool names, with MCP display names mapped to the tools' names."""
+    names = guardrail.selector.match_names if guardrail.selector else None
+    if names is None:
+        return None
+    wanted = {sanitize_tool_name(name) for name in names}
+    by_display_name = {
+        sanitize_tool_name(tool.name)
+        for tool in tools
+        if isinstance(tool.metadata, dict)
+        and isinstance(tool.metadata.get("display_name"), str)
+        and sanitize_tool_name(tool.metadata["display_name"]) in wanted
+    }
+    return sorted(wanted | by_display_name)
 
 
 def _node_safe(name: str) -> str:

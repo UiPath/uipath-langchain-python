@@ -43,6 +43,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         action: The middleware action its ``agent.json`` action maps to.
         scopes: The scopes to hook, a subset of the guardrail's own.
         hook_name: Prefix of the hook names, unique within one agent.
+        tool_names: The tools Tool scope checks; the selector's names if omitted.
     """
 
     def __init__(
@@ -51,6 +52,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         action: GuardrailAction,
         scopes: Sequence[GuardrailScope],
         hook_name: str,
+        tool_names: Sequence[str] | None = None,
     ) -> None:
         """Build the hooks for ``scopes``."""
         self._guardrail = guardrail  # type: ignore[assignment]
@@ -59,8 +61,9 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         self.scopes = list(scopes)
         self.enabled_for_evals = guardrail.enabled_for_evals
         self._tool_stage = _stage_for(getattr(guardrail, "validator_type", ""))
-        match_names = guardrail.selector.match_names if guardrail.selector else None
-        self._tool_names = self._resolve_tool_names(match_names)
+        if tool_names is None and guardrail.selector:
+            tool_names = guardrail.selector.match_names
+        self._tool_names = self._resolve_tool_names(tool_names)
         if GuardrailScope.TOOL in self.scopes and not self._tool_names:
             logger.warning(
                 "Guardrail '%s' has Tool scope but names no tool; skipping that scope.",

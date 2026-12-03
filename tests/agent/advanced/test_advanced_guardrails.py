@@ -698,3 +698,57 @@ def test_filter_leaves_a_text_result_alone(
 
     [message] = [m for m in result["messages"] if isinstance(m, ToolMessage)]
     assert message.content == f"text {_FLAG}"
+
+
+def _mcp_tool(calls: list[str]) -> BaseTool:
+    def search(query: str) -> str:
+        calls.append(query)
+        return "ok"
+
+    tool = StructuredTool.from_function(
+        func=search,
+        name="server_search",
+        description="Search.",
+    )
+    tool.metadata = {"display_name": "Search", "tool_type": "mcp"}
+    return tool
+
+
+def test_an_mcp_tool_selected_by_display_name_is_checked(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    tool = _mcp_tool(calls)
+    guardrail = _guardrail("tool", ["Tool"], _BLOCK, match_names=["Search"])
+    call = AIMessage(
+        content="",
+        tool_calls=[{"name": "server_search", "args": {"query": _FLAG}, "id": "c1"}],
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        _run([guardrail], [call], tool)
+
+    assert calls == []
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    assert "server_search" in converted.guarded_tools
+
+
+def test_an_excluded_filesystem_tool_is_not_in_eval(tmp_path: Path) -> None:
+    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
+    tool = _lookup_tool([])
+    sandbox = build_code_interpreter_middleware([tool], exclude_from_ptc={"read_file"})
+    model = _Model(
+        messages=iter([_eval("typeof tools.readFile"), AIMessage(content="done")])
+    )
+    graph = create_advanced_agent(
+        model=model,
+        tools=[tool],
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        middleware=sandbox,
+    )
+
+    result = asyncio.run(
+        graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert "undefined" in _eval_output(result)
