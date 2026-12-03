@@ -7,7 +7,7 @@ import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrockConverse
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.messages.content import create_tool_call
 from langchain_core.runnables.graph import Edge
 from langchain_core.tools import BaseTool
@@ -127,6 +127,7 @@ class TestCreateAgent:
                 AgentGraphNode.TERMINATE,
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
+                AgentGraphNode.UNKNOWN_TOOL,
             ]
         )
         assert set(graph.edges) == set(
@@ -146,6 +147,26 @@ class TestCreateAgent:
                 Edge(mock_tool_b_name, AgentGraphNode.AGENT, conditional=True),
                 Edge(mock_tool_b_name, mock_tool_a_name, conditional=True),
                 Edge(mock_tool_b_name, mock_tool_b_name, conditional=True),
+                Edge(
+                    AgentGraphNode.AGENT, AgentGraphNode.UNKNOWN_TOOL, conditional=True
+                ),
+                Edge(mock_tool_a_name, AgentGraphNode.UNKNOWN_TOOL, conditional=True),
+                Edge(mock_tool_b_name, AgentGraphNode.UNKNOWN_TOOL, conditional=True),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL, AgentGraphNode.AGENT, conditional=True
+                ),
+                Edge(AgentGraphNode.UNKNOWN_TOOL, mock_tool_a_name, conditional=True),
+                Edge(AgentGraphNode.UNKNOWN_TOOL, mock_tool_b_name, conditional=True),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.TERMINATE,
+                    conditional=True,
+                ),
             ]
         )
         mock_route_agent.assert_called_once()
@@ -183,6 +204,7 @@ class TestCreateAgent:
                 AgentGraphNode.TERMINATE,
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
+                AgentGraphNode.UNKNOWN_TOOL,
             ]
         )
         assert set(graph.edges) == set(
@@ -192,6 +214,22 @@ class TestCreateAgent:
                 Edge(AgentGraphNode.TERMINATE, "__end__"),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, conditional=True),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.AGENT, conditional=True),
+                Edge(
+                    AgentGraphNode.AGENT, AgentGraphNode.UNKNOWN_TOOL, conditional=True
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL, AgentGraphNode.AGENT, conditional=True
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.TERMINATE,
+                    conditional=True,
+                ),
             ]
         )
         mock_route_agent.assert_called_once()
@@ -230,6 +268,7 @@ class TestCreateAgent:
                 AgentGraphNode.TERMINATE,
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
+                AgentGraphNode.UNKNOWN_TOOL,
             ]
         )
         assert set(graph.edges) == set(
@@ -242,6 +281,24 @@ class TestCreateAgent:
                 Edge(mock_tool_a_name, AgentGraphNode.TERMINATE, conditional=True),
                 Edge(mock_tool_a_name, mock_tool_a_name, conditional=True),
                 Edge(mock_tool_a_name, AgentGraphNode.AGENT, conditional=True),
+                Edge(
+                    AgentGraphNode.AGENT, AgentGraphNode.UNKNOWN_TOOL, conditional=True
+                ),
+                Edge(mock_tool_a_name, AgentGraphNode.UNKNOWN_TOOL, conditional=True),
+                Edge(AgentGraphNode.UNKNOWN_TOOL, mock_tool_a_name, conditional=True),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.TERMINATE,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL, AgentGraphNode.AGENT, conditional=True
+                ),
             ]
         )
         mock_route_agent.assert_not_called()
@@ -284,6 +341,7 @@ class TestCreateAgent:
                 AgentGraphNode.TERMINATE,
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
+                AgentGraphNode.UNKNOWN_TOOL,
             ]
         )
         assert set(graph.edges) == set(
@@ -292,6 +350,22 @@ class TestCreateAgent:
                 Edge(AgentGraphNode.INIT, AgentGraphNode.AGENT),
                 Edge(AgentGraphNode.TERMINATE, "__end__"),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, conditional=True),
+                Edge(
+                    AgentGraphNode.AGENT, AgentGraphNode.UNKNOWN_TOOL, conditional=True
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.TERMINATE,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL, AgentGraphNode.AGENT, conditional=True
+                ),
             ]
         )
         mock_route_agent.assert_not_called()
@@ -450,3 +524,43 @@ class TestCreateAgentPromptCaching:
         await graph.ainvoke({})
 
         assert ("cache_control" in model.bind_tools.call_args.kwargs) is prompt_caching
+
+
+class TestCreateAgentUnknownTool:
+    @pytest.mark.asyncio
+    async def test_model_gets_a_tool_error_and_the_run_continues(self) -> None:
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.model_details = {}
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(
+            side_effect=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        create_tool_call(name="Slack Notifier", args={}, id="c1")
+                    ],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        create_tool_call(
+                            name="end_execution", args={"answer": "Lisbon"}, id="c2"
+                        )
+                    ],
+                ),
+            ]
+        )
+        graph: Any = create_agent(
+            model,
+            [],
+            [SystemMessage(content="system")],
+            output_schema=_AnswerOutput,
+        ).compile()
+
+        assert await graph.ainvoke({}) == {"answer": "Lisbon"}
+        tool_message = model.ainvoke.call_args_list[1].args[0][-1]
+        assert isinstance(tool_message, ToolMessage)
+        assert tool_message.tool_call_id == "c1"
+        assert tool_message.status == "error"
+        assert "Slack Notifier is not a valid tool" in tool_message.content
+        assert "end_execution" in tool_message.content
