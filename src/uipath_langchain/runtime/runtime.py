@@ -157,7 +157,7 @@ class UiPathLangGraphRuntime:
         )
         self._local_robot_capable = self._has_local_robot_tools()
         self._local_robot_capable_tools = self._get_local_robot_capable_tool_names()
-        self._local_robot_capable = bool(self._local_robot_capable_tools)
+        self._signaled_local_tool_calls: set[str] = set()
         self._middleware_node_names: set[str] = self._detect_middleware_nodes()
 
     def _push_reference_context(self) -> "contextvars.Token[Any]":
@@ -383,7 +383,7 @@ class UiPathLangGraphRuntime:
             # knows to run Robot.js. This fires after guardrails (the interrupt is inside the tool execution),
             # unlike the mapper's executingToolCall which fires before guardrails for non-confirmed tools.
             if (
-                self._local_robot_capable
+                self._local_robot_capable_tools
                 and result.status == UiPathRuntimeStatus.SUSPENDED
             ):
                 for event in await self._emit_local_robot_executing_events(result):
@@ -488,7 +488,7 @@ class UiPathLangGraphRuntime:
             if messages and isinstance(messages, list):
                 graph_input["messages"] = self.chat.map_messages(messages)
         if options and options.resume:
-            if self._local_robot_capable:
+            if self._local_robot_capable_tools:
                 await self.chat.load_local_robot_processes()
                 processes = self._filter_local_robot_processes(
                     self.chat.local_robot_processes
@@ -498,7 +498,7 @@ class UiPathLangGraphRuntime:
                     "[local-robot] Resuming; local robot tools: %s", list(processes)
                 )
             return Command(resume=graph_input)
-        if not self._local_robot_capable:
+        if not self._local_robot_capable_tools:
             return graph_input
         if self.chat.storage is None:
             logger.info("[local-robot] No storage; running process tools on the server")
@@ -792,6 +792,8 @@ class UiPathLangGraphRuntime:
             tool_call_id = interrupt_value.get("tool_call_id")
             if not tool_call_id:
                 continue
+            if tool_call_id in self._signaled_local_tool_calls:
+                continue
 
             message_id = await self.chat.peek_message_id_for_tool_call(tool_call_id)
             if not message_id:
@@ -809,6 +811,7 @@ class UiPathLangGraphRuntime:
             # The mapper already set isClientSideTool on startToolCall. Here we emit executingToolCall
             # with the localExecution metadata attached, so the client only gets execution details
             # (release key, process name) after guardrails have passed.
+            self._signaled_local_tool_calls.add(tool_call_id)
             events.append(
                 UiPathRuntimeMessageEvent(
                     payload=UiPathChatMessageEvent(

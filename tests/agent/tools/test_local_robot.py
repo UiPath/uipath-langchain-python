@@ -245,6 +245,11 @@ class TestProcessToolLocalExecution:
             )
 
         assert mock_interrupt.call_count == 2
+        # First interrupt: local robot request with tool_call_id and local_execution metadata
+        first_interrupt_value = mock_interrupt.call_args_list[0][0][0]
+        assert first_interrupt_value["tool_call_id"] == "call-1"
+        assert "local_execution" in first_interrupt_value
+        # Second interrupt: server-side WaitJob (fallback triggered the server path)
         assert isinstance(mock_interrupt.call_args_list[1][0][0], WaitJob)
         mock_client.processes.invoke_async.assert_called_once()
         message = tool_message(result)
@@ -629,6 +634,7 @@ class TestEmitLocalRobotExecutingEvents:
         storage.get_value = AsyncMock(return_value={"tc-1": "msg-1"})
         runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
         runtime.chat = UiPathChatMessagesMapper("test-runtime", storage)
+        runtime._signaled_local_tool_calls = set()
         return runtime
 
     def _suspended_result(self, interrupts: dict[str, Any]):
@@ -728,6 +734,64 @@ class TestEmitLocalRobotExecutingEvents:
         events = await runtime._emit_local_robot_executing_events(result)
 
         assert events == []
+
+    @pytest.mark.asyncio
+    async def test_does_not_duplicate_signal_on_second_call(self):
+        """Calling _emit twice with the same tool_call_id only emits once (de-dup guard)."""
+        runtime = self._runtime_with_mapper()
+        result = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-1",
+                    "tool_name": "Save_note",
+                    "input": {"in_Text": "hello"},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+
+        first = await runtime._emit_local_robot_executing_events(result)
+        second = await runtime._emit_local_robot_executing_events(result)
+
+        assert len(first) == 1
+        assert len(second) == 0
+
+    @pytest.mark.asyncio
+    async def test_dedup_allows_different_tool_call_ids(self):
+        """Different tool_call_ids are emitted independently."""
+        runtime = self._runtime_with_mapper()
+        # Storage returns mappings for both tool call IDs
+        runtime.chat.storage.get_value = AsyncMock(
+            return_value={"tc-1": "msg-1", "tc-2": "msg-2"}
+        )
+        result_a = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-1",
+                    "tool_name": "Save_note",
+                    "input": {},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+        result_b = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-2",
+                    "tool_name": "Save_note",
+                    "input": {},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+
+        events_a = await runtime._emit_local_robot_executing_events(result_a)
+        events_b = await runtime._emit_local_robot_executing_events(result_b)
+
+        assert len(events_a) == 1
+        assert len(events_b) == 1
+        assert events_a[0].payload.tool_call.tool_call_id == "tc-1"
+        assert events_b[0].payload.tool_call.tool_call_id == "tc-2"
 
 
 class TestResolveToolFromSubgraph:
