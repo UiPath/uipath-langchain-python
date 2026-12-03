@@ -857,3 +857,16 @@ def test_resolving_an_asset_without_io_fails(
     )
     with pytest.raises(RuntimeError, match="needs I/O"):
         _resolve_without_io(asset)
+
+
+def test_parallel_subagents_with_an_argument_recipient_finish() -> None:
+    def task(call_id: str) -> dict[str, Any]:
+        args = {"description": "look", "subagent_type": "general-purpose"}
+        return {"name": "task", "args": args, "id": call_id}
+
+    run = _argument_run(["Tool"], [_ai(task("t1"), task("t2"))], subagents=True)
+
+    final = run.start(**_REVIEWER_INPUT)
+
+    assert final["messages"][-1].content == "done"
+    assert final[AGENT_INPUT_STATE_KEY] == _REVIEWER_INPUT[AGENT_INPUT_STATE_KEY]

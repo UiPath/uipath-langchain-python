@@ -94,39 +94,21 @@ def build_advanced_agent_guardrails(
     for index, guardrail in enumerate(guardrails or []):
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
             continue
-        converted: BuiltInValidatorGuardrail | DeterministicGuardrail
-        middleware_class: type[AgentJsonGuardrailMiddleware]
-        if isinstance(guardrail, AgentBuiltInValidatorGuardrail):
-            converted, middleware_class = guardrail, AgentJsonGuardrailMiddleware
-        elif isinstance(guardrail, AgentCustomGuardrail):
-            converted = _convert_agent_custom_guardrail_to_deterministic(
-                guardrail, list(tools)
-            )
-            _require_tool_scope(converted)
-            middleware_class = AgentJsonDeterministicGuardrailMiddleware
-        else:
-            logger.warning(
-                "Guardrail '%s' has an unknown type; skipped.",
-                getattr(guardrail, "name", "?"),
-            )
+        if not isinstance(
+            guardrail, (AgentBuiltInValidatorGuardrail, AgentCustomGuardrail)
+        ):
+            logger.warning("Guardrail has an unknown type; skipped.")
             continue
+        converted, middleware_class = _prepare(guardrail, tools)
         action = _convert_action(guardrail)
         if action is None:
             continue
-        if isinstance(guardrail.action, AgentGuardrailEscalateAction) and isinstance(
-            guardrail.action.recipient,
-            (ArgumentEmailRecipient, ArgumentGroupNameRecipient),
-        ):
-            needs_agent_input = True
+        needs_agent_input = needs_agent_input or _reads_agent_input(guardrail)
         scopes = list(converted.selector.scopes) if converted.selector else []
         hook_name = f"{_node_safe(guardrail.name)}_{index}"
         subagent_scopes = [s for s in scopes if s in _SUBAGENT_SCOPES]
         main.extend(middleware_class(converted, action, scopes, hook_name))
-        if GuardrailScope.TOOL in scopes and converted.selector:
-            guarded_tools.update(
-                sanitize_tool_name(name)
-                for name in converted.selector.match_names or ()
-            )
+        guarded_tools.update(_guarded_tool_names(converted, scopes))
         if subagent_scopes:
             subagents.extend(
                 middleware_class(converted, action, subagent_scopes, hook_name)
@@ -140,6 +122,41 @@ def build_advanced_agent_guardrails(
         subagents=subagents,
         guarded_tools=frozenset(guarded_tools),
     )
+
+
+def _prepare(
+    guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
+    tools: Sequence[BaseTool],
+) -> tuple[
+    BuiltInValidatorGuardrail | DeterministicGuardrail,
+    type[AgentJsonGuardrailMiddleware],
+]:
+    """The guardrail to check and its middleware class."""
+    if isinstance(guardrail, AgentBuiltInValidatorGuardrail):
+        return guardrail, AgentJsonGuardrailMiddleware
+    converted = _convert_agent_custom_guardrail_to_deterministic(guardrail, list(tools))
+    _require_tool_scope(converted)
+    return converted, AgentJsonDeterministicGuardrailMiddleware
+
+
+def _reads_agent_input(
+    guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
+) -> bool:
+    """Whether the guardrail escalates to an argument recipient."""
+    action = guardrail.action
+    return isinstance(action, AgentGuardrailEscalateAction) and isinstance(
+        action.recipient, (ArgumentEmailRecipient, ArgumentGroupNameRecipient)
+    )
+
+
+def _guarded_tool_names(
+    guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
+    scopes: Sequence[GuardrailScope],
+) -> set[str]:
+    """The tools a Tool-scope guardrail checks."""
+    if GuardrailScope.TOOL not in scopes or not guardrail.selector:
+        return set()
+    return {sanitize_tool_name(n) for n in guardrail.selector.match_names or ()}
 
 
 def _node_safe(name: str) -> str:

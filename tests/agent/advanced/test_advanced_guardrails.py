@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -98,7 +97,7 @@ _LOG = {"$actionType": "log", "severityLevel": "Warning"}
 
 
 @pytest.fixture
-def evaluated(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[str, str]]]:
+def evaluated(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     """Fake guardrail service; records (scope, text) for every evaluation."""
     seen: list[tuple[str, str]] = []
 
@@ -121,7 +120,7 @@ def evaluated(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[str, str]]
         )
 
     monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
-    yield seen
+    return seen
 
 
 def _lookup_tool(calls: list[str]) -> BaseTool:
@@ -279,13 +278,10 @@ def test_filter_removes_output_fields_after_the_tool_runs(
 def test_filter_on_a_scope_other_than_tool_ends_the_run(
     evaluated: list[tuple[str, str]],
 ) -> None:
+    guardrails = [_guardrail("filter", ["Llm"], _filter(("note", "input")))]
+    tool = _lookup_tool([])
     with pytest.raises(AgentRuntimeError) as raised:
-        _run(
-            [_guardrail("filter", ["Llm"], _filter(("note", "input")))],
-            [],
-            _lookup_tool([]),
-            user=f"mail {_FLAG}",
-        )
+        _run(guardrails, [], tool, user=f"mail {_FLAG}")
 
     assert raised.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
@@ -323,13 +319,10 @@ def test_clean_run_checks_main_and_subagent(evaluated: list[tuple[str, str]]) ->
 def test_agent_pre_block_stops_before_the_model(
     evaluated: list[tuple[str, str]],
 ) -> None:
+    guardrails = [_guardrail("agent", ["Agent"], _BLOCK)]
+    tool = _lookup_tool([])
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(
-            [_guardrail("agent", ["Agent"], _BLOCK)],
-            [],
-            _lookup_tool([]),
-            user=f"my email is {_FLAG}",
-        )
+        _run(guardrails, [], tool, user=f"my email is {_FLAG}")
 
     assert exc.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
@@ -341,12 +334,11 @@ def test_tool_block_inside_subagent_ends_the_run(
     evaluated: list[tuple[str, str]],
 ) -> None:
     calls: list[str] = []
+    guardrails = [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])]
+    script = [_task("look it up"), _lookup(f"mail {_FLAG}")]
+    tool = _lookup_tool(calls)
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(
-            [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])],
-            [_task("look it up"), _lookup(f"mail {_FLAG}")],
-            _lookup_tool(calls),
-        )
+        _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
@@ -414,20 +406,17 @@ def test_custom_guardrail_runs_on_tools_only() -> None:
 
 @pytest.mark.parametrize("scope", ["Llm", "Agent"])
 def test_custom_guardrail_with_another_scope_fails_startup(scope: str) -> None:
+    guardrail = _guardrail(
+        "rule",
+        ["Tool", scope],
+        _BLOCK,
+        match_names=["lookup"],
+        guardrail_type="custom",
+        rules=[_word_rule("input", "query", _FLAG)],
+    )
+    tools = [_lookup_tool([])]
     with pytest.raises(AgentStartupError) as raised:
-        build_advanced_agent_guardrails(
-            [
-                _guardrail(
-                    "rule",
-                    ["Tool", scope],
-                    _BLOCK,
-                    match_names=["lookup"],
-                    guardrail_type="custom",
-                    rules=[_word_rule("input", "query", _FLAG)],
-                )
-            ],
-            [_lookup_tool([])],
-        )
+        build_advanced_agent_guardrails([guardrail], tools)
     assert raised.value.error_info.code.endswith("INVALID_GUARDRAIL_CONFIG")
 
 
@@ -452,21 +441,18 @@ def test_an_invalid_guardrail_left_out_of_evals_does_not_fail_an_evaluation() ->
 
 def test_custom_input_rule_blocks_the_subagent_tool_call() -> None:
     calls: list[str] = []
+    guardrail = _guardrail(
+        "rule",
+        ["Tool"],
+        _BLOCK,
+        match_names=["lookup"],
+        guardrail_type="custom",
+        rules=[_word_rule("input", "query", _FLAG)],
+    )
+    script = [_task("look it up"), _lookup(f"x {_FLAG}")]
+    tool = _lookup_tool(calls)
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(
-            [
-                _guardrail(
-                    "rule",
-                    ["Tool"],
-                    _BLOCK,
-                    match_names=["lookup"],
-                    guardrail_type="custom",
-                    rules=[_word_rule("input", "query", _FLAG)],
-                )
-            ],
-            [_task("look it up"), _lookup(f"x {_FLAG}")],
-            _lookup_tool(calls),
-        )
+        _run([guardrail], script, tool)
 
     assert exc.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
@@ -476,21 +462,18 @@ def test_custom_input_rule_blocks_the_subagent_tool_call() -> None:
 
 def test_custom_output_rule_blocks_after_the_tool_ran() -> None:
     calls: list[str] = []
+    guardrail = _guardrail(
+        "rule",
+        ["Tool"],
+        _BLOCK,
+        match_names=["lookup"],
+        guardrail_type="custom",
+        rules=[_word_rule("output", "output", "result for")],
+    )
+    script = [_task("look it up"), _lookup("weather")]
+    tool = _lookup_tool(calls)
     with pytest.raises(AgentRuntimeError):
-        _run(
-            [
-                _guardrail(
-                    "rule",
-                    ["Tool"],
-                    _BLOCK,
-                    match_names=["lookup"],
-                    guardrail_type="custom",
-                    rules=[_word_rule("output", "output", "result for")],
-                )
-            ],
-            [_task("look it up"), _lookup("weather")],
-            _lookup_tool(calls),
-        )
+        _run([guardrail], script, tool)
 
     assert calls == ["weather"]
 
@@ -540,6 +523,7 @@ def _run_eval(
     tools: list[BaseTool],
     tmp_path: Path,
 ) -> dict[str, Any]:
+    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
     converted = build_advanced_agent_guardrails(guardrails, tools)
     sandbox = build_code_interpreter_middleware(
         tools,
@@ -631,6 +615,7 @@ def test_task_stays_in_eval_without_subagent_guardrails(
 def test_a_guarded_tool_that_suspends_still_withholds_task_from_eval(
     tmp_path: Path,
 ) -> None:
+    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
     approve = StructuredTool.from_function(
         func=lambda query: "ok", name="approve", description="Needs approval."
     )
@@ -660,7 +645,8 @@ def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
 
     converted = build_advanced_agent_guardrails([cast(Any, object()), unknown_action])
 
-    assert converted.main == [] and converted.subagents == []
+    assert converted.main == []
+    assert converted.subagents == []
 
 
 def test_tool_scope_without_tool_names_is_skipped() -> None:
@@ -696,3 +682,19 @@ def test_filter_leaves_passing_or_non_object_data_alone(
         )
         is None
     )
+
+
+def test_filter_leaves_a_text_result_alone(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    guardrail = _guardrail(
+        "filter", ["Tool"], _filter(("output", "output")), match_names=["lookup"]
+    )
+    tool = StructuredTool.from_function(
+        func=lambda query: f"text {_FLAG}", name="lookup", description="Text."
+    )
+
+    result = _run([guardrail], [_lookup("weather")], tool)
+
+    [message] = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert message.content == f"text {_FLAG}"

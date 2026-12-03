@@ -1,5 +1,6 @@
 """The ``agent.json`` Filter action, as a middleware action."""
 
+from contextvars import ContextVar
 from typing import Any
 
 from uipath.core.guardrails import (
@@ -19,6 +20,11 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
 )
 from uipath_langchain.guardrails._action_context import current_action_context
+
+# Whether the tool output being checked is a JSON object, not wrapped text.
+tool_output_is_object: ContextVar[bool] = ContextVar(
+    "uipath_guardrail_tool_output_is_object", default=True
+)
 
 
 class FilterAction(GuardrailAction):
@@ -56,6 +62,8 @@ class FilterAction(GuardrailAction):
         )
         removed = {field.path for field in self.fields if field.source == source}
         if not removed or not isinstance(data, dict):
+            return None
+        if source == FieldSource.OUTPUT and not tool_output_is_object.get():
             return None
         kept = {key: value for key, value in data.items() if key not in removed}
         return kept if len(kept) != len(data) else None

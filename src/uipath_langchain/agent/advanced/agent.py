@@ -615,7 +615,7 @@ def _resolve_subagent_specs(
     return resolved
 
 
-def create_advanced_agent(
+def create_advanced_agent(  # NOSONAR
     model: BaseChatModel,
     system_prompt: str | SystemMessage | None = "",
     tools: Sequence[BaseTool] = (),
@@ -627,9 +627,9 @@ def create_advanced_agent(
     skills: Sequence[str] | None = None,
     max_iterations: int | None = None,
     initial_message_count_key: str | None = None,
-    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Create a deepagents agent with planning, filesystem, and sub-agent tools.
 

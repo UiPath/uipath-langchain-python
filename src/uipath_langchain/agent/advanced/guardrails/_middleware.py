@@ -1,10 +1,14 @@
 """The middleware that runs one ``agent.json`` guardrail on an advanced agent."""
 
+import ast
+import json
 import logging
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import ToolMessage
+from langgraph.types import Command
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import (
     BuiltInValidatorGuardrail,
@@ -22,9 +26,11 @@ from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
 )
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
+    _get_tool_message_content,
 )
 
 from ._escalate import _publish_agent_input
+from ._filter import tool_output_is_object
 
 logger = logging.getLogger(__name__)
 
@@ -85,11 +91,29 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             tool_result=tool_result,
         )
 
+    def _extract_tool_output_data(
+        self, result: ToolMessage | Command[Any]
+    ) -> dict[str, Any]:
+        tool_output_is_object.set(_is_object(_get_tool_message_content(result)))
+        return super()._extract_tool_output_data(result)
+
     def _run_output_action(
         self, state: Mapping[str, Any], hook_name: str
     ) -> dict[str, Any] | None:
         _publish_agent_input(state)
         return super()._run_output_action(state, hook_name)
+
+
+def _is_object(content: Any) -> bool:
+    """Whether a tool's content is a JSON object, parsed as the extractor parses it."""
+    if not isinstance(content, str):
+        return isinstance(content, dict)
+    for parse in (json.loads, ast.literal_eval):
+        try:
+            return isinstance(parse(content), dict)
+        except (ValueError, SyntaxError, TypeError):
+            continue
+    return False
 
 
 def _stage_for(validator_type: str) -> GuardrailExecutionStage:
