@@ -21,6 +21,9 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
+from uipath.core.guardrails.guardrails import FieldReference, FieldSource
+from uipath.platform.guardrails import GuardrailScope
+from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 from uipath_langchain._utils.durable_interrupt.decorator import SUSPENDS_RUN
 from uipath_langchain.agent.advanced import (
@@ -35,6 +38,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
 )
+from uipath_langchain.guardrails._action_context import GuardrailActionContext
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
@@ -647,3 +651,48 @@ def test_a_guarded_tool_that_suspends_still_withholds_task_from_eval(
     )
 
     assert "undefined" in _eval_output(result)
+
+
+def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
+    unknown_action = _guardrail("odd", ["Llm"], _LOG).model_copy(
+        update={"action": object()}
+    )
+
+    converted = build_advanced_agent_guardrails([cast(Any, object()), unknown_action])
+
+    assert converted.main == [] and converted.subagents == []
+
+
+def test_tool_scope_without_tool_names_is_skipped() -> None:
+    converted = build_advanced_agent_guardrails([_guardrail("pii", ["Tool"], _LOG)])
+
+    assert converted.main == []
+    assert converted.guarded_tools == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("result", "data"),
+    [
+        (GuardrailValidationResultType.PASSED, {"note": "x"}),
+        (GuardrailValidationResultType.VALIDATION_FAILED, "not a dict"),
+    ],
+)
+def test_filter_leaves_passing_or_non_object_data_alone(
+    monkeypatch: pytest.MonkeyPatch, result: GuardrailValidationResultType, data: Any
+) -> None:
+    monkeypatch.setattr(
+        "uipath_langchain.agent.advanced.guardrails._filter.current_action_context",
+        lambda: GuardrailActionContext(
+            scope=GuardrailScope.TOOL, execution_stage=GuardrailExecutionStage.PRE
+        ),
+    )
+    action = FilterAction(
+        fields=[FieldReference(path="note", source=FieldSource.INPUT)]
+    )
+
+    assert (
+        action.handle_validation_result(
+            GuardrailValidationResult(result=result, reason=""), data, "filter"
+        )
+        is None
+    )

@@ -11,7 +11,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel, TypeAdapter
-from uipath.agent.models.agent import AgentGuardrail
+from uipath.agent.models.agent import AgentGuardrail, AssetRecipient
 from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
@@ -28,6 +28,7 @@ from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
 from uipath_langchain.agent.advanced.guardrails._escalate import (
     AGENT_INPUT_STATE_KEY,
     AgentInputStateMiddleware,
+    _resolve_without_io,
 )
 from uipath_langchain.agent.advanced.utils import create_state_with_input
 from uipath_langchain.agent.exceptions import AgentRuntimeError
@@ -817,3 +818,42 @@ def test_a_single_value_resume_answers_only_the_check_that_escalated(
     assert "__interrupt__" not in final
     assert "second" in checked
     assert run.calls == {"lookup": [f"mail {_FLAG}"]}
+
+
+def test_tool_output_recipients_are_left_unassigned() -> None:
+    recipient = {
+        "type": "UserId",
+        "source": "toolOutput",
+        "toolName": "lookup",
+        "outputPath": "owner",
+    }
+    assert _converted_action(_escalate_action(recipient)).recipient is None
+
+
+def test_a_passing_result_does_not_escalate() -> None:
+    passed = GuardrailValidationResult(
+        result=GuardrailValidationResultType.PASSED, reason=""
+    )
+    assert (
+        _converted_action(_escalate_action()).handle_validation_result(
+            passed, "text", "pii"
+        )
+        is None
+    )
+
+
+def test_resolving_an_asset_without_io_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def needs_io(*_: Any, **__: Any) -> str:
+        await asyncio.sleep(0)
+        return "reviewer@example.com"
+
+    monkeypatch.setattr(
+        "uipath_langchain.agent.tools.escalation_recipient._resolve_asset", needs_io
+    )
+    asset = AssetRecipient.model_validate(
+        {"type": "AssetUserEmail", "assetName": "Reviewer", "folderPath": "Shared"}
+    )
+    with pytest.raises(RuntimeError, match="needs I/O"):
+        _resolve_without_io(asset)
