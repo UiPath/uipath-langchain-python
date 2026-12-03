@@ -5,9 +5,7 @@ import re
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
-from langchain.agents.middleware import (
-    AgentMiddleware,
-)
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import (
     AgentBuiltInValidatorGuardrail,
@@ -21,13 +19,8 @@ from uipath.agent.models.agent import (
     ArgumentEmailRecipient,
     ArgumentGroupNameRecipient,
 )
-from uipath.core.guardrails import (
-    DeterministicGuardrail,
-)
-from uipath.platform.guardrails import (
-    BuiltInValidatorGuardrail,
-    GuardrailScope,
-)
+from uipath.core.guardrails import DeterministicGuardrail
+from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.decorators import (
     BlockAction,
     GuardrailAction,
@@ -39,9 +32,7 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
     _convert_agent_custom_guardrail_to_deterministic,
     _require_tool_scope,
 )
-from uipath_langchain.agent.tools.utils import (
-    sanitize_tool_name,
-)
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 from ._deterministic import AgentJsonDeterministicGuardrailMiddleware
 from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
@@ -49,7 +40,6 @@ from ._filter import FilterAction
 from ._middleware import AgentJsonGuardrailMiddleware
 
 logger = logging.getLogger(__name__)
-
 
 _SUBAGENT_SCOPES = (GuardrailScope.LLM, GuardrailScope.TOOL)
 
@@ -59,12 +49,14 @@ _SEVERITY_LEVELS = {
     AgentGuardrailSeverityLevel.INFO: LoggingSeverityLevel.INFO,
 }
 
+Middleware = AgentMiddleware[Any, Any]
+
 
 class AdvancedAgentGuardrails(NamedTuple):
     """Guardrail middleware for the main agent and subagents."""
 
-    main: list[AgentMiddleware[Any, Any]]
-    subagents: list[AgentMiddleware[Any, Any]]
+    main: list[Middleware]
+    subagents: list[Middleware]
 
 
 def build_advanced_agent_guardrails(
@@ -83,79 +75,91 @@ def build_advanced_agent_guardrails(
     Returns:
         The main agent's and the subagents' middleware.
     """
-    main: list[AgentMiddleware[Any, Any]] = []
-    subagents: list[AgentMiddleware[Any, Any]] = []
-    needs_agent_input = False
+    main: list[Middleware] = []
+    subagents: list[Middleware] = []
+    reads_agent_input = False
     for index, guardrail in enumerate(guardrails or []):
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
             continue
-        converted = _convert_guardrail(guardrail, index, tools)
-        if converted is None:
+        hooks = _convert_guardrail(guardrail, index, tools)
+        if hooks is None:
             continue
-        hooks, reads_agent_input = converted
         main.extend(hooks.main)
         subagents.extend(hooks.subagents)
-        needs_agent_input = needs_agent_input or reads_agent_input
-    if needs_agent_input:
+        reads_agent_input = reads_agent_input or _reads_agent_input(guardrail)
+
+    if reads_agent_input:
         main.append(AgentInputStateMiddleware())
         if subagents:
             subagents.append(AgentInputStateMiddleware())
-    return AdvancedAgentGuardrails(
-        main=main,
-        subagents=subagents,
-    )
+    return AdvancedAgentGuardrails(main=main, subagents=subagents)
 
 
 def _convert_guardrail(
     guardrail: AgentGuardrail, index: int, tools: Sequence[BaseTool]
-) -> tuple[AdvancedAgentGuardrails, bool] | None:
-    """One guardrail's hooks, and whether it reads the run's input."""
-    if not isinstance(
-        guardrail, (AgentBuiltInValidatorGuardrail, AgentCustomGuardrail)
-    ):
+) -> AdvancedAgentGuardrails | None:
+    """One guardrail's hooks, or ``None`` if it can't be converted."""
+    checked: BuiltInValidatorGuardrail | DeterministicGuardrail
+    middleware_class: type[AgentJsonGuardrailMiddleware]
+    if isinstance(guardrail, AgentBuiltInValidatorGuardrail):
+        checked, middleware_class = guardrail, AgentJsonGuardrailMiddleware
+    elif isinstance(guardrail, AgentCustomGuardrail):
+        checked = _convert_agent_custom_guardrail_to_deterministic(
+            guardrail, list(tools)
+        )
+        _require_tool_scope(checked)
+        middleware_class = AgentJsonDeterministicGuardrailMiddleware
+    else:
         logger.warning("Guardrail has an unknown type; skipped.")
         return None
-    converted, middleware_class = _prepare(guardrail, tools)
+
     action = _convert_action(guardrail)
     if action is None:
         return None
-    scopes = list(converted.selector.scopes) if converted.selector else []
-    subagent_scopes = [s for s in scopes if s in _SUBAGENT_SCOPES]
+
+    scopes = list(checked.selector.scopes) if checked.selector else []
     hook_name = f"{_node_safe(guardrail.name)}_{index}"
-    tool_names = _tool_names(converted, tools)
+    tool_names = _tool_names(checked, tools)
 
-    def hooks_for(hook_scopes: list[GuardrailScope]) -> list[AgentMiddleware[Any, Any]]:
-        return list(
-            middleware_class(converted, action, hook_scopes, hook_name, tool_names)
-        )
+    def hooks(on: list[GuardrailScope]) -> list[Middleware]:
+        if not on:
+            return []
+        return list(middleware_class(checked, action, on, hook_name, tool_names))
 
-    hooks = AdvancedAgentGuardrails(
-        main=hooks_for(scopes),
-        subagents=hooks_for(subagent_scopes) if subagent_scopes else [],
+    return AdvancedAgentGuardrails(
+        main=hooks(scopes),
+        subagents=hooks([s for s in scopes if s in _SUBAGENT_SCOPES]),
     )
-    return hooks, _reads_agent_input(guardrail)
 
 
-def _prepare(
+def _convert_action(
     guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
-    tools: Sequence[BaseTool],
-) -> tuple[
-    BuiltInValidatorGuardrail | DeterministicGuardrail,
-    type[AgentJsonGuardrailMiddleware],
-]:
-    """The guardrail to check and its middleware class."""
-    if isinstance(guardrail, AgentBuiltInValidatorGuardrail):
-        return guardrail, AgentJsonGuardrailMiddleware
-    converted = _convert_agent_custom_guardrail_to_deterministic(guardrail, list(tools))
-    _require_tool_scope(converted)
-    return converted, AgentJsonDeterministicGuardrailMiddleware
-
-
-def _reads_agent_input(
-    guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
-) -> bool:
-    """Whether the guardrail escalates to an argument recipient."""
+) -> GuardrailAction | None:
     action = guardrail.action
+    if isinstance(action, AgentGuardrailBlockAction):
+        return BlockAction(detail=action.reason)
+    if isinstance(action, AgentGuardrailEscalateAction):
+        return _convert_escalate_action(guardrail.name, action)
+    if isinstance(action, AgentGuardrailFilterAction):
+        return FilterAction(fields=action.fields)
+    if isinstance(action, AgentGuardrailLogAction):
+        return LogAction(
+            severity_level=_SEVERITY_LEVELS.get(
+                action.severity_level, LoggingSeverityLevel.INFO
+            ),
+            message=action.message,
+        )
+    logger.warning(
+        "Guardrail '%s' uses an unknown action %s; skipped.",
+        guardrail.name,
+        type(action).__name__,
+    )
+    return None
+
+
+def _reads_agent_input(guardrail: AgentGuardrail) -> bool:
+    """Whether the guardrail escalates to an argument recipient."""
+    action = getattr(guardrail, "action", None)
     return isinstance(action, AgentGuardrailEscalateAction) and isinstance(
         action.recipient, (ArgumentEmailRecipient, ArgumentGroupNameRecipient)
     )
@@ -183,28 +187,3 @@ def _tool_names(
 def _node_safe(name: str) -> str:
     """A guardrail name usable in node names."""
     return re.sub(r"\W+", "_", name).strip("_") or "guardrail"
-
-
-def _convert_action(
-    guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
-) -> GuardrailAction | None:
-    action = guardrail.action
-    if isinstance(action, AgentGuardrailBlockAction):
-        return BlockAction(detail=action.reason)
-    if isinstance(action, AgentGuardrailEscalateAction):
-        return _convert_escalate_action(guardrail.name, action)
-    if isinstance(action, AgentGuardrailFilterAction):
-        return FilterAction(fields=action.fields)
-    if isinstance(action, AgentGuardrailLogAction):
-        return LogAction(
-            severity_level=_SEVERITY_LEVELS.get(
-                action.severity_level, LoggingSeverityLevel.INFO
-            ),
-            message=action.message,
-        )
-    logger.warning(
-        "Guardrail '%s' uses an unknown action %s; skipped.",
-        guardrail.name,
-        type(action).__name__,
-    )
-    return None
