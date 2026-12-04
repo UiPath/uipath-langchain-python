@@ -48,6 +48,8 @@ from uipath_langchain.guardrails.middlewares import _grouping
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
+from uipath_langchain.guardrails.middlewares._enforcement import action_type
+from uipath_langchain.guardrails.middlewares._spans import action_name
 
 _FLAG = "FLAG"
 
@@ -807,3 +809,28 @@ def test_agent_input_is_not_checked_again_when_the_agent_is_sent_back(
 
     assert [s for s, _ in evaluated] == ["Agent"]
     assert "first answer" not in evaluated[0][1]
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        {"$actionType": "block", "reason": "PII found"},
+        {"$actionType": "log", "severityLevel": "Warning"},
+        {"$actionType": "filter", "fields": []},
+        {
+            "$actionType": "escalate",
+            "app": {"name": "app", "folderName": "Shared", "version": 1},
+            "recipient": {"type": "UserEmail", "value": "a@b.com"},
+        },
+    ],
+    ids=lambda a: a["$actionType"],
+)
+def test_actions_keep_the_standard_action_names(action: dict[str, Any]) -> None:
+    guardrail = _guardrail("g", ["Agent"], action)
+    assert isinstance(guardrail, AgentBuiltInValidatorGuardrail)
+
+    converted = _convert_action(guardrail)
+
+    expected = action["$actionType"].title()
+    assert action_name(converted) == expected
+    assert action_type(converted) == expected
