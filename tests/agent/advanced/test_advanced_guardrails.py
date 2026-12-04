@@ -531,7 +531,8 @@ def test_custom_post_rule_sees_the_filtered_arguments(
     _run([guardrail], [_notes("weather", f"mail {_FLAG}")], _notes_tool(received))
 
     assert received == [{"query": "weather", "note": ""}]
-    assert seen and all("note" not in args for args in seen)
+    assert seen
+    assert all("note" not in args for args in seen)
 
 
 def test_custom_rule_that_does_not_match_lets_the_run_finish() -> None:
@@ -715,8 +716,9 @@ def test_block_reads_as_on_standard_agents(
     evaluated: list[tuple[str, str]],
 ) -> None:
     guardrails = [_guardrail("agent", ["Agent"], _BLOCK)]
+    tool = _lookup_tool([])
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(guardrails, [], _lookup_tool([]), user=f"my email is {_FLAG}")
+        _run(guardrails, [], tool, user=f"my email is {_FLAG}")
 
     assert exc.value.error_info.title == "Guardrail violation"
     assert exc.value.error_info.detail == (
@@ -771,8 +773,9 @@ def test_custom_rule_records_an_evaluation_span(
         rules=[_word_rule("input", "query", _FLAG)],
     )
     script = [_task("look it up"), _lookup(f"x {_FLAG}")]
+    tool = _lookup_tool([])
     with pytest.raises(AgentRuntimeError):
-        _run([guardrail], script, _lookup_tool([]))
+        _run([guardrail], script, tool)
 
     evaluations = [
         dict(span.attributes or {})
