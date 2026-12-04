@@ -620,6 +620,7 @@ def _resolve_subagent_specs(
     skills: Sequence[str] | None,
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     leading_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    isolated_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> list[SubAgent | CompiledSubAgent | AsyncSubAgent]:
     """Pin the shared tool list and middleware on every subagent spec.
 
@@ -643,8 +644,10 @@ def _resolve_subagent_specs(
     ``middleware`` rides along for the same reason: ``create_deep_agent`` gives its
     own ``middleware`` argument to the main agent alone. ``leading_middleware``
     goes ahead of a spec's own middleware, so a code interpreter the spec brings
-    sees only what it lets through. A compiled (``runnable``) or remote
-    (``graph_id``) subagent takes neither list.
+    sees only what it lets through. ``isolated_middleware`` follows the spec's own,
+    on every subagent but a fork: a fork already inherits the main agent's
+    middleware. A compiled (``runnable``) or remote (``graph_id``) subagent takes
+    none of these lists.
     """
     resolved: list[SubAgent | CompiledSubAgent | AsyncSubAgent] = []
     for spec in subagents or ():
@@ -659,6 +662,7 @@ def _resolve_subagent_specs(
                 "middleware": [
                     *leading_middleware,
                     *spec.get("middleware", []),
+                    *(isolated_middleware if spec.get("mode") != "fork" else ()),
                     *middleware,
                 ],
             }
@@ -670,7 +674,7 @@ def _resolve_subagent_specs(
         gp: dict[str, Any] = {
             **GENERAL_PURPOSE_SUBAGENT,
             "tools": list(shared_tools),
-            "middleware": [*leading_middleware, *middleware],
+            "middleware": [*leading_middleware, *isolated_middleware, *middleware],
         }
         if skills:
             gp["skills"] = list(skills)
@@ -692,6 +696,7 @@ def create_advanced_agent(
     initial_message_count_key: str | None = None,
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Create a deepagents agent with planning, filesystem, and sub-agent tools.
 
@@ -724,6 +729,9 @@ def create_advanced_agent(
 
     ``subagents`` ``None`` keeps the implicit ``general-purpose`` subagent; a list
     is the exact set of subagents (see ``_resolve_subagent_specs``).
+
+    ``middleware`` runs on the main agent only. ``subagent_middleware`` runs on
+    every declarative subagent except a fork, which inherits ``middleware``.
     """
     tools = [
         tool.with_workspace(backend)
@@ -759,6 +767,7 @@ def create_advanced_agent(
             skills,
             [*subagent_budget, *shared_middleware],
             leading_middleware=tool_filter,
+            isolated_middleware=subagent_middleware,
         ),
         backend=backend,
         response_format=response_format,
@@ -790,6 +799,7 @@ def create_advanced_agent_graph(
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that maps typed I/O to/from messages.
 
@@ -834,6 +844,7 @@ def create_advanced_agent_graph(
         max_iterations=max_iterations,
         unforced_tool_choice=unforced_tool_choice,
         built_in_tools=built_in_tools,
+        subagent_middleware=subagent_middleware,
     )
 
     output_file_retries_key = get_unique_model_field_name(
@@ -951,6 +962,7 @@ def create_conversational_advanced_agent_graph(
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     built_in_tools: ResolvedBuiltInTools | None = None,
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that speaks the conversational contract.
 
@@ -995,6 +1007,7 @@ def create_conversational_advanced_agent_graph(
         max_iterations=max_iterations,
         initial_message_count_key=initial_message_count_key,
         built_in_tools=built_in_tools,
+        subagent_middleware=subagent_middleware,
     )
 
     class ConversationalAdvancedAgentOutput(BaseModel):

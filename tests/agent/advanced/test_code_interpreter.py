@@ -511,6 +511,53 @@ def test_task_is_present_in_the_repl_when_no_subagent_can_suspend(
     )
 
 
+def test_an_isolated_subagent_runs_eval_without_task(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    @tool
+    def record(note: str) -> str:
+        """Record a note."""
+        seen.append(note)
+        return "ok"
+
+    code = 'await tools.record({ note: typeof task }); "recorded"'
+    model = _ScriptedModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "task",
+                            "args": {"description": "go", "subagent_type": "worker"},
+                            "id": "t1",
+                        }
+                    ],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "eval", "args": {"code": code}, "id": "c1"}],
+                ),
+                AIMessage(content="worker done"),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    graph = create_advanced_agent(
+        model=model,
+        tools=[record],
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        subagents=[_subagent("worker")],
+        subagent_middleware=build_code_interpreter_middleware(
+            [record], subagents=[], mode="turn"
+        ),
+    )
+
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
+
+    assert seen == ["undefined"]
+
+
 def test_sandbox_has_no_ambient_capability(tmp_path: Path) -> None:
     """No network, no module loader, no process: the guest starts with nothing."""
     code = "[typeof fetch, typeof require, typeof process].join(',')"

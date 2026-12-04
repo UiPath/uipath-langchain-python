@@ -8,12 +8,18 @@ import deepagents.middleware.subagents as deepagents_subagents
 import pytest
 from deepagents.profiles.harness.harness_profiles import _harness_profile_for_model
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import ToolNode
+from pydantic import BaseModel
 
 from uipath_langchain.agent.advanced import create_advanced_agent, harness_profile_key
+from uipath_langchain.agent.advanced.agent import (
+    create_advanced_agent_graph,
+    create_conversational_advanced_agent_graph,
+)
 from uipath_langchain.agent.advanced.code_interpreter import (
     subagent_dispatch_is_replay_safe,
 )
@@ -66,6 +72,25 @@ def built_subagents(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, list[
     yield built
 
 
+@pytest.fixture
+def subagent_middleware(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[dict[str, list[AgentMiddleware[Any, Any]]]]:
+    """Subagent name -> the middleware instances deepagents builds it with."""
+    built: dict[str, list[AgentMiddleware[Any, Any]]] = {}
+
+    def spy(model: Any, **kwargs: Any) -> Any:
+        built[str(kwargs["name"])] = list(kwargs.get("middleware", []))
+        return create_agent(model, **kwargs)
+
+    monkeypatch.setattr(deepagents_subagents, "create_agent", spy)
+    yield built
+
+
+class _Interpreter(AgentMiddleware[Any, Any]):
+    """Stands in for the code interpreter: one instance per agent that runs it."""
+
+
 def _model(cls: type[GenericFakeChatModel] = _KeyedModel) -> GenericFakeChatModel:
     return cls(messages=iter([AIMessage(content="done")]))
 
@@ -74,6 +99,8 @@ def _build(
     subagents: list[dict[str, Any]] | None,
     model: GenericFakeChatModel | None = None,
     tools: list[BaseTool] | None = None,
+    middleware: list[AgentMiddleware[Any, Any]] | None = None,
+    subagent_middleware: list[AgentMiddleware[Any, Any]] | None = None,
 ) -> None:
     create_advanced_agent(
         model or _model(),
@@ -81,6 +108,8 @@ def _build(
         tools=tools or [lookup],
         subagents=cast(Any, subagents),
         max_iterations=5,
+        middleware=middleware or [],
+        subagent_middleware=subagent_middleware or [],
     )
 
 
@@ -148,6 +177,83 @@ def test_a_fork_runs_one_iteration_budget(
 
     budgets = [m for m in built_subagents["forked"] if m in _BUDGET_MIDDLEWARE]
     assert budgets == ["_SubagentIterationsMiddleware"]
+
+
+@pytest.mark.parametrize(
+    ("subagents", "name"),
+    [
+        ([{"name": "worker", "description": "works"}], "worker"),
+        (None, "general-purpose"),
+    ],
+    ids=["configured", "implicit-general-purpose"],
+)
+def test_an_isolated_subagent_runs_the_subagent_middleware(
+    subagent_middleware: dict[str, list[AgentMiddleware[Any, Any]]],
+    subagents: list[dict[str, Any]] | None,
+    name: str,
+) -> None:
+    main, sub = _Interpreter(), _Interpreter()
+
+    _build(subagents, middleware=[main], subagent_middleware=[sub])
+
+    assert sub in subagent_middleware[name]
+    assert main not in subagent_middleware[name]
+
+
+def test_a_fork_keeps_the_main_agents_middleware_instead(
+    subagent_middleware: dict[str, list[AgentMiddleware[Any, Any]]],
+) -> None:
+    main, sub = _Interpreter(), _Interpreter()
+
+    _build(
+        [{"name": "forked", "description": "forks", "mode": "fork"}],
+        middleware=[main],
+        subagent_middleware=[sub],
+    )
+
+    assert main in subagent_middleware["forked"]
+    assert sub not in subagent_middleware["forked"]
+
+
+class _Input(BaseModel):
+    task: str
+
+
+class _Output(BaseModel):
+    answer: str
+
+
+@pytest.mark.parametrize(
+    "conversational", [False, True], ids=["autonomous", "conversational"]
+)
+def test_both_graphs_hand_the_subagent_middleware_on(
+    subagent_middleware: dict[str, list[AgentMiddleware[Any, Any]]],
+    conversational: bool,
+) -> None:
+    sub = _Interpreter()
+
+    if conversational:
+        create_conversational_advanced_agent_graph(
+            model=_model(),
+            tools=[lookup],
+            system_prompt="p",
+            backend=None,
+            subagent_middleware=[sub],
+        )
+    else:
+        create_advanced_agent_graph(
+            model=_model(),
+            tools=[lookup],
+            system_prompt="p",
+            backend=None,
+            response_format=None,
+            input_schema=_Input,
+            output_schema=_Output,
+            build_user_message=lambda args: args["task"],
+            subagent_middleware=[sub],
+        )
+
+    assert sub in subagent_middleware["general-purpose"]
 
 
 def test_eval_offers_no_task_when_no_subagents_are_configured() -> None:
