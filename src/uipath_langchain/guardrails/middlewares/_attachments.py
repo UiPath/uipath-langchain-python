@@ -19,19 +19,22 @@ from uipath.platform.guardrails import (
     discover_attachments,
     iter_attachment_mentions,
     mention_id,
-    referenced_attachments,
     to_references,
 )
 
 from uipath_langchain._utils._attachments import (
     ATTACHMENT_ID_EXTRA,
+    ATTACHMENT_MIME_TYPE_EXTRA,
     ATTACHMENT_NAME_EXTRA,
     ATTACHMENTS_BLOCK_PREFIX,
     ATTACHMENTS_BLOCK_SUFFIX,
 )
 from uipath_langchain.agent.attachments.job_attachments import (
+    guardrail_references,
+    held_attachments,
     parse_attachments_from_conversation_messages,
     parse_tool_content,
+    self_typed,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,23 +93,25 @@ def build_registry(state: Mapping[str, Any] | None) -> dict[str, Attachment]:
 
 
 def registry_references(
-    registry: Mapping[str, Attachment],
+    registry: Mapping[str, Attachment], *extra: Iterable[Any]
 ) -> list[GuardrailAttachment]:
     """Return references for every attachment the run holds, for an input check.
 
     Args:
         registry: The run's attachments, as :func:`build_registry` returns them.
+        *extra: Further candidates, such as the attachments a state key carries,
+            ordered after the held files (see :func:`guardrail_references`).
 
     Returns:
         Up to five references.
     """
-    return to_references(registry.values())
+    return guardrail_references(registry.values(), *extra)
 
 
 def output_references(
     message: AIMessage | None,
     registry: Mapping[str, Attachment],
-    *,
+    *extra: Iterable[Any],
     structured_response: Any = None,
 ) -> list[GuardrailAttachment] | None:
     """Return references for the held attachments an output names.
@@ -118,6 +123,8 @@ def output_references(
         message: The model's or the agent's last message; None reads only the
             structured response.
         registry: The run's attachments, as :func:`build_registry` returns them.
+        *extra: Further candidates, such as the attachments the output returns,
+            ordered after the held files (see :func:`guardrail_references`).
         structured_response: The agent's structured response, if any.
 
     Returns:
@@ -125,9 +132,8 @@ def output_references(
         check says nothing about files and the text is evaluated as before.
     """
     if message is None:
-        return referenced_attachments(
-            {"structured_response": structured_response}, registry
-        )
+        held = held_attachments({"structured_response": structured_response}, registry)
+        return None if held is None else guardrail_references(held, *extra)
     try:
         output = {
             "tool_calls": [call.get("args") for call in message.tool_calls],
@@ -141,7 +147,8 @@ def output_references(
             exc_info=True,
         )
         return None
-    return referenced_attachments(output, registry)
+    held = held_attachments(output, registry)
+    return None if held is None else guardrail_references(held, *extra)
 
 
 def tool_result_references(
@@ -149,8 +156,9 @@ def tool_result_references(
 ) -> list[GuardrailAttachment] | None:
     """Return references for the files a tool result names or returns.
 
-    Held files keep the registry's name and type; a file the result describes with
-    its own name and type is new output of the tool and is forwarded as described.
+    Held files keep the registry's name and type, whatever the result says about
+    them; a file the result describes with its own name and type is new output of the
+    tool and is forwarded as described.
 
     Args:
         result_data: The tool's parsed result.
@@ -160,11 +168,15 @@ def tool_result_references(
         Up to five references, held files first; ``None`` when the result cannot
         be scanned.
     """
-    held = referenced_attachments(result_data, registry)
-    described = discover_attachments(result_data)
-    if held is None or described is None:
+    held = held_attachments(result_data, registry)
+    if held is None or discover_attachments(result_data) is None:
         return None
-    return to_references(_as_mention(reference) for reference in [*held, *described])
+    new = (
+        mention
+        for mention in self_typed(iter_attachment_mentions(result_data))
+        if mention_id(mention) not in registry
+    )
+    return guardrail_references(held, new)
 
 
 def _add(registry: dict[str, Attachment], attachments: Iterable[Attachment]) -> None:
@@ -231,31 +243,37 @@ def _tagged_block_attachments(message: BaseMessage) -> Iterator[Attachment]:
     ):
         return
     for part in message.content:
-        if not isinstance(part, Mapping) or part.get("type") not in _FILE_BLOCK_TYPES:
-            continue
-        extras = part.get("extras")
-        if not isinstance(extras, Mapping) or not extras.get(ATTACHMENT_ID_EXTRA):
-            continue
-        mime_type = part.get("mime_type")
-        if not mime_type:
-            continue
-        name = (
-            extras.get(ATTACHMENT_NAME_EXTRA)
-            or part.get("filename")
-            or extras.get("filename")
-        )
-        if not name:
-            logger.debug("Skipping a tagged file block without a file name.")
-            continue
-        yield from _validated(
-            [
-                {
-                    "ID": extras[ATTACHMENT_ID_EXTRA],
-                    "FullName": name,
-                    "MimeType": mime_type,
-                }
-            ]
-        )
+        mention = _tagged_mention(part)
+        if mention is not None:
+            yield from _validated([mention])
+
+
+def _tagged_mention(part: Any) -> dict[str, Any] | None:
+    if not isinstance(part, Mapping) or part.get("type") not in _FILE_BLOCK_TYPES:
+        return None
+    extras = part.get("extras")
+    if not isinstance(extras, Mapping) or not extras.get(ATTACHMENT_ID_EXTRA):
+        return None
+    mime_type = _stored_mime_type(part, extras)
+    if mime_type is None:
+        return None
+    name = (
+        extras.get(ATTACHMENT_NAME_EXTRA)
+        or part.get("filename")
+        or extras.get("filename")
+    )
+    if not name:
+        logger.debug("Skipping a tagged file block without a file name.")
+        return None
+    return {"ID": extras[ATTACHMENT_ID_EXTRA], "FullName": name, "MimeType": mime_type}
+
+
+def _stored_mime_type(part: Mapping[Any, Any], extras: Mapping[Any, Any]) -> Any:
+    """The type extra when present, even empty; else the block's own type, if any."""
+    mime_type = extras.get(ATTACHMENT_MIME_TYPE_EXTRA)
+    if isinstance(mime_type, str):
+        return mime_type
+    return part.get("mime_type") or None
 
 
 def _tool_result_attachments(message: BaseMessage) -> Iterator[Attachment]:
