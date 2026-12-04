@@ -236,9 +236,11 @@ class UiPathChatMessagesMapper:
                 tool_calls: list[ToolCall] = []
                 tool_messages: list[ToolMessage] = []
                 if uipath_message.tool_calls:
+                    from uipath_langchain.agent.tools.utils import sanitize_tool_name
+
                     for uipath_tool_call in uipath_message.tool_calls:
                         tool_call = ToolCall(
-                            name=uipath_tool_call.name.replace(" ", "_"),
+                            name=sanitize_tool_name(uipath_tool_call.name),
                             args=uipath_tool_call.input or {},
                             id=uipath_tool_call.tool_call_id,
                         )
