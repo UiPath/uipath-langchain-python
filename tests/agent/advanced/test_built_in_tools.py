@@ -483,6 +483,40 @@ def test_a_subagents_own_eval_reaches_write_file_only_while_it_is_on(
     assert (tmp_path / "note.txt").exists() is written
 
 
+@pytest.mark.parametrize(
+    ("write_file", "written"), [(True, True), (False, False)], ids=["on", "off"]
+)
+@pytest.mark.parametrize("worker", [None, "worker"], ids=["implicit", "configured"])
+def test_the_subagent_middleware_eval_reaches_write_file_only_while_it_is_on(
+    tmp_path: Path, write_file: bool, written: bool, worker: str | None
+) -> None:
+    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
+    code = 'await tools.writeFile({ file_path: "/note.txt", content: "x" })'
+    task = _task_call()
+    subagents = None
+    if worker is not None:
+        subagents = [
+            {"name": worker, "description": "runs code", "system_prompt": "run it"}
+        ]
+        task.tool_calls[0]["args"]["subagent_type"] = worker
+    eval_call = AIMessage(
+        content="", tool_calls=[{"name": "eval", "args": {"code": code}, "id": "c2"}]
+    )
+    model = _model(f"test-model-isolated-eval-{worker}-{write_file}", [task, eval_call])
+    resolved = resolve_built_in_tools(_all_on(write_file={"enabled": write_file}))
+    _run(
+        model,
+        tmp_path,
+        resolved,
+        subagents=subagents,
+        subagent_middleware=build_code_interpreter_middleware(
+            [], subagents=[], mode="turn"
+        ),
+    )
+    assert "eval" in model.bindings[1]
+    assert (tmp_path / "note.txt").exists() is written
+
+
 def _compiled_worker() -> CompiledSubAgent:
     return {
         "name": "prebuilt-worker",
