@@ -32,6 +32,7 @@ from uipath_langchain.guardrails.middlewares._grouping import (
     enable_guardrail_grouping,
     is_exported,
 )
+from uipath_langchain.runtime.checkpoint_types import allow_checkpoint_types
 from uipath_langchain.runtime.config import LangGraphConfig
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.graph import LangGraphLoader
@@ -105,8 +106,9 @@ class UiPathLangGraphRuntimeFactory:
             if self._memory is None:
                 connection_string = self._get_connection_string()
                 self._memory_cm = AsyncSqliteSaver.from_conn_string(connection_string)
-                self._memory = await self._memory_cm.__aenter__()
-                await self._memory.setup()
+                memory = await self._memory_cm.__aenter__()
+                await memory.setup()
+                self._memory = allow_checkpoint_types(memory)
         return self._memory
 
     def _load_config(self) -> LangGraphConfig:
@@ -202,7 +204,7 @@ class UiPathLangGraphRuntimeFactory:
         """
         builder = graph.builder if isinstance(graph, CompiledStateGraph) else graph
 
-        return builder.compile(checkpointer=memory)
+        return builder.compile(checkpointer=allow_checkpoint_types(memory, builder))
 
     async def _resolve_and_compile_graph(
         self, entrypoint: str, memory: AsyncSqliteSaver, **kwargs
