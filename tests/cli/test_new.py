@@ -76,6 +76,21 @@ class TestNewDoesNotOverwrite:
         assert (tmp_path / "pyproject.toml").read_text() == "# mine"
         assert not (tmp_path / "langgraph.json").exists()
 
+    def test_dangling_symlink_counts_as_existing(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        try:
+            (tmp_path / "main.py").symlink_to(tmp_path / "missing.py")
+        except OSError:
+            pytest.skip("symlinks need privileges on this platform")
+
+        result = langgraph_new_middleware("demo")
+
+        assert result.error_message is not None
+        assert "'main.py'" in result.error_message
+        assert not (tmp_path / "missing.py").exists()
+
     def test_bare_pyproject_from_uv_init_is_replaced(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
