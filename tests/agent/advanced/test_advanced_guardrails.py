@@ -834,3 +834,169 @@ def test_actions_keep_the_standard_action_names(action: dict[str, Any]) -> None:
     expected = action["$actionType"].title()
     assert action_name(converted) == expected
     assert action_type(converted) == expected
+
+
+_PRE, _POST = GuardrailExecutionStage.PRE, GuardrailExecutionStage.POST
+_GUARDRAIL_ERROR = AgentRuntimeError.full_code(
+    AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+)
+
+
+def _no_verdict_at(
+    monkeypatch: pytest.MonkeyPatch,
+    scope: GuardrailScope,
+    stage: GuardrailExecutionStage,
+    outcome: Exception | GuardrailValidationResult,
+    text: str = "",
+) -> list[str]:
+    """Fake guardrail service: ``outcome`` for a check at ``scope`` and ``stage``
+    whose payload holds ``text``, a pass anywhere else. Returns the payloads hit."""
+    hit: list[str] = []
+
+    def fake(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        if (enforcement.scope, enforcement.stage) != (scope, stage) or text not in str(
+            input_data
+        ):
+            return GuardrailValidationResult(
+                result=GuardrailValidationResultType.PASSED, reason=""
+            )
+        hit.append(str(input_data))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    return hit
+
+
+@pytest.mark.parametrize(
+    ("scope", "stage", "tool_runs"),
+    [
+        (GuardrailScope.AGENT, _PRE, 0),
+        (GuardrailScope.LLM, _PRE, 0),
+        (GuardrailScope.TOOL, _PRE, 0),
+        (GuardrailScope.TOOL, _POST, 1),
+        (GuardrailScope.LLM, _POST, 1),
+        (GuardrailScope.AGENT, _POST, 1),
+    ],
+    ids=lambda value: getattr(value, "value", value),
+)
+def test_a_guardrail_service_error_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    scope: GuardrailScope,
+    stage: GuardrailExecutionStage,
+    tool_runs: int,
+) -> None:
+    hit = _no_verdict_at(monkeypatch, scope, stage, RuntimeError("service down"))
+    calls: list[str] = []
+    guardrails = [
+        _guardrail("pii", ["Agent", "Llm", "Tool"], _LOG, match_names=["lookup"])
+    ]
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        _run(guardrails, [_lookup("weather")], _lookup_tool(calls))
+
+    assert exc.value.error_info.code == _GUARDRAIL_ERROR
+    assert "service down" in exc.value.error_info.detail
+    assert len(hit) == 1
+    assert len(calls) == tool_runs
+
+
+def test_a_guardrail_service_error_inside_a_subagent_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hit = _no_verdict_at(
+        monkeypatch,
+        GuardrailScope.LLM,
+        _PRE,
+        RuntimeError("service down"),
+        text="brief for the subagent",
+    )
+    calls: list[str] = []
+    script = [_task("brief for the subagent"), _lookup("weather")]
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        _run([_guardrail("pii", ["Llm"], _BLOCK)], script, _lookup_tool(calls))
+
+    assert exc.value.error_info.code == _GUARDRAIL_ERROR
+    assert hit == ["brief for the subagent"]
+    assert calls == []
+
+
+def test_a_tool_guardrail_service_error_inside_a_subagent_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _no_verdict_at(monkeypatch, GuardrailScope.TOOL, _PRE, RuntimeError("down"))
+    calls: list[str] = []
+    guardrails = [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])]
+    script = [_task("look it up"), _lookup("weather")]
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        _run(guardrails, script, _lookup_tool(calls))
+
+    assert exc.value.error_info.code == _GUARDRAIL_ERROR
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "result_type",
+    [
+        GuardrailValidationResultType.ENTITLEMENTS_MISSING,
+        GuardrailValidationResultType.FEATURE_DISABLED,
+    ],
+    ids=lambda t: t.value,
+)
+def test_a_result_without_a_verdict_ends_the_run_as_on_standard_agents(
+    monkeypatch: pytest.MonkeyPatch, result_type: GuardrailValidationResultType
+) -> None:
+    _no_verdict_at(
+        monkeypatch,
+        GuardrailScope.TOOL,
+        _PRE,
+        GuardrailValidationResult(result=result_type, reason="not licensed"),
+    )
+    calls: list[str] = []
+    guardrails = [_guardrail("tool", ["Tool"], _LOG, match_names=["lookup"])]
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        _run(guardrails, [_lookup("weather")], _lookup_tool(calls))
+
+    assert exc.value.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+    assert exc.value.error_info.title == "Guardrail validation error"
+    assert "not licensed" in exc.value.error_info.detail
+    assert calls == []
+
+
+def test_a_custom_rule_that_cannot_be_evaluated_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(self: Any, **kwargs: Any) -> GuardrailValidationResult:
+        raise RuntimeError("rule engine broke")
+
+    monkeypatch.setattr(
+        DeterministicGuardrailsService, "evaluate_pre_deterministic_guardrail", broken
+    )
+    calls: list[str] = []
+    guardrail = _guardrail(
+        "rule",
+        ["Tool"],
+        _LOG,
+        match_names=["lookup"],
+        guardrail_type="custom",
+        rules=[_word_rule("input", "query", _FLAG)],
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        _run([guardrail], [_lookup("weather")], _lookup_tool(calls))
+
+    assert exc.value.error_info.code == _GUARDRAIL_ERROR
+    assert "'rule" in exc.value.error_info.detail
+    assert calls == []
