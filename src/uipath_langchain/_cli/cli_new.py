@@ -54,7 +54,7 @@ def langgraph_new_middleware(name: str) -> MiddlewareResult:
 
     existing = [
         f
-        for f in ("main.py", "langgraph.json", "pyproject.toml")
+        for f in ("main.py", "langgraph.json")
         if os.path.exists(os.path.join(directory, f))
     ]
     if existing:
