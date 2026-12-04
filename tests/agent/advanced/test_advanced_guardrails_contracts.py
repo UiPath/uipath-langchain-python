@@ -5,8 +5,10 @@ import re
 
 import pytest
 
-from uipath_langchain.agent.advanced.guardrails import (
-    AgentJsonDeterministicGuardrailMiddleware,
+from uipath_langchain.agent.advanced.guardrails._custom import (
+    AgentJsonCustomGuardrailMiddleware,
+)
+from uipath_langchain.agent.advanced.guardrails._middleware import (
     AgentJsonGuardrailMiddleware,
 )
 from uipath_langchain.guardrails.middlewares._base import (
@@ -25,7 +27,7 @@ def _overrides() -> list[tuple[type, str]]:
         (cls, name)
         for cls in (
             AgentJsonGuardrailMiddleware,
-            AgentJsonDeterministicGuardrailMiddleware,
+            AgentJsonCustomGuardrailMiddleware,
         )
         for name, value in vars(cls).items()
         if name.startswith("_") and not name.startswith("__") and callable(value)

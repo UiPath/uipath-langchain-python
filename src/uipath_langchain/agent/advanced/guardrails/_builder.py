@@ -15,39 +15,29 @@ from uipath.agent.models.agent import (
     AgentGuardrailEscalateAction,
     AgentGuardrailFilterAction,
     AgentGuardrailLogAction,
-    AgentGuardrailSeverityLevel,
     ArgumentEmailRecipient,
     ArgumentGroupNameRecipient,
 )
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
-from uipath.platform.guardrails.decorators import (
-    BlockAction,
-    GuardrailAction,
-    LogAction,
-    LoggingSeverityLevel,
-)
+from uipath.platform.guardrails.decorators import BlockAction, GuardrailAction
 
 from uipath_langchain.agent.guardrails.guardrails_factory import (
     _convert_agent_custom_guardrail_to_deterministic,
     _require_tool_scope,
+    log_severity_level,
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
-from ._deterministic import AgentJsonDeterministicGuardrailMiddleware
+from ._custom import AgentJsonCustomGuardrailMiddleware
 from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
+from ._log import AgentJsonLogAction
 from ._middleware import AgentJsonGuardrailMiddleware
 
 logger = logging.getLogger(__name__)
 
 _SUBAGENT_SCOPES = (GuardrailScope.LLM, GuardrailScope.TOOL)
-
-_SEVERITY_LEVELS = {
-    AgentGuardrailSeverityLevel.ERROR: LoggingSeverityLevel.ERROR,
-    AgentGuardrailSeverityLevel.WARNING: LoggingSeverityLevel.WARNING,
-    AgentGuardrailSeverityLevel.INFO: LoggingSeverityLevel.INFO,
-}
 
 Middleware = AgentMiddleware[Any, Any]
 
@@ -108,7 +98,7 @@ def _convert_guardrail(
             guardrail, list(tools)
         )
         _require_tool_scope(checked)
-        middleware_class = AgentJsonDeterministicGuardrailMiddleware
+        middleware_class = AgentJsonCustomGuardrailMiddleware
     else:
         logger.warning("Guardrail has an unknown type; skipped.")
         return None
@@ -137,16 +127,17 @@ def _convert_action(
 ) -> GuardrailAction | None:
     action = guardrail.action
     if isinstance(action, AgentGuardrailBlockAction):
-        return BlockAction(detail=action.reason)
+        return BlockAction(
+            title="Guardrail violation",
+            detail=f"Execution was blocked by guardrail [{guardrail.name}], with reason: {action.reason}",
+        )
     if isinstance(action, AgentGuardrailEscalateAction):
         return _convert_escalate_action(guardrail.name, action)
     if isinstance(action, AgentGuardrailFilterAction):
         return FilterAction(fields=action.fields)
     if isinstance(action, AgentGuardrailLogAction):
-        return LogAction(
-            severity_level=_SEVERITY_LEVELS.get(
-                action.severity_level, LoggingSeverityLevel.INFO
-            ),
+        return AgentJsonLogAction(
+            severity_level=log_severity_level(action.severity_level),
             message=action.message,
         )
     logger.warning(

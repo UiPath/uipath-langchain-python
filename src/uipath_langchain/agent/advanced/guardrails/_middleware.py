@@ -7,7 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.types import Command
 from pydantic import BaseModel
 from uipath.core.guardrails import DeterministicGuardrail
@@ -106,6 +106,32 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
     ) -> dict[str, Any] | None:
         _publish_agent_input(state)
         return super()._run_output_action(state, hook_name)
+
+    def _check_messages(
+        self,
+        messages: list[BaseMessage],
+        scope: GuardrailScope | None = None,
+        stage: GuardrailExecutionStage | None = None,
+        input_text: str | None = None,
+        attachments: list[GuardrailAttachment] | None = None,
+        *,
+        beside_node: bool = False,
+    ) -> None:
+        """Check messages; Agent input only on the first pass of a run."""
+        if (
+            scope == GuardrailScope.AGENT
+            and stage == GuardrailExecutionStage.PRE
+            and any(isinstance(m, AIMessage) for m in messages)
+        ):
+            return
+        super()._check_messages(
+            messages,
+            scope=scope,
+            stage=stage,
+            input_text=input_text,
+            attachments=attachments,
+            beside_node=beside_node,
+        )
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
         structured = state.get("structured_response")

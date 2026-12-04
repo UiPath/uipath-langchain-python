@@ -15,6 +15,10 @@ from uipath.platform.guardrails import DetectionScope, GuardrailScope
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 from uipath_langchain.guardrails.middlewares._enforcement import EnforcementContext
+from uipath_langchain.guardrails.middlewares._spans import (
+    guardrail_evaluation_span,
+    set_validation_result,
+)
 
 from ._middleware import AgentJsonGuardrailMiddleware
 
@@ -24,7 +28,7 @@ _tool_call_args: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
-class AgentJsonDeterministicGuardrailMiddleware(AgentJsonGuardrailMiddleware):
+class AgentJsonCustomGuardrailMiddleware(AgentJsonGuardrailMiddleware):
     """One ``agent.json`` custom guardrail: Tool scope, rules evaluated locally."""
 
     _guardrail: DeterministicGuardrail  # type: ignore[assignment]
@@ -52,18 +56,22 @@ class AgentJsonDeterministicGuardrailMiddleware(AgentJsonGuardrailMiddleware):
     ) -> GuardrailValidationResult:
         service = DeterministicGuardrailsService()
         data = input_data if isinstance(input_data, dict) else {"input": input_data}
-        if (
-            enforcement is not None
-            and enforcement.stage == GuardrailExecutionStage.POST
-        ):
-            return service.evaluate_post_deterministic_guardrail(
-                input_data=_tool_call_args.get() or {},
-                output_data=data,
-                guardrail=self._guardrail,
-            )
-        return service.evaluate_pre_deterministic_guardrail(
-            input_data=data, guardrail=self._guardrail
-        )
+        with guardrail_evaluation_span(self._name, self._guardrail.description) as span:
+            if (
+                enforcement is not None
+                and enforcement.stage == GuardrailExecutionStage.POST
+            ):
+                result = service.evaluate_post_deterministic_guardrail(
+                    input_data=_tool_call_args.get() or {},
+                    output_data=data,
+                    guardrail=self._guardrail,
+                )
+            else:
+                result = service.evaluate_pre_deterministic_guardrail(
+                    input_data=data, guardrail=self._guardrail
+                )
+            set_validation_result(span, result, enforcement)
+        return result
 
     async def _run_tool_guardrail(
         self, request: ToolCallRequest, handler: Any

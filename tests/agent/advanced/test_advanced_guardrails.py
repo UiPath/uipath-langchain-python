@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import logging
+from collections.abc import Iterator
 from typing import Any, cast
 
 import pytest
@@ -9,6 +11,12 @@ from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
 from pydantic import TypeAdapter
 from uipath.agent.models.agent import (
     AgentBuiltInValidatorGuardrail,
@@ -36,6 +44,7 @@ from uipath_langchain.agent.exceptions import (
     AgentStartupError,
 )
 from uipath_langchain.guardrails._action_context import GuardrailActionContext
+from uipath_langchain.guardrails.middlewares import _grouping
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
@@ -700,3 +709,98 @@ def test_agent_post_checks_an_empty_structured_answer(
 
     assert result["structured_response"] == {}
     assert ("Agent", "{}") in evaluated
+
+
+def test_block_reads_as_on_standard_agents(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    guardrails = [_guardrail("agent", ["Agent"], _BLOCK)]
+    with pytest.raises(AgentRuntimeError) as exc:
+        _run(guardrails, [], _lookup_tool([]), user=f"my email is {_FLAG}")
+
+    assert exc.value.error_info.title == "Guardrail violation"
+    assert exc.value.error_info.detail == (
+        "Execution was blocked by guardrail [agent], with reason: PII found"
+    )
+
+
+def test_log_names_the_scope_and_stage(
+    evaluated: list[tuple[str, str]], caplog: pytest.LogCaptureFixture
+) -> None:
+    guardrails = [_guardrail("agent", ["Agent"], _LOG)]
+    with caplog.at_level(logging.WARNING):
+        _run(guardrails, [], _lookup_tool([]), user=f"my email is {_FLAG}")
+
+    assert (
+        "Guardrail [agent] validation failed for [AGENT] [PRE_EXECUTION] "
+        "with the following reason: flagged"
+    ) in caplog.messages
+
+
+def test_log_uses_the_configured_message(
+    evaluated: list[tuple[str, str]], caplog: pytest.LogCaptureFixture
+) -> None:
+    log = {**_LOG, "message": "PII seen"}
+    guardrails = [_guardrail("agent", ["Agent"], log)]
+    with caplog.at_level(logging.WARNING):
+        _run(guardrails, [], _lookup_tool([]), user=f"my email is {_FLAG}")
+
+    assert "PII seen" in caplog.messages
+
+
+@pytest.fixture
+def recorded_spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+    monkeypatch.setattr(_grouping, "_state", _grouping._GroupingState())
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    yield exporter
+    provider.shutdown()
+
+
+def test_custom_rule_records_an_evaluation_span(
+    recorded_spans: InMemorySpanExporter,
+) -> None:
+    guardrail = _guardrail(
+        "rule",
+        ["Tool"],
+        _BLOCK,
+        match_names=["lookup"],
+        guardrail_type="custom",
+        rules=[_word_rule("input", "query", _FLAG)],
+    )
+    script = [_task("look it up"), _lookup(f"x {_FLAG}")]
+    with pytest.raises(AgentRuntimeError):
+        _run([guardrail], script, _lookup_tool([]))
+
+    evaluations = [
+        dict(span.attributes or {})
+        for span in recorded_spans.get_finished_spans()
+        if (span.attributes or {}).get("span_type") == "guardrailEvaluation"
+    ]
+    assert len(evaluations) == 1
+    assert evaluations[0]["guardrailName"] == "rule"
+    assert evaluations[0]["guardrailType"] == "custom"
+    assert evaluations[0]["validationResult"] == "VALIDATION_FAILED"
+
+
+def test_agent_input_is_not_checked_again_when_the_agent_is_sent_back(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    guardrails = [_guardrail("agent", ["Agent"], _BLOCK)]
+    converted = build_advanced_agent_guardrails(guardrails)
+    model = _Model(messages=iter([AIMessage(content="done")]))
+    graph = create_advanced_agent(model=model, middleware=converted.main)
+    retry = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": f"the file is missing {_FLAG}"},
+        ]
+    }
+
+    asyncio.run(graph.ainvoke(retry))
+
+    assert [s for s, _ in evaluated] == ["Agent"]
+    assert "first answer" not in evaluated[0][1]

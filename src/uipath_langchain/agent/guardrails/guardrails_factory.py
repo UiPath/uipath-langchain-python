@@ -1,4 +1,3 @@
-import logging
 import re
 from typing import Callable, Sequence
 
@@ -33,6 +32,7 @@ from uipath.core.guardrails import (
     WordRule,
 )
 from uipath.platform.guardrails import BaseGuardrail, GuardrailScope
+from uipath.platform.guardrails.decorators import LoggingSeverityLevel
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
@@ -501,6 +501,20 @@ def _convert_agent_custom_guardrail_to_deterministic(
     )
 
 
+_SEVERITY_LEVELS = {
+    AgentGuardrailSeverityLevel.ERROR: LoggingSeverityLevel.ERROR,
+    AgentGuardrailSeverityLevel.WARNING: LoggingSeverityLevel.WARNING,
+    AgentGuardrailSeverityLevel.INFO: LoggingSeverityLevel.INFO,
+}
+
+
+def log_severity_level(
+    severity_level: AgentGuardrailSeverityLevel,
+) -> LoggingSeverityLevel:
+    """The logging level for an ``agent.json`` Log action's severity."""
+    return _SEVERITY_LEVELS.get(severity_level, LoggingSeverityLevel.INFO)
+
+
 def _require_tool_scope(guardrail: DeterministicGuardrail) -> None:
     """Raise if a deterministic guardrail has any scope other than TOOL."""
     non_tool_scopes = [
@@ -555,12 +569,7 @@ def build_guardrails_with_actions(
         if isinstance(action, AgentGuardrailBlockAction):
             result.append((converted_guardrail, BlockAction(action.reason)))
         elif isinstance(action, AgentGuardrailLogAction):
-            severity_level_map = {
-                AgentGuardrailSeverityLevel.ERROR: logging.ERROR,
-                AgentGuardrailSeverityLevel.WARNING: logging.WARNING,
-                AgentGuardrailSeverityLevel.INFO: logging.INFO,
-            }
-            level = severity_level_map.get(action.severity_level, logging.INFO)
+            level = log_severity_level(action.severity_level)
             result.append(
                 (
                     converted_guardrail,

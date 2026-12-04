@@ -23,11 +23,11 @@ from uipath_langchain.agent.advanced import (
     create_advanced_agent,
     create_advanced_agent_graph,
 )
-from uipath_langchain.agent.advanced.guardrails import AgentJsonEscalateAction
 from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
 from uipath_langchain.agent.advanced.guardrails._escalate import (
     AGENT_INPUT_STATE_KEY,
     AgentInputStateMiddleware,
+    AgentJsonEscalateAction,
     _resolve_without_io,
 )
 from uipath_langchain.agent.advanced.utils import create_state_with_input
