@@ -22,6 +22,7 @@ from .code_interpreter import (
     subagent_dispatch_is_replay_safe,
     warm_code_interpreter,
 )
+from .guardrails import AdvancedAgentGuardrails, build_advanced_agent_guardrails
 from .types import AdvancedAgentGraphState, ConversationalAdvancedAgentGraphState
 from .utils import (
     MEMORY_DIR_NAME,
@@ -39,6 +40,7 @@ __all__ = [
     "PTC_FILESYSTEM_TOOLS",
     "PersistenceMode",
     "AdvancedAgentGraphState",
+    "AdvancedAgentGuardrails",
     "BackendProtocol",
     "AsyncSubAgent",
     "CompiledSubAgent",
@@ -46,6 +48,7 @@ __all__ = [
     "FilesystemBackend",
     "ResolvedBuiltInTools",
     "SubAgent",
+    "build_advanced_agent_guardrails",
     "build_code_interpreter_middleware",
     "create_advanced_agent",
     "create_advanced_agent_graph",
