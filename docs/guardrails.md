@@ -45,7 +45,10 @@ A middleware guardrail that cannot give a verdict ends the run. It never lets th
 | The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
 | The action raises | The action's error ends the run as it is. |
 
-A Log guardrail on LLM input is the one check that runs inside the model call, before the model. If it cannot run, the model is never called, but a `ModelRetryMiddleware` listed before it retries the check and then, by default (`on_failure="continue"`), returns its error message instead of ending the run. Every other check ends the run outside the model call, where retry and fallback middleware can't catch the error.
+Where the error is raised matters when the agent also lists retry or fallback middleware before the guardrail:
+
+- **Agent and LLM checks** raise the error in the guardrail's own node, outside the model call, so `ModelRetryMiddleware` and `ModelFallbackMiddleware` can't catch it. The exception is a Log guardrail on LLM input, which runs inside the model call, before the model. If it cannot run, the model is never called, but a `ModelRetryMiddleware` listed before it retries the check and then, by default (`on_failure="continue"`), returns its error message instead of ending the run.
+- **Tool checks** raise the error inside the tool call, as a Block does, so a `ToolRetryMiddleware` listed before the guardrail catches it. By default it retries and then gives the model its error message instead of ending the run. On an input check the tool never runs. On an output check the tool runs again on every retry.
 
 The `@guardrail` decorators don't follow this yet: an evaluation error there is logged and the run continues.
 
