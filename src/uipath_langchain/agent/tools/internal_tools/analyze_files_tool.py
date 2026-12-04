@@ -1,4 +1,5 @@
 import base64
+import dataclasses
 import hashlib
 import json
 import logging
@@ -62,6 +63,7 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
 )
 from uipath_langchain.agent.tools.internal_tools.pii_masker import (
     PiiMasker,
+    _pii_file_type,
     masked_name_for,
 )
 from uipath_langchain.agent.tools.schema_editing import parse_jsonpath_segments
@@ -190,12 +192,17 @@ def _llm_call_attachments_payload(files: list[FileInfo]) -> str | None:
             SpanAttachment(
                 id=att_id,
                 file_name=name,
-                mime_type=file.mime_type,
+                mime_type=_sent_mime_type(file),
                 provider=AttachmentProvider.ORCHESTRATOR,
                 direction=AttachmentDirection.IN,
             )
         )
     return json.dumps([att.model_dump(by_alias=True) for att in attachments])
+
+
+def _sent_mime_type(file: FileInfo) -> str:
+    """The type ``file`` was sent to the model as, or would be by its name."""
+    return file.sent_mime_type or normalize_mime_type(file.mime_type, file.name)
 
 
 def _llm_call_attachment_ids(
@@ -222,7 +229,7 @@ def _llm_call_attachment_ids(
 
     for file in files:
         att_id, name = _sent_attachment(file)
-        filename = file_part_filename(name, file.mime_type)
+        filename = file_part_filename(name, _sent_mime_type(file))
         if att_id and filename is not None:
             add(filename, att_id)
     for key, att_id in _image_part_keys(message):
@@ -306,17 +313,18 @@ def _emit_pii_masking_attachments(span: otel_trace.Span, files: list[FileInfo]) 
 
     for file in files:
         original_id = _original_attachment_id(file)
+        mime_type = _declared_or_guessed_mime_type(file)
         attachments.append(
             SpanAttachment(
                 id=original_id,
                 file_name=file.name,
-                mime_type=file.mime_type,
+                mime_type=mime_type,
                 provider=AttachmentProvider.ORCHESTRATOR,
                 direction=AttachmentDirection.IN,
             )
         )
         input_files.append(
-            {"id": original_id, "fileName": file.name, "mimeType": file.mime_type}
+            {"id": original_id, "fileName": file.name, "mimeType": mime_type}
         )
 
         if file.masked_attachment_url:
@@ -330,13 +338,13 @@ def _emit_pii_masking_attachments(span: otel_trace.Span, files: list[FileInfo]) 
                 SpanAttachment(
                     id=masked_id,
                     file_name=masked_name,
-                    mime_type=file.mime_type,
+                    mime_type=mime_type,
                     provider=AttachmentProvider.ORCHESTRATOR,
                     direction=AttachmentDirection.OUT,
                 )
             )
             output_files.append(
-                {"id": masked_id, "fileName": masked_name, "mimeType": file.mime_type}
+                {"id": masked_id, "fileName": masked_name, "mimeType": mime_type}
             )
 
     _set_span_attachments(span, attachments)
@@ -430,6 +438,10 @@ def create_analyze_file_tool(
                 try:
                     analysis_task, files = await masker.apply(analysis_task, files)
                     _emit_pii_masking_attachments(pii_span, files)
+                    files = [
+                        dataclasses.replace(f, mime_type=_masked_mime_type(f))
+                        for f in files
+                    ]
                 except AgentRuntimeError as exc:
                     pii_span.record_exception(exc)
                     raise
@@ -446,6 +458,7 @@ def create_analyze_file_tool(
             HumanMessage(content=analysis_task),
             files,
             pdf_only_documents=pdf_only_documents,
+            content_typing=masker is None,
         )
 
         messages: list[AnyMessage] = [
@@ -456,7 +469,7 @@ def create_analyze_file_tool(
         config = config_without_streaming(config)
         config = _config_with_llm_call_attachments(config, files)
         # Described by the type the file is sent as, not the one it was declared as.
-        sent_types = [normalize_mime_type(f.mime_type, f.name) for f in files]
+        sent_types = [_sent_mime_type(f) for f in files]
         attachment_names = [
             describe_attachment(f.name, mime_type)
             for f, mime_type in zip(files, sent_types, strict=True)
@@ -585,11 +598,7 @@ async def resolve_attachments_to_file_infos(
             raise
 
         input_mime_type = _attachment_field(attachment, "MimeType")
-        mime_type = (
-            input_mime_type
-            if input_mime_type
-            else (mimetypes.guess_type(blob_info.name)[0] or "")
-        )
+        mime_type = input_mime_type or _guessed_mime_type(blob_info.name)
 
         file_info = FileInfo(
             url=blob_info.uri,
@@ -600,6 +609,50 @@ async def resolve_attachments_to_file_infos(
         file_infos.append(file_info)
 
     return file_infos
+
+
+def _guessed_mime_type(name: str) -> str:
+    """The type of a file declared without one, from its name.
+
+    Empty when the guess is the type :func:`normalize_mime_type` gives the
+    extension anyway, so the file stays unlabeled and its content can still
+    name its type (a PDF that kept its source name ``Budget.docx``).
+    """
+    guessed = mimetypes.guess_type(name)[0] or ""
+    by_extension = normalize_mime_type("", name)
+    if by_extension and normalize_mime_type(guessed, name) == by_extension:
+        return ""
+    return guessed
+
+
+def _declared_or_guessed_mime_type(file: FileInfo) -> str:
+    return file.mime_type or (mimetypes.guess_type(file.name)[0] or "")
+
+
+# The PII detection service's closed set of ``fileType`` values.
+_PII_FILE_TYPE_MIME_TYPES = {
+    "pdf": "application/pdf",
+    "gif": "image/gif",
+    "jpe": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+}
+
+
+def _masked_mime_type(file: FileInfo) -> str:
+    """The type a masked file is sent to the model as: the one PII detection scanned.
+
+    Read from the ``fileType`` the masker sent for ``file`` (its original name and
+    declared type), so the model is never sent another kind of file than the one the
+    scanner was told. A ``fileType`` outside the service's set, which it rejects,
+    falls back to the declared or guessed type reconciled with the extension.
+    """
+    scanned = _PII_FILE_TYPE_MIME_TYPES.get(_pii_file_type(file))
+    return scanned or normalize_mime_type(
+        _declared_or_guessed_mime_type(file), file.name
+    )
 
 
 async def _resolve_job_attachment_arguments(
@@ -614,6 +667,7 @@ async def add_files_to_message(
     files: list[FileInfo],
     *,
     pdf_only_documents: bool = False,
+    content_typing: bool = True,
 ) -> BaseMessage:
     """Add file attachments to a message.
 
@@ -623,10 +677,14 @@ async def add_files_to_message(
         pdf_only_documents: The model accepts base64 documents only as PDF, so
             other files are sent as text documents (see
             :func:`build_file_content_blocks_for`).
+        content_typing: Type a file declared with no useful type by its
+            content. Off after PII masking, which typed it by declared type and
+            name (see :func:`build_file_content_blocks_for`).
 
     Returns:
         New message of the same type with file content blocks appended. An image
         part names, in its extras, the Orchestrator attachment its bytes came from.
+        Each file's ``sent_mime_type`` is set to the type it is sent as.
     """
     if not files:
         return message
@@ -644,8 +702,11 @@ async def add_files_to_message(
             else file
         )
         blocks = await build_file_content_blocks_for(
-            llm_file, pdf_only_documents=pdf_only_documents
+            llm_file,
+            pdf_only_documents=pdf_only_documents,
+            content_typing=content_typing,
         )
+        file.sent_mime_type = llm_file.sent_mime_type
         sent_id, _ = _sent_attachment(file)
         if sent_id:
             for block in blocks:
