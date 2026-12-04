@@ -31,6 +31,7 @@ from opentelemetry.trace import (
     NonRecordingSpan,
     Span,
     SpanContext,
+    SpanKind,
     StatusCode,
     TraceFlags,
 )
@@ -210,6 +211,32 @@ class TestStages:
         assert _children(spans, container) == ["Log", "Log"]
         assert container.end_time == model_start
         assert container.status.status_code == StatusCode.OK
+
+    async def test_an_outgoing_request_does_not_end_the_container(
+        self, graph: _Graph
+    ) -> None:
+        pii = _agent_pii()
+        second = _agent_pii(name="Second PII")
+        pii_hook = _hook(pii, "_before_agent")
+        second_hook = _hook(second, "_before_agent")
+
+        with (
+            patch.object(pii, "_evaluate_guardrail", return_value=_FAILED),
+            patch.object(second, "_evaluate_guardrail", return_value=_FAILED),
+        ):
+            with graph.node(f"{pii_hook.name}.before_agent"):
+                await pii_hook.abefore_agent(_STATE, MagicMock())
+            graph._tracer.start_span(
+                "POST",
+                context=trace.set_span_in_context(graph.span),
+                kind=SpanKind.CLIENT,
+            ).end()
+            with graph.node(f"{second_hook.name}.before_agent"):
+                await second_hook.abefore_agent(_STATE, MagicMock())
+        spans = graph.finish()
+
+        [container] = _named(spans, "Agent input guardrail check")
+        assert _children(spans, container) == ["Log", "Log"]
 
     async def test_a_container_never_ends_before_its_last_check(
         self, graph: _Graph
