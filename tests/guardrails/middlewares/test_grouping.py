@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Command
 from openinference.instrumentation.langchain import (
     LangChainInstrumentor,
     get_ancestor_spans,
@@ -41,6 +42,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.core.tracing.span_utils import UiPathSpanUtils
+from uipath.platform.action_center.tasks import Task
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
@@ -1188,9 +1190,116 @@ class TestRealAgent:
             for c in _named(spans, "LLM output guardrail check")
             if c.parent is not None
         ]
-        # Both checks share the model's container; the escalation they lead to
-        # runs in the hidden node after the model, its container beside it.
-        assert sorted(parents) == ["LangGraph", "model"]
+        # An action that pauses has its output checked in a hidden node of its
+        # own after the model: both checks share one container beside it. The
+        # escalation records its span once it is decided, so none yet.
+        assert parents == ["LangGraph"]
+        assert not _named(spans, "Escalate")
+
+    @pytest.mark.parametrize(
+        ("scope", "stage", "container"),
+        [
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.PRE,
+                "Agent input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+                "LLM input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+                "LLM output guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                "Tool input guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                "Tool output guardrail check",
+            ),
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.POST,
+                "Agent output guardrail check",
+            ),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    async def test_a_decided_escalation_sits_in_its_stage_container(
+        self,
+        exporter: InMemorySpanExporter,
+        instrumented: None,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        container: str,
+    ) -> None:
+        # The span is recorded once the reviewer decides, in the resumed node.
+        guard = list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[scope],
+                action=EscalateAction(app_name="app", app_folder_path="folder"),
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+                tools=[get_weather] if scope == GuardrailScope.TOOL else None,
+                stage=stage,
+            )
+        )
+        model = _ToolCallingModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        "",
+                        tool_calls=[
+                            {
+                                "id": "t1",
+                                "name": "get_weather",
+                                "args": {"city": "a@b.com"},
+                            }
+                        ],
+                    ),
+                    AIMessage("ok a@b.com"),
+                ]
+            )
+        )
+        agent = create_agent(
+            model, tools=[get_weather], middleware=guard, checkpointer=InMemorySaver()
+        )
+        config: Any = {"configurable": {"thread_id": f"{scope.value}-{stage.value}"}}
+        verdicts = iter([_FAILED])
+
+        def first_fails(*args: Any, **kwargs: Any) -> GuardrailValidationResult:
+            return next(verdicts, _PASSED)
+
+        with (
+            patch.object(
+                escalate_module,
+                "UiPathConfig",
+                MagicMock(tenant_name=None, base_url=None),
+            ),
+            patch.object(
+                _base.BuiltInGuardrailMiddlewareMixin,
+                "_evaluate_guardrail",
+                first_fails,
+            ),
+        ):
+            first = await agent.ainvoke({"messages": [HumanMessage("a@b.com")]}, config)
+            (pending,) = first["__interrupt__"]
+            await agent.ainvoke(
+                Command(resume={pending.id: Task(action="Approve", data={})}), config
+            )
+
+        spans = list(exporter.get_finished_spans())
+        by_id = {s.context.span_id: s for s in spans}
+        (escalation,) = _named(spans, "Escalate")
+        assert escalation.parent is not None
+        assert by_id[escalation.parent.span_id].name == container
         assert not [s for s in spans if "checkpointed" in s.name]
 
 

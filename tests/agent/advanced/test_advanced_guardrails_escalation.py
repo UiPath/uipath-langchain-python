@@ -293,16 +293,24 @@ def test_subagent_tool_escalation_rejected_ends_the_run() -> None:
     assert run.calls == {}
 
 
-def test_two_parallel_escalations_resume_together() -> None:
+def test_two_parallel_tool_call_escalations_are_reviewed_in_turn() -> None:
+    # The arguments are checked after the model and reviewed in one node, one
+    # call after the other, before either tool runs.
     run = _Run(
         [_ai(_call("lookup", f"a {_FLAG}", "c1"), _call("other", f"b {_FLAG}", "c2"))],
         _escalate(["Tool"], subagents=False),
     )
     run.start()
-    pending = run.interrupts()
-    assert len(pending) == 2
+    first = run.interrupts()
+    assert len(first) == 1
 
-    final = run.resume({i.id: _APPROVE for i in pending})
+    run.resume({first[0].id: _APPROVE})
+    second = run.interrupts()
+    assert len(second) == 1
+    assert second[0].id != first[0].id
+    assert run.calls == {}
+
+    final = run.resume({second[0].id: _APPROVE})
 
     assert final["messages"][-1].content == "done"
     assert run.calls == {"lookup": [f"a {_FLAG}"], "other": [f"b {_FLAG}"]}
@@ -870,3 +878,125 @@ def test_parallel_subagents_with_an_argument_recipient_finish() -> None:
 
     assert final["messages"][-1].content == "done"
     assert final[AGENT_INPUT_STATE_KEY] == _REVIEWER_INPUT[AGENT_INPUT_STATE_KEY]
+
+
+def _fails_once(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    stage: str,
+    always: frozenset[str] = frozenset(),
+) -> list[tuple[str, str, str]]:
+    """Fake service: ``name``'s first check at ``stage`` fails, ``always``' checks
+    always fail, and any other passes.
+
+    A check evaluated again on resume would pass and let the run through.
+    """
+    from uipath.platform.guardrails.decorators import GuardrailExecutionStage
+
+    wanted = GuardrailExecutionStage(stage)
+    seen: list[tuple[str, str, str]] = []
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        at = getattr(enforcement, "stage", None)
+        at_value = at.value if at is not None else ""
+        failed = self._name in always or (
+            self._name == name
+            and at == wanted
+            and not any(n == name and s == at_value for n, s, _ in seen)
+        )
+        seen.append((self._name, at_value, str(input_data)))
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+    return seen
+
+
+@pytest.mark.parametrize("subagent", [False, True], ids=["main", "subagent"])
+def test_a_tool_result_review_does_not_run_the_tool_again(
+    monkeypatch: pytest.MonkeyPatch, subagent: bool
+) -> None:
+    seen = _fails_once(monkeypatch, "pii", "post")
+    script = [_ai(_call("lookup", "a", "c1"))]
+    run = _Run(
+        [_task("look it up"), *script] if subagent else script,
+        _escalate(["Tool"], subagents=subagent),
+    )
+    run.start()
+    assert len(run.interrupts()) == 1
+    assert run.calls == {"lookup": ["a"]}
+
+    final = run.resume(_APPROVE)
+
+    assert final["messages"][-1].content == "done"
+    assert run.calls == {"lookup": ["a"]}
+    outputs = [text for name, stage, text in seen if stage == "post"]
+    assert outputs.count(outputs[0]) == 1
+
+
+@pytest.mark.parametrize(
+    ("scope", "stage", "script"),
+    [
+        ("Agent", "pre", []),
+        ("Llm", "pre", []),
+        ("Llm", "post", [_ai(_call("lookup", "a", "c1"))]),
+        ("Tool", "pre", [_ai(_call("lookup", "a", "c1"))]),
+        ("Tool", "post", [_ai(_call("lookup", "a", "c1"))]),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_a_reject_is_read_though_the_check_would_pass_on_resume(
+    monkeypatch: pytest.MonkeyPatch, scope: str, stage: str, script: list[AIMessage]
+) -> None:
+    seen = _fails_once(monkeypatch, "pii", stage)
+    run = _Run(script, _escalate([scope], subagents=False))
+    run.start()
+    assert len(run.interrupts()) == 1
+    checks = len(seen)
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        run.resume(_REJECT)
+
+    assert exc.value.error_info.code.endswith("TERMINATION_GUARDRAIL_VIOLATION")
+    assert len(seen) == checks
+    assert run.calls.get("lookup", []) == (["a"] if stage == "post" else [])
+
+
+def test_a_log_listed_after_an_escalation_leaves_its_review_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Log also flags the answer: it used to make the escalation check it again.
+    seen = _fails_once(monkeypatch, "escalator", "post", always=frozenset({"logger"}))
+    escalator, logger_ = (
+        _pii(["Llm"]),
+        _pii(["Llm"], {"$actionType": "log", "severityLevel": "Warning"}),
+    )
+    escalator.name, logger_.name = "escalator", "logger"
+    middleware = build_advanced_agent_guardrails(
+        [escalator, logger_],
+        [
+            StructuredTool.from_function(
+                func=lambda query: "", name="lookup", description="x"
+            )
+        ],
+    ).main
+    run = _Run([AIMessage(content="an answer")], (middleware, []))
+    run.start()
+    assert len(run.interrupts()) == 1
+
+    with pytest.raises(AgentRuntimeError):
+        run.resume(_REJECT)
+
+    assert [n for n, s, _ in seen if s == "post"].count("escalator") == 1
