@@ -15,7 +15,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
-from uipath.platform.guardrails import GuardrailScope
+from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
@@ -40,6 +40,12 @@ _RULE = "The answer must be genuinely funny, clean, and on-topic."
 
 def _hook_names(middleware: Iterable[Any]) -> list[str]:
     return [inst.name for inst in middleware]
+
+
+def _built_in(middleware: Any) -> BuiltInValidatorGuardrail:
+    guardrail = middleware._guardrail
+    assert isinstance(guardrail, BuiltInValidatorGuardrail)
+    return guardrail
 
 
 def _make_mw(
@@ -79,12 +85,12 @@ def _make_tool_request(
 # --- (a) builds the right BuiltInValidatorGuardrail -------------------------
 class TestGuardrailConstruction:
     def test_validator_type_and_kind(self) -> None:
-        g = _make_mw()._guardrail
+        g = _built_in(_make_mw())
         assert g.guardrail_type == "builtInValidator"
         assert g.validator_type == "llm_as_judge"
 
     def test_required_parameters(self) -> None:
-        params = {p.id: p for p in _make_mw()._guardrail.validator_parameters}
+        params = {p.id: p for p in _built_in(_make_mw()).validator_parameters}
         assert params["guardrailText"].parameter_type == "text"
         assert params["guardrailText"].value == _RULE
         assert params["model"].parameter_type == "enum"
@@ -94,16 +100,18 @@ class TestGuardrailConstruction:
 
     def test_example_parameters_included_only_when_present(self) -> None:
         # No examples passed -> no text-list params.
-        ids = {p.id for p in _make_mw()._guardrail.validator_parameters}
+        ids = {p.id for p in _built_in(_make_mw()).validator_parameters}
         assert "positiveExamples" not in ids
         assert "negativeExamples" not in ids
 
         params = {
             p.id: p
-            for p in _make_mw(
-                positive_examples=["a clean pun"],
-                negative_examples=["not a joke"],
-            )._guardrail.validator_parameters
+            for p in _built_in(
+                _make_mw(
+                    positive_examples=["a clean pun"],
+                    negative_examples=["not a joke"],
+                )
+            ).validator_parameters
         }
         assert params["positiveExamples"].parameter_type == "text-list"
         assert params["positiveExamples"].value == ["a clean pun"]

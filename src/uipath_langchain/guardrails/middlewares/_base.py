@@ -31,6 +31,8 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 from uipath.core.guardrails import (
+    DeterministicGuardrail,
+    DeterministicGuardrailsService,
     GuardrailScope,
     GuardrailValidationResult,
     GuardrailValidationResultType,
@@ -79,7 +81,11 @@ from ._grouping import (
     guardrails_in_use,
     register_guardrail_node,
 )
-from ._spans import guardrail_action_span
+from ._spans import (
+    guardrail_action_span,
+    guardrail_evaluation_span,
+    set_validation_result,
+)
 from ._utils import (
     convert_block_exception,
     create_modified_tool_request,
@@ -322,6 +328,12 @@ def _get_tool_message_content(result: ToolMessage | Command[Any]) -> Any:
     return None
 
 
+def _dict_args(request: ToolCallRequest) -> dict[str, Any] | None:
+    """The call's arguments, when they are an object."""
+    args = request.tool_call.get("args")
+    return args if isinstance(args, dict) else None
+
+
 def _parse_str_content(content: str) -> dict[str, Any]:
     """Parse a string into a dict, trying JSON then ast.literal_eval."""
     try:
@@ -361,7 +373,9 @@ class BuiltInGuardrailMiddlewareMixin:
     """Mixin providing shared evaluation logic for built-in guardrail middlewares.
 
     Subclasses must set:
-        _guardrail (BuiltInValidatorGuardrail): The guardrail configuration.
+        _guardrail (BuiltInValidatorGuardrail | DeterministicGuardrail): The
+            guardrail configuration. A ``DeterministicGuardrail`` is an
+            ``agent.json`` custom guardrail: Tool scope only, its rules run locally.
         _name (str): The guardrail name used in log messages.
         action (GuardrailAction): The action to take on violation.
         _tool_names (list[str] | None): Tool names to intercept; None skips all tools.
@@ -373,7 +387,7 @@ class BuiltInGuardrailMiddlewareMixin:
             ``detectionScope`` parameter.
     """
 
-    _guardrail: BuiltInValidatorGuardrail
+    _guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail
     _name: str
     action: GuardrailAction
     scopes: Sequence[GuardrailScope]
@@ -436,6 +450,12 @@ class BuiltInGuardrailMiddlewareMixin:
         Shared by the multi-scope built-in middlewares (PII / harmful content /
         LLM-as-judge) so their scope wiring stays consistent.
         """
+        if isinstance(self._guardrail, DeterministicGuardrail) and any(
+            scope != GuardrailScope.TOOL for scope in self.scopes
+        ):
+            raise ValueError(
+                f"Custom guardrail '{self._name}' can only be used with Tool scope."
+            )
         instances: list[AgentMiddleware] = []
         if GuardrailScope.AGENT in self.scopes:
             instances.extend(
@@ -470,7 +490,11 @@ class BuiltInGuardrailMiddlewareMixin:
             stage=stage,
             action=self.action,
             guardrail_name=self._name,
-            guardrail_type=self._guardrail.validator_type,
+            guardrail_type=(
+                "custom"
+                if isinstance(self._guardrail, DeterministicGuardrail)
+                else self._guardrail.validator_type
+            ),
         )
 
     def _evaluate_guardrail(
@@ -511,16 +535,17 @@ class BuiltInGuardrailMiddlewareMixin:
         enforcement: EnforcementContext | None = None,
     ) -> GuardrailValidationResult:
         """Ask the guardrail service for a verdict; any failure raises."""
+        guardrail = cast(BuiltInValidatorGuardrail, self._guardrail)
         evaluate = partial(
             self._send_for_evaluation,
             self._get_uipath(),
             input_data,
             enforcement.evaluation_options() if enforcement else {},
         )
-        files_apply = detection_scope_includes_files(self._guardrail)
+        files_apply = detection_scope_includes_files(guardrail)
         files_requested = files_apply and (
             self.detection_scope in (DetectionScope.FILES, DetectionScope.BOTH)
-            or _declares_detection_scope(self._guardrail)
+            or _declares_detection_scope(guardrail)
         )
         if not files_apply or attachments is None:
             return evaluate()
@@ -548,12 +573,78 @@ class BuiltInGuardrailMiddlewareMixin:
         """Send one evaluation request; a centralized block raises its violation."""
         try:
             return uipath.guardrails.evaluate_guardrail(
-                input_data, self._guardrail, **files, **options
+                input_data,
+                cast(BuiltInValidatorGuardrail, self._guardrail),
+                **files,
+                **options,
             )
         except EnrichedException as exc:
             if (blocked := centralized_guardrail_error(exc)) is not None:
                 raise blocked from exc
             raise
+
+    def _evaluate_rules(
+        self,
+        input_data: str | dict[str, Any],
+        tool_args: dict[str, Any] | None,
+        *,
+        enforcement: EnforcementContext,
+    ) -> GuardrailValidationResult:
+        """Evaluate a custom guardrail's rules locally, as the standard path does.
+
+        Before the tool runs ``input_data`` is the call's arguments. After it ran
+        ``input_data`` is the tool's output and ``tool_args`` the arguments the
+        tool received, so a rule can combine both. A rule engine that raises ends
+        the run with ``TERMINATION_GUARDRAIL_ERROR``.
+        """
+        guardrail = cast(DeterministicGuardrail, self._guardrail)
+        service = DeterministicGuardrailsService()
+        data = input_data if isinstance(input_data, dict) else {"input": input_data}
+        with guardrail_evaluation_span(self._name, guardrail.description) as span:
+            try:
+                if enforcement.stage == GuardrailExecutionStage.POST:
+                    result = service.evaluate_post_deterministic_guardrail(
+                        input_data=tool_args or {},
+                        output_data=data,
+                        guardrail=guardrail,
+                    )
+                else:
+                    result = service.evaluate_pre_deterministic_guardrail(
+                        input_data=data, guardrail=guardrail
+                    )
+            except Exception as exc:
+                # The engine's message can quote the checked tool data, so only its
+                # type is logged or raised, and the cause is not chained.
+                error_type = type(exc).__name__
+                logger.error(
+                    "Guardrail '%s' could not be evaluated (%s)", self._name, error_type
+                )
+                raise AgentRuntimeError(
+                    code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+                    title="Guardrail could not be evaluated",
+                    detail=(
+                        f"Guardrail '{self._name}' could not be evaluated "
+                        f"({error_type})."
+                    ),
+                    category=UiPathErrorCategory.SYSTEM,
+                ) from None
+            set_validation_result(span, result, enforcement)
+        return result
+
+    def _evaluate_tool_call(
+        self,
+        stage: GuardrailExecutionStage,
+        input_data: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None,
+        tool_args: dict[str, Any] | None,
+    ) -> GuardrailValidationResult:
+        """Evaluate one Tool scope check: custom rules locally, others via the API."""
+        enforcement = self._enforcement(GuardrailScope.TOOL, stage)
+        if isinstance(self._guardrail, DeterministicGuardrail):
+            return self._evaluate_rules(input_data, tool_args, enforcement=enforcement)
+        return self._evaluate_guardrail(
+            input_data, attachments, enforcement=enforcement
+        )
 
     def _attachments_for(
         self,
@@ -574,7 +665,8 @@ class BuiltInGuardrailMiddlewareMixin:
         state cannot be read, so the text is evaluated as before instead of failing.
         """
         if (
-            self.detection_scope is DetectionScope.TEXT
+            isinstance(self._guardrail, DeterministicGuardrail)
+            or self.detection_scope is DetectionScope.TEXT
             or not detection_scope_includes_files(self._guardrail)
         ):
             return None
@@ -707,12 +799,11 @@ class BuiltInGuardrailMiddlewareMixin:
                     call_id=tool_call.get("id"),
                 ):
                     result = await asyncio.to_thread(
-                        self._evaluate_guardrail,
+                        self._evaluate_tool_call,
+                        GuardrailExecutionStage.PRE,
                         input_data,
                         attachments,
-                        enforcement=self._enforcement(
-                            GuardrailScope.TOOL, GuardrailExecutionStage.PRE
-                        ),
+                        None,
                     )
                     modified_input = self._handle_validation_result(
                         result,
@@ -748,12 +839,11 @@ class BuiltInGuardrailMiddlewareMixin:
                         call_id=tool_call.get("id"),
                     ):
                         result = await asyncio.to_thread(
-                            self._evaluate_guardrail,
+                            self._evaluate_tool_call,
+                            GuardrailExecutionStage.POST,
                             output_data,
                             attachments,
-                            enforcement=self._enforcement(
-                                GuardrailScope.TOOL, GuardrailExecutionStage.POST
-                            ),
+                            _dict_args(request),
                         )
                         modified_output = self._handle_validation_result(
                             result,

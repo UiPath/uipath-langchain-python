@@ -56,7 +56,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         tool_names: Sequence[str] | None = None,
     ) -> None:
         """Build the hooks for ``scopes``."""
-        self._guardrail = guardrail  # type: ignore[assignment]
+        self._guardrail = guardrail
         self._name = guardrail.name
         self.action = action
         self.scopes = list(scopes)
