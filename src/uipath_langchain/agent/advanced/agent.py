@@ -73,6 +73,7 @@ from .built_in_tools import (
     BuiltInToolFilterMiddleware,
     ResolvedBuiltInTools,
 )
+from .guardrails._escalate import AGENT_INPUT_STATE_KEY, AgentInputStateMiddleware
 from .job_attachments_middleware import (
     JOB_ATTACHMENTS_STATE_KEY,
     JobAttachmentsMiddleware,
@@ -628,6 +629,7 @@ def create_advanced_agent(
     initial_message_count_key: str | None = None,
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Create a deepagents agent with planning, filesystem, and sub-agent tools.
 
@@ -657,6 +659,8 @@ def create_advanced_agent(
     drops ``memory``, which the model writes with them. A compiled or remote
     subagent, or a ``SubAgentMiddleware`` in ``middleware``, is rejected while
     ``built_in_tools`` is given: its subagents keep their own tools.
+
+    ``subagent_middleware`` goes on every declarative subagent.
     """
     tools = [
         tool.with_workspace(backend)
@@ -688,7 +692,7 @@ def create_advanced_agent(
             subagents,
             tools,
             skills,
-            [*subagent_budget, *shared_middleware],
+            [*subagent_budget, *subagent_middleware, *shared_middleware],
             leading_middleware=tool_filter,
         ),
         backend=backend,
@@ -720,6 +724,7 @@ def create_advanced_agent_graph(
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that maps typed I/O to/from messages.
 
@@ -763,6 +768,7 @@ def create_advanced_agent_graph(
         max_iterations=max_iterations,
         unforced_tool_choice=unforced_tool_choice,
         built_in_tools=built_in_tools,
+        subagent_middleware=subagent_middleware,
     )
 
     output_file_retries_key = get_unique_model_field_name(
@@ -775,6 +781,11 @@ def create_advanced_agent_graph(
         get_job_attachment_paths(input_schema) if input_schema is not None else []
     )
     state_fields[JOB_ATTACHMENTS_STATE_KEY] = (dict[str, dict[str, Any]], {})
+    keeps_agent_input = any(
+        isinstance(m, AgentInputStateMiddleware) for m in middleware
+    )
+    if keeps_agent_input:
+        state_fields[AGENT_INPUT_STATE_KEY] = (dict[str, Any], {})
 
     wrapper_state = create_state_with_input(input_schema)
     if state_fields:
@@ -794,6 +805,8 @@ def create_advanced_agent_graph(
             else {}
         )
         update: dict[str, Any] = {}
+        if keeps_agent_input:
+            update[AGENT_INPUT_STATE_KEY] = dict(input_args)
         if attachment_paths and input_schema is not None:
             update[JOB_ATTACHMENTS_STATE_KEY] = dump_attachments(
                 {

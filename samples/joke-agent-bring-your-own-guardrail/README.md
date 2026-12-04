@@ -111,7 +111,8 @@ ignored. Verified end to end against a live configuration:
   scope for both PRE and POST, exactly like the built-in ones; this sample guards AGENT via
   middleware and LLM via the decorator.
 - `ByoValidator` instances are reusable — declare once, stack on multiple targets.
-- A removed or disabled configuration also returns an error result; both flavors fail open
-  and log the details.
+- A removed or disabled configuration also returns an error result. The middleware flavor
+  runs the action on `PROVIDER_ERROR` and ends the run on `FEATURE_DISABLED` or a service
+  error; the decorator flavor logs the details and continues.
 
 See [docs/guardrails.md](../../docs/guardrails.md) for the full guardrails guide.
