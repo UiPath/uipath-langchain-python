@@ -56,10 +56,12 @@ def _field_annotations(cls: type) -> list[Any]:
 
 
 def _collect_declared_types(annotation: Any, found: set[type]) -> None:
-    """Add the models, dataclasses and enums that ``annotation`` declares.
+    """Add the classes that ``annotation`` declares to ``found``.
 
-    Follows containers, unions and the fields of every class found, so a nested
-    enum is collected along with the model that holds it.
+    Follows containers, unions and the fields of every model, dataclass and
+    TypedDict found, so a nested enum is collected along with the model that holds
+    it. Each class is walked once, which ends the walk of a schema that refers to
+    itself.
     """
     if get_origin(annotation) is not None:
         for arg in get_args(annotation):
@@ -73,10 +75,13 @@ def _collect_declared_types(annotation: Any, found: set[type]) -> None:
     if issubclass(annotation, Enum):
         found.add(annotation)
         return
-    if issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation):
-        found.add(annotation)
-    elif not is_typeddict(annotation):
+    if not (
+        issubclass(annotation, BaseModel)
+        or dataclasses.is_dataclass(annotation)
+        or is_typeddict(annotation)
+    ):
         return
+    found.add(annotation)
     for field_annotation in _field_annotations(annotation):
         _collect_declared_types(field_annotation, found)
 
@@ -85,7 +90,10 @@ def _type_keys(roots: list[Any]) -> frozenset[TypeKey]:
     found: set[type] = set()
     for root in roots:
         _collect_declared_types(root, found)
-    return frozenset((cls.__module__, cls.__name__) for cls in found)
+    # A TypedDict is saved as a plain dict: it is walked for its fields, not registered.
+    return frozenset(
+        (cls.__module__, cls.__name__) for cls in found if not is_typeddict(cls)
+    )
 
 
 @cache

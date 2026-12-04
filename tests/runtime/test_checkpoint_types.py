@@ -45,6 +45,7 @@ from uipath.platform.context_grounding import (
 )
 from uipath.platform.orchestrator import Job
 
+from uipath_langchain.runtime import checkpoint_types
 from uipath_langchain.runtime.checkpoint_types import allow_checkpoint_types
 
 
@@ -161,6 +162,12 @@ class _ReviewState(TypedDict, total=False):
     notes: list[_Note]
 
 
+class _Tree(TypedDict, total=False):
+    left: "_Tree"
+    right: "_Tree"
+    note: _Note
+
+
 class _Undeclared(BaseModel):
     name: str
 
@@ -187,6 +194,26 @@ def test_blocking_saver_rebuilds_the_types_a_graph_schema_declares(value: Any) -
 
     assert type(restored) is type(value)
     assert restored == value
+
+
+def test_schema_that_refers_to_itself_is_walked_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    walked: list[type] = []
+    field_annotations = checkpoint_types._field_annotations
+
+    def record(cls: type) -> list[Any]:
+        # Fail here rather than walk the schema without end.
+        assert cls not in walked, f"{cls.__name__} is walked again"
+        walked.append(cls)
+        return field_annotations(cls)
+
+    monkeypatch.setattr(checkpoint_types, "_field_annotations", record)
+
+    saver = allow_checkpoint_types(_blocking_saver(), StateGraph(_Tree))
+
+    assert _Tree in walked
+    assert _reload(saver, _Note(text="call back")) == _Note(text="call back")
 
 
 def test_blocking_saver_still_blocks_a_type_nothing_declares() -> None:
