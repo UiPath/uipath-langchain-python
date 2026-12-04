@@ -24,7 +24,13 @@ from langgraph.errors import GraphBubbleUp
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, StatusCode
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    Span,
+    SpanContext,
+    SpanKind,
+    StatusCode,
+)
 from uipath.core.guardrails import GuardrailScope
 from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
@@ -415,6 +421,8 @@ class GuardrailStageCloser(SpanProcessor):
         self, span: ReadableSpan, parent_context: otel_context.Context | None = None
     ) -> None:
         if not _state.containers or span.parent is None:
+            return
+        if span.kind is SpanKind.CLIENT:
             return
         with _state.lock:
             container = _state.containers.get(span.parent.span_id)
