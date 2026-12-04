@@ -768,26 +768,8 @@ class BuiltInGuardrailMiddlewareMixin:
 
                 async def _after_agent_func(
                     state: AgentState[Any], runtime: Runtime
-                ) -> None:
-                    # POST validates the agent's OUTPUT — the final AI message —
-                    # not the whole conversation, so the flagged content maps back
-                    # to a single message (an escalation's ReviewedOutputs edit can
-                    # be applied) and the original input is carried separately as
-                    # input_text. Mirrors the LLM-scope output check.
-                    messages = state.get("messages", [])
-                    ai_messages = [m for m in messages if isinstance(m, AIMessage)]
-                    if ai_messages:
-                        mw._check_messages(
-                            [ai_messages[-1]],
-                            scope=GuardrailScope.AGENT,
-                            stage=GuardrailExecutionStage.POST,
-                            input_text=mw._last_input_text(messages),
-                            attachments=mw._attachments_for(
-                                scope=GuardrailScope.AGENT,
-                                stage=GuardrailExecutionStage.POST,
-                                state=state,
-                            ),
-                        )
+                ) -> dict[str, Any] | None:
+                    return mw._check_agent_output(state)
 
                 _after_agent_func.__name__ = f"{guardrail_name}_after_agent"
                 register_guardrail_node(
@@ -1041,6 +1023,29 @@ class BuiltInGuardrailMiddlewareMixin:
             beside_node=True,
         )
         return None if rechecked is None else {**violation, **rechecked}
+
+    def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Check the agent's output at Agent POST; return any state update."""
+        # POST validates the agent's OUTPUT — the final AI message —
+        # not the whole conversation, so the flagged content maps back
+        # to a single message (an escalation's ReviewedOutputs edit can
+        # be applied) and the original input is carried separately as
+        # input_text. Mirrors the LLM-scope output check.
+        messages = state.get("messages", [])
+        ai_messages = [m for m in messages if isinstance(m, AIMessage)]
+        if ai_messages:
+            self._check_messages(
+                [ai_messages[-1]],
+                scope=GuardrailScope.AGENT,
+                stage=GuardrailExecutionStage.POST,
+                input_text=self._last_input_text(messages),
+                attachments=self._attachments_for(
+                    scope=GuardrailScope.AGENT,
+                    stage=GuardrailExecutionStage.POST,
+                    state=state,
+                ),
+            )
+        return None
 
     def _last_input_text(self, messages: Sequence[BaseMessage]) -> str | None:
         """Return the last HumanMessage text — the input for a POST check.
