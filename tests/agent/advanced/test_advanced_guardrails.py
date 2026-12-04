@@ -871,7 +871,7 @@ def _no_verdict_at(
             raise outcome
         return outcome
 
-    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_verdict_for", fake)
     return hit
 
 

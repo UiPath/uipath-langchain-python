@@ -34,6 +34,19 @@ agent = create_agent(
 )
 ```
 
+### When a check cannot run
+
+A middleware guardrail that cannot give a verdict ends the run. It never lets the content through unchecked, as on low-code agents.
+
+| What happened | How the run ends |
+|---|---|
+| The guardrail service call fails (HTTP error, timeout, network error, or no client because the run isn't signed in) | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. The detail names the guardrail and the cause, and `status` carries the HTTP status when there is one. |
+| The service answers `ENTITLEMENTS_MISSING` or `FEATURE_DISABLED` | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_VIOLATION` and the service's reason as the detail. |
+| The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
+| The action raises | The action's error ends the run as it is. |
+
+The `@guardrail` decorators don't follow this yet: an evaluation error there is logged and the run continues.
+
 ### Imports
 
 ```python
@@ -339,7 +352,7 @@ Notes:
 - **The name is the identity.** Validator names are unique per tenant, so the name alone resolves the configuration; the connection comes from the configuration, so an admin rebind is always honored.
 - **You choose the scopes and stages.** BYOG validators are not scope- or stage-restricted: like the built-in validators they are available on AGENT, LLM and TOOL scope for both PRE and POST, and it is up to you which ones to register. The entry's `AllowedScopes` / `GuardrailStages` in the CLI output confirm what a given validator accepts.
 - **Parameters are connector-defined.** Pass `validator_parameters` as raw parameter values when your connector expects them; there is no static schema on the client. See [Tuning a BYOG validator](#tuning-a-byog-validator) below.
-- **Error semantics.** A removed or disabled configuration, BYOG not being enabled for the tenant, or a vendor failure (with fallback off) returns `PROVIDER_ERROR`/`FEATURE_DISABLED` — the middleware treats these like any non-failed result (fail-open) and logs the details. Fallback to the UiPath-managed validator (`FallbackOnUiPath`) applies only when the configuration's validator type maps to an out-of-the-box validator.
+- **Error semantics.** A removed or disabled configuration or a vendor failure (with fallback off) returns `PROVIDER_ERROR`, which counts as a failed check, so the action runs. BYOG not being enabled for the tenant returns `FEATURE_DISABLED`, which ends the run. See [When a check cannot run](#when-a-check-cannot-run). Fallback to the UiPath-managed validator (`FallbackOnUiPath`) applies only when the configuration's validator type maps to an out-of-the-box validator.
 
 #### Tuning a BYOG validator
 

@@ -217,16 +217,16 @@ class TestGraphBubbleUpReraised:
                     stage=GuardrailExecutionStage.PRE,
                 )
 
-    def test_check_messages_still_swallows_generic_exception(self) -> None:
+    def test_check_messages_lets_an_action_error_through(self) -> None:
         action = _RecordingAction(raise_exc=RuntimeError("boom"))
         mw = _message_mw(action)
         with patch.object(mw, "_evaluate_guardrail", return_value=_FAILED):
-            # Generic errors stay swallowed/logged (no raise) — regression guard.
-            mw._check_messages(
-                [HumanMessage(content="a@b.com")],
-                scope=GuardrailScope.AGENT,
-                stage=GuardrailExecutionStage.PRE,
-            )
+            with pytest.raises(RuntimeError, match="boom"):
+                mw._check_messages(
+                    [HumanMessage(content="a@b.com")],
+                    scope=GuardrailScope.AGENT,
+                    stage=GuardrailExecutionStage.PRE,
+                )
 
     @pytest.mark.asyncio
     async def test_run_tool_guardrail_reraises_graph_interrupt(self) -> None:

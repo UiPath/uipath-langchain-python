@@ -48,12 +48,14 @@ from uipath.platform.guardrails.decorators import (
     LogAction,
 )
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
+from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
     referenced_guardrail_attachments,
 )
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
+    AgentRuntimeErrorCode,
     centralized_guardrail_error,
 )
 
@@ -89,6 +91,40 @@ logger = logging.getLogger(__name__)
 
 
 _OUTPUT_ACTIONS_KEY = "uipath_guardrail_output_actions"
+
+_VERDICTS = (
+    GuardrailValidationResultType.PASSED,
+    GuardrailValidationResultType.VALIDATION_FAILED,
+)
+
+
+def _evaluation_error(guardrail_name: str, error: Exception) -> AgentRuntimeError:
+    """The error that ends the run when a guardrail could not be evaluated."""
+    status = getattr(error, "status_code", None)
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title="Guardrail could not be evaluated",
+        detail=f"Guardrail '{guardrail_name}' could not be evaluated: {error}",
+        category=UiPathErrorCategory.SYSTEM,
+        status=status if isinstance(status, int) and status > 0 else None,
+    )
+
+
+def _require_verdict(result: GuardrailValidationResult) -> None:
+    """End the run on a result that is neither a pass nor a failure.
+
+    ``ENTITLEMENTS_MISSING`` and ``FEATURE_DISABLED`` end it the way the
+    low-code guardrail nodes do.
+    """
+    if result.result in _VERDICTS:
+        return
+    raise AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title="Guardrail validation error",
+        detail=result.reason
+        or f"Guardrail validation returned unexpected result: {result.result.value}",
+        category=UiPathErrorCategory.DEPLOYMENT,
+    )
 
 
 def _merge_output_actions(
@@ -435,7 +471,25 @@ class BuiltInGuardrailMiddlewareMixin:
         organization's AI Trust Layer policy blocked is not retried: it stops the run.
         ``enforcement`` adds the check's ``scope``, ``execution_stage`` and
         ``action_type`` to the request.
+
+        A check that cannot run never lets the content through, as on low-code
+        agents: any other error ends the run with ``TERMINATION_GUARDRAIL_ERROR``.
         """
+        try:
+            return self._verdict_for(input_data, attachments, enforcement=enforcement)
+        except (AgentRuntimeError, GraphBubbleUp):
+            raise
+        except Exception as exc:
+            raise _evaluation_error(self._name, exc) from exc
+
+    def _verdict_for(
+        self,
+        input_data: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None = None,
+        *,
+        enforcement: EnforcementContext | None = None,
+    ) -> GuardrailValidationResult:
+        """Ask the guardrail service for a verdict; any failure raises."""
         uipath = self._get_uipath()
         options = enforcement.evaluation_options() if enforcement else {}
 
@@ -542,8 +596,9 @@ class BuiltInGuardrailMiddlewareMixin:
         guardrail's description, plus the original ``input_payload`` on a POST
         output check) for the duration of the action call so context-aware
         actions (e.g. ``EscalateAction``) can read it instead of requiring it to
-        be hardcoded.
+        be hardcoded. A result without a verdict ends the run.
         """
+        _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
             return None
         token = _action_context.set(
@@ -639,17 +694,6 @@ class BuiltInGuardrailMiddlewareMixin:
                     request = create_modified_tool_request(request, modified_input)
             except GuardrailBlockException as exc:
                 raise convert_block_exception(exc) from exc
-            except AgentRuntimeError:
-                raise
-            except GraphBubbleUp:
-                # LangGraph control-flow signals (e.g. interrupt() from an
-                # escalation action). Must bubble up so the run can suspend.
-                raise
-            except Exception:
-                logger.exception(
-                    f"Error evaluating '{self._name}' guardrail (PRE)"
-                    f" for tool '{tool_name}'"
-                )
 
         tool_result = await handler(request)
 
@@ -687,7 +731,7 @@ class BuiltInGuardrailMiddlewareMixin:
                             stage=GuardrailExecutionStage.POST,
                             component=tool_name,
                             input_payload=json.dumps(
-                                self._extract_tool_input_data(request)
+                                self._extract_tool_input_data(request), default=str
                             ),
                         )
                     if modified_output is not None:
@@ -696,17 +740,6 @@ class BuiltInGuardrailMiddlewareMixin:
                         )
                 except GuardrailBlockException as exc:
                     raise convert_block_exception(exc) from exc
-                except AgentRuntimeError:
-                    raise
-                except GraphBubbleUp:
-                    # LangGraph control-flow signals (e.g. interrupt() from an
-                    # escalation action). Must bubble up so the run can suspend.
-                    raise
-                except Exception:
-                    logger.exception(
-                        f"Error evaluating '{self._name}' guardrail (POST)"
-                        f" for tool '{tool_name}'"
-                    )
 
         return tool_result
 
@@ -957,6 +990,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 result = self._evaluate_guardrail(
                     payload, attachments, enforcement=self._enforcement(scope, stage)
                 )
+            _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
                 return {
                     "result": result.model_dump(mode="json"),
@@ -1070,19 +1104,11 @@ class BuiltInGuardrailMiddlewareMixin:
 
     @contextmanager
     def _guardrail_errors(self) -> Generator[None]:
-        """Let a block, a runtime error or a pause through; log anything else."""
+        """Turn an action's block into the run's guardrail violation."""
         try:
             yield
         except GuardrailBlockException as exc:
             raise convert_block_exception(exc) from exc
-        except AgentRuntimeError:
-            raise
-        except GraphBubbleUp:
-            # LangGraph control-flow signals (e.g. interrupt() from an
-            # escalation action). Must bubble up so the run can suspend.
-            raise
-        except Exception:
-            logger.exception(f"Error evaluating guardrail '{self._name}'")
 
     def _check_messages(
         self,

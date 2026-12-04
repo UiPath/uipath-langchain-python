@@ -33,6 +33,9 @@ from uipath_langchain.guardrails.models import PIIDetectionEntity
 # ---------------------------------------------------------------------------
 
 _LOG = LogAction()
+_GUARDRAIL_ERROR = AgentRuntimeError.full_code(
+    AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+)
 
 _PASSED = GuardrailValidationResult(
     result=GuardrailValidationResultType.PASSED, reason=""
@@ -287,18 +290,18 @@ class TestRunToolGuardrail:
         mock_handler.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_pre_generic_exception_logged_not_raised(self) -> None:
+    async def test_pre_evaluation_error_ends_the_run(self) -> None:
         mw = _make_middleware(stage=GuardrailExecutionStage.PRE)
         request = _make_request()
-        expected_result = _make_tool_message()
-        mock_handler = AsyncMock(return_value=expected_result)
+        mock_handler = AsyncMock(return_value=_make_tool_message())
 
-        with patch.object(mw, "_evaluate_guardrail", side_effect=RuntimeError("oops")):
-            result = await mw._run_tool_guardrail(request, mock_handler)
+        with patch.object(mw, "_verdict_for", side_effect=RuntimeError("oops")):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await mw._run_tool_guardrail(request, mock_handler)
 
-        # Handler still ran, result returned
-        mock_handler.assert_called_once()
-        assert result is expected_result
+        mock_handler.assert_not_called()
+        assert exc_info.value.error_info.code == _GUARDRAIL_ERROR
+        assert "oops" in exc_info.value.error_info.detail
 
     @pytest.mark.asyncio
     async def test_pre_no_modification_when_none_returned(self) -> None:
@@ -380,17 +383,16 @@ class TestRunToolGuardrail:
         assert exc_info.value is runtime_err
 
     @pytest.mark.asyncio
-    async def test_post_generic_exception_logged_not_raised(self) -> None:
+    async def test_post_evaluation_error_ends_the_run(self) -> None:
         mw = _make_middleware(stage=GuardrailExecutionStage.POST)
         request = _make_request()
-        expected_result = _make_tool_message('{"x": 1}')
-        mock_handler = AsyncMock(return_value=expected_result)
+        mock_handler = AsyncMock(return_value=_make_tool_message('{"x": 1}'))
 
-        with patch.object(mw, "_evaluate_guardrail", side_effect=RuntimeError("boom")):
-            result = await mw._run_tool_guardrail(request, mock_handler)
+        with patch.object(mw, "_verdict_for", side_effect=RuntimeError("boom")):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await mw._run_tool_guardrail(request, mock_handler)
 
-        # Result unchanged when POST raises generic exception
-        assert result is expected_result
+        assert exc_info.value.error_info.code == _GUARDRAIL_ERROR
 
     @pytest.mark.asyncio
     async def test_post_no_modification_when_none_returned(self) -> None:
@@ -547,13 +549,15 @@ class TestCheckMessages:
 
         assert exc_info.value is runtime_err
 
-    def test_generic_exception_logged_not_raised(self) -> None:
+    def test_evaluation_error_ends_the_run(self) -> None:
         from langchain_core.messages import HumanMessage
 
         mw = _make_middleware()
 
         with patch.object(
-            mw, "_evaluate_guardrail", side_effect=RuntimeError("network error")
+            mw, "_verdict_for", side_effect=RuntimeError("network error")
         ):
-            # Should not raise — exception is swallowed and logged
-            mw._check_messages([HumanMessage(content="hello")])
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                mw._check_messages([HumanMessage(content="hello")])
+
+        assert exc_info.value.error_info.code == _GUARDRAIL_ERROR
