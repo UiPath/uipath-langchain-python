@@ -8,6 +8,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
+from functools import partial
 from typing import Annotated, Any, Literal, NotRequired, Sequence, cast
 from uuid import uuid4
 
@@ -48,12 +49,14 @@ from uipath.platform.guardrails.decorators import (
     LogAction,
 )
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
+from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
     referenced_guardrail_attachments,
 )
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
+    AgentRuntimeErrorCode,
     centralized_guardrail_error,
 )
 
@@ -89,6 +92,60 @@ logger = logging.getLogger(__name__)
 
 
 _OUTPUT_ACTIONS_KEY = "uipath_guardrail_output_actions"
+
+_VERDICTS = (
+    GuardrailValidationResultType.PASSED,
+    GuardrailValidationResultType.VALIDATION_FAILED,
+)
+
+
+def _evaluation_error(guardrail_name: str, error: Exception) -> AgentRuntimeError:
+    """The error that ends the run when a guardrail could not be evaluated."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    cause = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title="Guardrail could not be evaluated",
+        detail=f"Guardrail '{guardrail_name}' could not be evaluated: {cause}",
+        category=UiPathErrorCategory.SYSTEM,
+        status=status if isinstance(status, int) and status > 0 else None,
+    )
+
+
+def _saved_error(error: AgentRuntimeError) -> dict[str, Any]:
+    """``error`` as checkpointable state, for a node after the model call to raise."""
+    return error.error_info.model_dump(mode="json")
+
+
+def _restored_error(saved: Mapping[str, Any]) -> AgentRuntimeError:
+    """The error ``_saved_error`` saved."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode(saved["code"].removeprefix("AGENT_RUNTIME.")),
+        title=saved["title"],
+        detail=saved["detail"],
+        category=UiPathErrorCategory(saved["category"]),
+        status=saved.get("status"),
+        should_wrap=False,
+    )
+
+
+def _require_verdict(result: GuardrailValidationResult) -> None:
+    """End the run on a result that is neither a pass nor a failure.
+
+    ``ENTITLEMENTS_MISSING`` and ``FEATURE_DISABLED`` end it the way the
+    low-code guardrail nodes do.
+    """
+    if result.result in _VERDICTS:
+        return
+    raise AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title="Guardrail validation error",
+        detail=result.reason
+        or f"Guardrail validation returned unexpected result: {result.result.value}",
+        category=UiPathErrorCategory.DEPLOYMENT,
+    )
 
 
 def _merge_output_actions(
@@ -435,20 +492,31 @@ class BuiltInGuardrailMiddlewareMixin:
         organization's AI Trust Layer policy blocked is not retried: it stops the run.
         ``enforcement`` adds the check's ``scope``, ``execution_stage`` and
         ``action_type`` to the request.
+
+        A check that cannot run never lets the content through, as on low-code
+        agents: any other error ends the run with ``TERMINATION_GUARDRAIL_ERROR``.
         """
-        uipath = self._get_uipath()
-        options = enforcement.evaluation_options() if enforcement else {}
+        try:
+            return self._verdict_for(input_data, attachments, enforcement=enforcement)
+        except (AgentRuntimeError, GraphBubbleUp):
+            raise
+        except Exception as exc:
+            raise _evaluation_error(self._name, exc) from exc
 
-        def evaluate(**files: Any) -> GuardrailValidationResult:
-            try:
-                return uipath.guardrails.evaluate_guardrail(
-                    input_data, self._guardrail, **files, **options
-                )
-            except EnrichedException as exc:
-                if (blocked := centralized_guardrail_error(exc)) is not None:
-                    raise blocked from exc
-                raise
-
+    def _verdict_for(
+        self,
+        input_data: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None = None,
+        *,
+        enforcement: EnforcementContext | None = None,
+    ) -> GuardrailValidationResult:
+        """Ask the guardrail service for a verdict; any failure raises."""
+        evaluate = partial(
+            self._send_for_evaluation,
+            self._get_uipath(),
+            input_data,
+            enforcement.evaluation_options() if enforcement else {},
+        )
         files_apply = detection_scope_includes_files(self._guardrail)
         files_requested = files_apply and (
             self.detection_scope in (DetectionScope.FILES, DetectionScope.BOTH)
@@ -469,6 +537,23 @@ class BuiltInGuardrailMiddlewareMixin:
                 self._name,
             )
             return evaluate()
+
+    def _send_for_evaluation(
+        self,
+        uipath: UiPath,
+        input_data: str | dict[str, Any],
+        options: dict[str, Any],
+        **files: Any,
+    ) -> GuardrailValidationResult:
+        """Send one evaluation request; a centralized block raises its violation."""
+        try:
+            return uipath.guardrails.evaluate_guardrail(
+                input_data, self._guardrail, **files, **options
+            )
+        except EnrichedException as exc:
+            if (blocked := centralized_guardrail_error(exc)) is not None:
+                raise blocked from exc
+            raise
 
     def _attachments_for(
         self,
@@ -542,8 +627,9 @@ class BuiltInGuardrailMiddlewareMixin:
         guardrail's description, plus the original ``input_payload`` on a POST
         output check) for the duration of the action call so context-aware
         actions (e.g. ``EscalateAction``) can read it instead of requiring it to
-        be hardcoded.
+        be hardcoded. A result without a verdict ends the run.
         """
+        _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
             return None
         token = _action_context.set(
@@ -639,17 +725,6 @@ class BuiltInGuardrailMiddlewareMixin:
                     request = create_modified_tool_request(request, modified_input)
             except GuardrailBlockException as exc:
                 raise convert_block_exception(exc) from exc
-            except AgentRuntimeError:
-                raise
-            except GraphBubbleUp:
-                # LangGraph control-flow signals (e.g. interrupt() from an
-                # escalation action). Must bubble up so the run can suspend.
-                raise
-            except Exception:
-                logger.exception(
-                    f"Error evaluating '{self._name}' guardrail (PRE)"
-                    f" for tool '{tool_name}'"
-                )
 
         tool_result = await handler(request)
 
@@ -687,7 +762,7 @@ class BuiltInGuardrailMiddlewareMixin:
                             stage=GuardrailExecutionStage.POST,
                             component=tool_name,
                             input_payload=json.dumps(
-                                self._extract_tool_input_data(request)
+                                self._extract_tool_input_data(request), default=str
                             ),
                         )
                     if modified_output is not None:
@@ -696,17 +771,6 @@ class BuiltInGuardrailMiddlewareMixin:
                         )
                 except GuardrailBlockException as exc:
                     raise convert_block_exception(exc) from exc
-                except AgentRuntimeError:
-                    raise
-                except GraphBubbleUp:
-                    # LangGraph control-flow signals (e.g. interrupt() from an
-                    # escalation action). Must bubble up so the run can suspend.
-                    raise
-                except Exception:
-                    logger.exception(
-                        f"Error evaluating '{self._name}' guardrail (POST)"
-                        f" for tool '{tool_name}'"
-                    )
 
         return tool_result
 
@@ -804,7 +868,8 @@ class BuiltInGuardrailMiddlewareMixin:
         Only the built-in Log acts there. Any other action may pause the run or
         raise, and inside the model call a retry or fallback middleware could
         catch that: its input check runs in the hook's ``before_model`` node and
-        its output action in the ``after_model`` node.
+        its output action in the ``after_model`` node. An output check that
+        cannot run is raised in the ``after_model`` node too, whatever the action.
         """
         guardrails_in_use()
         mw = self
@@ -919,18 +984,23 @@ class BuiltInGuardrailMiddlewareMixin:
             answer.id is not None and _pending_key(answer.id) in _pending_answers
         )
         violation: dict[str, Any] | None = None
-        if after_inner_action:
-            violation = {}  # checked in this hook's node, after the inner action
-        elif act_after_model:
-            violation = self._failed_output_check(answer, attachments)
-        else:
-            self._check_messages(
-                [answer],
-                scope=GuardrailScope.LLM,
-                stage=GuardrailExecutionStage.POST,
-                input_text=input_text,
-                attachments=attachments,
-            )
+        try:
+            if after_inner_action:
+                violation = {}  # checked in this hook's node, after the inner action
+            elif act_after_model:
+                violation = self._failed_output_check(answer, attachments)
+            else:
+                self._check_messages(
+                    [answer],
+                    scope=GuardrailScope.LLM,
+                    stage=GuardrailExecutionStage.POST,
+                    input_text=input_text,
+                    attachments=attachments,
+                )
+        except AgentRuntimeError as error:
+            # Raised in the hook's node, as a Block is, so a retry or fallback
+            # middleware around the model call can't catch it.
+            violation = {"error": _saved_error(error)}
         if violation is None:
             return _with_output_action(response, hook_name, None) if stale else response
         if answer.id is None:
@@ -957,6 +1027,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 result = self._evaluate_guardrail(
                     payload, attachments, enforcement=self._enforcement(scope, stage)
                 )
+            _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
                 return {
                     "result": result.model_dump(mode="json"),
@@ -987,6 +1058,8 @@ class BuiltInGuardrailMiddlewareMixin:
         )
         if answer is None or answer.id != violation["message_id"]:
             return done
+        if "error" in violation:
+            raise _restored_error(violation["error"])
         violation = self._violation_now(violation, answer, state)
         if violation is None:
             return done
@@ -1070,19 +1143,11 @@ class BuiltInGuardrailMiddlewareMixin:
 
     @contextmanager
     def _guardrail_errors(self) -> Generator[None]:
-        """Let a block, a runtime error or a pause through; log anything else."""
+        """Turn an action's block into the run's guardrail violation."""
         try:
             yield
         except GuardrailBlockException as exc:
             raise convert_block_exception(exc) from exc
-        except AgentRuntimeError:
-            raise
-        except GraphBubbleUp:
-            # LangGraph control-flow signals (e.g. interrupt() from an
-            # escalation action). Must bubble up so the run can suspend.
-            raise
-        except Exception:
-            logger.exception(f"Error evaluating guardrail '{self._name}'")
 
     def _check_messages(
         self,

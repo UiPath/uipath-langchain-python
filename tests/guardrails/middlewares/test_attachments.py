@@ -3,11 +3,10 @@
 import base64
 import io
 import json
-import logging
 import uuid
 from collections.abc import Callable, Iterator
 from typing import Any, Sequence, cast
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import httpx
 import pytest
@@ -1240,27 +1239,26 @@ class TestAttachmentRejection:
             pytest.param(500, f"mail me {_block(_wire())}", id="500-with-files"),
         ],
     )
-    async def test_message_hook_hands_other_failures_to_the_error_handler(
+    async def test_message_hook_ends_the_run_on_other_failures(
         self,
         evaluate: MagicMock,
-        caplog: pytest.LogCaptureFixture,
         status: int,
         content: str,
     ) -> None:
         evaluate.side_effect = _rejection(status)
         middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=BlockAction())
+        state = {"messages": [HumanMessage(content=content)]}
 
-        with caplog.at_level(logging.ERROR):
-            await call_model_hook(
-                middleware, {"messages": [HumanMessage(content=content)]}
-            )
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await call_model_hook(middleware, state)
 
         assert evaluate.call_count == 1
-        (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert record.getMessage() == f"Error evaluating guardrail '{middleware._name}'"
-        assert record.exc_info is not None
-        assert isinstance(record.exc_info[1], EnrichedException)
-        assert record.exc_info[1].status_code == status
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert exc_info.value.error_info.status == status
+        assert middleware._name in exc_info.value.error_info.detail
+        assert isinstance(exc_info.value.__cause__, EnrichedException)
 
     @pytest.mark.parametrize(
         ("stage", "args", "result"),
@@ -1297,26 +1295,26 @@ class TestAttachmentRejection:
         assert text_only.args == (with_files.args[0], middleware._guardrail)
         assert _file_options(text_only) == {}
 
-    async def test_tool_hook_hands_a_400_without_files_to_the_error_handler(
-        self, evaluate: MagicMock, caplog: pytest.LogCaptureFixture
+    async def test_tool_hook_ends_the_run_on_a_400_without_files(
+        self, evaluate: MagicMock
     ) -> None:
         evaluate.side_effect = _rejection(400)
         middleware = _pii(
             [GuardrailScope.TOOL], stage=_PRE, tools=["analyze"], action=BlockAction()
         )
+        tool = AsyncMock(return_value=ToolMessage(content="done", tool_call_id="tc"))
+        hook = _hook(middleware, "wrap_tool_call")
+        request = TestToolHook._request({"q": "x"}, TestToolHook._held_state())
 
-        with caplog.at_level(logging.ERROR):
-            result = await _hook(middleware, "wrap_tool_call").awrap_tool_call(
-                TestToolHook._request({"q": "x"}, TestToolHook._held_state()),
-                TestToolHook._returning("done"),
-            )
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await hook.awrap_tool_call(request, tool)
 
-        assert isinstance(result, ToolMessage)
-        assert result.content == "done"
         assert evaluate.call_count == 1
-        (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert record.exc_info is not None
-        assert isinstance(record.exc_info[1], EnrichedException)
+        tool.assert_not_called()
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert isinstance(exc_info.value.__cause__, EnrichedException)
 
 
 _FACTORIES: dict[str, Callable[..., Any]] = {

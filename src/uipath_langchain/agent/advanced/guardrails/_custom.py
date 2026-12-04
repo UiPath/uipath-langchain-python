@@ -47,7 +47,7 @@ class AgentJsonCustomGuardrailMiddleware(AgentJsonGuardrailMiddleware):
             guardrail_type="custom",
         )
 
-    def _evaluate_guardrail(
+    def _verdict_for(
         self,
         input_data: str | dict[str, Any],
         attachments: Any = None,
