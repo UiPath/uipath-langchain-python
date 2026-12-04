@@ -101,12 +101,32 @@ _VERDICTS = (
 def _evaluation_error(guardrail_name: str, error: Exception) -> AgentRuntimeError:
     """The error that ends the run when a guardrail could not be evaluated."""
     status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    cause = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
     return AgentRuntimeError(
         code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
         title="Guardrail could not be evaluated",
-        detail=f"Guardrail '{guardrail_name}' could not be evaluated: {error}",
+        detail=f"Guardrail '{guardrail_name}' could not be evaluated: {cause}",
         category=UiPathErrorCategory.SYSTEM,
         status=status if isinstance(status, int) and status > 0 else None,
+    )
+
+
+def _saved_error(error: AgentRuntimeError) -> dict[str, Any]:
+    """``error`` as checkpointable state, for a node after the model call to raise."""
+    return error.error_info.model_dump(mode="json")
+
+
+def _restored_error(saved: Mapping[str, Any]) -> AgentRuntimeError:
+    """The error ``_saved_error`` saved."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode(saved["code"].removeprefix("AGENT_RUNTIME.")),
+        title=saved["title"],
+        detail=saved["detail"],
+        category=UiPathErrorCategory(saved["category"]),
+        status=saved.get("status"),
+        should_wrap=False,
     )
 
 
@@ -837,7 +857,8 @@ class BuiltInGuardrailMiddlewareMixin:
         Only the built-in Log acts there. Any other action may pause the run or
         raise, and inside the model call a retry or fallback middleware could
         catch that: its input check runs in the hook's ``before_model`` node and
-        its output action in the ``after_model`` node.
+        its output action in the ``after_model`` node. An output check that
+        cannot run is raised in the ``after_model`` node too, whatever the action.
         """
         guardrails_in_use()
         mw = self
@@ -952,18 +973,23 @@ class BuiltInGuardrailMiddlewareMixin:
             answer.id is not None and _pending_key(answer.id) in _pending_answers
         )
         violation: dict[str, Any] | None = None
-        if after_inner_action:
-            violation = {}  # checked in this hook's node, after the inner action
-        elif act_after_model:
-            violation = self._failed_output_check(answer, attachments)
-        else:
-            self._check_messages(
-                [answer],
-                scope=GuardrailScope.LLM,
-                stage=GuardrailExecutionStage.POST,
-                input_text=input_text,
-                attachments=attachments,
-            )
+        try:
+            if after_inner_action:
+                violation = {}  # checked in this hook's node, after the inner action
+            elif act_after_model:
+                violation = self._failed_output_check(answer, attachments)
+            else:
+                self._check_messages(
+                    [answer],
+                    scope=GuardrailScope.LLM,
+                    stage=GuardrailExecutionStage.POST,
+                    input_text=input_text,
+                    attachments=attachments,
+                )
+        except AgentRuntimeError as error:
+            # Raised in the hook's node, as a Block is, so a retry or fallback
+            # middleware around the model call can't catch it.
+            violation = {"error": _saved_error(error)}
         if violation is None:
             return _with_output_action(response, hook_name, None) if stale else response
         if answer.id is None:
@@ -1021,6 +1047,8 @@ class BuiltInGuardrailMiddlewareMixin:
         )
         if answer is None or answer.id != violation["message_id"]:
             return done
+        if "error" in violation:
+            raise _restored_error(violation["error"])
         violation = self._violation_now(violation, answer, state)
         if violation is None:
             return done

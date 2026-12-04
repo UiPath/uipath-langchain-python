@@ -15,6 +15,7 @@ from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
 from uipath.core.guardrails import (
     GuardrailScope,
     GuardrailValidationResult,
@@ -379,3 +380,61 @@ def test_handle_validation_result_runs_the_action_only_on_a_failure(
     assert _middleware(action)._handle_validation_result(result, "a@b.com") is None
 
     assert action.calls == calls
+
+
+def test_an_error_without_a_message_is_named_by_its_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _service(
+        monkeypatch,
+        (GuardrailScope.AGENT, _PRE),
+        lambda: httpx.ReadTimeout("", request=_REQUEST),
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        _Run(BlockAction()).start()
+
+    assert exc_info.value.error_info.detail.endswith(
+        "Guardrail 'pii' could not be evaluated: ReadTimeout"
+    )
+
+
+def test_a_raw_http_error_keeps_its_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = httpx.Response(502, request=_REQUEST)
+    _service(
+        monkeypatch,
+        (GuardrailScope.AGENT, _PRE),
+        lambda: httpx.HTTPStatusError(
+            "bad gateway", request=_REQUEST, response=response
+        ),
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        _Run(BlockAction()).start()
+
+    assert exc_info.value.error_info.status == 502
+
+
+def test_an_output_check_error_survives_the_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _service(monkeypatch, (GuardrailScope.LLM, _POST), lambda: _http_error(503))
+    run = _Run(BlockAction())
+    run.graph.checkpointer = InMemorySaver()
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        asyncio.run(
+            run.graph.ainvoke(
+                {"messages": [{"role": "user", "content": "hi"}]},
+                config={"configurable": {"thread_id": "t"}},
+            )
+        )
+
+    info = exc_info.value.error_info
+    assert info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+    )
+    assert info.status == 503
+    assert info.category == UiPathErrorCategory.SYSTEM
+    assert info.detail.count("could not be evaluated") == 1
+    assert (len(run.model.calls), len(run.tool_runs)) == (1, 0)

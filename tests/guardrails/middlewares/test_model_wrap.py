@@ -28,7 +28,7 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 
-from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.guardrails import EscalateAction, GuardrailExecutionStage
 from uipath_langchain.guardrails import escalate_action as escalate_module
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
@@ -69,6 +69,12 @@ def _pii(stage: GuardrailExecutionStage, action: GuardrailAction) -> list[Any]:
             stage=stage,
         )
     )
+
+
+class _ServiceDown(Exception):
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _escalate() -> EscalateAction:
@@ -773,3 +779,118 @@ class TestRetryAndFallback:
                 await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
 
         assert fallback.calls == 0
+
+    @pytest.mark.parametrize(
+        ("stage", "action"),
+        [
+            pytest.param(GuardrailExecutionStage.PRE, BlockAction(), id="pre-block"),
+            pytest.param(GuardrailExecutionStage.PRE, _escalate(), id="pre-escalate"),
+            pytest.param(GuardrailExecutionStage.POST, BlockAction(), id="post-block"),
+            pytest.param(GuardrailExecutionStage.POST, _escalate(), id="post-escalate"),
+            pytest.param(GuardrailExecutionStage.POST, LogAction(), id="post-log"),
+        ],
+    )
+    async def test_a_retry_middleware_does_not_swallow_a_check_that_cannot_run(
+        self, stage: GuardrailExecutionStage, action: GuardrailAction
+    ) -> None:
+        model = _model()
+        agent = create_agent(
+            model,
+            middleware=[
+                ModelRetryMiddleware(max_retries=2, initial_delay=0),
+                *_pii(stage, action),
+            ],
+        )
+        with patch.object(
+            _base.BuiltInGuardrailMiddlewareMixin,
+            "_verdict_for",
+            side_effect=_ServiceDown("validate returned 503", status_code=503),
+        ) as verdict:
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+
+        info = exc_info.value.error_info
+        assert info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert info.status == 503
+        assert "validate returned 503" in info.detail
+        assert model.calls == (0 if stage == GuardrailExecutionStage.PRE else 1)
+        assert verdict.call_count == 1
+
+    @pytest.mark.parametrize(
+        "action", [BlockAction(), LogAction()], ids=["block", "log"]
+    )
+    async def test_a_fallback_middleware_does_not_route_around_a_check_that_cannot_run(
+        self, action: GuardrailAction
+    ) -> None:
+        model, fallback = _model(), _model()
+        agent = create_agent(
+            model,
+            middleware=[
+                ModelFallbackMiddleware(fallback),
+                *_pii(GuardrailExecutionStage.POST, action),
+            ],
+        )
+        with patch.object(
+            _base.BuiltInGuardrailMiddlewareMixin,
+            "_verdict_for",
+            side_effect=RuntimeError("guardrail service down"),
+        ):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert (model.calls, fallback.calls) == (1, 0)
+
+    async def test_a_retry_middleware_does_not_swallow_a_result_without_a_verdict(
+        self,
+    ) -> None:
+        model = _model()
+        agent = create_agent(
+            model,
+            middleware=[
+                ModelRetryMiddleware(max_retries=2, initial_delay=0),
+                *_pii(GuardrailExecutionStage.POST, BlockAction()),
+            ],
+        )
+        with patch.object(
+            _base.BuiltInGuardrailMiddlewareMixin,
+            "_evaluate_guardrail",
+            return_value=GuardrailValidationResult(
+                result=GuardrailValidationResultType.FEATURE_DISABLED,
+                reason="Guardrails are disabled for this tenant",
+            ),
+        ):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+        )
+        assert model.calls == 1
+
+    async def test_a_log_input_check_that_cannot_run_never_reaches_the_model(
+        self,
+    ) -> None:
+        # The Log input check runs inside the model call, before the model: a retry
+        # middleware around it retries the check, never the model.
+        model = _model()
+        agent = create_agent(
+            model,
+            middleware=[
+                ModelRetryMiddleware(max_retries=2, initial_delay=0),
+                *_pii(GuardrailExecutionStage.PRE, LogAction()),
+            ],
+        )
+        with patch.object(
+            _base.BuiltInGuardrailMiddlewareMixin,
+            "_verdict_for",
+            side_effect=RuntimeError("guardrail service down"),
+        ):
+            result = await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+
+        assert model.calls == 0
+        assert "answer" not in str(result["messages"][-1].content)

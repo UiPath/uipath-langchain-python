@@ -45,6 +45,8 @@ A middleware guardrail that cannot give a verdict ends the run. It never lets th
 | The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
 | The action raises | The action's error ends the run as it is. |
 
+A Log guardrail on LLM input is the one check that runs inside the model call, before the model. If it cannot run, the model is never called, but a `ModelRetryMiddleware` listed before it retries the check and then, by default (`on_failure="continue"`), returns its error message instead of ending the run. Every other check ends the run outside the model call, where retry and fallback middleware can't catch the error.
+
 The `@guardrail` decorators don't follow this yet: an evaluation error there is logged and the run continues.
 
 ### Imports
@@ -352,7 +354,7 @@ Notes:
 - **The name is the identity.** Validator names are unique per tenant, so the name alone resolves the configuration; the connection comes from the configuration, so an admin rebind is always honored.
 - **You choose the scopes and stages.** BYOG validators are not scope- or stage-restricted: like the built-in validators they are available on AGENT, LLM and TOOL scope for both PRE and POST, and it is up to you which ones to register. The entry's `AllowedScopes` / `GuardrailStages` in the CLI output confirm what a given validator accepts.
 - **Parameters are connector-defined.** Pass `validator_parameters` as raw parameter values when your connector expects them; there is no static schema on the client. See [Tuning a BYOG validator](#tuning-a-byog-validator) below.
-- **Error semantics.** A removed or disabled configuration or a vendor failure (with fallback off) returns `PROVIDER_ERROR`, which counts as a failed check, so the action runs. BYOG not being enabled for the tenant returns `FEATURE_DISABLED`, which ends the run. See [When a check cannot run](#when-a-check-cannot-run). Fallback to the UiPath-managed validator (`FallbackOnUiPath`) applies only when the configuration's validator type maps to an out-of-the-box validator.
+- **Error semantics.** A removed or disabled configuration, BYOG not being enabled for the tenant, or a vendor failure (with fallback off) returns `PROVIDER_ERROR` or `FEATURE_DISABLED`. `PROVIDER_ERROR` counts as a failed check, so the action runs, and `FEATURE_DISABLED` ends the run. See [When a check cannot run](#when-a-check-cannot-run). Fallback to the UiPath-managed validator (`FallbackOnUiPath`) applies only when the configuration's validator type maps to an out-of-the-box validator.
 
 #### Tuning a BYOG validator
 
