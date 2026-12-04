@@ -45,7 +45,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 from langgraph.types import interrupt
 from uipath.core.guardrails import (
@@ -86,6 +86,9 @@ class EscalateAction(GuardrailAction):
         title: Optional task title. Defaults to a message derived from the
             guardrail name.
     """
+
+    # interrupt() pauses the run: the middleware acts in a node of its own.
+    pauses_run: ClassVar[bool] = True
 
     app_name: str
     app_folder_path: str | None = None

@@ -215,6 +215,16 @@ def register_guardrail_node(
     guardrails_in_use()
 
 
+def is_guardrail_node(node_name: str) -> bool:
+    """Whether ``node_name`` is the node of a guardrail hook."""
+    return node_name in _state.guardrail_nodes
+
+
+#: The private state key where guardrails keep their verdicts and the tool results
+#: held for review; content no reviewer approved, so a host doesn't show it.
+GUARDRAIL_STATE_KEY = "uipath_guardrail_output_actions"
+
+
 def _activate() -> None:
     """Attach a closer to the offered trace manager if guardrails are in use."""
     with _state.lock:

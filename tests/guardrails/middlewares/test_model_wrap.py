@@ -569,8 +569,10 @@ class TestOutputActionPlacement:
 class TestCopiesAndTrims:
     async def test_a_new_turns_check_clears_an_earlier_turns_action(self) -> None:
         # A model cache can answer a repeated prompt with the same message id,
-        # so the id alone can't tell a rejected answer from the new one.
-        hook = model_hook(_pii(GuardrailExecutionStage.POST, _escalate()))
+        # so the id alone can't tell a rejected answer from the new one. (An
+        # action that pauses is checked in a node of its own, which always
+        # writes its verdict.)
+        hook = model_hook(_pii(GuardrailExecutionStage.POST, BlockAction()))
         earlier = {
             "message_id": "cached",
             "payload": "answer",
