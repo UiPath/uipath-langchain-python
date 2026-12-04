@@ -1258,3 +1258,25 @@ class TestParentResolver:
 
         assert _named(spans, "Tool output guardrail check")
         assert _grouping._state.deferred == {}
+
+    async def test_a_closed_waiting_container_is_not_ended_again(
+        self, graph: _Graph, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        call.end()
+        register_guardrail_parent_resolver(lambda *_: call)
+        with graph.node("tools"):
+            with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.POST):
+                pass
+        assert _grouping._state.deferred
+
+        with caplog.at_level("WARNING"):
+            close_guardrail_container_under(call)
+            close_deferred_guardrail_containers(graph.span)
+            spans = graph.finish()
+
+        assert len(_named(spans, "Tool output guardrail check")) == 1
+        assert not [r for r in caplog.records if "ended span" in r.getMessage()]

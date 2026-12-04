@@ -91,8 +91,12 @@ class _Container:
     # Started beside a node before the model, to move inside the model span.
     awaits_model: bool = False
     last_check_end: int = 0  # ns
+    ended: bool = False
 
     def end(self, end_time: int | None) -> None:
+        if self.ended:
+            return
+        self.ended = True
         status = getattr(self.span, "status", None)
         if status is None or status.status_code is StatusCode.UNSET:
             self.span.set_status(StatusCode.OK)
