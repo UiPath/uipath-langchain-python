@@ -46,3 +46,7 @@ class AgentJsonLogAction(LogAction):
         )
         logger.log(self.severity_level, message)
         return None
+
+
+AgentJsonLogAction.__name__ = LogAction.__name__
+AgentJsonLogAction.__qualname__ = LogAction.__qualname__
