@@ -1,0 +1,23 @@
+"""The public tracing hooks keep their names and parameters."""
+
+import inspect
+
+import pytest
+
+from uipath_langchain.guardrails import tracing
+
+_SIGNATURES = {
+    "close_deferred_guardrail_containers": ["parent"],
+    "close_guardrail_container_under": ["span"],
+    "enable_guardrail_grouping": ["trace_manager", "current_span_provider"],
+    "register_guardrail_parent_resolver": ["resolver"],
+}
+
+
+def test_the_module_exports_the_hooks() -> None:
+    assert set(tracing.__all__) == {*_SIGNATURES, "GuardrailParentResolver"}
+
+
+@pytest.mark.parametrize(("name", "parameters"), sorted(_SIGNATURES.items()))
+def test_each_hook_keeps_its_parameters(name: str, parameters: list[str]) -> None:
+    assert list(inspect.signature(getattr(tracing, name)).parameters) == parameters

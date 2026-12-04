@@ -612,7 +612,12 @@ class BuiltInGuardrailMiddlewareMixin:
                 tool_args=input_data,
             )
             try:
-                with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.PRE):
+                with guardrail_stage(
+                    GuardrailScope.TOOL,
+                    GuardrailExecutionStage.PRE,
+                    component=tool_name,
+                    call_id=tool_call.get("id"),
+                ):
                     result = await asyncio.to_thread(
                         self._evaluate_guardrail,
                         input_data,
@@ -660,7 +665,10 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
                 try:
                     with guardrail_stage(
-                        GuardrailScope.TOOL, GuardrailExecutionStage.POST
+                        GuardrailScope.TOOL,
+                        GuardrailExecutionStage.POST,
+                        component=tool_name,
+                        call_id=tool_call.get("id"),
                     ):
                         result = await asyncio.to_thread(
                             self._evaluate_guardrail,
