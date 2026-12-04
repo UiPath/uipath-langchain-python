@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from uipath.core.guardrails import (
@@ -220,10 +220,11 @@ class TestGraphBubbleUpReraised:
     def test_check_messages_lets_an_action_error_through(self) -> None:
         action = _RecordingAction(raise_exc=RuntimeError("boom"))
         mw = _message_mw(action)
+        messages: list[BaseMessage] = [HumanMessage(content="a@b.com")]
         with patch.object(mw, "_evaluate_guardrail", return_value=_FAILED):
             with pytest.raises(RuntimeError, match="boom"):
                 mw._check_messages(
-                    [HumanMessage(content="a@b.com")],
+                    messages,
                     scope=GuardrailScope.AGENT,
                     stage=GuardrailExecutionStage.PRE,
                 )

@@ -8,6 +8,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
+from functools import partial
 from typing import Annotated, Any, Literal, NotRequired, Sequence, cast
 from uuid import uuid4
 
@@ -510,19 +511,12 @@ class BuiltInGuardrailMiddlewareMixin:
         enforcement: EnforcementContext | None = None,
     ) -> GuardrailValidationResult:
         """Ask the guardrail service for a verdict; any failure raises."""
-        uipath = self._get_uipath()
-        options = enforcement.evaluation_options() if enforcement else {}
-
-        def evaluate(**files: Any) -> GuardrailValidationResult:
-            try:
-                return uipath.guardrails.evaluate_guardrail(
-                    input_data, self._guardrail, **files, **options
-                )
-            except EnrichedException as exc:
-                if (blocked := centralized_guardrail_error(exc)) is not None:
-                    raise blocked from exc
-                raise
-
+        evaluate = partial(
+            self._send_for_evaluation,
+            self._get_uipath(),
+            input_data,
+            enforcement.evaluation_options() if enforcement else {},
+        )
         files_apply = detection_scope_includes_files(self._guardrail)
         files_requested = files_apply and (
             self.detection_scope in (DetectionScope.FILES, DetectionScope.BOTH)
@@ -543,6 +537,23 @@ class BuiltInGuardrailMiddlewareMixin:
                 self._name,
             )
             return evaluate()
+
+    def _send_for_evaluation(
+        self,
+        uipath: UiPath,
+        input_data: str | dict[str, Any],
+        options: dict[str, Any],
+        **files: Any,
+    ) -> GuardrailValidationResult:
+        """Send one evaluation request; a centralized block raises its violation."""
+        try:
+            return uipath.guardrails.evaluate_guardrail(
+                input_data, self._guardrail, **files, **options
+            )
+        except EnrichedException as exc:
+            if (blocked := centralized_guardrail_error(exc)) is not None:
+                raise blocked from exc
+            raise
 
     def _attachments_for(
         self,

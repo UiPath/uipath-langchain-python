@@ -1247,11 +1247,10 @@ class TestAttachmentRejection:
     ) -> None:
         evaluate.side_effect = _rejection(status)
         middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=BlockAction())
+        state = {"messages": [HumanMessage(content=content)]}
 
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await call_model_hook(
-                middleware, {"messages": [HumanMessage(content=content)]}
-            )
+            await call_model_hook(middleware, state)
 
         assert evaluate.call_count == 1
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
@@ -1304,11 +1303,11 @@ class TestAttachmentRejection:
             [GuardrailScope.TOOL], stage=_PRE, tools=["analyze"], action=BlockAction()
         )
         tool = AsyncMock(return_value=ToolMessage(content="done", tool_call_id="tc"))
+        hook = _hook(middleware, "wrap_tool_call")
+        request = TestToolHook._request({"q": "x"}, TestToolHook._held_state())
 
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await _hook(middleware, "wrap_tool_call").awrap_tool_call(
-                TestToolHook._request({"q": "x"}, TestToolHook._held_state()), tool
-            )
+            await hook.awrap_tool_call(request, tool)
 
         assert evaluate.call_count == 1
         tool.assert_not_called()

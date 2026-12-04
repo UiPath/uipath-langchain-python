@@ -10,6 +10,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentState,
     ExtendedModelResponse,
+    InputAgentState,
     ModelFallbackMiddleware,
     ModelResponse,
     ModelRetryMiddleware,
@@ -801,13 +802,14 @@ class TestRetryAndFallback:
                 *_pii(stage, action),
             ],
         )
+        state: InputAgentState = {"messages": [HumanMessage("mail a@b.com")]}
         with patch.object(
             _base.BuiltInGuardrailMiddlewareMixin,
             "_verdict_for",
             side_effect=_ServiceDown("validate returned 503", status_code=503),
         ) as verdict:
             with pytest.raises(AgentRuntimeError) as exc_info:
-                await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+                await agent.ainvoke(state)
 
         info = exc_info.value.error_info
         assert info.code == AgentRuntimeError.full_code(
@@ -832,13 +834,14 @@ class TestRetryAndFallback:
                 *_pii(GuardrailExecutionStage.POST, action),
             ],
         )
+        state: InputAgentState = {"messages": [HumanMessage("mail a@b.com")]}
         with patch.object(
             _base.BuiltInGuardrailMiddlewareMixin,
             "_verdict_for",
             side_effect=RuntimeError("guardrail service down"),
         ):
             with pytest.raises(AgentRuntimeError) as exc_info:
-                await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+                await agent.ainvoke(state)
 
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
@@ -856,6 +859,7 @@ class TestRetryAndFallback:
                 *_pii(GuardrailExecutionStage.POST, BlockAction()),
             ],
         )
+        state: InputAgentState = {"messages": [HumanMessage("mail a@b.com")]}
         with patch.object(
             _base.BuiltInGuardrailMiddlewareMixin,
             "_evaluate_guardrail",
@@ -865,7 +869,7 @@ class TestRetryAndFallback:
             ),
         ):
             with pytest.raises(AgentRuntimeError) as exc_info:
-                await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+                await agent.ainvoke(state)
 
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
@@ -885,12 +889,13 @@ class TestRetryAndFallback:
                 *_pii(GuardrailExecutionStage.PRE, LogAction()),
             ],
         )
+        state: InputAgentState = {"messages": [HumanMessage("mail a@b.com")]}
         with patch.object(
             _base.BuiltInGuardrailMiddlewareMixin,
             "_verdict_for",
             side_effect=RuntimeError("guardrail service down"),
         ):
-            result = await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
+            result = await agent.ainvoke(state)
 
         assert model.calls == 0
         assert "answer" not in str(result["messages"][-1].content)

@@ -225,7 +225,9 @@ def test_a_service_error_ends_the_run(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
     )
     assert "'pii'" in exc_info.value.error_info.detail
-    assert (len(run.model.calls), len(run.tool_runs)) == _CHECKS[check]
+    model_calls, tool_runs = _CHECKS[check]
+    assert len(run.model.calls) == model_calls
+    assert len(run.tool_runs) == tool_runs
 
 
 def test_a_service_error_keeps_its_http_status(
@@ -233,8 +235,10 @@ def test_a_service_error_keeps_its_http_status(
 ) -> None:
     _service(monkeypatch, (GuardrailScope.AGENT, _PRE), lambda: _http_error(503))
 
+    run = _Run(BlockAction())
+
     with pytest.raises(AgentRuntimeError) as exc_info:
-        _Run(BlockAction()).start()
+        run.start()
 
     assert exc_info.value.error_info.status == 503
     assert isinstance(exc_info.value.__cause__, EnrichedException)
@@ -271,7 +275,9 @@ def test_a_result_without_a_verdict_ends_the_run_as_on_low_code(
     assert info.category == UiPathErrorCategory.DEPLOYMENT
     assert info.title == "Guardrail validation error"
     assert "not licensed" in info.detail
-    assert (len(run.model.calls), len(run.tool_runs)) == _CHECKS[check]
+    model_calls, tool_runs = _CHECKS[check]
+    assert len(run.model.calls) == model_calls
+    assert len(run.tool_runs) == tool_runs
 
 
 @pytest.mark.parametrize("check", list(_CHECKS), ids=_CHECK_IDS)
@@ -284,7 +290,9 @@ def test_an_action_error_ends_the_run_unchanged(
     with pytest.raises(RuntimeError, match="action boom"):
         run.start()
 
-    assert (len(run.model.calls), len(run.tool_runs)) == _CHECKS[check]
+    model_calls, tool_runs = _CHECKS[check]
+    assert len(run.model.calls) == model_calls
+    assert len(run.tool_runs) == tool_runs
 
 
 def _middleware(action: GuardrailAction | None = None) -> Any:
@@ -324,8 +332,10 @@ def test_evaluate_guardrail_ends_the_run_when_the_client_cannot_be_built(
 
     monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_get_uipath", no_client)
 
+    middleware = _middleware()
+
     with pytest.raises(AgentRuntimeError) as exc_info:
-        _middleware()._evaluate_guardrail("a@b.com")
+        middleware._evaluate_guardrail("a@b.com")
 
     assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
@@ -356,12 +366,11 @@ def test_handle_validation_result_ends_the_run_without_a_verdict(
     result_type: GuardrailValidationResultType,
 ) -> None:
     action = _RecordingAction()
+    middleware = _middleware(action)
+    result = GuardrailValidationResult(result=result_type, reason="not licensed")
 
     with pytest.raises(AgentRuntimeError) as exc_info:
-        _middleware(action)._handle_validation_result(
-            GuardrailValidationResult(result=result_type, reason="not licensed"),
-            "a@b.com",
-        )
+        middleware._handle_validation_result(result, "a@b.com")
 
     assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
@@ -391,8 +400,10 @@ def test_an_error_without_a_message_is_named_by_its_type(
         lambda: httpx.ReadTimeout("", request=_REQUEST),
     )
 
+    run = _Run(BlockAction())
+
     with pytest.raises(AgentRuntimeError) as exc_info:
-        _Run(BlockAction()).start()
+        run.start()
 
     assert exc_info.value.error_info.detail.endswith(
         "Guardrail 'pii' could not be evaluated: ReadTimeout"
@@ -409,8 +420,10 @@ def test_a_raw_http_error_keeps_its_status(monkeypatch: pytest.MonkeyPatch) -> N
         ),
     )
 
+    run = _Run(BlockAction())
+
     with pytest.raises(AgentRuntimeError) as exc_info:
-        _Run(BlockAction()).start()
+        run.start()
 
     assert exc_info.value.error_info.status == 502
 
@@ -421,14 +434,13 @@ def test_an_output_check_error_survives_the_checkpoint(
     _service(monkeypatch, (GuardrailScope.LLM, _POST), lambda: _http_error(503))
     run = _Run(BlockAction())
     run.graph.checkpointer = InMemorySaver()
+    invocation = run.graph.ainvoke(
+        {"messages": [{"role": "user", "content": "hi"}]},
+        config={"configurable": {"thread_id": "t"}},
+    )
 
     with pytest.raises(AgentRuntimeError) as exc_info:
-        asyncio.run(
-            run.graph.ainvoke(
-                {"messages": [{"role": "user", "content": "hi"}]},
-                config={"configurable": {"thread_id": "t"}},
-            )
-        )
+        asyncio.run(invocation)
 
     info = exc_info.value.error_info
     assert info.code == AgentRuntimeError.full_code(

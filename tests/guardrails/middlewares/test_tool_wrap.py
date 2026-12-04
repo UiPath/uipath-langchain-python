@@ -550,14 +550,15 @@ class TestCheckMessages:
         assert exc_info.value is runtime_err
 
     def test_evaluation_error_ends_the_run(self) -> None:
-        from langchain_core.messages import HumanMessage
+        from langchain_core.messages import BaseMessage, HumanMessage
 
         mw = _make_middleware()
+        messages: list[BaseMessage] = [HumanMessage(content="hello")]
 
         with patch.object(
             mw, "_verdict_for", side_effect=RuntimeError("network error")
         ):
             with pytest.raises(AgentRuntimeError) as exc_info:
-                mw._check_messages([HumanMessage(content="hello")])
+                mw._check_messages(messages)
 
         assert exc_info.value.error_info.code == _GUARDRAIL_ERROR

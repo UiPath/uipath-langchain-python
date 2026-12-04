@@ -899,8 +899,10 @@ def test_a_guardrail_service_error_ends_the_run(
         _guardrail("pii", ["Agent", "Llm", "Tool"], _LOG, match_names=["lookup"])
     ]
 
+    script, tool = [_lookup("weather")], _lookup_tool(calls)
+
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(guardrails, [_lookup("weather")], _lookup_tool(calls))
+        _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
     assert "service down" in exc.value.error_info.detail
@@ -920,9 +922,10 @@ def test_a_guardrail_service_error_inside_a_subagent_ends_the_run(
     )
     calls: list[str] = []
     script = [_task("brief for the subagent"), _lookup("weather")]
+    guardrails, tool = [_guardrail("pii", ["Llm"], _BLOCK)], _lookup_tool(calls)
 
     with pytest.raises(AgentRuntimeError) as exc:
-        _run([_guardrail("pii", ["Llm"], _BLOCK)], script, _lookup_tool(calls))
+        _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
     assert hit == ["brief for the subagent"]
@@ -936,9 +939,10 @@ def test_a_tool_guardrail_service_error_inside_a_subagent_ends_the_run(
     calls: list[str] = []
     guardrails = [_guardrail("tool", ["Tool"], _BLOCK, match_names=["lookup"])]
     script = [_task("look it up"), _lookup("weather")]
+    tool = _lookup_tool(calls)
 
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(guardrails, script, _lookup_tool(calls))
+        _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
     assert calls == []
@@ -964,8 +968,10 @@ def test_a_result_without_a_verdict_ends_the_run_as_on_standard_agents(
     calls: list[str] = []
     guardrails = [_guardrail("tool", ["Tool"], _LOG, match_names=["lookup"])]
 
+    script, tool = [_lookup("weather")], _lookup_tool(calls)
+
     with pytest.raises(AgentRuntimeError) as exc:
-        _run(guardrails, [_lookup("weather")], _lookup_tool(calls))
+        _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
@@ -994,8 +1000,10 @@ def test_a_custom_rule_that_cannot_be_evaluated_ends_the_run(
         rules=[_word_rule("input", "query", _FLAG)],
     )
 
+    script, tool = [_lookup("weather")], _lookup_tool(calls)
+
     with pytest.raises(AgentRuntimeError) as exc:
-        _run([guardrail], [_lookup("weather")], _lookup_tool(calls))
+        _run([guardrail], script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
     assert "'rule" in exc.value.error_info.detail
