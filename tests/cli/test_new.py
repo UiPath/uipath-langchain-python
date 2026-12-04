@@ -58,6 +58,26 @@ class TestUipathLangchainScaffoldPin:
         )
 
 
+class TestNewDoesNotOverwrite:
+    def test_existing_project_is_left_untouched(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "main.py").write_text("# mine")
+        (tmp_path / "pyproject.toml").write_text("# mine")
+
+        result = langgraph_new_middleware("other-name")
+
+        assert result.should_continue is False
+        assert result.error_message is not None
+        assert "'main.py'" in result.error_message
+        assert "'pyproject.toml'" in result.error_message
+        assert "'langgraph.json'" not in result.error_message
+        assert (tmp_path / "main.py").read_text() == "# mine"
+        assert (tmp_path / "pyproject.toml").read_text() == "# mine"
+        assert not (tmp_path / "langgraph.json").exists()
+
+
 TEMPLATE_DIR = Path(__file__).parents[2] / "template"
 
 
