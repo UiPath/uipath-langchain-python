@@ -58,6 +58,53 @@ class TestUipathLangchainScaffoldPin:
         )
 
 
+class TestNewDoesNotOverwrite:
+    def test_existing_agent_is_left_untouched(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "main.py").write_text("# mine")
+        (tmp_path / "pyproject.toml").write_text("# mine")
+
+        result = langgraph_new_middleware("other-name")
+
+        assert result.should_continue is False
+        assert result.error_message is not None
+        assert "'main.py'" in result.error_message
+        assert "'langgraph.json'" not in result.error_message
+        assert (tmp_path / "main.py").read_text() == "# mine"
+        assert (tmp_path / "pyproject.toml").read_text() == "# mine"
+        assert not (tmp_path / "langgraph.json").exists()
+
+    def test_dangling_symlink_counts_as_existing(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        try:
+            (tmp_path / "main.py").symlink_to(tmp_path / "missing.py")
+        except OSError:
+            pytest.skip("symlinks need privileges on this platform")
+
+        result = langgraph_new_middleware("demo")
+
+        assert result.error_message is not None
+        assert "'main.py'" in result.error_message
+        assert not (tmp_path / "missing.py").exists()
+
+    def test_bare_pyproject_from_uv_init_is_replaced(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "pyproject.toml").write_text("# from uv init")
+
+        result = langgraph_new_middleware("demo")
+
+        assert result.should_continue is False
+        assert result.error_message is None
+        assert (tmp_path / "main.py").exists()
+        assert 'name = "demo"' in (tmp_path / "pyproject.toml").read_text()
+
+
 TEMPLATE_DIR = Path(__file__).parents[2] / "template"
 
 
