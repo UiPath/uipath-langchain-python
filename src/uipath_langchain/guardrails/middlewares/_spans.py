@@ -148,8 +148,9 @@ def record_guardrail_action_span(
 ) -> None:
     """Record an action that ran in its own node, once it has decided.
 
-    ``context`` and ``end_time`` are those of the decision, when the span is
-    recorded later, as a node that reviews several items does.
+    ``context`` is where the span goes: the container its check ran in, when the
+    check saved it. ``end_time`` is when the deciding node's pass ended, for a
+    node that reviews several items.
     """
     span = _action_span(
         guardrail_name,
