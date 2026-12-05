@@ -57,12 +57,19 @@ from uipath_langchain.guardrails.middlewares import (
     _grouping,
 )
 from uipath_langchain.guardrails.middlewares._grouping import (
+    checked_container_context,
+    checking_container,
     close_deferred_guardrail_containers,
     close_guardrail_container_under,
     enable_guardrail_grouping,
     guardrail_stage,
+    in_checked_container,
     is_exported,
     register_guardrail_parent_resolver,
+)
+from uipath_langchain.guardrails.middlewares._spans import (
+    current_span_context,
+    record_guardrail_action_span,
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
@@ -1232,7 +1239,7 @@ class TestRealAgent:
         ],
         ids=lambda value: getattr(value, "value", None),
     )
-    async def test_a_decided_escalation_sits_in_its_stage_container(
+    async def test_a_decided_escalation_sits_in_its_checks_container(
         self,
         exporter: InMemorySpanExporter,
         instrumented: None,
@@ -1240,7 +1247,8 @@ class TestRealAgent:
         stage: GuardrailExecutionStage,
         container: str,
     ) -> None:
-        # The span is recorded once the reviewer decides, in the resumed node.
+        # The span is recorded once the reviewer decides, in the resumed run,
+        # but in the container the check ran in before the pause.
         guard = list(
             UiPathPIIDetectionMiddleware(
                 name="pii",
@@ -1296,11 +1304,143 @@ class TestRealAgent:
             )
 
         spans = list(exporter.get_finished_spans())
-        by_id = {s.context.span_id: s for s in spans}
+        (escalation,) = _named(spans, "Escalate")
+        # A later model call checks its own input in a container of its own.
+        checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == checked_in.context.span_id
+        assert not [s for s in spans if "checkpointed" in s.name]
+
+    async def test_an_escalation_resumed_under_a_deeper_span_stays_in_its_container(
+        self, exporter: InMemorySpanExporter, instrumented: None
+    ) -> None:
+        # A runtime can resume the graph under its own root, below a restored
+        # span (the evaluation runtime does), so a deeper span is current.
+        guard = list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[GuardrailScope.AGENT],
+                action=EscalateAction(app_name="app", app_folder_path="folder"),
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            )
+        )
+        agent = create_agent(
+            _ToolCallingModel(messages=iter([AIMessage("ok")])),
+            middleware=guard,
+            checkpointer=InMemorySaver(),
+        )
+        config: Any = {"configurable": {"thread_id": "deeper"}}
+        tracer = exporter.provider.get_tracer("runtime")  # type: ignore[attr-defined]
+        restored = NonRecordingSpan(
+            SpanContext(
+                trace_id=0x1,
+                span_id=0x2,
+                is_remote=True,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+            )
+        )
+        verdicts = iter([_FAILED])
+
+        async def run(payload: Any) -> Any:
+            with (
+                trace.use_span(restored, end_on_exit=False),
+                tracer.start_as_current_span("root"),
+            ):
+                return await agent.ainvoke(payload, config)
+
+        with (
+            patch.object(
+                escalate_module,
+                "UiPathConfig",
+                MagicMock(tenant_name=None, base_url=None),
+            ),
+            patch.object(
+                _base.BuiltInGuardrailMiddlewareMixin,
+                "_evaluate_guardrail",
+                lambda *args, **kwargs: next(verdicts, _PASSED),
+            ),
+        ):
+            first = await run({"messages": [HumanMessage("a@b.com")]})
+            (pending,) = first["__interrupt__"]
+            await run(Command(resume={pending.id: Task(action="Approve", data={})}))
+
+        spans = list(exporter.get_finished_spans())
+        (escalation,) = _named(spans, "Escalate")
+        checked_in = min(
+            _named(spans, "Agent input guardrail check"),
+            key=lambda s: s.start_time or 0,
+        )
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == checked_in.context.span_id
+
+
+class TestCheckedContainer:
+    """An action that runs after a pause records its span where its check ran."""
+
+    _AGENT_PRE = (GuardrailScope.AGENT, GuardrailExecutionStage.PRE)
+
+    @pytest.fixture(autouse=True)
+    def _grouping_on(self, graph: _Graph) -> None:
+        _grouping.guardrails_in_use()
+
+    def _check(self, graph: _Graph) -> dict[str, str] | None:
+        with graph.node("pii_before_agent"), guardrail_stage(*self._AGENT_PRE):
+            return checking_container()
+
+    def _act(self, graph: _Graph, saved: Any) -> None:
+        with (
+            graph.node("pii_before_agent_action"),
+            in_checked_container(saved),
+            guardrail_stage(*self._AGENT_PRE),
+        ):
+            record_guardrail_action_span(
+                "pii",
+                EscalateAction(app_name="app"),
+                _FAILED,
+                None,
+                None,
+                context=checked_container_context() or current_span_context(),
+            )
+
+    def test_an_action_records_in_the_saved_container_and_opens_none(
+        self, graph: _Graph
+    ) -> None:
+        saved = self._check(graph)
+        self._act(graph, saved)
+        spans = graph.finish()
+
+        (container,) = _named(spans, "Agent input guardrail check")
+        (escalation,) = _named(spans, "Escalate")
+        assert saved == {
+            "trace_id": format(container.context.trace_id, "032x"),
+            "span_id": format(container.context.span_id, "016x"),
+        }
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == container.context.span_id
+
+    @pytest.mark.parametrize(
+        "saved",
+        [None, {}, {"trace_id": "zz", "span_id": "01"}, {"trace_id": "0" * 32}],
+        ids=["none", "empty", "not-hex", "no-span"],
+    )
+    def test_an_action_without_a_usable_saved_container_opens_its_own(
+        self, graph: _Graph, saved: Any
+    ) -> None:
+        self._check(graph)
+        self._act(graph, saved)
+        spans = graph.finish()
+
+        first, second = sorted(
+            _named(spans, "Agent input guardrail check"),
+            key=lambda s: s.start_time or 0,
+        )
         (escalation,) = _named(spans, "Escalate")
         assert escalation.parent is not None
-        assert by_id[escalation.parent.span_id].name == container
-        assert not [s for s in spans if "checkpointed" in s.name]
+        assert escalation.parent.span_id == second.context.span_id
+
+    def test_a_check_outside_a_container_saves_none(self, graph: _Graph) -> None:
+        with graph.node("plain"):
+            assert checking_container() is None
 
 
 class TestParentResolver:

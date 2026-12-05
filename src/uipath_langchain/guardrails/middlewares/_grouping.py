@@ -14,7 +14,7 @@ parent ends, and ``is_exported`` hides the now-empty guardrail node spans.
 import logging
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -30,6 +30,7 @@ from opentelemetry.trace import (
     SpanContext,
     SpanKind,
     StatusCode,
+    TraceFlags,
 )
 from uipath.core.guardrails import GuardrailScope
 from uipath.core.tracing.span_utils import UiPathSpanUtils
@@ -180,6 +181,69 @@ _current_container: ContextVar[Span | None] = ContextVar(
     "uipath_guardrail_container", default=None
 )
 
+# The container an action's check ran in, while the action runs in a later node.
+_checked_container: ContextVar[Span | None] = ContextVar(
+    "uipath_guardrail_checked_container", default=None
+)
+
+
+def checking_container() -> dict[str, str] | None:
+    """Where the running check's container is, to save with its verdict.
+
+    An action that runs in a later node, after a pause, puts its span there,
+    next to the check it acts on.
+    """
+    span = _current_container.get()
+    if span is None:
+        return None
+    context = span.get_span_context()
+    if not _can_group_under(context):
+        return None
+    return {
+        "trace_id": format(context.trace_id, "032x"),
+        "span_id": format(context.span_id, "016x"),
+    }
+
+
+@contextmanager
+def in_checked_container(saved: Mapping[str, Any] | None) -> Generator[None]:
+    """Run an action's checks in the container ``saved``, where its check ran.
+
+    They open no container of their own: it would hold only the action's span,
+    away from the check.
+    """
+    token = _checked_container.set(_saved_container(saved))
+    try:
+        yield
+    finally:
+        _checked_container.reset(token)
+
+
+def checked_container_context() -> otel_context.Context | None:
+    """The context of the container the running action's check ran in, if saved.
+
+    Given explicitly to the action's span: a current span deeper than the saved
+    container, such as a runtime root under a restored span, would otherwise win.
+    """
+    checked = _checked_container.get()
+    return trace.set_span_in_context(checked) if checked is not None else None
+
+
+def _saved_container(saved: Mapping[str, Any] | None) -> Span | None:
+    if not isinstance(saved, Mapping):
+        return None
+    try:
+        context = SpanContext(
+            trace_id=int(saved["trace_id"], 16),
+            span_id=int(saved["span_id"], 16),
+            is_remote=True,
+            trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return NonRecordingSpan(context) if context.is_valid else None
+
+
 # Set while a container that waits for the model starts: ``is_exported`` holds
 # its upload back until it ends, when its parent is final.
 _starting_before_model: ContextVar[bool] = ContextVar(
@@ -251,7 +315,17 @@ def guardrail_stage(
     check's: the nodes around the model, where an input is checked and an
     output's action runs, are hidden. An input's container then moves inside
     the model span when the model starts.
+
+    An action acting on a check saved before a pause uses the check's container.
     """
+    checked = _checked_container.get()
+    if checked is not None:
+        token = _current_container.set(checked)
+        try:
+            yield
+        finally:
+            _current_container.reset(token)
+        return
     try:
         container = _shared_container(scope, stage, beside_node, component, call_id)
     except Exception:

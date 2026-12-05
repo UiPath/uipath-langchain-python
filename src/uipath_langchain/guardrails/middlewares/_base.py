@@ -88,8 +88,11 @@ from ._attachments import (
 from ._enforcement import EnforcementContext
 from ._grouping import (
     GUARDRAIL_STATE_KEY,
+    checked_container_context,
+    checking_container,
     guardrail_stage,
     guardrails_in_use,
+    in_checked_container,
     register_guardrail_node,
 )
 from ._spans import (
@@ -214,12 +217,22 @@ def _saving_verdicts() -> Generator[list[dict[str, Any]]]:
 
 @contextmanager
 def _acting_on(verdict: Mapping[str, Any]) -> Generator[None]:
-    """Run the checks inside on ``verdict`` instead of evaluating them."""
+    """Run the checks inside on ``verdict`` instead of evaluating them.
+
+    Their spans go in the container the check ran in, if it saved one.
+    """
     token = _review.set(_Review(verdict=dict(verdict)))
     try:
-        yield
+        with in_checked_container(verdict.get("container")):
+            yield
     finally:
         _review.reset(token)
+
+
+def _with_container(verdict: dict[str, Any]) -> dict[str, Any]:
+    """``verdict`` with the running check's container, if it runs in one."""
+    container = checking_container()
+    return {**verdict, "container": container} if container else verdict
 
 
 _decisions: ContextVar[list[Callable[[], None]] | None] = ContextVar(
@@ -1295,7 +1308,12 @@ class BuiltInGuardrailMiddlewareMixin:
         review = _review.get()
         if review is not None and review.saved is not None:
             review.saved.append(
-                {"result": result.model_dump(mode="json"), "checked_at": time.time_ns()}
+                _with_container(
+                    {
+                        "result": result.model_dump(mode="json"),
+                        "checked_at": time.time_ns(),
+                    }
+                )
             )
             return None
         token = _action_context.set(
@@ -1342,7 +1360,7 @@ class BuiltInGuardrailMiddlewareMixin:
             result,
             self._enforcement(scope, stage),
             verdict.get("checked_at"),
-            context=current_span_context(),
+            context=checked_container_context() or current_span_context(),
         )
         try:
             modified = self.action.handle_validation_result(
@@ -2298,13 +2316,16 @@ class BuiltInGuardrailMiddlewareMixin:
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
                 result = self._evaluated(payload, attachments, scope, stage)
+                failed = _with_container(
+                    {
+                        "result": result.model_dump(mode="json"),
+                        "payload": payload,
+                        "has_text": bool(text),
+                    }
+                )
             _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
-                return {
-                    "result": result.model_dump(mode="json"),
-                    "payload": payload,
-                    "has_text": bool(text),
-                }
+                return failed
         return None
 
     def _run_output_action(
