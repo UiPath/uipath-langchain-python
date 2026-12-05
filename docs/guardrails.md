@@ -473,7 +473,7 @@ Parameters:
 
 #### How an escalation resumes
 
-On resume, LangGraph runs the paused node again from its first line. So an escalating guardrail checks in one node and escalates in the next one. The verdict is saved in the run's state, so the check is never evaluated again: the reviewer's decision is always the one that counts, and an escalation shows one evaluation span and one `Escalate` span (recorded once the reviewer decides). When one node reviews several tool calls or results in turn, their `Escalate` spans are recorded once the last of them is decided.
+On resume, LangGraph runs the paused node again from its first line. So an escalating guardrail checks in one node and escalates in the next one. The verdict is saved in the run's state, so the check is never evaluated again: the reviewer's decision is always the one that counts, and an escalation shows one evaluation span and one `Escalate` span. The `Escalate` span is recorded once the reviewer decides, though in the container the check ran in, next to its evaluation: a resumed run doesn't open a container of its own for it. When one node reviews several tool calls or results in turn, their `Escalate` spans are recorded once the last of them is decided.
 
 | Check | Checked in | Escalated in |
 |---|---|---|
