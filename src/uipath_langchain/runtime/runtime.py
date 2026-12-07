@@ -730,9 +730,9 @@ class UiPathLangGraphRuntime:
                 interrupt_value.get("tool_name"),
                 tool_call_id,
             )
-            # The mapper already set isClientSideTool on startToolCall. Here we emit executingToolCall
-            # with the localExecution metadata attached, so the client only gets execution details
-            # (release key, process name) after guardrails have passed.
+            # The mapper already set isClientSideTool and localExecution metadata on startToolCall.
+            # Here we emit executingToolCall (with the tool input) to signal the client to start
+            # Robot.js — deferred to after guardrails have passed.
             self._signaled_local_tool_calls.add(tool_call_id)
             events.append(
                 UiPathRuntimeMessageEvent(
