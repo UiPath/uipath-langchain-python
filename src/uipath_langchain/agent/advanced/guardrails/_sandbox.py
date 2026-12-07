@@ -13,6 +13,7 @@ it, and the run ends once ``eval`` returns, whatever the code did with the error
 The latch travels in the ``eval``'s own runtime, which the bridge reads.
 """
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -135,12 +136,36 @@ def _inject_runtime_args(
     return _inject_tool_args_for_ptc(tool, args, runtime, call_id)
 
 
+def _uses_injected_call_id(tool: BaseTool) -> bool:
+    from langchain_quickjs._repl import _tool_uses_injected_tool_call_id
+
+    return _tool_uses_injected_tool_call_id(tool)
+
+
+def _as_tool_message(
+    output: Any, call_id: str, name: str
+) -> ToolMessage | Command[Any]:
+    """``output`` as the hooks expect a tool result."""
+    if isinstance(output, (ToolMessage, Command)):
+        return output
+    content = output if isinstance(output, (str, list)) else _stringify(output)
+    return ToolMessage(content=content, tool_call_id=call_id, name=name)
+
+
+def _stringify(output: Any) -> str:
+    try:
+        return json.dumps(output, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(output)
+
+
 class _GuardedSandboxTool(BaseTool):
     """A tool as the sandbox sees it, with its Tool-scope guardrails around it.
 
-    It overrides ``arun`` and opens no run of its own: the real tool's run, started
+    It overrides ``arun`` and opens no run of its own: the real tool's run, tagged
     with the call id the checks saw, is the call's only tool span, as for a tool
-    the model calls.
+    the model calls. The real tool runs as the bridge runs it, so the code gets its
+    native result unless a check changed it.
     """
 
     inner: BaseTool
@@ -172,13 +197,22 @@ class _GuardedSandboxTool(BaseTool):
             else config.get("callbacks"),
         }
 
+        unchanged: dict[str, Any] = {}
+
         async def _execute(req: ToolCallRequest) -> ToolMessage | Command[Any]:
             args = _inject_runtime_args(
                 self.inner, dict(req.tool_call["args"]), scope.runtime, call_id
             )
-            return await self.inner.ainvoke(
-                {**req.tool_call, "args": args}, config=inner_config
+            output = await self.inner.arun(
+                args,
+                callbacks=inner_config.get("callbacks"),
+                metadata={"_call_id": call_id},
+                config=inner_config,
+                tool_call_id=call_id if _uses_injected_call_id(self.inner) else None,
             )
+            message = _as_tool_message(output, call_id, self.inner.name)
+            unchanged["message"], unchanged["output"] = message, output
+            return message
 
         try:
             result = await _chain(self.hooks, _execute)(request)
@@ -200,10 +234,12 @@ class _GuardedSandboxTool(BaseTool):
                     self.name, "A check deferred an action, which eval can't carry."
                 )
             )
+        if result is unchanged.get("message"):
+            return unchanged["output"]
         return result
 
     def _run(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError("Sandbox tools are called asynchronously.")
+        raise _sandbox_error(self.name, "Checked tools run only in an async eval.")
 
 
 class _SandboxTask(BaseTool):
@@ -222,7 +258,7 @@ class _SandboxTask(BaseTool):
             raise
 
     def _run(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError("Sandbox tools are called asynchronously.")
+        raise _sandbox_error(self.name, "task() runs only in an async eval.")
 
 
 class _RefuseAfterBlock(BaseCallbackHandler):
@@ -322,7 +358,5 @@ class SandboxGuardrailLatch(AgentMiddleware[Any, Any]):
     def wrap_tool_call(
         self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], Any]
     ) -> Any:
-        """The sandbox only runs asynchronously; other tools pass through."""
-        if request.tool_call.get("name") == EVAL_TOOL_NAME:
-            raise _sandbox_error(EVAL_TOOL_NAME, "eval must run asynchronously.")
+        """Run unlatched: a checked copy refuses to run in a sync ``eval``."""
         return handler(request)

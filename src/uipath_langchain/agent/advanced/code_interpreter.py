@@ -19,11 +19,11 @@ Requires the ``code-interpreter`` extra::
 import atexit
 import functools
 import logging
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Literal, get_args
 
 from deepagents import CompiledSubAgent, FsToolName, SubAgent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.tools import BaseTool
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
@@ -197,6 +197,7 @@ def build_code_interpreter_middleware(
     timeout: float = DEFAULT_EVAL_TIMEOUT_SECONDS,
     exclude_from_ptc: Collection[str] = (),
     ptc_tool_wrapper: Callable[[BaseTool], BaseTool] | None = None,
+    subagents_can_suspend: bool = False,
 ) -> list[AgentMiddleware[Any, Any]]:
     """The code-interpreter middleware for ``tools``, ready to pass as ``middleware``.
 
@@ -214,9 +215,12 @@ def build_code_interpreter_middleware(
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
         exclude_from_ptc: Tool names not to expose in the REPL, though the agent
-            has them. They still count for the ``task()`` replay check.
-        ptc_tool_wrapper: Maps each exposed tool to the object the REPL calls;
-            a tool returned unchanged is exposed by name.
+            has them.
+        ptc_tool_wrapper: Maps each exposed tool to the object the REPL calls,
+            on each turn the tool is offered; a tool returned unchanged is
+            called as it is.
+        subagents_can_suspend: Whether something other than a tool, such as
+            subagent middleware, can suspend a subagent; withholds ``task()``.
 
     Raises:
         ImportError: If the ``code-interpreter`` extra is not installed.
@@ -229,11 +233,16 @@ def build_code_interpreter_middleware(
         for name in ptc_tool_names(tools)
         if sanitize_tool_name(name) not in excluded
     ]
-    ptc: list[str | BaseTool] = list(exposed)
+    copies: dict[str, BaseTool] = {}
     if ptc_tool_wrapper is not None:
         by_name = {tool.name: tool for tool in tools}
-        ptc = [_wrapped_or_name(by_name[name], ptc_tool_wrapper) for name in exposed]
-    dispatch = subagent_dispatch_is_replay_safe(subagents, tools)
+        for name in exposed:
+            wrapped = ptc_tool_wrapper(by_name[name])
+            if wrapped is not by_name[name]:
+                copies[name] = wrapped
+    dispatch = not subagents_can_suspend and subagent_dispatch_is_replay_safe(
+        subagents, tools
+    )
     logger.info(
         "Code interpreter enabled: %d of %d agent tools exposed for PTC, "
         "task() %s in the REPL",
@@ -242,21 +251,62 @@ def build_code_interpreter_middleware(
         "offered" if dispatch else "withheld",
     )
     middleware = middleware_cls(
-        ptc=[*ptc, *PTC_FILESYSTEM_TOOLS],
+        ptc=[*exposed, *PTC_FILESYSTEM_TOOLS],
         mode=mode,
         subagents=dispatch,
         timeout=timeout,
     )
     _append_single_in_flight_note(middleware)
     _close_at_exit(middleware)
-    return [middleware]
+    if not copies:
+        return [middleware]
+    originals = {name: by_name[name] for name in copies}
+    return [
+        _SwapTools(copies, "uipath_ptc_copies_in"),
+        middleware,
+        _SwapTools(originals, "uipath_ptc_copies_out"),
+    ]
 
 
-def _wrapped_or_name(
-    tool: BaseTool, wrapper: Callable[[BaseTool], BaseTool]
-) -> str | BaseTool:
-    wrapped = wrapper(tool)
-    return tool.name if wrapped is tool else wrapped
+class _SwapTools(AgentMiddleware[Any, Any]):
+    """Swaps tools in the model request by name, on the turns they are offered.
+
+    Around the code interpreter, it hands the REPL the copies of the tools still
+    offered after upstream filtering, and gives the model back the originals.
+    """
+
+    def __init__(self, tools: Mapping[str, BaseTool], name: str) -> None:
+        self._tools = dict(tools)
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return self._name
+
+    def _swapped(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        return request.override(
+            tools=[
+                self._tools.get(getattr(tool, "name", ""), tool)
+                for tool in request.tools
+            ]
+        )
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the tools swapped."""
+        return handler(self._swapped(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the tools swapped."""
+        return await handler(self._swapped(request))
 
 
 @functools.cache

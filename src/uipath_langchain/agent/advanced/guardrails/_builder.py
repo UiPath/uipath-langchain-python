@@ -49,13 +49,15 @@ class AdvancedAgentGuardrails(NamedTuple):
 
     ``escalated_tools`` are kept out of the code interpreter: an escalation inside
     ``eval`` would replay the whole ``eval`` on resume. ``checked_tools`` go into
-    it as guarded copies.
+    it as guarded copies. ``subagents_escalate`` withholds ``task()`` from it, for
+    the same reason.
     """
 
     main: list[Middleware]
     subagents: list[Middleware]
     escalated_tools: frozenset[str] = frozenset()
     checked_tools: frozenset[str] = frozenset()
+    subagents_escalate: bool = False
 
     def sandbox_tool(self, tool: BaseTool) -> BaseTool:
         """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it."""
@@ -89,6 +91,7 @@ def build_advanced_agent_guardrails(
     subagents: list[Middleware] = []
     escalated_tools: set[str] = set()
     checked_tools: set[str] = set()
+    subagents_escalate = False
     reads_agent_input = False
     for index, guardrail in enumerate(guardrails or []):
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
@@ -100,6 +103,7 @@ def build_advanced_agent_guardrails(
         subagents.extend(hooks.subagents)
         escalated_tools |= hooks.escalated_tools
         checked_tools |= hooks.checked_tools
+        subagents_escalate = subagents_escalate or hooks.subagents_escalate
         reads_agent_input = reads_agent_input or _reads_agent_input(guardrail)
 
     if reads_agent_input:
@@ -112,6 +116,7 @@ def build_advanced_agent_guardrails(
         escalated_tools=frozenset(escalated_tools),
         # Any Escalate keeps a tool out of eval, whatever its other guardrails do.
         checked_tools=frozenset(checked_tools - escalated_tools),
+        subagents_escalate=subagents_escalate,
     )
 
 
@@ -152,11 +157,13 @@ def _convert_guardrail(
         else frozenset[str]()
     )
     escalates = isinstance(action, EscalateAction)
+    subagents = hooks([s for s in scopes if s in _SUBAGENT_SCOPES])
     return AdvancedAgentGuardrails(
         main=hooks(scopes),
-        subagents=hooks([s for s in scopes if s in _SUBAGENT_SCOPES]),
+        subagents=subagents,
         escalated_tools=guarded if escalates else frozenset(),
         checked_tools=frozenset() if escalates else guarded,
+        subagents_escalate=escalates and bool(subagents),
     )
 
 
