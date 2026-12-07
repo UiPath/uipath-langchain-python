@@ -982,6 +982,12 @@ class TestContentMimeType:
             ("", "receipt.imgx", b"\x7fELF\x02", ""),
             ("application/octet-stream", "blob.bin", b"", "application/octet-stream"),
             ("image/png", "scan.png", b"%PDF-1.7\n", "image/png"),
+            ("image/png", "photo.png", b"\xff\xd8\xff\xe0", "image/jpeg"),
+            ("image/png", "photo.png", b"II*\x00\x08\x00", "image/tiff"),
+            ("image/jpeg", "photo.jpg", _PNG, "image/png"),
+            ("", "photo.png", b"GIF89a\x01\x00", "image/gif"),
+            ("image/png", "photo.png", _PNG, "image/png"),
+            ("image/png", "photo.png", b"not an image", "image/png"),
             ("text/plain; charset=utf-8", "a.ovpn", _PNG, "text/plain; charset=utf-8"),
             ("application/vnd.ms-excel", "Budget.csv", _PNG, "text/csv"),
         ],
@@ -1283,6 +1289,31 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             assert Image.open(io.BytesIO(base64.b64decode(block["base64"]))).format == (
                 "PNG"
             )
+
+    async def test_jpeg_declared_and_named_as_png_is_sent_as_jpeg(self) -> None:
+        file = FileInfo(url="https://blob/x", name="photo.png", mime_type="image/png")
+        jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16
+        with patch(_DOWNLOAD, return_value=_b64(jpeg)):
+            blocks = await build_file_content_blocks_for(file)
+
+        assert blocks[0]["type"] == "image"
+        assert blocks[0]["mime_type"] == "image/jpeg"
+        assert file.sent_mime_type == "image/jpeg"
+
+    async def test_tiff_named_as_png_is_sent_as_png_pages(self) -> None:
+        file = FileInfo(url="https://blob/x", name="photo.png", mime_type="image/png")
+        with patch(_DOWNLOAD, return_value=_b64(_make_tiff(num_pages=2))):
+            blocks = await build_file_content_blocks_for(file)
+
+        assert [block["mime_type"] for block in blocks] == ["image/png"] * 2
+
+    async def test_mislabeled_image_is_kept_without_content_typing(self) -> None:
+        file = FileInfo(url="https://blob/x", name="photo.png", mime_type="image/png")
+        jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16
+        with patch(_DOWNLOAD, return_value=_b64(jpeg)):
+            blocks = await build_file_content_blocks_for(file, content_typing=False)
+
+        assert blocks[0]["mime_type"] == "image/png"
 
     @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
     @pytest.mark.parametrize("name", ["scan.tif", "scan.tiff"])
