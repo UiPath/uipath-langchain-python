@@ -74,6 +74,7 @@ from uipath_langchain.guardrails.middlewares._spans import (
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
 from ._llm_hooks import model_hook, model_request
+from ._reviews import tracking_reviews
 
 _FAILED = GuardrailValidationResult(
     result=GuardrailValidationResultType.VALIDATION_FAILED, reason="found"
@@ -1203,52 +1204,12 @@ class TestRealAgent:
         assert parents == ["LangGraph"]
         assert not _named(spans, "Escalate")
 
-    @pytest.mark.parametrize(
-        ("scope", "stage", "container"),
-        [
-            (
-                GuardrailScope.AGENT,
-                GuardrailExecutionStage.PRE,
-                "Agent input guardrail check",
-            ),
-            (
-                GuardrailScope.LLM,
-                GuardrailExecutionStage.PRE,
-                "LLM input guardrail check",
-            ),
-            (
-                GuardrailScope.LLM,
-                GuardrailExecutionStage.POST,
-                "LLM output guardrail check",
-            ),
-            (
-                GuardrailScope.TOOL,
-                GuardrailExecutionStage.PRE,
-                "Tool input guardrail check",
-            ),
-            (
-                GuardrailScope.TOOL,
-                GuardrailExecutionStage.POST,
-                "Tool output guardrail check",
-            ),
-            (
-                GuardrailScope.AGENT,
-                GuardrailExecutionStage.POST,
-                "Agent output guardrail check",
-            ),
-        ],
-        ids=lambda value: getattr(value, "value", None),
-    )
-    async def test_a_decided_escalation_sits_in_its_checks_container(
-        self,
+    @staticmethod
+    async def _escalate_then_approve(
         exporter: InMemorySpanExporter,
-        instrumented: None,
         scope: GuardrailScope,
         stage: GuardrailExecutionStage,
-        container: str,
-    ) -> None:
-        # The span is recorded once the reviewer decides, in the resumed run,
-        # but in the container the check ran in before the pause.
+    ) -> list[ReadableSpan]:
         guard = list(
             UiPathPIIDetectionMiddleware(
                 name="pii",
@@ -1303,13 +1264,116 @@ class TestRealAgent:
                 Command(resume={pending.id: Task(action="Approve", data={})}), config
             )
 
-        spans = list(exporter.get_finished_spans())
+        return list(exporter.get_finished_spans())
+
+    @pytest.mark.parametrize(
+        ("scope", "stage", "container"),
+        [
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.PRE,
+                "Agent input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+                "LLM input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+                "LLM output guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                "Tool input guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                "Tool output guardrail check",
+            ),
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.POST,
+                "Agent output guardrail check",
+            ),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    async def test_a_decided_escalation_sits_in_its_checks_container(
+        self,
+        exporter: InMemorySpanExporter,
+        instrumented: None,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        container: str,
+    ) -> None:
+        # The span is recorded once the reviewer decides, in the resumed run,
+        # but in the container the check ran in before the pause.
+        spans = await self._escalate_then_approve(exporter, scope, stage)
+
         (escalation,) = _named(spans, "Escalate")
         # A later model call checks its own input in a container of its own.
         checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
         assert escalation.parent is not None
         assert escalation.parent.span_id == checked_in.context.span_id
         assert not [s for s in spans if "checkpointed" in s.name]
+
+    @pytest.mark.parametrize(
+        ("scope", "stage", "container"),
+        [
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.PRE,
+                "Agent input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+                "LLM input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+                "LLM output guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                "Tool input guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                "Tool output guardrail check",
+            ),
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.POST,
+                "Agent output guardrail check",
+            ),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    async def test_a_review_waits_in_its_checks_container(
+        self,
+        exporter: InMemorySpanExporter,
+        instrumented: None,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        container: str,
+    ) -> None:
+        with tracking_reviews() as reviews:
+            spans = await self._escalate_then_approve(exporter, scope, stage)
+
+        checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
+        (review,) = reviews.pauses
+        assert review.parent is not None
+        assert review.parent.span_id == checked_in.context.span_id
+        assert [outcome.approved for _, outcome in reviews.decisions] == [True]
+        assert _named(spans, "Escalate") == []
 
     async def test_an_escalation_resumed_under_a_deeper_span_stays_in_its_container(
         self, exporter: InMemorySpanExporter, instrumented: None

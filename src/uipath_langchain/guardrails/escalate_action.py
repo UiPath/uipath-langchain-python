@@ -60,6 +60,7 @@ from uipath.platform.guardrails.decorators import (
 )
 
 from ._action_context import GuardrailActionContext, current_action_context
+from ._reviews import GuardrailReviewOutcome, note_review_outcome
 from .enums import GuardrailExecutionStage
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,16 @@ class EscalateAction(GuardrailAction):
             "[GUARDRAIL] [%s] escalation resolved with outcome '%s'.",
             guardrail_name,
             outcome,
+        )
+        note_review_outcome(
+            GuardrailReviewOutcome(
+                approved=outcome.lower() == "approve",
+                reviewed_by=_reviewer(raw),
+                reason=response.get("Reason") or None,
+                reviewed_inputs=response.get("ReviewedInputs") or None,
+                reviewed_outputs=response.get("ReviewedOutputs") or None,
+                task_id=_task_field(raw, "id"),
+            )
         )
 
         if outcome.lower() == "approve":
@@ -219,6 +230,19 @@ def _normalize_escalation_result(raw: Any) -> tuple[str, dict[str, Any]]:
     if not isinstance(data, dict):
         data = {}
     return (str(outcome) if outcome else "Approve"), data
+
+
+def _task_field(raw: Any, name: str) -> Any:
+    return raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
+
+
+def _reviewer(raw: Any) -> str | None:
+    """Who completed the task: their display name, else their email."""
+    user = _task_field(raw, "completed_by_user") or _task_field(raw, "completedByUser")
+    if not isinstance(user, dict):
+        return None
+    name = user.get("displayName") or user.get("emailAddress")
+    return name if isinstance(name, str) and name else None
 
 
 def _coerce_reviewed(reviewed: Any, want_dict: bool) -> str | dict[str, Any]:

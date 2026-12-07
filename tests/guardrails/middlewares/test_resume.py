@@ -62,6 +62,8 @@ from uipath_langchain.guardrails.middlewares._base import (
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
+from ._reviews import ReviewTracker, tracking_reviews
+
 _PRE, _POST = GuardrailExecutionStage.PRE, GuardrailExecutionStage.POST
 _AGENT, _LLM, _TOOL = GuardrailScope.AGENT, GuardrailScope.LLM, GuardrailScope.TOOL
 _APPROVE = Task(action="Approve", data={})
@@ -561,6 +563,115 @@ def test_an_escalation_records_one_action_span_once_it_is_decided(
     assert span.start_time is not None
     assert span.end_time is not None
     assert span.start_time <= span.end_time
+
+
+@pytest.fixture
+def reviews() -> Iterator[ReviewTracker]:
+    with tracking_reviews() as tracker:
+        yield tracker
+
+
+@pytest.mark.parametrize(("scope", "stage"), list(_STAGES), ids=_STAGE_IDS)
+def test_a_runtime_tracing_reviews_hears_of_the_wait_and_the_decision_instead(
+    service: _Service,
+    spans: InMemorySpanExporter,
+    reviews: ReviewTracker,
+    scope: GuardrailScope,
+    stage: GuardrailExecutionStage,
+) -> None:
+    run, _ = _two_turns(service, scope, stage)
+    run.start()
+
+    (review,) = reviews.pauses
+    assert (review.guardrail_name, review.scope, review.stage) == ("pii", scope, stage)
+    assert review.checked_at is not None
+    assert reviews.decisions == []
+
+    run.answer(
+        Task.model_validate(
+            {
+                "action": "Approve",
+                "data": {"Reason": "fine"},
+                "id": 7,
+                "completedByUser": {"displayName": "Jane Doe"},
+            }
+        )
+    )
+
+    ((decided, outcome),) = reviews.decisions
+    assert decided == review
+    assert (outcome.approved, outcome.reviewed_by, outcome.reason) == (
+        True,
+        "Jane Doe",
+        "fine",
+    )
+    assert outcome.task_id == 7
+    assert _escalate_spans(spans) == []
+
+
+def test_a_runtime_tracing_reviews_hears_of_a_reject(
+    service: _Service, reviews: ReviewTracker
+) -> None:
+    run, _ = _two_turns(service, _TOOL, _PRE)
+    run.start()
+
+    with pytest.raises(AgentRuntimeError):
+        run.answer(_REJECT)
+
+    ((_, outcome),) = reviews.decisions
+    assert not outcome.approved
+    assert outcome.reason == "reviewer said no"
+    assert outcome.error is not None
+
+
+@pytest.mark.parametrize("stage", [_PRE, _POST], ids=["input", "output"])
+def test_a_runtime_tracing_reviews_tells_the_reviews_of_one_node_apart(
+    service: _Service, reviews: ReviewTracker, stage: GuardrailExecutionStage
+) -> None:
+    service.failing_each = {"pii"}
+    run = _Run(
+        _model(
+            AIMessage(
+                "looking",
+                tool_calls=[_call("a@b.com", "c1"), _call("c@d.com", "c2")],
+            )
+        ),
+        [_lookup([])],
+        _escalating("pii", _TOOL, stage),
+    )
+    run.start()
+    run.answer(_APPROVE)
+    run.answer(_APPROVE)
+
+    first, second = (review.checked_at for review in reviews.pauses)
+    assert first != second
+    # The last pass replays the first decision before deciding the second.
+    decided = [review.checked_at for review, _ in reviews.decisions]
+    assert set(decided) == {first, second}
+    assert decided[-1] == second
+
+
+def test_a_review_names_the_actions_assignee(
+    service: _Service, reviews: ReviewTracker
+) -> None:
+    service.failing = {"pii"}
+    run = _Run(
+        _model(AIMessage("done")),
+        [],
+        list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[_AGENT],
+                action=EscalateAction(app_name="app", assignee="jane@example.com"),
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+                stage=_PRE,
+            )
+        ),
+    )
+    run.start()
+
+    (review,) = reviews.pauses
+    assert review.assigned_to == "jane@example.com"
 
 
 def test_a_suspended_run_resumed_by_a_new_process_reads_the_saved_verdict(

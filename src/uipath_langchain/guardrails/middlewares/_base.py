@@ -30,6 +30,8 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
+from opentelemetry import context as otel_context
+from opentelemetry import trace
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
@@ -66,6 +68,14 @@ from .._action_context import (
     GuardrailActionContext,
     _action_context,
     component_label,
+)
+from .._reviews import (
+    GuardrailReview,
+    GuardrailReviewTracker,
+    action_assignee,
+    noting_review_outcomes,
+    review_outcome,
+    review_tracker,
 )
 from ..models import GuardrailAction
 from ._attachments import (
@@ -660,7 +670,15 @@ class BuiltInGuardrailMiddlewareMixin:
 
         The node runs again from its first line on resume, so a span opened
         before a pause would be recorded twice. The span starts at the check.
+
+        A runtime that traces reviews is told when the review waits and when it
+        is decided, in place of the span.
         """
+        context = checked_container_context() or current_span_context()
+        tracker = review_tracker()
+        if tracker is not None:
+            review = self._review_of(result, scope, stage, context, verdict)
+            return self._act_tracked(tracker, review, result, input_data)
         record = partial(
             record_guardrail_action_span,
             self._name,
@@ -668,7 +686,7 @@ class BuiltInGuardrailMiddlewareMixin:
             result,
             self._enforcement(scope, stage),
             verdict.get("checked_at"),
-            context=checked_container_context() or current_span_context(),
+            context=context,
         )
         try:
             modified = self.action.handle_validation_result(
@@ -681,6 +699,51 @@ class BuiltInGuardrailMiddlewareMixin:
             raise
         _record_decision(partial(record, end_time=time.time_ns()))
         return modified
+
+    def _act_tracked(
+        self,
+        tracker: GuardrailReviewTracker,
+        review: GuardrailReview,
+        result: GuardrailValidationResult,
+        input_data: str | dict[str, Any],
+    ) -> str | dict[str, Any] | None:
+        """Run the action, telling ``tracker`` when its review waits and ends.
+
+        A decision a later pass replays is told again; the tracker ignores it.
+        """
+        with noting_review_outcomes() as outcomes:
+            try:
+                modified = self.action.handle_validation_result(
+                    result, input_data, self._name
+                )
+            except GraphBubbleUp:
+                tracker.paused(review)
+                raise
+            except Exception as error:
+                tracker.decided(review, review_outcome(outcomes, error))
+                raise
+        tracker.decided(review, review_outcome(outcomes, None))
+        return modified
+
+    def _review_of(
+        self,
+        result: GuardrailValidationResult,
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        context: otel_context.Context,
+        verdict: Mapping[str, Any],
+    ) -> GuardrailReview:
+        parent = trace.get_current_span(context).get_span_context()
+        return GuardrailReview(
+            guardrail_name=self._name,
+            scope=scope,
+            stage=stage,
+            evaluation_span_id=result.span_id,
+            parent=parent if parent.is_valid else None,
+            attributes=self._enforcement(scope, stage).attributes(result),
+            assigned_to=action_assignee(self.action),
+            checked_at=verdict.get("checked_at"),
+        )
 
     def _extract_tool_output_data(
         self, result: ToolMessage | Command[Any]
