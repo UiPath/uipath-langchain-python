@@ -1,0 +1,619 @@
+"""Tool-scope guardrails on tools called from the code interpreter's ``eval``.
+
+The guardrail service is replaced by a fake that fails any text containing
+``FLAG``; the agent, the sandbox and its tool bridge are real.
+"""
+
+import asyncio
+from pathlib import Path
+from typing import Any, cast
+from uuid import UUID
+
+import pytest
+from deepagents.backends import FilesystemBackend
+from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import ToolCallRequest
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.prebuilt import ToolRuntime
+from pydantic import TypeAdapter
+from uipath.agent.models.agent import AgentGuardrail
+from uipath.core.guardrails import (
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
+
+from uipath_langchain.agent.advanced import (
+    build_advanced_agent_guardrails,
+    build_code_interpreter_middleware,
+    create_advanced_agent,
+)
+from uipath_langchain.agent.advanced.guardrails._sandbox import (
+    _chain,
+    _tool_hooks,
+    guarded_sandbox_tool,
+)
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+)
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.guardrails.middlewares._base import (
+    BuiltInGuardrailMiddlewareMixin,
+)
+
+pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
+
+_FLAG = "FLAG"
+_BLOCK = {"$actionType": "block", "reason": "PII found"}
+_LOG = {"$actionType": "log", "severityLevel": "Warning"}
+_ESCALATE = {
+    "$actionType": "escalate",
+    "app": {"name": "App", "folderName": "Shared", "version": 1},
+    "recipient": {"type": "UserEmail", "value": "r@example.com"},
+}
+_TASK = 'await task({ description: "look it up", subagentType: "general-purpose" })'
+
+
+class _Model(GenericFakeChatModel):
+    model_name: str = "test-model"
+
+    def _get_ls_params(self, stop: list[str] | None = None, **kwargs: Any) -> Any:
+        return {"ls_provider": "openai", "ls_model_name": self.model_name}
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "_Model":
+        return self
+
+
+class _ToolRuns(BaseCallbackHandler):
+    """Records tool runs: (name, tool_call_id) at start, and the runs that closed."""
+
+    def __init__(self) -> None:
+        self.started: dict[UUID, tuple[str, str | None]] = {}
+        self.closed: set[UUID] = set()
+
+    def on_tool_start(
+        self,
+        serialized: dict[str, Any],
+        input_str: str,
+        *,
+        run_id: UUID,
+        **kwargs: Any,
+    ) -> None:
+        self.started[run_id] = (serialized["name"], kwargs.get("tool_call_id"))
+
+    def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        self.closed.add(run_id)
+
+    def on_tool_error(
+        self, error: BaseException, *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        self.closed.add(run_id)
+
+    def named(self, name: str) -> list[str | None]:
+        return [call_id for n, call_id in self.started.values() if n == name]
+
+
+class _SeenCallIds(AgentMiddleware[Any, Any]):
+    """A tool hook that records the call ids it sees."""
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+
+    async def awrap_tool_call(self, request: ToolCallRequest, handler: Any) -> Any:
+        self.ids.append(request.tool_call["id"] or "")
+        return await handler(request)
+
+
+def _tool_guardrail(
+    name: str, action: dict[str, Any], tools: list[str] | None = None
+) -> AgentGuardrail:
+    adapter: TypeAdapter[Any] = TypeAdapter(cast(Any, AgentGuardrail))
+    return adapter.validate_python(
+        {
+            "$guardrailType": "builtInValidator",
+            "id": f"id-{name}",
+            "name": name,
+            "description": name,
+            "enabledForEvals": True,
+            "selector": {"scopes": ["Tool"], "matchNames": tools or ["lookup"]},
+            "action": action,
+            "validatorType": "pii_detection",
+            "validatorParameters": [
+                {"$parameterType": "enum-list", "id": "entities", "value": ["Email"]},
+                {
+                    "$parameterType": "map-enum",
+                    "id": "entityThresholds",
+                    "value": {"Email": 0.5},
+                },
+            ],
+            "rules": [],
+        }
+    )
+
+
+@pytest.fixture
+def evaluated(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Fake guardrail service; records (scope, text) for every evaluation."""
+    seen: list[tuple[str, str]] = []
+
+    def fake(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        text = str(input_data)
+        scope = enforcement.scope.value if enforcement and enforcement.scope else "?"
+        seen.append((scope, text))
+        failed = _FLAG in text
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    return seen
+
+
+def _lookup_tool(calls: list[str], name: str = "lookup", delay: float = 0) -> BaseTool:
+    async def lookup(query: str) -> str:
+        await asyncio.sleep(delay)
+        calls.append(query)
+        return f"result for {query}"
+
+    return StructuredTool.from_function(
+        coroutine=lookup, name=name, description="Look something up."
+    )
+
+
+def _eval(code: str) -> AIMessage:
+    return AIMessage(
+        content="", tool_calls=[{"name": "eval", "args": {"code": code}, "id": "e1"}]
+    )
+
+
+async def _arun_eval(
+    guardrails: list[AgentGuardrail],
+    script: list[AIMessage],
+    tools: list[BaseTool],
+    tmp_path: Path,
+    *,
+    hooks: list[AgentMiddleware[Any, Any]] = (),  # type: ignore[assignment]
+    callbacks: list[BaseCallbackHandler] = (),  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Build as uipath-agents does; ``hooks`` join the main agent's guardrails."""
+    converted = build_advanced_agent_guardrails(guardrails, tools)
+    converted.main.extend(hooks)
+    sandbox = build_code_interpreter_middleware(
+        tools,
+        exclude_from_ptc=converted.escalated_tools,
+        ptc_tool_wrapper=converted.sandbox_tool,
+    )
+    model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
+    graph = create_advanced_agent(
+        model=model,
+        tools=tools,
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        middleware=[*converted.main, *converted.sandbox_middleware, *sandbox],
+        subagent_middleware=converted.subagents,
+    )
+    return await graph.ainvoke(
+        {"messages": [{"role": "user", "content": "go"}]},
+        config={"callbacks": list(callbacks)},
+    )
+
+
+def _run_eval(
+    guardrails: list[AgentGuardrail],
+    script: list[AIMessage],
+    tools: list[BaseTool],
+    tmp_path: Path,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    return asyncio.run(_arun_eval(guardrails, script, tools, tmp_path, **kwargs))
+
+
+async def _direct_call(
+    middleware: list[AgentMiddleware[Any, Any]], tool: BaseTool
+) -> None:
+    """Run a model-made call to ``tool`` through the agent's tool hooks."""
+    request = ToolCallRequest(
+        tool_call={"name": tool.name, "args": {"query": "q"}, "id": "c1"},
+        tool=tool,
+        state={"messages": []},
+        runtime=cast(Any, None),
+    )
+
+    async def execute(req: ToolCallRequest) -> ToolMessage:
+        return ToolMessage(content="ok", tool_call_id="c1", name=tool.name)
+
+    await _chain(_tool_hooks(middleware), execute)(request)
+
+
+def _eval_output(result: dict[str, Any]) -> str:
+    return " ".join(
+        str(m.content) for m in result["messages"] if getattr(m, "name", "") == "eval"
+    )
+
+
+def _violation() -> str:
+    return AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+
+
+def _after_caught_block(then: str) -> str:
+    """JS that catches a Block, then runs ``then`` and returns what it gave."""
+    return f"""
+        try {{ await tools.lookup({{ query: "mail {_FLAG}" }}); }} catch (e) {{}}
+        let after = "not reached";
+        try {{ after = {then}; }} catch (e) {{ after = "refused"; }}
+        after
+    """
+
+
+def test_tool_guardrails_split_by_action() -> None:
+    converted = build_advanced_agent_guardrails(
+        [_tool_guardrail("block", _BLOCK), _tool_guardrail("log", _LOG)],
+        [_lookup_tool([])],
+    )
+
+    assert converted.checked_tools == frozenset({"lookup"})
+    assert converted.escalated_tools == frozenset()
+    assert len(converted.sandbox_middleware) == 1
+
+
+def test_any_escalate_keeps_the_tool_out_of_eval() -> None:
+    converted = build_advanced_agent_guardrails(
+        [_tool_guardrail("block", _BLOCK), _tool_guardrail("review", _ESCALATE)],
+        [_lookup_tool([])],
+    )
+
+    assert converted.escalated_tools == frozenset({"lookup"})
+    assert converted.checked_tools == frozenset()
+
+
+def test_no_guardrails_no_latch() -> None:
+    assert (
+        build_advanced_agent_guardrails([], [_lookup_tool([])]).sandbox_middleware == []
+    )
+
+
+@pytest.mark.parametrize(
+    "action", [_BLOCK, _LOG, _ESCALATE], ids=["block", "log", "escalate"]
+)
+def test_every_checked_tool_is_wrapped_or_kept_out(
+    action: dict[str, Any], evaluated: list[tuple[str, str]]
+) -> None:
+    display = _lookup_tool([], name="Create_File")
+    display.metadata = {"display_name": "Create File"}
+    tools = [_lookup_tool([]), display, _lookup_tool([], name="other")]
+    converted = build_advanced_agent_guardrails(
+        [_tool_guardrail("g", action, tools=["lookup", "Create File"])], tools
+    )
+
+    for tool in tools:
+        evaluated.clear()
+        asyncio.run(_direct_call(converted.main, tool))
+        checked = any(scope == "Tool" for scope, _ in evaluated)
+        wrapped = converted.sandbox_tool(tool) is not tool
+        kept_out = sanitize_tool_name(tool.name) in converted.escalated_tools
+        assert checked == (wrapped or kept_out), tool.name
+        assert not (wrapped and kept_out), tool.name
+        assert checked == (tool.name != "other"), tool.name
+
+
+def test_escalated_tool_cannot_be_called_from_eval(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    result = _run_eval(
+        [_tool_guardrail("review", _ESCALATE)],
+        [_eval('await tools.lookup({ query: "weather" })')],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
+
+    assert calls == []
+    assert "not a function" in _eval_output(result)
+
+
+def test_unguarded_tool_is_called_from_eval_unchanged(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    result = _run_eval(
+        [],
+        [_eval('await tools.lookup({ query: "weather" })')],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
+
+    assert calls == ["weather"]
+    assert "result for weather" in _eval_output(result)
+    assert evaluated == []
+
+
+def test_checked_tool_from_eval_runs_each_check_once(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    result = _run_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.lookup({ query: "weather" })')],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
+
+    assert calls == ["weather"]
+    assert "result for weather" in _eval_output(result)
+    tool_checks = [t for s, t in evaluated if s == "Tool"]
+    assert len(tool_checks) == 2
+    assert "weather" in tool_checks[0] and "result" not in tool_checks[0]
+    assert "result for weather" in tool_checks[1]
+
+
+def test_block_from_eval_ends_the_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(f'await tools.lookup({{ query: "mail {_FLAG}" }})')],
+            [_lookup_tool(calls)],
+            tmp_path,
+        )
+
+    assert raised.value.error_info.code == _violation()
+    assert calls == []
+
+
+def test_block_caught_in_js_still_ends_the_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(_after_caught_block('await tools.lookup({ query: "weather" })'))],
+            [_lookup_tool(calls)],
+            tmp_path,
+        )
+
+    assert raised.value.error_info.code == _violation()
+    assert calls == []
+
+
+def test_unguarded_tool_is_refused_after_a_block(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    other: list[str] = []
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(_after_caught_block('await tools.other({ query: "mail" })'))],
+            [_lookup_tool(calls), _lookup_tool(other, name="other")],
+            tmp_path,
+        )
+
+    assert raised.value.error_info.code == _violation()
+    assert other == []
+
+
+def test_file_tool_is_refused_after_a_block(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    write = 'await tools.writeFile({ file_path: "/leak.txt", content: "mail" })'
+    with pytest.raises(AgentRuntimeError):
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(_after_caught_block(write))],
+            [_lookup_tool([])],
+            tmp_path,
+        )
+
+    assert not (tmp_path / "leak.txt").exists()
+
+
+def test_task_is_refused_after_a_block(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    subagent_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "lookup", "args": {"query": "mail"}, "id": "s1"}],
+    )
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(_after_caught_block(_TASK)), subagent_call],
+            [_lookup_tool(calls)],
+            tmp_path,
+        )
+
+    assert raised.value.error_info.code == _violation()
+    assert calls == []
+
+
+def test_block_in_a_subagent_from_eval_ends_the_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import langchain_quickjs._repl as repl
+
+    dispatch = repl.call_subagent_task_tool  # type: ignore[attr-defined]
+    dispatched: list[str] = []
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        dispatched.append(kwargs["subagent_type"])
+        return await dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(repl, "call_subagent_task_tool", counted)
+    calls: list[str] = []
+    subagent_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "lookup", "args": {"query": f"mail {_FLAG}"}, "id": "s1"}],
+    )
+    code = f"try {{ {_TASK}; }} catch (e) {{}} 'swallowed'"
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(code), subagent_call],
+            [_lookup_tool(calls)],
+            tmp_path,
+        )
+
+    assert raised.value.error_info.code == _violation()
+    assert dispatched == ["general-purpose"]
+    assert evaluated == [("Tool", f"{{'query': 'mail {_FLAG}'}}")]
+    assert calls == []
+
+
+def test_log_from_eval_lets_the_tool_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    result = _run_eval(
+        [_tool_guardrail("log", _LOG)],
+        [_eval(f'await tools.lookup({{ query: "mail {_FLAG}" }})')],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
+
+    assert calls == [f"mail {_FLAG}"]
+    assert f"result for mail {_FLAG}" in _eval_output(result)
+
+
+def test_each_eval_starts_unlatched(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    _run_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [
+            _eval('await tools.lookup({ query: "one" })'),
+            _eval('await tools.lookup({ query: "two" })'),
+        ],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
+
+    assert calls == ["one", "two"]
+
+
+def test_a_block_in_one_run_leaves_another_run_alone(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    """Both runs have no thread id and their evals overlap."""
+    blocked: list[str] = []
+    clean: list[str] = []
+    blocked_code = f"""
+        await tools.lookup({{ query: "first" }});
+        try {{ await tools.lookup({{ query: "mail {_FLAG}" }}); }} catch (e) {{}}
+    """
+    clean_code = """
+        await tools.lookup({ query: "first" });
+        await tools.lookup({ query: "second" });
+    """
+
+    async def both() -> list[Any]:
+        return await asyncio.gather(
+            _arun_eval(
+                [_tool_guardrail("block", _BLOCK)],
+                [_eval(blocked_code)],
+                [_lookup_tool(blocked, delay=0.2)],
+                tmp_path / "a",
+            ),
+            _arun_eval(
+                [_tool_guardrail("block", _BLOCK)],
+                [_eval(clean_code)],
+                [_lookup_tool(clean, delay=0.4)],
+                tmp_path / "b",
+            ),
+            return_exceptions=True,
+        )
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first, second = asyncio.run(both())
+
+    assert isinstance(first, AgentRuntimeError)
+    assert not isinstance(second, BaseException), second
+    assert clean == ["first", "second"]
+
+
+def test_sandbox_call_has_one_tool_run_with_the_checked_call_id(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    runs = _ToolRuns()
+    seen = _SeenCallIds()
+    _run_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.lookup({ query: "weather" })')],
+        [_lookup_tool([])],
+        tmp_path,
+        hooks=[seen],
+        callbacks=[runs],
+    )
+
+    sandbox_ids = [i for i in seen.ids if i.startswith("ptc_lookup_")]
+    assert len(sandbox_ids) == 1
+    assert runs.named("lookup") == sandbox_ids
+    assert set(runs.started) == runs.closed
+
+
+def test_refused_call_opens_no_tool_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    runs = _ToolRuns()
+    with pytest.raises(AgentRuntimeError):
+        _run_eval(
+            [_tool_guardrail("block", _BLOCK)],
+            [_eval(_after_caught_block('await tools.other({ query: "x" })'))],
+            [_lookup_tool([]), _lookup_tool([], name="other")],
+            tmp_path,
+            callbacks=[runs],
+        )
+
+    assert runs.named("other") == []
+    assert set(runs.started) == runs.closed
+
+
+def test_tool_runtime_reaches_the_tool_through_the_copy(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    seen: list[ToolRuntime] = []
+
+    async def lookup(query: str, runtime: ToolRuntime) -> str:
+        seen.append(runtime)
+        return "ok"
+
+    tool = StructuredTool.from_function(
+        coroutine=lookup, name="lookup", description="Look something up."
+    )
+    _run_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.lookup({ query: "weather" })')],
+        [tool],
+        tmp_path,
+    )
+
+    assert len(seen) == 1
+    assert (seen[0].tool_call_id or "").startswith("ptc_lookup_")
+    assert seen[0].state["messages"]
+
+
+def test_copy_outside_an_eval_refuses_to_run() -> None:
+    calls: list[str] = []
+    copy = guarded_sandbox_tool(_lookup_tool(calls), [])
+
+    with pytest.raises(AgentRuntimeError):
+        asyncio.run(copy.arun({"query": "weather"}, config={}))
+    assert calls == []

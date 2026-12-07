@@ -1,0 +1,328 @@
+"""Tool-scope guardrails for tools called from the code sandbox (``eval``).
+
+The sandbox bridge calls ``tool.arun`` directly, so no ``wrap_tool_call`` hook runs
+for a tool called from code. A tool whose Tool-scope guardrails only Log or Block
+goes into the sandbox as a guarded copy, which runs the main agent's tool hooks
+around the real tool, in the agent's order. A tool with an Escalate guardrail
+stays out of the sandbox: an escalation would suspend inside ``eval``, and the
+resume replays the whole ``eval``.
+
+The JavaScript can catch a Block, so :class:`SandboxGuardrailLatch` latches it for
+the rest of the ``eval``: no tool, guarded or not, and no ``task()`` starts after
+it, and the run ends once ``eval`` returns, whatever the code did with the error.
+The latch travels in the ``eval``'s own runtime, which the bridge reads.
+"""
+
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, cast
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import ToolCallRequest
+from langchain_core.callbacks import BaseCallbackHandler, BaseCallbackManager
+from langchain_core.messages import ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
+from langgraph.errors import GraphBubbleUp
+from langgraph.prebuilt import ToolRuntime
+from langgraph.types import Command
+from uipath.platform.guardrails import GuardrailBlockException
+from uipath.runtime.errors import UiPathErrorCategory
+
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+)
+from uipath_langchain.guardrails.middlewares._utils import convert_block_exception
+
+from ..code_interpreter import EVAL_TOOL_NAME
+
+_Handler = Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]]
+_Hook = Callable[[ToolCallRequest, _Handler], Awaitable[ToolMessage | Command[Any]]]
+
+# Dunder, so a checkpoint doesn't record it in its metadata.
+_SCOPE_KEY = "__uipath_sandbox_scope"
+_TASK_TOOL_NAME = "task"
+
+_GUARDRAIL_CODES = frozenset(
+    AgentRuntimeError.full_code(code)
+    for code in (
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+    )
+)
+
+
+@dataclass
+class _EvalScope:
+    """The running ``eval`` call: what the copies build a tool request from."""
+
+    state: Any
+    runtime: ToolRuntime
+    blocked: AgentRuntimeError | None = None
+
+    def latch(self, error: AgentRuntimeError) -> AgentRuntimeError:
+        if self.blocked is None:
+            self.blocked = error
+        return self.blocked
+
+    def ensure_open(self, name: str) -> None:
+        if self.blocked is not None:
+            raise _refused(name) from self.blocked
+
+
+def _scope_of(config: RunnableConfig | None) -> _EvalScope | None:
+    scope = ((config or {}).get("configurable") or {}).get(_SCOPE_KEY)
+    return scope if isinstance(scope, _EvalScope) else None
+
+
+def _as_block(exc: BaseException) -> AgentRuntimeError | None:
+    if isinstance(exc, GuardrailBlockException):
+        return convert_block_exception(exc)
+    if isinstance(exc, AgentRuntimeError) and exc.error_info.code in _GUARDRAIL_CODES:
+        return exc
+    return None
+
+
+def _tool_hooks(middleware: Sequence[AgentMiddleware[Any, Any]]) -> list[_Hook]:
+    """The tool hooks in ``middleware``, selected as ``create_agent`` selects them."""
+    return [
+        m.awrap_tool_call
+        for m in middleware
+        if m.__class__.awrap_tool_call is not AgentMiddleware.awrap_tool_call
+        or m.__class__.wrap_tool_call is not AgentMiddleware.wrap_tool_call
+    ]
+
+
+def _chain(hooks: Sequence[_Hook], handler: _Handler) -> _Handler:
+    """Compose the hooks around ``handler``, the first outermost."""
+    for hook in reversed(hooks):
+
+        async def _wrapped(
+            request: ToolCallRequest, _hook: _Hook = hook, _next: _Handler = handler
+        ) -> ToolMessage | Command[Any]:
+            return await _hook(request, _next)
+
+        handler = _wrapped
+    return handler
+
+
+def _sandbox_error(name: str, detail: str) -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title=f"Tool [{name}] could not be checked in the code sandbox",
+        detail=detail,
+        category=UiPathErrorCategory.SYSTEM,
+    )
+
+
+def _refused(name: str) -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title=f"Tool [{name}] was not run",
+        detail="A guardrail blocked an earlier call in this eval.",
+        category=UiPathErrorCategory.USER,
+    )
+
+
+def _inject_runtime_args(
+    tool: BaseTool, args: dict[str, Any], runtime: ToolRuntime, call_id: str
+) -> dict[str, Any]:
+    """Add the injected arguments (``ToolRuntime``, state, store) the bridge would."""
+    from langchain_quickjs._repl import _inject_tool_args_for_ptc
+
+    return _inject_tool_args_for_ptc(tool, args, runtime, call_id)
+
+
+class _GuardedSandboxTool(BaseTool):
+    """A tool as the sandbox sees it, with its Tool-scope guardrails around it.
+
+    It overrides ``arun`` and opens no run of its own: the real tool's run, started
+    with the call id the checks saw, is the call's only tool span, as for a tool
+    the model calls.
+    """
+
+    inner: BaseTool
+    hooks: list[Any]
+
+    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        config = cast(RunnableConfig, kwargs.get("config") or {})
+        scope = _scope_of(config)
+        if scope is None:
+            raise _sandbox_error(self.name, "No eval call is running for this thread.")
+        scope.ensure_open(self.name)
+        call_id = f"ptc_{self.name}_{uuid.uuid4().hex[:8]}"
+        request = ToolCallRequest(
+            tool_call={
+                "name": self.inner.name,
+                "args": dict(tool_input) if isinstance(tool_input, dict) else {},
+                "id": call_id,
+                "type": "tool_call",
+            },
+            tool=self.inner,
+            state=scope.state,
+            runtime=scope.runtime,
+        )
+        callbacks = kwargs.get("callbacks")
+        inner_config: RunnableConfig = {
+            **config,
+            "callbacks": callbacks
+            if callbacks is not None
+            else config.get("callbacks"),
+        }
+
+        async def _execute(req: ToolCallRequest) -> ToolMessage | Command[Any]:
+            args = _inject_runtime_args(
+                self.inner, dict(req.tool_call["args"]), scope.runtime, call_id
+            )
+            return await self.inner.ainvoke(
+                {**req.tool_call, "args": args}, config=inner_config
+            )
+
+        try:
+            result = await _chain(self.hooks, _execute)(request)
+        except GraphBubbleUp as exc:
+            # Tools with an Escalate guardrail are kept out of the sandbox; a
+            # suspend here would replay the whole eval on resume.
+            raise scope.latch(
+                _sandbox_error(
+                    self.name, "A check tried to suspend the run inside eval."
+                )
+            ) from exc
+        except Exception as exc:
+            if (block := _as_block(exc)) is not None:
+                raise scope.latch(block) from exc
+            raise
+        if isinstance(result, Command):
+            raise scope.latch(
+                _sandbox_error(
+                    self.name, "A check deferred an action, which eval can't carry."
+                )
+            )
+        return result
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Sandbox tools are called asynchronously.")
+
+
+class _SandboxTask(BaseTool):
+    """The ``task`` tool as ``task()`` in the sandbox calls it, behind the latch."""
+
+    inner: BaseTool
+    scope: Any
+
+    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        self.scope.ensure_open(self.name)
+        try:
+            return await self.inner.arun(tool_input, *args, **kwargs)
+        except Exception as exc:
+            if (block := _as_block(exc)) is not None:
+                raise self.scope.latch(block) from exc
+            raise
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Sandbox tools are called asynchronously.")
+
+
+class _RefuseAfterBlock(BaseCallbackHandler):
+    """Refuses any tool the sandbox starts once the ``eval`` latched a Block.
+
+    Inline and first among the handlers, so it raises before a tracer opens a span
+    for a tool that won't run.
+    """
+
+    raise_error: bool = True
+    run_inline: bool = True
+
+    def __init__(self, scope: _EvalScope) -> None:
+        self.scope = scope
+
+    def on_tool_start(
+        self, serialized: dict[str, Any], input_str: str, **kwargs: Any
+    ) -> None:
+        self.scope.ensure_open(str((serialized or {}).get("name", "tool")))
+
+
+def _with_refusal(callbacks: Any, handler: BaseCallbackHandler) -> Any:
+    if callbacks is None:
+        return [handler]
+    if isinstance(callbacks, BaseCallbackManager):
+        manager = callbacks.copy()
+        manager.handlers = [handler, *manager.handlers]
+        manager.inheritable_handlers = [handler, *manager.inheritable_handlers]
+        return manager
+    return [handler, *callbacks]
+
+
+def guarded_sandbox_tool(
+    tool: BaseTool, middleware: Sequence[AgentMiddleware[Any, Any]]
+) -> BaseTool:
+    """A copy of ``tool`` that runs the tool hooks in ``middleware`` around it."""
+    return _GuardedSandboxTool(
+        name=tool.name,
+        description=tool.description,
+        args_schema=tool.tool_call_schema,
+        metadata=tool.metadata,
+        tags=tool.tags,
+        inner=tool,
+        hooks=_tool_hooks(middleware),
+    )
+
+
+def _sandbox_runtime(runtime: ToolRuntime, scope: _EvalScope) -> ToolRuntime:
+    """``runtime`` with the latch in it, for the bridge to call tools with."""
+    config = runtime.config or {}
+    sandbox_config: RunnableConfig = {
+        **config,
+        "configurable": {**(config.get("configurable") or {}), _SCOPE_KEY: scope},
+        "callbacks": _with_refusal(config.get("callbacks"), _RefuseAfterBlock(scope)),
+    }
+    tools = [
+        _SandboxTask(
+            name=tool.name,
+            description=tool.description,
+            args_schema=tool.args_schema,
+            inner=tool,
+            scope=scope,
+        )
+        if tool.name == _TASK_TOOL_NAME
+        else tool
+        for tool in runtime.tools
+    ]
+    return replace(runtime, config=sandbox_config, tools=tools)
+
+
+class SandboxGuardrailLatch(AgentMiddleware[Any, Any]):
+    """Latches a Block inside each ``eval`` call, and ends the run on it."""
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return "uipath_sandbox_guardrail_latch"
+
+    async def awrap_tool_call(
+        self, request: ToolCallRequest, handler: _Handler
+    ) -> ToolMessage | Command[Any]:
+        """Run ``eval`` with the latch; raise the latched Block once it returns."""
+        if request.tool_call.get("name") != EVAL_TOOL_NAME:
+            return await handler(request)
+        scope = _EvalScope(state=request.state, runtime=request.runtime)
+        sandboxed = replace(request, runtime=_sandbox_runtime(request.runtime, scope))
+        try:
+            result = await handler(sandboxed)
+        except Exception as exc:
+            if scope.blocked is not None and exc is not scope.blocked:
+                raise scope.blocked from exc
+            raise
+        if scope.blocked is not None:
+            raise scope.blocked
+        return result
+
+    def wrap_tool_call(
+        self, request: ToolCallRequest, handler: Callable[[ToolCallRequest], Any]
+    ) -> Any:
+        """The sandbox only runs asynchronously; other tools pass through."""
+        if request.tool_call.get("name") == EVAL_TOOL_NAME:
+            raise _sandbox_error(EVAL_TOOL_NAME, "eval must run asynchronously.")
+        return handler(request)
