@@ -69,9 +69,8 @@ class _EvalScope:
         return self.blocked
 
     def ensure_open(self, name: str) -> None:
-        blocked = self.blocked
-        if blocked is not None:
-            raise _refused(name) from blocked
+        if self.blocked is not None:
+            raise _refused(name, self.blocked)
 
 
 def _scope_of(config: RunnableConfig | None) -> _EvalScope | None:
@@ -119,13 +118,15 @@ def _sandbox_error(name: str, detail: str) -> AgentRuntimeError:
     )
 
 
-def _refused(name: str) -> AgentRuntimeError:
-    return AgentRuntimeError(
+def _refused(name: str, blocked: AgentRuntimeError) -> AgentRuntimeError:
+    error = AgentRuntimeError(
         code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
         title=f"Tool [{name}] was not run",
         detail="A guardrail blocked an earlier call in this eval.",
         category=UiPathErrorCategory.USER,
     )
+    error.__cause__ = blocked
+    return error
 
 
 def _inject_runtime_args(
