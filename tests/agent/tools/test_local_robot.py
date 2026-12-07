@@ -815,7 +815,7 @@ class TestResolveToolFromSubgraph:
 
         from langchain_core.tools import BaseTool
         from langgraph._internal._runnable import RunnableCallable
-        from langgraph.graph.state import END, START, StateGraph
+        from langgraph.graph.state import END, START, StateGraph  # type: ignore[attr-defined]
 
         from uipath_langchain.agent.tools.tool_node import _resolve_tool_from_subgraph
 
@@ -835,7 +835,7 @@ class TestResolveToolFromSubgraph:
         g.add_edge("my_tool", END)
         compiled = g.compile()
 
-        result = _resolve_tool_from_subgraph(compiled, "my_tool")
+        result = _resolve_tool_from_subgraph(compiled, "my_tool")  # type: ignore[arg-type]
         assert result is mock_tool
 
     def test_old_data_attr_would_miss_real_subgraph(self):
@@ -843,7 +843,7 @@ class TestResolveToolFromSubgraph:
         from typing import TypedDict
 
         from langgraph._internal._runnable import RunnableCallable
-        from langgraph.graph.state import END, START, StateGraph
+        from langgraph.graph.state import END, START, StateGraph  # type: ignore[attr-defined]
 
         class S(TypedDict):
             x: str
