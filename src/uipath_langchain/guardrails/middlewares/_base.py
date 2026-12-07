@@ -856,12 +856,6 @@ def _get_tool_message_content(result: ToolMessage | Command[Any]) -> Any:
     return None
 
 
-def _dict_args(request: ToolCallRequest) -> dict[str, Any] | None:
-    """The call's arguments, when they are an object."""
-    args = request.tool_call.get("args")
-    return args if isinstance(args, dict) else None
-
-
 def _parse_str_content(content: str) -> dict[str, Any]:
     """Parse a string into a dict, trying JSON then ast.literal_eval."""
     try:
