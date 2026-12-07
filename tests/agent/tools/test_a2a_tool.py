@@ -9,6 +9,7 @@ import os
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import pytest
 from a2a.client import Client
 from a2a.types import (
@@ -162,12 +163,28 @@ class _FakeSdk:
 
 
 def _patch_runtime(monkeypatch: pytest.MonkeyPatch, sdk: Any) -> dict[str, Any]:
-    """Patch the SDK, folder-path resolver, and A2A client factory."""
+    """Patch the SDK, folder-path resolver, served card and A2A client factory."""
     import uipath.platform as uipath_platform
     from a2a.client import ClientFactory
 
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
+    # AgentHub's served card for the agent: JSON-RPC 1.0 at the proxy.
+    served_card = {
+        "supportedInterfaces": [
+            {"url": PROXY_URL, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+        ]
+    }
+    monkeypatch.setattr(
+        a2a_tool,
+        "get_httpx_client_kwargs",
+        lambda **kwargs: {
+            "headers": kwargs["headers"],
+            "transport": httpx.MockTransport(
+                lambda _: httpx.Response(200, json=served_card)
+            ),
+        },
+    )
 
     connected = SimpleNamespace(value="connected")
 
