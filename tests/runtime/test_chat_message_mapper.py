@@ -453,6 +453,8 @@ class TestMapMessages:
         [
             ("search database", "search_database"),
             ("Slack.Notifier", "SlackNotifier"),
+            ("検索", "unknown_tool"),
+            ("!!!", "unknown_tool"),
         ],
     )
     def test_map_messages_sanitizes_replayed_tool_call_names(
@@ -492,6 +494,39 @@ class TestMapMessages:
 
         assert result[0].tool_calls[0]["name"] == expected_name
         assert result[1].tool_call_id == "call-123"
+
+    def test_map_messages_keeps_registered_tool_call_names(self):
+        """Should keep a replayed tool call name that matches a registered tool."""
+        from uipath.core.chat import UiPathConversationToolCall
+
+        mapper = UiPathChatMessagesMapper("test-runtime", None)
+        mapper.registered_tool_names = frozenset({"github.search"})
+        uipath_msg = UiPathConversationMessage(
+            message_id="msg-1",
+            role="assistant",
+            created_at=TEST_TIMESTAMP,
+            updated_at=TEST_TIMESTAMP,
+            content_parts=[],
+            tool_calls=[
+                UiPathConversationToolCall(
+                    tool_call_id=f"call-{index}",
+                    name=name,
+                    input={},
+                    timestamp=TEST_TIMESTAMP,
+                    created_at=TEST_TIMESTAMP,
+                    updated_at=TEST_TIMESTAMP,
+                )
+                for index, name in enumerate(["github.search", "Slack.Notifier"])
+            ],
+            interrupts=[],
+        )
+
+        result = mapper.map_messages([uipath_msg])
+
+        assert [call["name"] for call in result[0].tool_calls] == [
+            "github.search",
+            "SlackNotifier",
+        ]
 
     def test_map_messages_includes_tool_calls_with_error_results(self):
         """Should create ToolMessage with error status for failed tool calls."""

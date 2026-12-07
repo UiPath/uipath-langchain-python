@@ -8,6 +8,7 @@ from langgraph.graph import StateGraph
 from pydantic import BaseModel
 from uipath.platform.context_grounding import DeepRagContent
 from uipath.platform.guardrails import BaseGuardrail
+from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.tools.client_side_tool import ClientSideToolInfo
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
@@ -17,6 +18,7 @@ from ..attachments.output_files import (
     DEFAULT_MAX_OUTPUT_FILE_RETRIES,
     get_output_file_fields,
 )
+from ..exceptions import AgentStartupError, AgentStartupErrorCode
 from ..guardrails.actions import GuardrailAction
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
 from ..tools.structured_tool_with_output_type import StructuredToolWithOutputType
@@ -99,6 +101,16 @@ def create_agent(
         [] if config.is_conversational else create_flow_control_tools(output_schema)
     )
     llm_tools: list[BaseTool] = [*agent_tools, *flow_control_tools]
+    if any(tool.name == AgentGraphNode.UNKNOWN_TOOL.value for tool in llm_tools):
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
+            title="Reserved tool name",
+            detail=(
+                f"A tool cannot be named '{AgentGraphNode.UNKNOWN_TOOL.value}'. "
+                "The name is reserved for the node that answers calls to unknown tools."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
 
     # Derive client-side tool schemas from tools for input validation in the init node.
     conversational_client_side_tools: dict[str, ClientSideToolInfo] | None = None

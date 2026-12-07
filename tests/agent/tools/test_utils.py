@@ -1,5 +1,6 @@
 """Tests for tools/utils.py module."""
 
+import pytest
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
 from pydantic import BaseModel
@@ -8,6 +9,7 @@ from uipath_langchain.agent.tools.utils import (
     config_without_streaming,
     sanitize_dict_for_serialization,
     sanitize_tool_name,
+    to_replayable_tool_name,
 )
 
 
@@ -151,3 +153,20 @@ class TestConfigWithoutStreaming:
         config: RunnableConfig = {"metadata": {"key": "value"}}
         result = config_without_streaming(config)
         assert result["tags"] == [TAG_NOSTREAM]
+
+
+class TestToReplayableToolName:
+    """Test cases for to_replayable_tool_name function."""
+
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("\u691c\u7d22", "unknown_tool"),
+            ("!!!", "unknown_tool"),
+            ("", "unknown_tool"),
+            ("Slack Notifier", "Slack_Notifier"),
+            ("ok_name", "ok_name"),
+        ],
+    )
+    def test_to_replayable_tool_name(self, name: str, expected: str) -> None:
+        assert to_replayable_tool_name(name) == expected

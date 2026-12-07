@@ -96,3 +96,11 @@ class TestClientSideToolDiscovery:
         runtime = UiPathLangGraphRuntime(graph)
 
         assert runtime.chat.client_side_tools == {}
+
+
+class TestRegisteredToolNames:
+    def test_filled_from_graph_tools(self):
+        graph = _compile_graph_with_wrapped_tools([_ClientSideTool()])
+        runtime = UiPathLangGraphRuntime(graph)
+
+        assert runtime.chat.registered_tool_names == frozenset({"client_tool"})

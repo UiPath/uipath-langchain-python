@@ -139,6 +139,9 @@ class UiPathLangGraphRuntime:
         self.chat = UiPathChatMessagesMapper(self.runtime_id, storage)
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
+        self.chat.registered_tool_names = frozenset(
+            tool.name for tool in self._iter_graph_tools()
+        )
         self._middleware_node_names: set[str] = self._detect_middleware_nodes()
 
     def _push_reference_context(self) -> "contextvars.Token[Any]":

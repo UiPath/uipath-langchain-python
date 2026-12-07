@@ -39,6 +39,14 @@ def sanitize_tool_name(name: str) -> str:
     return sanitized_tool_name
 
 
+UNKNOWN_TOOL_FALLBACK_NAME = "unknown_tool"
+
+
+def to_replayable_tool_name(name: str) -> str:
+    """Return a tool name that providers accept, falling back when nothing valid remains."""
+    return sanitize_tool_name(name) or UNKNOWN_TOOL_FALLBACK_NAME
+
+
 def sanitize_dict_for_serialization(args: dict[str, Any]) -> dict[str, Any]:
     """Convert Pydantic models in args to dicts."""
     converted_args: dict[str, Any] = {}

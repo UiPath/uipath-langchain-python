@@ -14,6 +14,7 @@ from langchain_core.tools import BaseTool
 from langgraph.graph import StateGraph
 from pydantic import BaseModel, Field
 
+from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.init_node import create_init_node
 from uipath_langchain.agent.react.router import create_route_agent
@@ -110,6 +111,19 @@ class TestCreateAgent:
         graph = result.compile().get_graph()
         assert "unknown-tool" in graph.nodes
         assert AgentGraphNode.UNKNOWN_TOOL in graph.nodes
+
+    def test_user_tool_named_like_recovery_node_is_rejected(self, mock_model, messages):
+        """Should raise a startup error when a user tool uses the reserved node name."""
+        with pytest.raises(AgentStartupError) as exc_info:
+            create_agent(
+                mock_model,
+                [_make_mock_tool(AgentGraphNode.UNKNOWN_TOOL.value)],
+                messages,
+            )
+
+        assert exc_info.value.error_info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.INVALID_TOOL_CONFIG
+        )
 
     @_patch("create_route_agent_conversational")
     @_patch("create_route_agent")
@@ -584,5 +598,5 @@ class TestCreateAgentUnknownTool:
         assert tool_message.tool_call_id == "c1"
         assert tool_message.name == replayed_name
         assert tool_message.status == "error"
-        assert f"{called_name} is not a valid tool" in tool_message.content
+        assert f"{replayed_name} is not a valid tool" in tool_message.content
         assert "end_execution" in tool_message.content

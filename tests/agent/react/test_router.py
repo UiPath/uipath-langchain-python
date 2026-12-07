@@ -322,6 +322,34 @@ class TestRouteAgentTargetValidation:
 
         assert route_func(state) == AgentGraphNode.UNKNOWN_TOOL
 
+    def test_flow_control_name_not_given_to_model_routes_to_unknown_tool(self):
+        """Should route a flow control call the model was not given to UNKNOWN_TOOL."""
+        route_func = create_route_agent(
+            valid_targets=[AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, "real_tool"],
+            tool_names=["real_tool", END_EXECUTION_TOOL.name],
+        )
+        ai_message = AIMessage(
+            content="routing",
+            tool_calls=[{"name": "set_conversational_output", "args": {}, "id": "c1"}],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
+
+        assert route_func(state) == AgentGraphNode.UNKNOWN_TOOL
+
+    def test_flow_control_name_given_to_model_terminates(self):
+        """Should terminate on a flow control call the model was given."""
+        route_func = create_route_agent(
+            valid_targets=[AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, "real_tool"],
+            tool_names=["real_tool", END_EXECUTION_TOOL.name],
+        )
+        ai_message = AIMessage(
+            content="routing",
+            tool_calls=[{"name": END_EXECUTION_TOOL.name, "args": {}, "id": "c1"}],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
+
+        assert route_func(state) == AgentGraphNode.TERMINATE
+
     def test_known_target_returns_tool_name(self):
         """Should return the tool name when it is in the valid target set."""
         route_func = create_route_agent(

@@ -88,7 +88,9 @@ def create_route_agent(
         current_tool_call = last_message.tool_calls[current_index]
         current_tool_name = current_tool_call["name"]
 
-        if current_tool_name in FLOW_CONTROL_TOOLS:
+        if current_tool_name in FLOW_CONTROL_TOOLS and (
+            tool_names is None or current_tool_name in tool_names
+        ):
             if verify_output_files and current_tool_name == END_EXECUTION_TOOL.name:
                 return AgentGraphNode.VERIFY_OUTPUT_FILES
             return AgentGraphNode.TERMINATE
