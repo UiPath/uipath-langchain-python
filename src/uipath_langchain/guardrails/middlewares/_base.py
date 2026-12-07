@@ -2,40 +2,30 @@
 
 import ast
 import asyncio
-import inspect
 import json
 import logging
-import threading
 import time
-from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
-from dataclasses import dataclass
 from functools import partial
-from typing import Annotated, Any, Literal, NamedTuple, NotRequired, Sequence, cast
+from typing import Any, Literal, Sequence, cast
 from uuid import uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
-    ExtendedModelResponse,
     ModelRequest,
-    ModelResponse,
     after_agent,
     before_agent,
     wrap_tool_call,
 )
-from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
     ToolMessage,
-    convert_to_messages,
 )
 from langchain_core.tools import BaseTool
-from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
@@ -87,10 +77,37 @@ from ._attachments import (
 )
 from ._enforcement import EnforcementContext
 from ._grouping import (
-    GUARDRAIL_STATE_KEY,
     guardrail_stage,
     guardrails_in_use,
     register_guardrail_node,
+)
+from ._held_results import (
+    _HELD_PREFIX,
+    _REVIEW_UNFINISHED,
+    _as_released,
+    _content_after,
+    _held_in,
+    _held_key,
+    _hold,
+    _released,
+    _tool_checks,
+    _tool_message,
+    _with_held_results,
+    _with_output_edit,
+)
+from ._nodes import (
+    _HOOK_STAGES,
+    StateHook,
+    _AfterAgentNode,
+    _AfterModelNode,
+    _BeforeAgentNode,
+    _BeforeModelNode,
+    _ModelGuardrailHook,
+    _ToolOutputActionNode,
+    _ToolOutputNode,
+    _WithInputCheck,
+    _WithInputCheckAndOutputAction,
+    _WithOutputAction,
 )
 from ._spans import (
     current_span_context,
@@ -99,730 +116,38 @@ from ._spans import (
     record_guardrail_action_span,
     set_validation_result,
 )
+from ._tool_args import (
+    _call_key,
+    _tool_input,
+    _with_tool_args,
+)
 from ._utils import (
     convert_block_exception,
     create_modified_tool_request,
-    create_modified_tool_result,
     extract_text_from_messages,
     sanitize_tool_name,
 )
+from ._verdicts import (
+    _OUTPUT_ACTIONS_KEY,
+    _acting_on,
+    _evaluation_error,
+    _last_ai_message,
+    _mark_pending,
+    _one_span_per_decision,
+    _pending,
+    _pending_answers,
+    _pending_key,
+    _record_decision,
+    _require_verdict,
+    _restored_error,
+    _review,
+    _saved_error,
+    _saving_verdicts,
+    _verdict_for_node,
+    _with_output_action,
+)
 
 logger = logging.getLogger(__name__)
-
-
-_OUTPUT_ACTIONS_KEY = GUARDRAIL_STATE_KEY
-
-_VERDICTS = (
-    GuardrailValidationResultType.PASSED,
-    GuardrailValidationResultType.VALIDATION_FAILED,
-)
-
-
-def _evaluation_error(guardrail_name: str, error: Exception) -> AgentRuntimeError:
-    """The error that ends the run when a guardrail could not be evaluated."""
-    status = getattr(error, "status_code", None)
-    if status is None:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-    cause = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
-    return AgentRuntimeError(
-        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
-        title="Guardrail could not be evaluated",
-        detail=f"Guardrail '{guardrail_name}' could not be evaluated: {cause}",
-        category=UiPathErrorCategory.SYSTEM,
-        status=status if isinstance(status, int) and status > 0 else None,
-    )
-
-
-def _saved_error(error: AgentRuntimeError) -> dict[str, Any]:
-    """``error`` as checkpointable state, for a node after the model call to raise."""
-    return error.error_info.model_dump(mode="json")
-
-
-def _restored_error(saved: Mapping[str, Any]) -> AgentRuntimeError:
-    """The error ``_saved_error`` saved."""
-    return AgentRuntimeError(
-        code=AgentRuntimeErrorCode(saved["code"].removeprefix("AGENT_RUNTIME.")),
-        title=saved["title"],
-        detail=saved["detail"],
-        category=UiPathErrorCategory(saved["category"]),
-        status=saved.get("status"),
-        should_wrap=False,
-    )
-
-
-def _require_verdict(result: GuardrailValidationResult) -> None:
-    """End the run on a result that is neither a pass nor a failure.
-
-    ``ENTITLEMENTS_MISSING`` and ``FEATURE_DISABLED`` end it the way the
-    low-code guardrail nodes do.
-    """
-    if result.result in _VERDICTS:
-        return
-    raise AgentRuntimeError(
-        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
-        title="Guardrail validation error",
-        detail=result.reason
-        or f"Guardrail validation returned unexpected result: {result.result.value}",
-        category=UiPathErrorCategory.DEPLOYMENT,
-    )
-
-
-def _merge_output_actions(
-    current: dict[str, Any] | None, update: dict[str, Any] | None
-) -> dict[str, Any]:
-    """Merge pending output actions by hook name; a ``None`` entry removes one."""
-    merged = {**(current or {}), **(update or {})}
-    return {name: action for name, action in merged.items() if action is not None}
-
-
-class _OutputActionState(AgentState[Any]):
-    """Agent state with the actions waiting for their node, keyed by that node."""
-
-    uipath_guardrail_output_actions: NotRequired[
-        Annotated[dict[str, Any], PrivateStateAttr, _merge_output_actions]
-    ]
-
-
-@dataclass
-class _Review:
-    """How the checks of the current node run when an action may pause the run.
-
-    A check node saves each failed verdict in ``saved`` and runs no action. The
-    action's node runs the same check code with ``verdict``: nothing is evaluated
-    again, so resuming the action's node can't change the verdict.
-    """
-
-    saved: list[dict[str, Any]] | None = None
-    verdict: dict[str, Any] | None = None
-
-
-_review: ContextVar[_Review | None] = ContextVar(
-    "uipath_guardrail_review", default=None
-)
-
-
-@contextmanager
-def _saving_verdicts() -> Generator[list[dict[str, Any]]]:
-    """Save the failed verdicts of the checks inside; their actions don't run."""
-    saved: list[dict[str, Any]] = []
-    token = _review.set(_Review(saved=saved))
-    try:
-        yield saved
-    finally:
-        _review.reset(token)
-
-
-@contextmanager
-def _acting_on(verdict: Mapping[str, Any]) -> Generator[None]:
-    """Run the checks inside on ``verdict`` instead of evaluating them."""
-    token = _review.set(_Review(verdict=dict(verdict)))
-    try:
-        yield
-    finally:
-        _review.reset(token)
-
-
-_decisions: ContextVar[list[Callable[[], None]] | None] = ContextVar(
-    "uipath_guardrail_decisions", default=None
-)
-
-
-@contextmanager
-def _one_span_per_decision() -> Generator[None]:
-    """Record the actions of a node pass only once the pass ends.
-
-    A node that reviews several items runs again from its first line on each
-    resume, so the items decided before replay their answer: recording them only
-    when the pass ends (or fails) records each decision once.
-    """
-    decided: list[Callable[[], None]] = []
-    token = _decisions.set(decided)
-    try:
-        yield
-    except GraphBubbleUp:
-        raise
-    except BaseException:
-        for record in decided:
-            record()
-        raise
-    else:
-        for record in decided:
-            record()
-    finally:
-        _decisions.reset(token)
-
-
-def _record_decision(record: Callable[[], None]) -> None:
-    """Record now, or when the node pass ends if one is collecting."""
-    decided = _decisions.get()
-    if decided is None:
-        record()
-    else:
-        decided.append(record)
-
-
-def _pending(node: str, verdict: dict[str, Any] | None) -> dict[str, Any]:
-    """The state update that leaves ``verdict`` for ``node``'s action, or clears it."""
-    return {_OUTPUT_ACTIONS_KEY: {node: verdict}}
-
-
-def _verdict_for_node(state: Mapping[str, Any], node: str) -> dict[str, Any] | None:
-    return (state.get(_OUTPUT_ACTIONS_KEY) or {}).get(node)
-
-
-ModelHandler = Callable[[ModelRequest], Awaitable[Any]]
-
-
-class _PendingAnswers:
-    """Message ids of answers with an action left for later: outer checks wait.
-
-    By message id, which copies of the reply keep. Not a ContextVar: LangChain
-    runs each hook in a copied context. Bounded, in case a node never runs.
-    """
-
-    def __init__(self, size: int = 1024) -> None:
-        self._ids: OrderedDict[str, None] = OrderedDict()
-        self._size = size
-        self._lock = threading.Lock()
-
-    def add(self, message_id: str) -> None:
-        with self._lock:
-            self._ids[message_id] = None
-            self._ids.move_to_end(message_id)
-            while len(self._ids) > self._size:
-                self._ids.popitem(last=False)
-
-    def discard(self, message_id: str) -> None:
-        with self._lock:
-            self._ids.pop(message_id, None)
-
-    def __contains__(self, message_id: object) -> bool:
-        with self._lock:
-            return message_id in self._ids
-
-
-_pending_answers = _PendingAnswers()
-
-
-def _pending_key(message_id: str) -> str:
-    """``message_id`` within the run's thread, so other runs don't share it."""
-    try:
-        thread = get_config().get("configurable", {}).get("thread_id")
-    except RuntimeError:
-        thread = None
-    return f"{thread}:{message_id}"
-
-
-_HOOK_STAGES = {
-    (True, True): "pre_and_post",
-    (True, False): "pre",
-    (False, True): "post",
-}
-
-
-StateHook = Callable[[Mapping[str, Any]], dict[str, Any] | None]
-
-
-class _ModelGuardrailHook(AgentMiddleware):
-    """One guardrail's checks around the model call."""
-
-    def __init__(
-        self,
-        name: str,
-        wrap: Callable[[ModelRequest, ModelHandler], Awaitable[Any]],
-        before: StateHook | None = None,
-        after: StateHook | None = None,
-    ) -> None:
-        super().__init__()
-        self._hook_name = name
-        self._wrap = wrap
-        self._before = before
-        self._after = after
-
-    @property
-    def name(self) -> str:
-        """The hook's name, unique per guardrail and stage."""
-        return self._hook_name
-
-    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
-        """Check the model's input and output around ``handler``."""
-        return await self._wrap(request, handler)
-
-
-class _WithInputCheck(_ModelGuardrailHook):
-    """An input check whose action may pause the run, in the node before the model."""
-
-    async def abefore_model(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Check the input; resuming a paused action re-runs only this node."""
-        assert self._before is not None
-        return self._before(state)
-
-
-class _WithOutputAction(_ModelGuardrailHook):
-    """Output actions that may pause the run, in the node after the model."""
-
-    state_schema = _OutputActionState
-
-    async def aafter_model(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Run the action the output check left for this node, if any."""
-        assert self._after is not None
-        return self._after(state)
-
-
-class _WithInputCheckAndOutputAction(_WithInputCheck, _WithOutputAction):
-    """Both of the above."""
-
-
-NodeUpdate = dict[str, Any] | Command[Any] | None
-NodeHook = Callable[[Mapping[str, Any]], NodeUpdate | Awaitable[NodeUpdate]]
-
-
-class _GuardrailNode(AgentMiddleware):
-    """A check or an action in a node of its own, for actions that may pause."""
-
-    state_schema = _OutputActionState
-
-    def __init__(self, name: str, run: NodeHook) -> None:
-        super().__init__()
-        self._node_name = name
-        self._hook = run
-
-    async def _run(
-        self, state: Mapping[str, Any], hook: NodeHook | None = None
-    ) -> dict[str, Any] | None:
-        with _one_span_per_decision():
-            update = (hook or self._hook)(state)
-            if inspect.isawaitable(update):
-                update = await update
-        # LangGraph applies a node's Command as it does a dict: a released tool
-        # result replays the tool's own writes, which may share a key.
-        return cast(dict[str, Any] | None, update)
-
-    @property
-    def name(self) -> str:
-        """The node's name, unique per guardrail, stage and role."""
-        return self._node_name
-
-
-class _BeforeAgentNode(_GuardrailNode):
-    async def abefore_agent(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Run the check or action before the agent."""
-        return await self._run(state)
-
-
-class _AfterAgentNode(_GuardrailNode):
-    async def aafter_agent(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Run the check or action after the agent."""
-        return await self._run(state)
-
-
-class _BeforeModelNode(_GuardrailNode):
-    async def abefore_model(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Run the check or action before the model."""
-        return await self._run(state)
-
-
-class _AfterModelNode(_GuardrailNode):
-    async def aafter_model(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Run the check or action after the model."""
-        return await self._run(state)
-
-
-class _ToolOutputNode(_GuardrailNode):
-    """A tool result step before the next model call, and one when the run ends.
-
-    ``after_agent`` hooks run in reverse list order, so the instance that checks
-    before the model acts when the run ends, and the other way round.
-    """
-
-    def __init__(
-        self, name: str, before_model: NodeHook, after_agent: NodeHook
-    ) -> None:
-        super().__init__(name, before_model)
-        self._at_end = after_agent
-
-    async def abefore_model(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """Before the model reads the tool results."""
-        return await self._run(state)
-
-    async def aafter_agent(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """When the run ends without another model call."""
-        return await self._run(state, self._at_end)
-
-
-class _ToolOutputActionNode(_ToolOutputNode):
-    """Also, when a run starts, remove the results an earlier run left unreviewed."""
-
-    def __init__(
-        self,
-        name: str,
-        before_model: NodeHook,
-        after_agent: NodeHook,
-        before_agent: NodeHook,
-    ) -> None:
-        super().__init__(name, before_model, after_agent)
-        self._at_start = before_agent
-
-    async def abefore_agent(
-        self, state: AgentState[Any], runtime: Runtime
-    ) -> dict[str, Any] | None:
-        """A resume doesn't run this node: a review still held is unfinished."""
-        return await self._run(state, self._at_start)
-
-
-def _with_output_action(
-    response: Any, hook_name: str, action: dict[str, Any] | None
-) -> ExtendedModelResponse[Any]:
-    """``response`` with ``hook_name``'s pending output action set (``None`` clears)."""
-    if not isinstance(response, ModelResponse):
-        response = ModelResponse(result=[response])
-    return ExtendedModelResponse(
-        model_response=response,
-        command=Command(update={_OUTPUT_ACTIONS_KEY: {hook_name: action}}),
-    )
-
-
-_REVIEW_PENDING = "This tool result is waiting for a guardrail review."
-_REVIEW_UNFINISHED = (
-    "This tool result was removed: its guardrail review did not finish."
-)
-
-# The guardrails that checked the result of one tool call in its task, by call id:
-# action node -> version of the result it checked. Set by the outermost guardrail.
-_tool_checks: ContextVar[dict[str, dict[str, int]] | None] = ContextVar(
-    "uipath_guardrail_tool_checks", default=None
-)
-
-
-_HELD_PREFIX = "held:"
-
-
-def _held_key(call_id: str) -> str:
-    """Where a tool result waiting for review is kept, out of the messages."""
-    return f"{_HELD_PREFIX}{call_id}"
-
-
-def _held_in(result: ToolMessage | Command[Any], call_id: str) -> dict[str, Any] | None:
-    """The held result a guardrail inside this one left in the tool's result."""
-    if isinstance(result, Command) and isinstance(result.update, dict):
-        return (result.update.get(_OUTPUT_ACTIONS_KEY) or {}).get(_held_key(call_id))
-    return None
-
-
-def _hold(
-    result: ToolMessage | Command[Any],
-    call_id: str,
-    held: dict[str, Any],
-    verdicts: Mapping[str, Any],
-) -> Command[Any] | None:
-    """``result`` held for review whole, with a placeholder message in its place.
-
-    The content, the artifact, the other messages and the other state writes of
-    the result wait in ``held`` until no review is left. ``None`` if the result
-    can't be held: a ``Command`` whose update isn't a dict, that routes the run,
-    or that carries no message for the call.
-    """
-    if isinstance(result, ToolMessage):
-        messages: list[BaseMessage] = [result]
-        writes: dict[str, Any] = {}
-    elif (
-        isinstance(result, Command)
-        and isinstance(result.update, dict)
-        and result.graph is None
-        and not result.goto
-        and result.resume is None
-    ):
-        writes = dict(result.update)
-        messages = convert_to_messages(writes.pop("messages", None) or [])
-    else:
-        return None
-    message = next(
-        (
-            m
-            for m in messages
-            if isinstance(m, ToolMessage) and m.tool_call_id == call_id
-        ),
-        None,
-    )
-    if message is None:
-        return None
-    actions = dict(writes.pop(_OUTPUT_ACTIONS_KEY, None) or {})
-    if "writes" not in held:
-        held = {
-            **held,
-            "artifact": message.artifact,
-            "messages": [m for m in messages if m is not message],
-            "writes": list(writes.items()),
-        }
-    placeholder = message.model_copy(
-        update={"content": _REVIEW_PENDING, "artifact": None}
-    )
-    return Command(
-        update={
-            "messages": [placeholder],
-            _OUTPUT_ACTIONS_KEY: {**actions, _held_key(call_id): held, **verdicts},
-        }
-    )
-
-
-def _content_after(content: Any, modified: str | dict[str, Any], call_id: str) -> Any:
-    """A tool result's content once an action changed it."""
-    edited = create_modified_tool_result(
-        ToolMessage(content=content, tool_call_id=call_id), modified
-    )
-    return edited.content if isinstance(edited, ToolMessage) else content
-
-
-def _with_output_edit(
-    tool_result: ToolMessage | Command[Any],
-    call_id: str,
-    held: dict[str, Any] | None,
-    modified: str | dict[str, Any] | None,
-) -> ToolMessage | Command[Any]:
-    """``tool_result`` once an action that doesn't pause changed it, if it did.
-
-    A held result gets the change in its held content, as a new version.
-    """
-    if modified is None:
-        return tool_result
-    if held is None:
-        passed = (_tool_checks.get() or {}).get(call_id) or {}
-        for node in passed:
-            passed[node] = -1  # they checked the result before this change
-        return create_modified_tool_result(tool_result, modified)
-    edited = {
-        **held,
-        "content": _content_after(held["content"], modified, call_id),
-        "version": held["version"] + 1,
-    }
-    return _hold(tool_result, call_id, edited, {}) or tool_result
-
-
-def _tool_message(messages: Sequence[BaseMessage], call_id: str) -> ToolMessage | None:
-    return next(
-        (
-            m
-            for m in reversed(messages)
-            if isinstance(m, ToolMessage) and m.tool_call_id == call_id
-        ),
-        None,
-    )
-
-
-def _review_waits(
-    actions: Mapping[str, Any], call_id: str, held: Mapping[str, Any]
-) -> bool:
-    """Whether a review still waits for the held result of ``call_id``."""
-    return any(
-        name.endswith(f":{call_id}") and not name.startswith(_HELD_PREFIX) and verdict
-        for name, verdict in actions.items()
-    ) or any(
-        version < held["version"] and node not in held["visited"]
-        for node, version in held["seen"].items()
-    )
-
-
-def _released(
-    state: Mapping[str, Any], actions: Mapping[str, Any], update: dict[str, Any]
-) -> dict[str, Any] | Command[Any] | None:
-    """``update``, with each held result no review waits for written as the tool
-    returned it: its content into its message, then its other messages and writes.
-
-    A review waits while a guardrail has a verdict on the result, or while one that
-    checked an older version of it hasn't had its turn to check it again.
-    """
-    messages = state.get("messages", [])
-    released: list[BaseMessage] = []
-    writes: list[tuple[str, Any]] = []
-    for key, held in actions.items():
-        if not key.startswith(_HELD_PREFIX) or not held:
-            continue
-        call_id = key.removeprefix(_HELD_PREFIX)
-        if _review_waits(actions, call_id, held):
-            continue
-        message = _tool_message(messages, call_id)
-        update[key] = None
-        if message is not None:
-            released.append(
-                message.model_copy(
-                    update={
-                        "content": held["content"],
-                        "artifact": held.get("artifact"),
-                    }
-                )
-            )
-            released.extend(held.get("messages") or [])
-            writes.extend((name, value) for name, value in held.get("writes") or [])
-    if not update and not released:
-        return None
-    result: dict[str, Any] = {_OUTPUT_ACTIONS_KEY: update}
-    if released:
-        result["messages"] = released
-    if writes:
-        return Command(update=[*result.items(), *writes])
-    return result
-
-
-class _Viewed(NamedTuple):
-    """A message as the model will read it once the held results are released."""
-
-    message: BaseMessage
-    held: bool = False
-
-
-def _held_results(state: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """The tool results held for review, by call id."""
-    actions = (state or {}).get(_OUTPUT_ACTIONS_KEY) or {}
-    return {
-        key.removeprefix(_HELD_PREFIX): held
-        for key, held in actions.items()
-        if key.startswith(_HELD_PREFIX) and held
-    }
-
-
-def _as_released(state: Mapping[str, Any] | None) -> list[_Viewed]:
-    """The messages as the model will read them once the held results are released.
-
-    A guardrail listed before the one reviewing a result checks the model's input
-    before the release, so it checks this.
-    """
-    messages = list((state or {}).get("messages") or [])
-    held = _held_results(state)
-    if not held:
-        return [_Viewed(message) for message in messages]
-    viewed: list[_Viewed] = []
-    extras: list[_Viewed] = []
-    for message in messages:
-        call_id = message.tool_call_id if isinstance(message, ToolMessage) else None
-        record = held.get(call_id) if call_id is not None else None
-        if call_id is None or record is None:
-            viewed.append(_Viewed(message))
-            continue
-        content = {"content": record["content"], "artifact": record.get("artifact")}
-        viewed.append(_Viewed(message.model_copy(update=content), held=True))
-        extras.extend(
-            _Viewed(extra, held=True) for extra in record.get("messages") or []
-        )
-    return [*viewed, *extras]
-
-
-def _with_held_results(state: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    """``state`` with its messages as the model will read them."""
-    if state is None or not _held_results(state):
-        return state
-    return {**state, "messages": [viewed.message for viewed in _as_released(state)]}
-
-
-def _tool_input(tool_call: Mapping[str, Any]) -> str | dict[str, Any]:
-    args = tool_call.get("args", {})
-    return args if isinstance(args, dict) else str(args)
-
-
-def _call_key(call: Mapping[str, Any], position: int) -> str:
-    """Where a tool call's verdict and reviewed arguments are kept.
-
-    Its id, or its position in the model's answer when it has none, so two calls
-    without an id are reviewed apart.
-    """
-    call_id = call.get("id")
-    return str(call_id) if call_id is not None else f"#{position}"
-
-
-def _reviewed_args(
-    args: Mapping[str, dict[str, Any]], call_id: Any
-) -> dict[str, Any] | None:
-    return args.get(str(call_id)) if call_id is not None else None
-
-
-def _block_with_tool_args(block: Any, args: Mapping[str, dict[str, Any]]) -> Any:
-    """A content block with the reviewed arguments of its tool call, if any."""
-    if not isinstance(block, dict):
-        return block
-    if block.get("type") == "tool_use":
-        edit = _reviewed_args(args, block.get("id"))
-        return {**block, "input": edit} if edit is not None else block
-    if block.get("type") == "function_call":
-        edit = _reviewed_args(args, block.get("call_id") or block.get("id"))
-        return {**block, "arguments": json.dumps(edit)} if edit is not None else block
-    return block
-
-
-def _raw_call_with_tool_args(raw: Any, args: Mapping[str, dict[str, Any]]) -> Any:
-    """An OpenAI chat tool call with its reviewed arguments, if any."""
-    if not isinstance(raw, dict):
-        return raw
-    edit = _reviewed_args(args, raw.get("id"))
-    if edit is None or not isinstance(raw.get("function"), dict):
-        return raw
-    return {
-        **raw,
-        "function": {**raw.get("function", {}), "arguments": json.dumps(edit)},
-    }
-
-
-def _with_tool_args(answer: AIMessage, args: Mapping[str, dict[str, Any]]) -> AIMessage:
-    """``answer`` with the reviewed arguments of its tool calls, under the same id.
-
-    Also in the provider forms the next model call may be sent: Anthropic
-    ``tool_use`` and OpenAI Responses ``function_call`` content blocks, and OpenAI
-    chat ``tool_calls`` in ``additional_kwargs``.
-    """
-    tool_calls = [
-        {**call, "args": args[_call_key(call, position)]}
-        if _call_key(call, position) in args
-        else call
-        for position, call in enumerate(answer.tool_calls)
-    ]
-    content: Any = answer.content
-    if isinstance(content, list):
-        content = [_block_with_tool_args(block, args) for block in content]
-    kwargs = dict(answer.additional_kwargs)
-    raw_calls = kwargs.get("tool_calls")
-    if isinstance(raw_calls, list):
-        kwargs["tool_calls"] = [
-            _raw_call_with_tool_args(raw, args) for raw in raw_calls
-        ]
-    return answer.model_copy(
-        update={
-            "tool_calls": tool_calls,
-            "content": content,
-            "additional_kwargs": kwargs,
-        }
-    )
-
-
-def _mark_pending(response: Any) -> None:
-    """Let outer output checks wait: this answer is checked in a node after the model."""
-    answer = _last_ai_message(response)
-    if answer is None:
-        return
-    if answer.id is None:
-        answer.id = str(uuid4())
-    _pending_answers.add(_pending_key(answer.id))
-
-
-def _last_ai_message(response: Any) -> AIMessage | None:
-    """The model's answer in a ``wrap_model_call`` handler's response."""
-    if isinstance(response, AIMessage):
-        return response
-    messages = getattr(response, "result", None) or []
-    return next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
 
 
 #: ``$guardrailType`` discriminator for built-in validator guardrails. Typed as

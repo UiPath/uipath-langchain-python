@@ -53,8 +53,9 @@ from uipath_langchain.guardrails import escalate_action as escalate_module
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
 from uipath_langchain.guardrails.middlewares import (
     UiPathPIIDetectionMiddleware,
-    _base,
     _grouping,
+    _held_results,
+    _tool_args,
 )
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
@@ -594,7 +595,7 @@ def test_a_rejected_tool_result_never_reaches_the_next_invocation(
     assert "__interrupt__" not in again
     assert service.count("pii") == 1
     read = [m.content for m in run.model.seen[-1] if isinstance(m, ToolMessage)]
-    assert read == [_base._REVIEW_UNFINISHED]
+    assert read == [_held_results._REVIEW_UNFINISHED]
     assert runs == ["a@b.com"]
 
 
@@ -684,7 +685,7 @@ def test_a_held_result_stays_out_of_the_messages_until_it_is_approved(
     run, runs = _two_turns(service, _TOOL, _POST)
     run.start()
 
-    assert run.stored_results() == [_base._REVIEW_PENDING]
+    assert run.stored_results() == [_held_results._REVIEW_PENDING]
     ((_, shown),) = run.reviews()
     assert "result for a@b.com" in shown
 
@@ -701,7 +702,7 @@ def test_a_rejected_result_never_reaches_the_messages(service: _Service) -> None
     with pytest.raises(AgentRuntimeError):
         run.answer(_REJECT)
 
-    assert run.stored_results() == [_base._REVIEW_PENDING]
+    assert run.stored_results() == [_held_results._REVIEW_PENDING]
     assert all(
         "result for" not in str(m.content) for call in run.model.seen for m in call
     )
@@ -865,7 +866,7 @@ def test_reviewed_arguments_reach_every_form_the_model_is_sent() -> None:
         id="m1",
     )
 
-    reviewed = _base._with_tool_args(answer, {"c1": {"query": "x"}})
+    reviewed = _tool_args._with_tool_args(answer, {"c1": {"query": "x"}})
 
     assert reviewed.id == "m1"
     assert reviewed.tool_calls[0]["args"] == {"query": "x"}
@@ -965,7 +966,7 @@ def test_a_rejected_result_leaves_no_artifact(service: _Service) -> None:
 
     notes = [m for m in output["messages"] if isinstance(m, ToolMessage)]
     assert [(m.content, m.artifact) for m in notes] == [
-        (_base._REVIEW_UNFINISHED, None)
+        (_held_results._REVIEW_UNFINISHED, None)
     ]
 
 
@@ -1122,7 +1123,7 @@ def test_reviewed_arguments_reach_a_tool_call_without_an_id() -> None:
         ],
     )
 
-    reviewed = _base._with_tool_args(answer, {"#1": {"query": "x"}})
+    reviewed = _tool_args._with_tool_args(answer, {"#1": {"query": "x"}})
 
     assert [call["args"] for call in reviewed.tool_calls] == [
         {"query": "a"},

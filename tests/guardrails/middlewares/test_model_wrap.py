@@ -33,7 +33,11 @@ from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErr
 from uipath_langchain.guardrails import EscalateAction, GuardrailExecutionStage
 from uipath_langchain.guardrails import escalate_action as escalate_module
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
-from uipath_langchain.guardrails.middlewares import UiPathPIIDetectionMiddleware, _base
+from uipath_langchain.guardrails.middlewares import (
+    UiPathPIIDetectionMiddleware,
+    _base,
+    _verdicts,
+)
 from uipath_langchain.guardrails.models import GuardrailAction, PIIDetectionEntity
 
 from ._llm_hooks import model_hook, model_request
@@ -580,7 +584,10 @@ class TestCopiesAndTrims:
             "result": _FAILED.model_dump(mode="json"),
         }
         messages = [HumanMessage("a day")]
-        state = {"messages": messages, _base._OUTPUT_ACTIONS_KEY: {hook.name: earlier}}
+        state = {
+            "messages": messages,
+            _verdicts._OUTPUT_ACTIONS_KEY: {hook.name: earlier},
+        }
 
         async def handler(request: Any) -> Any:
             return ModelResponse(result=[AIMessage("answer", id="cached")])
@@ -594,7 +601,9 @@ class TestCopiesAndTrims:
                 model_request(messages, state), handler
             )
 
-        assert result.command.update == {_base._OUTPUT_ACTIONS_KEY: {hook.name: None}}
+        assert result.command.update == {
+            _verdicts._OUTPUT_ACTIONS_KEY: {hook.name: None}
+        }
 
     async def test_an_outer_check_waits_behind_a_copy_of_the_reply(self) -> None:
         @wrap_model_call
