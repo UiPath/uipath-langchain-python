@@ -2,13 +2,14 @@
 
 import logging
 from collections.abc import Callable, Sequence
+from typing import cast
 
 from langchain_core.messages import AIMessage, ToolMessage
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from ..messages.message_utils import replace_tool_calls
-from ..tools.utils import to_replayable_tool_name
+from ..tools.utils import to_replayable_tool_name, unknown_tool_message
 from .types import AgentGraphState
 from .utils import extract_current_tool_call_index, find_latest_ai_message
 
@@ -23,7 +24,6 @@ def create_unknown_tool_node(
     Args:
         tool_names: Names of the tools given to the model.
     """
-    available_tools = ", ".join(tool_names)
 
     def unknown_tool_node(
         state: AgentGraphState,
@@ -50,14 +50,8 @@ def create_unknown_tool_node(
             messages.append(replace_tool_calls(last_message, tool_calls))
 
         messages.append(
-            ToolMessage(
-                content=(
-                    f"Error: {replayable_name} is not a valid tool, "
-                    f"try one of [{available_tools}]."
-                ),
-                tool_call_id=tool_call["id"],
-                name=replayable_name,
-                status="error",
+            unknown_tool_message(
+                replayable_name, cast(str, tool_call["id"]), tool_names
             )
         )
         return {"messages": messages}

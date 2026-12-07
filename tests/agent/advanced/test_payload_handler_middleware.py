@@ -29,6 +29,9 @@ from uipath_langchain.agent.advanced.agent import (
 from uipath_langchain.agent.advanced.job_attachments_middleware import (
     JobAttachmentsMiddleware,
 )
+from uipath_langchain.agent.advanced.unknown_tool_middleware import (
+    UnknownToolMiddleware,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -510,7 +513,7 @@ class TestSubagentWiring:
         specs = _specs(None, [middleware])
 
         assert [spec["name"] for spec in specs] == ["general-purpose"]
-        assert specs[0]["middleware"] == [middleware]
+        assert specs[0]["middleware"][1:] == [middleware]
 
     def test_an_empty_list_declares_no_subagents(self) -> None:
         """Only an unset list falls back to general-purpose."""
@@ -534,7 +537,7 @@ class TestSubagentWiring:
         specs = _specs([spec], [ours])
 
         researcher = next(s for s in specs if s["name"] == "researcher")
-        assert researcher["middleware"] == [existing, ours]
+        assert researcher["middleware"][1:] == [existing, ours]
 
     def test_caller_general_purpose_override_is_not_duplicated(self) -> None:
         spec: Any = {
@@ -632,6 +635,7 @@ class TestGeneralPurposeSubagentParity:
             _ProviderErrorMiddleware.__name__,
             _PayloadHandlerMiddleware.__name__,
             JobAttachmentsMiddleware.__name__,
+            UnknownToolMiddleware.__name__,
         }
         names = [m.name for m in ours["middleware"]]
         assert [n for n in names if n not in added] == [

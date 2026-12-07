@@ -1,9 +1,10 @@
 """Tool-related utility functions."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any, cast
 
+from langchain_core.messages import ToolMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.constants import TAG_NOSTREAM
@@ -45,6 +46,19 @@ UNKNOWN_TOOL_FALLBACK_NAME = "unknown_tool"
 def to_replayable_tool_name(name: str) -> str:
     """Return a tool name that providers accept, falling back when nothing valid remains."""
     return sanitize_tool_name(name) or UNKNOWN_TOOL_FALLBACK_NAME
+
+
+def unknown_tool_message(
+    tool_name: str, tool_call_id: str, available_tools: Sequence[str]
+) -> ToolMessage:
+    """Build the tool error that answers a call to a tool the model was not given."""
+    tools = ", ".join(available_tools)
+    return ToolMessage(
+        content=f"Error: {tool_name} is not a valid tool, try one of [{tools}].",
+        tool_call_id=tool_call_id,
+        name=tool_name,
+        status="error",
+    )
 
 
 def sanitize_dict_for_serialization(args: dict[str, Any]) -> dict[str, Any]:
