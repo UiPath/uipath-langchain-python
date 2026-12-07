@@ -30,7 +30,11 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
 )
 
-from ._grouping import GUARDRAIL_STATE_KEY
+from ._grouping import (
+    GUARDRAIL_STATE_KEY,
+    checking_container,
+    in_checked_container,
+)
 
 _OUTPUT_ACTIONS_KEY = GUARDRAIL_STATE_KEY
 
@@ -137,12 +141,22 @@ def _saving_verdicts() -> Generator[list[dict[str, Any]]]:
 
 @contextmanager
 def _acting_on(verdict: Mapping[str, Any]) -> Generator[None]:
-    """Run the checks inside on ``verdict`` instead of evaluating them."""
+    """Run the checks inside on ``verdict`` instead of evaluating them.
+
+    Their spans go in the container the check ran in, if it saved one.
+    """
     token = _review.set(_Review(verdict=dict(verdict)))
     try:
-        yield
+        with in_checked_container(verdict.get("container")):
+            yield
     finally:
         _review.reset(token)
+
+
+def _with_container(verdict: dict[str, Any]) -> dict[str, Any]:
+    """``verdict`` with the running check's container, if it runs in one."""
+    container = checking_container()
+    return {**verdict, "container": container} if container else verdict
 
 
 _decisions: ContextVar[list[Callable[[], None]] | None] = ContextVar(

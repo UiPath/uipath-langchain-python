@@ -77,6 +77,7 @@ from ._attachments import (
 )
 from ._enforcement import EnforcementContext
 from ._grouping import (
+    checked_container_context,
     guardrail_stage,
     guardrails_in_use,
     register_guardrail_node,
@@ -144,6 +145,7 @@ from ._verdicts import (
     _saved_error,
     _saving_verdicts,
     _verdict_for_node,
+    _with_container,
     _with_output_action,
 )
 
@@ -614,7 +616,12 @@ class BuiltInGuardrailMiddlewareMixin:
         review = _review.get()
         if review is not None and review.saved is not None:
             review.saved.append(
-                {"result": result.model_dump(mode="json"), "checked_at": time.time_ns()}
+                _with_container(
+                    {
+                        "result": result.model_dump(mode="json"),
+                        "checked_at": time.time_ns(),
+                    }
+                )
             )
             return None
         token = _action_context.set(
@@ -661,7 +668,7 @@ class BuiltInGuardrailMiddlewareMixin:
             result,
             self._enforcement(scope, stage),
             verdict.get("checked_at"),
-            context=current_span_context(),
+            context=checked_container_context() or current_span_context(),
         )
         try:
             modified = self.action.handle_validation_result(
@@ -1617,13 +1624,16 @@ class BuiltInGuardrailMiddlewareMixin:
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
                 result = self._evaluated(payload, attachments, scope, stage)
+                failed = _with_container(
+                    {
+                        "result": result.model_dump(mode="json"),
+                        "payload": payload,
+                        "has_text": bool(text),
+                    }
+                )
             _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
-                return {
-                    "result": result.model_dump(mode="json"),
-                    "payload": payload,
-                    "has_text": bool(text),
-                }
+                return failed
         return None
 
     def _run_output_action(
