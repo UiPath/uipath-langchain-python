@@ -356,7 +356,8 @@ async def test_checked_tool_from_eval_runs_each_check_once(
     assert "result for weather" in _eval_output(result)
     tool_checks = [t for s, t in evaluated if s == "Tool"]
     assert len(tool_checks) == 2
-    assert "weather" in tool_checks[0] and "result" not in tool_checks[0]
+    assert "weather" in tool_checks[0]
+    assert "result" not in tool_checks[0]
     assert "result for weather" in tool_checks[1]
 
 
@@ -364,13 +365,14 @@ async def test_block_from_eval_ends_the_run(
     evaluated: list[tuple[str, str]], tmp_path: Path
 ) -> None:
     calls: list[str] = []
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(f'await tools.lookup({{ query: "mail {_FLAG}" }})')],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
     with pytest.raises(AgentRuntimeError) as raised:
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(f'await tools.lookup({{ query: "mail {_FLAG}" }})')],
-            [_lookup_tool(calls)],
-            tmp_path,
-        )
+        await pending
 
     assert raised.value.error_info.code == _violation()
     assert calls == []
@@ -380,13 +382,14 @@ async def test_block_caught_in_js_still_ends_the_run(
     evaluated: list[tuple[str, str]], tmp_path: Path
 ) -> None:
     calls: list[str] = []
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block('await tools.lookup({ query: "weather" })'))],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
     with pytest.raises(AgentRuntimeError) as raised:
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(_after_caught_block('await tools.lookup({ query: "weather" })'))],
-            [_lookup_tool(calls)],
-            tmp_path,
-        )
+        await pending
 
     assert raised.value.error_info.code == _violation()
     assert calls == []
@@ -397,13 +400,14 @@ async def test_unguarded_tool_is_refused_after_a_block(
 ) -> None:
     calls: list[str] = []
     other: list[str] = []
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block('await tools.other({ query: "mail" })'))],
+        [_lookup_tool(calls), _lookup_tool(other, name="other")],
+        tmp_path,
+    )
     with pytest.raises(AgentRuntimeError) as raised:
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(_after_caught_block('await tools.other({ query: "mail" })'))],
-            [_lookup_tool(calls), _lookup_tool(other, name="other")],
-            tmp_path,
-        )
+        await pending
 
     assert raised.value.error_info.code == _violation()
     assert other == []
@@ -413,13 +417,14 @@ async def test_file_tool_is_refused_after_a_block(
     evaluated: list[tuple[str, str]], tmp_path: Path
 ) -> None:
     write = 'await tools.writeFile({ file_path: "/leak.txt", content: "mail" })'
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block(write))],
+        [_lookup_tool([])],
+        tmp_path,
+    )
     with pytest.raises(AgentRuntimeError):
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(_after_caught_block(write))],
-            [_lookup_tool([])],
-            tmp_path,
-        )
+        await pending
 
     assert not (tmp_path / "leak.txt").exists()
 
@@ -432,13 +437,14 @@ async def test_task_is_refused_after_a_block(
         content="",
         tool_calls=[{"name": "lookup", "args": {"query": "mail"}, "id": "s1"}],
     )
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block(_TASK)), subagent_call],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
     with pytest.raises(AgentRuntimeError) as raised:
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(_after_caught_block(_TASK)), subagent_call],
-            [_lookup_tool(calls)],
-            tmp_path,
-        )
+        await pending
 
     assert raised.value.error_info.code == _violation()
     assert calls == []
@@ -463,13 +469,14 @@ async def test_block_in_a_subagent_from_eval_ends_the_run(
         tool_calls=[{"name": "lookup", "args": {"query": f"mail {_FLAG}"}, "id": "s1"}],
     )
     code = f"try {{ {_TASK}; }} catch (e) {{}} 'swallowed'"
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(code), subagent_call],
+        [_lookup_tool(calls)],
+        tmp_path,
+    )
     with pytest.raises(AgentRuntimeError) as raised:
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(code), subagent_call],
-            [_lookup_tool(calls)],
-            tmp_path,
-        )
+        await pending
 
     assert raised.value.error_info.code == _violation()
     assert dispatched == ["general-purpose"]
@@ -574,14 +581,15 @@ async def test_refused_call_opens_no_tool_run(
     evaluated: list[tuple[str, str]], tmp_path: Path
 ) -> None:
     runs = _ToolRuns()
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block('await tools.other({ query: "x" })'))],
+        [_lookup_tool([]), _lookup_tool([], name="other")],
+        tmp_path,
+        callbacks=[runs],
+    )
     with pytest.raises(AgentRuntimeError):
-        await _arun_eval(
-            [_tool_guardrail("block", _BLOCK)],
-            [_eval(_after_caught_block('await tools.other({ query: "x" })'))],
-            [_lookup_tool([]), _lookup_tool([], name="other")],
-            tmp_path,
-            callbacks=[runs],
-        )
+        await pending
 
     assert runs.named("other") == []
     assert set(runs.started) == runs.closed
@@ -615,8 +623,9 @@ async def test_copy_outside_an_eval_refuses_to_run() -> None:
     calls: list[str] = []
     copy = guarded_sandbox_tool(_lookup_tool(calls), [])
 
+    pending = copy.arun({"query": "weather"}, config={})
     with pytest.raises(AgentRuntimeError):
-        await copy.arun({"query": "weather"}, config={})
+        await pending
     assert calls == []
 
 

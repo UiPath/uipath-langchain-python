@@ -69,8 +69,9 @@ class _EvalScope:
         return self.blocked
 
     def ensure_open(self, name: str) -> None:
-        if self.blocked is not None:
-            raise _refused(name) from self.blocked
+        blocked = self.blocked
+        if blocked is not None:
+            raise _refused(name) from blocked
 
 
 def _scope_of(config: RunnableConfig | None) -> _EvalScope | None:
