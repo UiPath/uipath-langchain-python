@@ -9,7 +9,7 @@ dependencies = [
     "langgraph>=1.2.14",
     "python-dotenv>=1.2.2",
     "anthropic>=0.57.1",
-    "httpx2>=2.12.0, <3.0.0",
+    "httpx2>=2.18.0, <3.0.0",
     "mcp==2.3.0",
     "uipath>=2.14.41",
     "uipath-langchain>=0.18.50",
