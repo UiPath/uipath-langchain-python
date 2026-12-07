@@ -99,11 +99,8 @@ def test_select_interface(card: dict[str, Any], expected: tuple[str, str, str]) 
     interface = _select_interface(card, A2A_URL)
 
     assert interface is not None
-    assert (
-        interface.url,
-        interface.protocol_binding,
-        interface.protocol_version,
-    ) == expected
+    actual = (interface.url, interface.protocol_binding, interface.protocol_version)
+    assert actual == expected
 
 
 @pytest.mark.parametrize(
