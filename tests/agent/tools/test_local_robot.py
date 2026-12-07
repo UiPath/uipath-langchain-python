@@ -809,19 +809,51 @@ class TestResolveToolFromSubgraph:
         node.builder.nodes = {"other_tool": MagicMock()}
         assert _resolve_tool_from_subgraph(node, "my_tool") is None
 
-    def test_recovers_tool_from_builder_node_spec(self):
+    def test_recovers_tool_via_runnable_on_real_compiled_subgraph(self):
+        """StateGraph.nodes stores StateNodeSpec with .runnable, not .data."""
+        from typing import TypedDict
+
         from langchain_core.tools import BaseTool
+        from langgraph._internal._runnable import RunnableCallable
+        from langgraph.graph.state import END, START, StateGraph
 
         from uipath_langchain.agent.tools.tool_node import _resolve_tool_from_subgraph
 
         mock_tool = MagicMock(spec=BaseTool)
-        inner_node = MagicMock()
-        inner_node.tool = mock_tool
-        node_spec = MagicMock()
-        node_spec.data = inner_node
+        mock_tool.name = "my_tool"
 
-        compiled = MagicMock()
-        compiled.builder.nodes = {"my_tool": node_spec}
+        # A RunnableCallable that carries a .tool ref, like RunnableCallableWithTool
+        runnable = RunnableCallable(func=lambda s: {"x": "done"}, name="my_tool")
+        runnable.tool = mock_tool  # type: ignore[attr-defined]
+
+        class S(TypedDict):
+            x: str
+
+        g = StateGraph(S)
+        g.add_node("my_tool", runnable)
+        g.add_edge(START, "my_tool")
+        g.add_edge("my_tool", END)
+        compiled = g.compile()
 
         result = _resolve_tool_from_subgraph(compiled, "my_tool")
         assert result is mock_tool
+
+    def test_old_data_attr_would_miss_real_subgraph(self):
+        """Proves that .data doesn't exist on StateNodeSpec — only .runnable works."""
+        from typing import TypedDict
+
+        from langgraph._internal._runnable import RunnableCallable
+        from langgraph.graph.state import END, START, StateGraph
+
+        class S(TypedDict):
+            x: str
+
+        g = StateGraph(S)
+        g.add_node("my_tool", RunnableCallable(func=lambda s: {"x": "done"}, name="my_tool"))
+        g.add_edge(START, "my_tool")
+        g.add_edge("my_tool", END)
+        compiled = g.compile()
+
+        spec = compiled.builder.nodes["my_tool"]
+        assert hasattr(spec, "runnable"), "StateNodeSpec should have .runnable"
+        assert not hasattr(spec, "data"), "StateNodeSpec should NOT have .data"
