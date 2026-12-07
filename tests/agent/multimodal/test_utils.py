@@ -982,10 +982,7 @@ class TestContentMimeType:
             ("", "receipt.imgx", b"\x7fELF\x02", ""),
             ("application/octet-stream", "blob.bin", b"", "application/octet-stream"),
             ("image/png", "scan.png", b"%PDF-1.7\n", "image/png"),
-            ("image/png", "photo.png", b"\xff\xd8\xff\xe0", "image/jpeg"),
-            ("image/png", "photo.png", b"II*\x00\x08\x00", "image/tiff"),
-            ("image/jpeg", "photo.jpg", _PNG, "image/png"),
-            ("", "photo.png", b"GIF89a\x01\x00", "image/gif"),
+            ("image/png", "scan.png", b"\xff\xd8\xff\xe0", "image/png"),
             ("image/png", "photo.png", _PNG, "image/png"),
             ("image/png", "photo.png", b"not an image", "image/png"),
             ("text/plain; charset=utf-8", "a.ovpn", _PNG, "text/plain; charset=utf-8"),
@@ -994,6 +991,23 @@ class TestContentMimeType:
     )
     def test_type(self, mime_type: str, name: str, head: bytes, expected: str) -> None:
         assert content_mime_type(mime_type, name, head) == expected
+
+    @pytest.mark.parametrize(
+        ("mime_type", "name", "head", "expected"),
+        [
+            ("image/png", "photo.png", b"\xff\xd8\xff\xe0", "image/jpeg"),
+            ("image/png", "photo.png", b"II*\x00\x08\x00", "image/tiff"),
+            ("image/jpeg", "photo.jpg", _PNG, "image/png"),
+            ("", "photo.png", b"GIF89a\x01\x00", "image/gif"),
+        ],
+    )
+    def test_relabel_images(
+        self, mime_type: str, name: str, head: bytes, expected: str
+    ) -> None:
+        assert content_mime_type(mime_type, name, head) == normalize_mime_type(
+            mime_type, name
+        )
+        assert content_mime_type(mime_type, name, head, relabel_images=True) == expected
 
 
 class TestDecodeText:

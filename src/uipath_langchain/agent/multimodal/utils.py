@@ -142,7 +142,12 @@ def is_unlabeled(mime_type: str) -> bool:
 
 
 def content_mime_type(
-    mime_type: str, filename: str, head: bytes, *, images: bool = True
+    mime_type: str,
+    filename: str,
+    head: bytes,
+    *,
+    images: bool = True,
+    relabel_images: bool = False,
 ) -> str:
     """The type a file really is, from its declared type, its name and its first bytes.
 
@@ -151,7 +156,7 @@ def content_mime_type(
     A file declared with no useful type whose bytes are a PDF is a PDF whatever its
     extension, as connectors keep the source file's name; one whose extension is
     unknown too has the image type its signature names, as has an image whose
-    declared type names another image type. ``head`` is the first
+    declared type names another image type, with ``relabel_images``. ``head`` is the first
     :data:`CONTENT_HEAD_BYTES` bytes, or the whole file; an empty head leaves the
     normalized type. Text is not decided here: it needs the whole file
     (:func:`is_unlabeled_text`). Without ``images`` image and TIFF signatures are
@@ -162,7 +167,7 @@ def content_mime_type(
     normalized = normalize_mime_type(mime_type, filename)
     if (
         images
-        and (is_unlabeled(normalized) or is_image(normalized))
+        and (is_unlabeled(normalized) or (relabel_images and is_image(normalized)))
         and (image_type := _signature_image_type(head))
     ):
         return image_type
