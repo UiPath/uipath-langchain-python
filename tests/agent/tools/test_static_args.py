@@ -1,5 +1,6 @@
 """Tests for static_args.py module."""
 
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -15,11 +16,16 @@ from uipath.agent.models.agent import (
     TextToken,
     TextTokenType,
 )
+from uipath.core.feature_flags import FeatureFlags
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
+)
+from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
+    DATAMODEL_CODE_GENERATOR_CONVERTER_FF,
+    create_model,
 )
 from uipath_langchain.agent.tools.static_args import (
     ArgumentPropertiesMixin,
@@ -291,8 +297,8 @@ class TestStaticArgsHandler:
         handler.apply_to_response([call])
         assert call["args"] == {"query": "hello"}
 
-    def test_initialize_caches_results(self):
-        """Test that initialize returns cached tools on subsequent calls."""
+    def test_initialize_keeps_the_resolution_for_the_same_input(self):
+        """Repeated calls with unchanged input reuse the schema-modified tool."""
         tool = _create_tool(
             "test_tool",
             {
@@ -302,9 +308,10 @@ class TestStaticArgsHandler:
             },
         )
         handler = StaticArgsHandler()
-        tools_first = handler.initialize([tool], EmptyInput(), EmptyInput)
-        tools_second = handler.initialize([tool], EmptyInput(), EmptyInput)
-        assert tools_first is tools_second
+        [tool_first] = handler.initialize([tool], EmptyInput(), EmptyInput)
+        [tool_second] = handler.initialize([tool], EmptyInput(), EmptyInput)
+        assert tool_first is tool_second
+        assert tool_first is not tool
 
     def test_initialize_returns_schema_modified_tools(self):
         """Test that initialize returns tools with schema modifications applied."""
@@ -1133,3 +1140,167 @@ class TestObjectBuilder:
                 "tags": ["billing", "gold"],
             }
         }
+
+
+class TestStaticArgsHandlerFollowsTheInput:
+    """The resolution tracks the agent input instead of freezing on the first one."""
+
+    class InputSchema(BaseModel):
+        hostName: str
+
+    def _tool(self) -> StructuredToolWithArgumentProperties:
+        return _create_tool(
+            "t",
+            {
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    is_sensitive=False, argument_path="hostName"
+                )
+            },
+        )
+
+    def _applied_host(self, handler: StaticArgsHandler) -> Any:
+        call = _make_tool_call("t", {"host": "from-model", "api_key": "k"})
+        handler.apply_to_response([call])
+        return call["args"]["host"]
+
+    def test_re_resolves_when_the_input_changes(self) -> None:
+        tool = self._tool()
+        handler = StaticArgsHandler()
+
+        handler.initialize(
+            [tool], self.InputSchema(hostName="a.example.com"), self.InputSchema
+        )
+        assert self._applied_host(handler) == "a.example.com"
+
+        handler.initialize(
+            [tool], self.InputSchema(hostName="b.example.com"), self.InputSchema
+        )
+        assert self._applied_host(handler) == "b.example.com"
+
+    def test_a_held_resolution_keeps_its_values(self) -> None:
+        """Another input resolving in the meantime does not change a held resolution."""
+        tool = self._tool()
+        handler = StaticArgsHandler()
+        first = handler.resolution_from_state(
+            self.InputSchema(hostName="a.example.com"), self.InputSchema
+        )
+        first.pin([tool])
+        handler.resolution_from_state(
+            self.InputSchema(hostName="b.example.com"), self.InputSchema
+        ).pin([tool])
+
+        call = _make_tool_call("t", {"host": "from-model", "api_key": "k"})
+        first.apply_to_response([call])
+
+        assert call["args"]["host"] == "a.example.com"
+
+    def test_keeps_the_resolution_while_the_input_is_unchanged(self) -> None:
+        tool = self._tool()
+        handler = StaticArgsHandler()
+        state = self.InputSchema(hostName="a.example.com")
+
+        [first] = handler.initialize([tool], state, self.InputSchema)
+        [again] = handler.initialize([tool], state, self.InputSchema)
+
+        assert again is first
+
+    def test_input_schema_may_declare_graph_channels(self) -> None:
+        """A conversational schema lists ``messages``; that is the graph's channel, not input."""
+
+        class ChatInput(BaseModel):
+            messages: list[Any]
+            hostName: str
+
+        class State(BaseModel):
+            messages: list[Any] = Field(default_factory=list)
+            hostName: str = "a.example.com"
+
+        handler = StaticArgsHandler()
+
+        handler.initialize([self._tool()], State(), ChatInput)
+
+        assert self._applied_host(handler) == "a.example.com"
+
+    @pytest.mark.parametrize(
+        "datamodel_code_generator", [False, True], ids=["legacy", "codegen"]
+    )
+    @pytest.mark.parametrize("input_name", ["customer-id", "schema", "First Name"])
+    def test_binds_input_names_that_are_not_python_names(
+        self, datamodel_code_generator: bool, input_name: str
+    ) -> None:
+        """A binding names the schema property, not the field the converter renames it to."""
+        FeatureFlags.reset_flags()
+        FeatureFlags.configure_flags(
+            {DATAMODEL_CODE_GENERATOR_CONVERTER_FF: datamodel_code_generator}
+        )
+        try:
+            input_schema = create_model(
+                {
+                    "type": "object",
+                    "properties": {input_name: {"type": "string"}},
+                    "required": [input_name],
+                }
+            )
+            state = input_schema.model_validate({input_name: "tenant.example.com"})
+        finally:
+            FeatureFlags.reset_flags()
+        tool = _create_tool(
+            "t",
+            {
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    is_sensitive=False, argument_path=f"$['{input_name}']"
+                )
+            },
+        )
+        handler = StaticArgsHandler()
+
+        handler.initialize([tool], state, input_schema)
+
+        assert self._applied_host(handler) == "tenant.example.com"
+
+    def test_inputs_that_only_look_alike_are_told_apart(self) -> None:
+        handler = StaticArgsHandler()
+
+        as_datetime = handler.resolution_for({"when": datetime(2024, 1, 1)})
+        as_text = handler.resolution_for({"when": "2024-01-01 00:00:00"})
+
+        assert as_text is not as_datetime
+
+    def test_an_input_with_non_string_keys_resolves(self) -> None:
+        handler = StaticArgsHandler()
+
+        first = handler.resolution_for({"by_id": {1: "a", "2": "b"}})
+
+        assert handler.resolution_for({"by_id": {1: "a", "2": "b"}}) is first
+
+    def test_a_mutated_input_is_resolved_again(self) -> None:
+        handler = StaticArgsHandler()
+        agent_input: dict[str, Any] = {"hostName": "a.example.com"}
+        first = handler.resolution_for(agent_input)
+
+        agent_input["hostName"] = "b.example.com"
+
+        assert handler.resolution_for(agent_input) is not first
+
+    def test_nested_input_models_are_walked_as_data(self) -> None:
+        class Server(BaseModel):
+            name: str
+
+        class NestedInput(BaseModel):
+            server: Server
+
+        tool = _create_tool(
+            "t",
+            {
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    is_sensitive=False, argument_path="server.name"
+                )
+            },
+        )
+        handler = StaticArgsHandler()
+
+        handler.initialize(
+            [tool], NestedInput(server=Server(name="n.example.com")), NestedInput
+        )
+
+        assert self._applied_host(handler) == "n.example.com"
