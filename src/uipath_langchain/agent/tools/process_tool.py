@@ -1,6 +1,7 @@
 """Process tool creation for UiPath process execution."""
 
 import json
+import logging
 from typing import Any
 
 from langchain_core.tools import StructuredTool
@@ -35,6 +36,8 @@ from .local_robot import (
     with_local_robot_execution,
 )
 from .utils import sanitize_tool_name
+
+logger = logging.getLogger(__name__)
 
 _START_JOBS_404_TEMPLATES: dict[str, str] = {
     "AssociatedProcessNotFound": "Could not find process for tool '{tool}'. Please check if the process is deployed in the configured folder.",
@@ -118,6 +121,18 @@ def create_process_tool(
                 if local_robot_capable
                 else None
             )
+            # Never let job input redirect the call to a process other than the configured one.
+            if (
+                local_request is not None
+                and local_request["local_execution"]["processName"] != process_name
+            ):
+                logger.warning(
+                    "[local-robot] %s: processName mismatch (job_input=%r, configured=%r); falling back to server",
+                    tool_name,
+                    local_request["local_execution"]["processName"],
+                    process_name,
+                )
+                local_request = None
             if local_request is not None:
 
                 @durable_interrupt
