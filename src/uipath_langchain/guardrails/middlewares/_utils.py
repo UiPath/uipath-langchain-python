@@ -1,5 +1,6 @@
 """Shared utilities for guardrail middlewares."""
 
+import difflib
 import re
 from copy import deepcopy
 from typing import Any
@@ -101,15 +102,62 @@ def create_modified_tool_result(
         return result
 
 
+def message_text_parts(msg: BaseMessage) -> list[str]:
+    """The texts a guardrail reads in ``msg``: its content or its text blocks."""
+    if not isinstance(msg, (HumanMessage, AIMessage)):
+        return []
+    if isinstance(msg.content, str):
+        return [msg.content]
+    return [
+        part.get("text", "")
+        for part in msg.content
+        if isinstance(part, dict) and part.get("type") == "text"
+    ]
+
+
 def extract_text_from_messages(messages: list[BaseMessage]) -> str:
     """Extract text content from messages."""
-    text_parts = []
-    for msg in messages:
-        if isinstance(msg, (HumanMessage, AIMessage)):
-            if isinstance(msg.content, str):
-                text_parts.append(msg.content)
-            elif isinstance(msg.content, list):
-                for part in msg.content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        text_parts.append(part.get("text", ""))
-    return "\n".join(text_parts)
+    return "\n".join(part for msg in messages for part in message_text_parts(msg))
+
+
+def with_text_parts(msg: BaseMessage, parts: list[str]) -> None:
+    """Put ``parts`` back into ``msg``, in the places ``message_text_parts`` read."""
+    if isinstance(msg.content, str):
+        msg.content = parts[0]
+        return
+    texts = iter(parts)
+    msg.content = [
+        {**part, "text": next(texts)}
+        if isinstance(part, dict) and part.get("type") == "text"
+        else part
+        for part in msg.content
+    ]
+
+
+def split_edit(parts: list[str], edited: str, separator: str = "\n") -> list[str]:
+    """Split ``edited``, an edit of ``separator.join(parts)``, back into parts.
+
+    Unchanged text stays in its part; a changed span goes to the part it starts
+    in, so a span over a boundary empties the later parts' share of it.
+    """
+    if len(parts) == 1:
+        return [edited]
+    original = separator.join(parts)
+    owner: list[int] = []
+    boundary: set[int] = set()
+    for index, part in enumerate(parts):
+        owner.extend([index] * len(part))
+        if index < len(parts) - 1:
+            boundary.update(range(len(owner), len(owner) + len(separator)))
+            owner.extend([index] * len(separator))
+    out = [""] * len(parts)
+    matcher = difflib.SequenceMatcher(None, original, edited, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for position in range(i1, i2):
+                if position not in boundary:
+                    out[owner[position]] += original[position]
+            continue
+        target = owner[i1] if i1 < len(owner) else len(parts) - 1
+        out[target] += edited[j1:j2]
+    return out

@@ -140,7 +140,10 @@ from ._utils import (
     convert_block_exception,
     create_modified_tool_request,
     extract_text_from_messages,
+    message_text_parts,
     sanitize_tool_name,
+    split_edit,
+    with_text_parts,
 )
 from ._verdicts import (
     _OUTPUT_ACTIONS_KEY,
@@ -217,20 +220,21 @@ def _apply_text_modification(
     original: str,
     modified: str | dict[str, Any] | None,
 ) -> None:
-    """Substitute ``original`` with ``modified`` in the first matching message.
+    """Map ``modified``, an edit of the messages' joined text, back onto them.
 
     No-op unless ``modified`` is a string that differs from ``original``.
     """
     if not isinstance(modified, str) or modified == original:
         return
-    for msg in messages:
-        if (
-            isinstance(msg, (HumanMessage, AIMessage))
-            and isinstance(msg.content, str)
-            and original in msg.content
-        ):
-            msg.content = msg.content.replace(original, modified, 1)
-            return
+    sources = [(msg, message_text_parts(msg)) for msg in messages]
+    flat = [part for _, parts in sources for part in parts]
+    if "\n".join(flat) != original:
+        return
+    edited = iter(split_edit(flat, modified))
+    for msg, parts in sources:
+        new_parts = [next(edited) for _ in parts]
+        if new_parts != parts:
+            with_text_parts(msg, new_parts)
 
 
 class BuiltInGuardrailMiddlewareMixin:

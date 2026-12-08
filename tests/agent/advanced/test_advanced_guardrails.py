@@ -4,12 +4,13 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any, cast
 
 import pytest
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -30,12 +31,16 @@ from uipath.core.guardrails import (
 )
 from uipath.core.guardrails.guardrails import FieldReference, FieldSource
 from uipath.platform.guardrails import GuardrailScope
-from uipath.platform.guardrails.decorators import GuardrailExecutionStage
+from uipath.platform.guardrails.decorators import (
+    GuardrailAction,
+    GuardrailExecutionStage,
+)
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
     create_advanced_agent,
 )
+from uipath_langchain.agent.advanced.guardrails import _builder
 from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
 from uipath_langchain.agent.exceptions import (
@@ -1092,3 +1097,109 @@ def test_a_custom_rule_checks_an_edited_tool_result_with_the_call_arguments(
     (second,) = pending()
     assert second.value.data["GuardrailName"] == "secret_project"
     assert calls == ["apollo"]
+
+
+class _RecordingModel(_Model):
+    seen: list[list[BaseMessage]] = []
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
+        self.seen.append([message.model_copy() for message in messages])
+        return super()._generate(messages, *args, **kwargs)
+
+
+@dataclass
+class _MaskAction(GuardrailAction):
+    def handle_validation_result(
+        self,
+        result: GuardrailValidationResult,
+        data: str | dict[str, Any],
+        guardrail_name: str,
+    ) -> str | dict[str, Any] | None:
+        if isinstance(data, str):
+            return data.replace(_FLAG, "***")
+        return json.loads(json.dumps(data).replace(_FLAG, "***"))
+
+
+@pytest.fixture
+def masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_builder, "_convert_action", lambda guardrail: _MaskAction())
+
+
+def _run_recorded(
+    guardrail: AgentGuardrail, script: list[AIMessage], user: str = "hi"
+) -> tuple[dict[str, Any], list[list[BaseMessage]]]:
+    tool = _lookup_tool([])
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    model = _RecordingModel(messages=iter(script))
+    model.seen = []
+    graph = create_advanced_agent(
+        model=model,
+        tools=[tool],
+        middleware=converted.main,
+        response_format=ToolStrategy(
+            {
+                "title": "answer",
+                "type": "object",
+                "properties": {"reply": {"type": "string"}},
+            }
+        ),
+    )
+    result = asyncio.run(
+        graph.ainvoke({"messages": [{"role": "user", "content": user}]})
+    )
+    return result, model.seen
+
+
+def _final_answer(reply: str) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": "answer", "args": {"reply": reply}, "id": "a1"}],
+    )
+
+
+def _lookup_call(content: Any) -> AIMessage:
+    return AIMessage(
+        content=content,
+        tool_calls=[{"name": "lookup", "args": {"query": "q"}, "id": "t1"}],
+    )
+
+
+def _ai_contents(messages: list[BaseMessage]) -> list[Any]:
+    return [m.content for m in messages if isinstance(m, AIMessage)]
+
+
+def test_an_llm_input_edit_reaches_text_from_an_earlier_turn(
+    evaluated: list[tuple[str, str]], masked: None
+) -> None:
+    guardrail = _guardrail(
+        "injection", ["Llm"], _BLOCK, validator_type="prompt_injection"
+    )
+
+    _, seen = _run_recorded(
+        guardrail, [_lookup_call(f"I will look up {_FLAG}"), _final_answer("ok")]
+    )
+
+    assert ("Llm", f"hi\nI will look up {_FLAG}") in evaluated
+    assert _ai_contents(seen[1]) == ["I will look up ***"]
+
+
+def test_an_llm_output_edit_reaches_text_blocks(
+    evaluated: list[tuple[str, str]], masked: None
+) -> None:
+    blocks = [{"type": "text", "text": f"{_FLAG} here"}]
+
+    _, seen = _run_recorded(
+        _guardrail("pii", ["Llm"], _BLOCK), [_lookup_call(blocks), _final_answer("ok")]
+    )
+
+    assert _ai_contents(seen[1]) == [[{"type": "text", "text": "*** here"}]]
+
+
+def test_an_agent_output_edit_reaches_the_structured_output(
+    evaluated: list[tuple[str, str]], masked: None
+) -> None:
+    result, _ = _run_recorded(
+        _guardrail("pii", ["Agent"], _BLOCK), [_final_answer(f"mail {_FLAG}")]
+    )
+
+    assert result["structured_response"] == {"reply": "mail ***"}

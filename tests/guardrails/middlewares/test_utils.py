@@ -7,10 +7,12 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from uipath_langchain.guardrails.middlewares._base import _apply_text_modification
 from uipath_langchain.guardrails.middlewares._utils import (
     create_modified_tool_request,
     create_modified_tool_result,
     extract_text_from_messages,
+    split_edit,
 )
 
 
@@ -136,3 +138,79 @@ class TestExtractTextFromMessages:
             AIMessage(content="second"),
         ]
         assert extract_text_from_messages(msgs) == "first\nsecond"
+
+
+# ---------------------------------------------------------------------------
+# TestSplitEdit / TestApplyTextModification
+# ---------------------------------------------------------------------------
+
+
+class TestSplitEdit:
+    def test_one_part_takes_the_whole_edit(self) -> None:
+        assert split_edit(["a FLAG b"], "a *** b") == ["a *** b"]
+
+    def test_an_edit_stays_in_its_part(self) -> None:
+        assert split_edit(["hello", "look up FLAG"], "hello\nlook up ***") == [
+            "hello",
+            "look up ***",
+        ]
+
+    def test_edits_in_several_parts(self) -> None:
+        assert split_edit(["FLAG one", "two FLAG"], "*** one\ntwo ***") == [
+            "*** one",
+            "two ***",
+        ]
+
+    def test_a_span_over_a_boundary_goes_to_the_part_it_starts_in(self) -> None:
+        assert split_edit(["one FLAG", "FLAG two"], "one *** two") == [
+            "one ***",
+            " two",
+        ]
+
+
+class TestApplyTextModification:
+    def test_an_edit_of_several_messages_reaches_the_one_it_changed(self) -> None:
+        messages: list[BaseMessage] = [
+            HumanMessage(content="hello"),
+            AIMessage(content=""),
+            AIMessage(content="I will look up FLAG"),
+        ]
+        original = extract_text_from_messages(messages)
+
+        _apply_text_modification(messages, original, original.replace("FLAG", "***"))
+
+        assert [m.content for m in messages] == ["hello", "", "I will look up ***"]
+
+    def test_an_edit_reaches_text_blocks_and_keeps_other_blocks(self) -> None:
+        image: dict[str, Any] = {
+            "type": "image_url",
+            "url": "http://example.com/img.png",
+        }
+        blocks: list[str | dict[str, Any]] = [
+            {"type": "text", "text": "FLAG here"},
+            image,
+        ]
+        message = AIMessage(content=blocks)
+        copy = message.model_copy()
+
+        _apply_text_modification([copy], "FLAG here", "*** here")
+
+        assert copy.content == [{"type": "text", "text": "*** here"}, image]
+        assert message.content == [{"type": "text", "text": "FLAG here"}, image]
+
+    def test_tool_messages_are_left_alone(self) -> None:
+        messages: list[BaseMessage] = [
+            HumanMessage(content="FLAG"),
+            ToolMessage(content="FLAG", tool_call_id="tc1"),
+        ]
+
+        _apply_text_modification(messages, "FLAG", "***")
+
+        assert [m.content for m in messages] == ["***", "FLAG"]
+
+    def test_text_that_is_not_the_messages_is_ignored(self) -> None:
+        messages: list[BaseMessage] = [HumanMessage(content="hello FLAG")]
+
+        _apply_text_modification(messages, "FLAG", "***")
+
+        assert messages[0].content == "hello FLAG"
