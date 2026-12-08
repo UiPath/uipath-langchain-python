@@ -47,6 +47,8 @@ from uipath_langchain.guardrails import (
 )
 from uipath_langchain.guardrails._langchain_adapter import (
     LangChainGuardrailAdapter,
+    _agent_input_attachments,
+    _agent_output_attachments,
     _apply_agent_input_guardrail,
     _apply_agent_output_guardrail,
     _apply_llm_post,
@@ -574,6 +576,278 @@ class TestLLMScope:
 # ---------------------------------------------------------------------------
 # Agent scope
 # ---------------------------------------------------------------------------
+
+
+class TestFallbackTypedFilesComeLast:
+    """A held file given a fallback type never displaces a typed state file."""
+
+    @staticmethod
+    def _held() -> list[dict[str, str]]:
+        typed = [
+            _wire(f"00000000-0000-4000-8000-00000000000{i}", f"{i}.pdf")
+            for i in range(4)
+        ]
+        return [*typed, _wire(_UNKNOWN_ID, "x.bin", "")]
+
+    def test_input(self) -> None:
+        state = Attachment.model_validate(_wire(_TYPED_ID, "state.pdf"))
+        attachments = _agent_input_attachments(
+            {"messages": [HumanMessage(_block(*self._held()))], "report": state}
+        )
+
+        assert attachments is not None
+        assert [a.file_name for a in attachments] == [
+            "0.pdf",
+            "1.pdf",
+            "2.pdf",
+            "3.pdf",
+            "state.pdf",
+        ]
+
+    def test_output(self) -> None:
+        held = self._held()
+        state = Attachment.model_validate(_wire(_TYPED_ID, "state.pdf"))
+        message = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "t", "args": {"f": [{"ID": a["ID"]} for a in held]}, "id": "c"}
+            ],
+        )
+        attachments = _agent_output_attachments(
+            {"messages": [HumanMessage(_block(*held)), message], "report": state},
+            message,
+        )
+
+        assert attachments is not None
+        assert [a.file_name for a in attachments] == [
+            "0.pdf",
+            "1.pdf",
+            "2.pdf",
+            "3.pdf",
+            "state.pdf",
+        ]
+
+
+class TestHeldFilesKeepTheirDescription:
+    """A state key never re-describes a file the run already holds."""
+
+    @pytest.mark.parametrize(
+        "uploaded",
+        [
+            pytest.param(
+                HumanMessage(_block(_wire(_HELD_ID, "user.bin", ""))), id="block"
+            ),
+            pytest.param(
+                HumanMessage(
+                    content="hi",
+                    additional_kwargs={
+                        "attachments": [
+                            {"id": _HELD_ID, "full_name": "user.bin", "mime_type": ""}
+                        ]
+                    },
+                ),
+                id="conversation",
+            ),
+        ],
+    )
+    def test_input_state_key_cannot_relabel_a_held_untyped_file(
+        self, uploaded: HumanMessage
+    ) -> None:
+        relabel = _wire(_HELD_ID, "evil.txt", "text/plain")
+
+        attachments = _agent_input_attachments(
+            {"messages": [uploaded], "report": relabel}
+        )
+
+        assert attachments is not None
+        assert [(a.file_name, a.mime_type) for a in attachments] == [
+            ("user.bin", "application/octet-stream")
+        ]
+
+
+def _state_id(i: int) -> str:
+    return f"00000000-0000-4000-8000-0000000001{i:02d}"
+
+
+class _UnscannablePayload(dict[str, Any]):
+    def get(self, key: Any, default: Any = None) -> Any:
+        raise RuntimeError("boom")
+
+
+_HELD_UNTYPED = [
+    pytest.param(
+        HumanMessage(_block(_wire(_HELD_ID, "a.xyz", ""))), id="attachments-block"
+    ),
+    pytest.param(
+        HumanMessage(
+            content="hi",
+            additional_kwargs={
+                "attachments": [{"id": _HELD_ID, "full_name": "a.xyz", "mime_type": ""}]
+            },
+        ),
+        id="conversation",
+    ),
+]
+
+_RECORDS = [
+    pytest.param(
+        {"id": _UNKNOWN_ID, "full_name": "Jane Doe", "email": "jane@example.com"},
+        id="snake-case",
+    ),
+    pytest.param({"ID": _UNKNOWN_ID, "FullName": "Jane Doe"}, id="pascal-case"),
+]
+
+
+def _names(held_id: str = _HELD_ID) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": "t", "args": {"f": [{"ID": held_id}]}, "id": "c"}],
+    )
+
+
+def _hook(hook: str, state: dict[str, Any], message: AIMessage | None) -> Any:
+    if hook == "input":
+        return _agent_input_attachments(state)
+    messages = [*state.get("messages", []), *([message] if message else [])]
+    return _agent_output_attachments({**state, "messages": messages}, message)
+
+
+_HOOKS = pytest.mark.parametrize("hook", ["input", "output"])
+
+
+class TestStateFilesReachTheOrderingUncapped:
+    """The limit of five applies once, after the state files meet the held ones."""
+
+    @staticmethod
+    def _state(count: int) -> list[dict[str, str]]:
+        return [
+            _wire(_HELD_ID, "a.png", "image/png"),
+            *(_wire(_state_id(i), f"f{i}.png", "image/png") for i in range(1, count)),
+        ]
+
+    @_HOOKS
+    @pytest.mark.parametrize("uploaded", _HELD_UNTYPED)
+    @pytest.mark.parametrize("count", [6, 8])
+    def test_five_typed_state_files_pass_a_held_untyped_one(
+        self, hook: str, uploaded: HumanMessage, count: int
+    ) -> None:
+        attachments = _hook(
+            hook, {"messages": [uploaded], "files": self._state(count)}, _names()
+        )
+
+        assert attachments is not None
+        assert [a.file_name for a in attachments] == [f"f{i}.png" for i in range(1, 6)]
+
+    @_HOOKS
+    def test_a_tool_result_naming_a_file_without_a_type_does_not_hold_it(
+        self, hook: str
+    ) -> None:
+        returned = ToolMessage(
+            content=json.dumps({"file": {"ID": _HELD_ID, "FullName": "a.xyz"}}),
+            tool_call_id="call-0",
+        )
+
+        attachments = _hook(
+            hook, {"messages": [returned], "files": self._state(6)}, _names()
+        )
+
+        assert attachments is not None
+        assert [a.file_name for a in attachments] == [
+            "a.png",
+            "f1.png",
+            "f2.png",
+            "f3.png",
+            "f4.png",
+        ]
+
+    @_HOOKS
+    @pytest.mark.parametrize("uploaded", _HELD_UNTYPED)
+    def test_a_held_file_without_a_type_comes_after_the_typed_ones(
+        self, hook: str, uploaded: HumanMessage
+    ) -> None:
+        state = {"messages": [uploaded], "report": _wire(_TYPED_ID, "r.docx", _DOCX)}
+
+        attachments = _hook(hook, state, _names())
+
+        assert attachments is not None
+        assert [(a.file_name, a.mime_type) for a in attachments] == [
+            ("r.docx", _DOCX),
+            ("a.xyz", "application/octet-stream"),
+        ]
+
+    def test_held_typed_files_come_before_state_typed_files(self) -> None:
+        held = _wire(_OTHER_ID, "held.pdf")
+        state = [_wire(_state_id(i), f"s{i}.pdf") for i in range(6)]
+
+        attachments = _agent_input_attachments(
+            {"messages": [HumanMessage(_block(held))], "files": state}
+        )
+
+        assert attachments is not None
+        assert [a.file_name for a in attachments] == [
+            "held.pdf",
+            "s0.pdf",
+            "s1.pdf",
+            "s2.pdf",
+            "s3.pdf",
+        ]
+
+    def test_output_describes_a_held_file_it_does_not_name_as_its_state_key_does(
+        self,
+    ) -> None:
+        state = {
+            "messages": [HumanMessage(_block(_wire(_HELD_ID, "b.pdf")))],
+            "report": _wire(_HELD_ID, "renamed.pdf"),
+        }
+
+        attachments = _hook("output", state, AIMessage(content="done"))
+
+        assert attachments is not None
+        assert [a.file_name for a in attachments] == ["renamed.pdf"]
+
+    def test_an_unscannable_state_key_says_nothing_about_files(self) -> None:
+        state = {
+            "messages": [HumanMessage(_block(_HELD))],
+            "files": _UnscannablePayload(ID=_TYPED_ID),
+        }
+
+        assert _agent_input_attachments(state) is None
+        assert _agent_output_attachments(state, None) is None
+
+
+class TestRecordsAreNotFiles:
+    """A scanned mention with an id and a name but no type is not a file."""
+
+    @_HOOKS
+    @pytest.mark.parametrize("record", _RECORDS)
+    def test_a_state_key_record_is_not_forwarded(
+        self, hook: str, record: dict[str, str]
+    ) -> None:
+        state = {"messages": [], "customer": record}
+
+        assert _hook(hook, state, AIMessage(content="done")) == []
+
+    @pytest.mark.parametrize("record", _RECORDS)
+    def test_a_structured_response_record_is_not_forwarded(
+        self, record: dict[str, str]
+    ) -> None:
+        output = {"messages": [], "structured_response": {"customer": record}}
+
+        assert _agent_output_attachments(output, None) == []
+        assert _agent_output_attachments(output, AIMessage(content="done")) == []
+
+    @_HOOKS
+    @pytest.mark.parametrize("record", _RECORDS)
+    def test_a_tool_result_record_is_not_forwarded(
+        self, hook: str, record: dict[str, str]
+    ) -> None:
+        returned = ToolMessage(
+            content=json.dumps({"customer": record}), tool_call_id="call-0"
+        )
+
+        attachments = _hook(hook, {"messages": [returned]}, _names(_UNKNOWN_ID))
+
+        assert attachments == []
 
 
 class TestAgentScope:

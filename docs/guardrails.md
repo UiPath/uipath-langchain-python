@@ -4,7 +4,7 @@ Guardrails inspect inputs and outputs for policy violations — PII, harmful con
 
 The UiPath LangChain SDK exposes two complementary patterns:
 
-- **Middleware** — a LangChain-native approach. Guardrail classes are passed as a list to `create_agent(..., middleware=[...])`. Each class registers hooks (`before_agent`, `after_agent`, `before_model`, `after_model`, `wrap_tool_call`) automatically for the configured scope.
+- **Middleware** — a LangChain-native approach. Guardrail classes are passed as a list to `create_agent(..., middleware=[...])`. Each class registers hooks (`before_agent`, `after_agent`, `wrap_model_call`, `wrap_tool_call`) automatically for the configured scope.
 - **Decorator** — the same `@guardrail` API from the core SDK, extended to understand LangChain/LangGraph objects. Scope is inferred automatically from the decorated target type.
 
 For the full list of validators, actions, execution stages, and the low-level API, see the [core guardrails documentation](https://uipath.github.io/uipath-python/core/guardrails/).
@@ -33,6 +33,24 @@ agent = create_agent(
     ],
 )
 ```
+
+### When a check cannot run
+
+A middleware guardrail that cannot give a verdict ends the run. It never lets the content through unchecked, as on low-code agents.
+
+| What happened | How the run ends |
+|---|---|
+| The guardrail service call fails (HTTP error, timeout, network error, or no client because the run isn't signed in) | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. The detail names the guardrail and the cause, and `status` carries the HTTP status when there is one. |
+| The service answers `ENTITLEMENTS_MISSING` or `FEATURE_DISABLED` | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_VIOLATION` and the service's reason as the detail. |
+| The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
+| The action raises | The action's error ends the run as it is. |
+
+Where the error is raised matters when the agent also lists retry or fallback middleware before the guardrail:
+
+- **Agent and LLM checks** raise the error in the guardrail's own node, outside the model call, so `ModelRetryMiddleware` and `ModelFallbackMiddleware` can't catch it. The exception is a Log guardrail on LLM input, which runs inside the model call, before the model. If it cannot run, the model is never called, but a `ModelRetryMiddleware` listed before it retries the check and then, by default (`on_failure="continue"`), returns its error message instead of ending the run.
+- **Tool checks** raise the error inside the tool call, as a Block does, so a `ToolRetryMiddleware` listed before the guardrail catches it. By default it retries and then gives the model its error message instead of ending the run. On an input check the tool never runs. On an output check the tool runs again on every retry.
+
+The `@guardrail` decorators don't follow this yet: an evaluation error there is logged and the run continues.
 
 ### Imports
 
@@ -265,10 +283,10 @@ Which files each hook forwards:
 
 | Hook | Forwards |
 |---|---|
-| `before_agent`, `before_model` | Every file the run holds |
+| `before_agent`, `wrap_model_call`, PRE | Every file the run holds |
 | `wrap_tool_call`, PRE | The files the tool arguments name, if the run holds them |
 | `wrap_tool_call`, POST | The files the tool result names: held ones, and new ones it describes with a name and a type |
-| `after_model` | The held files the model's message names, in its content or its tool calls |
+| `wrap_model_call`, POST | The held files the model's message names, in its content or its tool calls |
 | `after_agent` | The held files the final message or the structured response names |
 
 Notes:
@@ -339,7 +357,7 @@ Notes:
 - **The name is the identity.** Validator names are unique per tenant, so the name alone resolves the configuration; the connection comes from the configuration, so an admin rebind is always honored.
 - **You choose the scopes and stages.** BYOG validators are not scope- or stage-restricted: like the built-in validators they are available on AGENT, LLM and TOOL scope for both PRE and POST, and it is up to you which ones to register. The entry's `AllowedScopes` / `GuardrailStages` in the CLI output confirm what a given validator accepts.
 - **Parameters are connector-defined.** Pass `validator_parameters` as raw parameter values when your connector expects them; there is no static schema on the client. See [Tuning a BYOG validator](#tuning-a-byog-validator) below.
-- **Error semantics.** A removed or disabled configuration, BYOG not being enabled for the tenant, or a vendor failure (with fallback off) returns `PROVIDER_ERROR`/`FEATURE_DISABLED` — the middleware treats these like any non-failed result (fail-open) and logs the details. Fallback to the UiPath-managed validator (`FallbackOnUiPath`) applies only when the configuration's validator type maps to an out-of-the-box validator.
+- **Error semantics.** A removed or disabled configuration, BYOG not being enabled for the tenant, or a vendor failure (with fallback off) returns `PROVIDER_ERROR` or `FEATURE_DISABLED`. `PROVIDER_ERROR` counts as a failed check, so the action runs, and `FEATURE_DISABLED` ends the run. See [When a check cannot run](#when-a-check-cannot-run). Fallback to the UiPath-managed validator (`FallbackOnUiPath`) applies only when the configuration's validator type maps to an out-of-the-box validator.
 
 #### Tuning a BYOG validator
 
@@ -452,6 +470,30 @@ Parameters:
 > 💡 **Escalate once per run.** On AGENT/LLM scope a guardrail validates both *before* and *after* by default, which can escalate twice. Set `stage=GuardrailExecutionStage.PRE` (or `POST`) so only a single checkpoint is registered.
 
 > ⚠️ **Requires a published Action App.** The target app must exist in the configured folder for the task to be created. Resume is durable — the run suspends on `interrupt()` and resumes when the task is completed. See [Human In The Loop](https://uipath.github.io/uipath-python/langchain/human_in_the_loop/) for the underlying primitive.
+
+#### How an escalation resumes
+
+On resume, LangGraph runs the paused node again from its first line. So an escalating guardrail checks in one node and escalates in the next one. The verdict is saved in the run's state, so the check is never evaluated again: the reviewer's decision is always the one that counts, and an escalation shows one evaluation span and one `Escalate` span. The `Escalate` span is recorded once the reviewer decides, though in the container the check ran in, next to its evaluation: a resumed run doesn't open a container of its own for it. When one node reviews several tool calls or results in turn, their `Escalate` spans are recorded once the last of them is decided. A runtime that shows the review while the run waits registers a tracker with `uipath_langchain.guardrails.tracing.register_guardrail_review_tracker`: it is told when each review waits and when it is decided, and no `Escalate` span is recorded. The UiPath agents runtime does this and shows the review as a `Review task` span, as it does for agents built with the standard harness.
+
+| Check | Checked in | Escalated in |
+|---|---|---|
+| Agent input | `before_agent` node | the next `before_agent` node |
+| LLM input | `before_model` node | the next `before_model` node |
+| LLM output | an `after_model` node after the model | the next `after_model` node |
+| Tool input | an `after_model` node, before the tool runs | the next `after_model` node; an approved edit is written into the tool call |
+| Tool output | the tool's task, which holds a failed result out of the messages; again in a node of its own if an earlier guardrail's reviewer edited it | the next `before_model` node, or `after_agent` when the run ends there. The tool runs once, and the result reaches the messages only once its reviews are done |
+| Agent output | `after_agent` node | the next `after_agent` node |
+
+- **One review at a time.** Several tool calls or tool results that one guardrail flags are reviewed one after another.
+- **Order after the model.** Hooks after the model run in reverse list order, so of two escalating guardrails on the same LLM output or tool call, the one listed last reviews first. The other then checks the reviewed content. One guardrail reviews the model's answer before its tool calls. A Log or Block LLM output check listed before an escalating one checks the answer after the model call, in a node of its own, so its span sits beside the model span instead of inside it.
+- **A held tool result.** While a tool result waits for review, its message holds a placeholder ("This tool result is waiting for a guardrail review."). This is the text a conversation shows as the tool's output and what other middleware in the tool call sees. Everything else the tool returned waits with it: the message's artifact and, when the tool returns a `Command`, its other messages and state updates. They are written when the result is approved. Other guardrails on the tool check the held result in the tool's task: a Log logs it, a Block ends the run and a Filter edits it. A rejected result never reaches the state. If a run ends while a result is still held (a Reject, or a run that wasn't resumed), the next run on the thread replaces the placeholder with a note. Debug state events and breakpoint state leave the held result out.
+- **A `Command` that routes the run.** A tool result that is a `Command` with `goto`, `graph` or `resume`, or whose update isn't a dict, can't be held. When an escalating guardrail flags one, the run ends with `TERMINATION_GUARDRAIL_VIOLATION`: a review inside the tool's task would run the tool and the check again on resume.
+- **Input checks listed first.** An LLM input check runs before the model, in list order. When it comes before an escalating Tool output guardrail, it checks a held result, with its files and its other messages, as the model will read it once released. It checks before the review, so not a reviewer's edit.
+- **An edited tool result is checked again.** Of two escalating guardrails on one tool result, the one whose turn comes after a reviewer's edit checks the edited result before it acts. A Log, Block or Filter guardrail checks the tool's result in the tool's task, not a later edit.
+- **Arguments are checked after the model.** The model's tool-call arguments are checked before `wrap_tool_call` middleware runs, so a change that middleware makes later (for example a `HumanInTheLoopMiddleware` edit) isn't checked by the escalating guardrail. A Log, Block or Filter guardrail on tool input still acts in the tool call, after the escalation's review. A reviewer's arguments must be a JSON object, or the run ends with `TERMINATION_ESCALATION_ERROR`.
+- **A large result.** An approved result goes into the messages as it is. A deep agent doesn't move it to a file the way it moves a large tool result.
+- **Tools that suspend.** A tool that suspends the run itself (an escalation, process or context tool) still creates its own task after a guardrail review, because the guardrail no longer pauses inside the tool's task.
+- **Custom actions.** An action that calls `interrupt()` itself should set the class attribute `pauses_run = True` to get the same nodes. `EscalateAction` sets it.
 
 ### Custom actions
 
@@ -738,7 +780,7 @@ Imported from `uipath.core.guardrails`.
 | Value | Description |
 |---|---|
 | `AGENT` | Hooks run at agent input/output boundary (`before_agent` / `after_agent`) |
-| `LLM` | Hooks run around every LLM call (`before_model` / `after_model`) |
+| `LLM` | Checks run around every LLM call (`wrap_model_call`). With a `LogAction` they run inside the call; with any other action (Block, Escalate, custom) the input check runs just before the call and the output action just after it, so a retry or fallback middleware can't catch a block and resuming an escalation doesn't call the model again |
 | `TOOL` | Hooks run around every tool call (`wrap_tool_call`) |
 
 ### GuardrailExecutionStage

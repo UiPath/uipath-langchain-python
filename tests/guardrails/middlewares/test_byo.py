@@ -19,7 +19,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
-from uipath.platform.guardrails import GuardrailScope
+from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 from uipath.platform.guardrails.guardrails import (
@@ -30,6 +30,8 @@ from uipath.platform.guardrails.guardrails import (
 from uipath_langchain.guardrails.enums import GuardrailExecutionStage
 from uipath_langchain.guardrails.middlewares import UiPathByoGuardrailMiddleware
 
+from ._llm_hooks import llm_stages
+
 _LOG = LogAction()
 _BLOCK = BlockAction()
 
@@ -39,6 +41,12 @@ _VALIDATOR_NAME = "my-harmful-content-guardrail"
 def _hook_names(middleware: Iterable[Any]) -> list[str]:
     """Return the ``name`` attribute of each AgentMiddleware instance."""
     return [inst.name for inst in middleware]
+
+
+def _built_in(middleware: Any) -> BuiltInValidatorGuardrail:
+    guardrail = middleware._guardrail
+    assert isinstance(guardrail, BuiltInValidatorGuardrail)
+    return guardrail
 
 
 def _byo(**overrides: Any) -> UiPathByoGuardrailMiddleware:
@@ -56,11 +64,11 @@ class TestByoGuardrailConstruction:
 
     def test_guardrail_uses_byo_sentinel_validator_type(self) -> None:
         middleware = _byo()
-        assert middleware._guardrail.validator_type == BYO_VALIDATOR_TYPE
+        assert _built_in(middleware).validator_type == BYO_VALIDATOR_TYPE
 
     def test_guardrail_carries_validator_name(self) -> None:
         middleware = _byo()
-        assert middleware._guardrail.byo_validator_name == _VALIDATOR_NAME
+        assert _built_in(middleware).byo_validator_name == _VALIDATOR_NAME
 
     def test_aliases_serialize_for_the_wire(self) -> None:
         middleware = _byo()
@@ -78,11 +86,11 @@ class TestByoGuardrailConstruction:
             parameter_type="number", id="threshold", value=0.7
         )
         middleware = _byo(validator_parameters=[parameter])
-        assert middleware._guardrail.validator_parameters == [parameter]
+        assert _built_in(middleware).validator_parameters == [parameter]
 
     def test_validator_parameters_default_empty(self) -> None:
         middleware = _byo()
-        assert middleware._guardrail.validator_parameters == []
+        assert _built_in(middleware).validator_parameters == []
 
     def test_default_name_and_description_include_validator_name(self) -> None:
         middleware = _byo()
@@ -154,7 +162,7 @@ class TestByoGuardrailHookWiring:
             "BYO_Guardrail_before_agent",
         ]
 
-    def test_llm_pre_registers_only_before_model(self) -> None:
+    def test_llm_pre_checks_only_the_input(self) -> None:
         names = _hook_names(
             _byo(
                 name="BYO Guardrail",
@@ -162,9 +170,16 @@ class TestByoGuardrailHookWiring:
                 stage=GuardrailExecutionStage.PRE,
             )
         )
-        assert names == ["BYO_Guardrail_before_model"]
+        assert names == ["BYO_Guardrail_pre_wrap_model_call"]
+        assert llm_stages(
+            _byo(
+                name="BYO Guardrail",
+                scopes=[GuardrailScope.LLM],
+                stage=GuardrailExecutionStage.PRE,
+            )
+        ) == ["PRE"]
 
-    def test_llm_post_registers_only_after_model(self) -> None:
+    def test_llm_post_checks_only_the_output(self) -> None:
         names = _hook_names(
             _byo(
                 name="BYO Guardrail",
@@ -172,14 +187,21 @@ class TestByoGuardrailHookWiring:
                 stage=GuardrailExecutionStage.POST,
             )
         )
-        assert names == ["BYO_Guardrail_after_model"]
+        assert names == ["BYO_Guardrail_post_wrap_model_call"]
+        assert llm_stages(
+            _byo(
+                name="BYO Guardrail",
+                scopes=[GuardrailScope.LLM],
+                stage=GuardrailExecutionStage.POST,
+            )
+        ) == ["POST"]
 
     def test_tool_scope_registers_one_wrap_tool_call_hook(self) -> None:
         names = _hook_names(_byo(scopes=[GuardrailScope.TOOL], tools=["my_tool"]))
         assert len(names) == 1, f"Expected 1 hook, got: {names}"
         assert "wrap_tool_call" in names[0]
 
-    def test_all_scopes_register_five_hooks(self) -> None:
+    def test_all_scopes_register_four_hooks(self) -> None:
         names = _hook_names(
             _byo(
                 scopes=[
@@ -190,9 +212,10 @@ class TestByoGuardrailHookWiring:
                 tools=["my_tool"],
             )
         )
-        assert len(names) == 5
-        assert sum(1 for n in names if "before" in n) == 2
-        assert sum(1 for n in names if "after" in n) == 2
+        assert len(names) == 4
+        assert sum(1 for n in names if "before_agent" in n) == 1
+        assert sum(1 for n in names if "after_agent" in n) == 1
+        assert sum(1 for n in names if "wrap_model_call" in n) == 1
         assert sum(1 for n in names if "wrap_tool_call" in n) == 1
 
 

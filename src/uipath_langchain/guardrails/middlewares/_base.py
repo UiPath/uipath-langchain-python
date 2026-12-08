@@ -4,25 +4,37 @@ import ast
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
-from typing import Any, Literal, Sequence
+import time
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager, nullcontext
+from functools import partial
+from typing import Any, Literal, Sequence, cast
+from uuid import uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
+    ModelRequest,
     after_agent,
-    after_model,
     before_agent,
-    before_model,
     wrap_tool_call,
 )
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
+from opentelemetry import context as otel_context
+from opentelemetry import trace
 from uipath.core.guardrails import (
+    DeterministicGuardrail,
+    DeterministicGuardrailsService,
     GuardrailScope,
     GuardrailValidationResult,
     GuardrailValidationResultType,
@@ -35,13 +47,20 @@ from uipath.platform.guardrails import (
     DetectionScope,
     GuardrailAttachment,
     detection_scope_includes_files,
-    referenced_attachments,
 )
-from uipath.platform.guardrails.decorators import GuardrailExecutionStage
+from uipath.platform.guardrails.decorators import (
+    GuardrailExecutionStage,
+    LogAction,
+)
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.job_attachments import (
+    referenced_guardrail_attachments,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
+    AgentRuntimeErrorCode,
     centralized_guardrail_error,
 )
 
@@ -49,6 +68,14 @@ from .._action_context import (
     GuardrailActionContext,
     _action_context,
     component_label,
+)
+from .._reviews import (
+    GuardrailReview,
+    GuardrailReviewTracker,
+    action_assignee,
+    noting_review_outcomes,
+    review_outcome,
+    review_tracker,
 )
 from ..models import GuardrailAction
 from ._attachments import (
@@ -60,20 +87,85 @@ from ._attachments import (
 )
 from ._enforcement import EnforcementContext
 from ._grouping import (
+    checked_container_context,
     guardrail_stage,
     guardrails_in_use,
     register_guardrail_node,
 )
-from ._spans import guardrail_action_span
+from ._held_results import (
+    _HELD_PREFIX,
+    _REVIEW_UNFINISHED,
+    _as_released,
+    _content_after,
+    _held_after_edits,
+    _held_in,
+    _held_key,
+    _hold,
+    _released,
+    _tool_checks,
+    _tool_message,
+    _with_held_results,
+    _with_output_edit,
+)
+from ._nodes import (
+    _HOOK_STAGES,
+    StateHook,
+    _AfterAgentNode,
+    _AfterModelNode,
+    _BeforeAgentNode,
+    _BeforeModelNode,
+    _ModelGuardrailHook,
+    _ToolOutputActionNode,
+    _ToolOutputNode,
+    _WithInputCheck,
+    _WithInputCheckAndOutputAction,
+    _WithOutputAction,
+)
+from ._spans import (
+    current_span_context,
+    guardrail_action_span,
+    guardrail_evaluation_span,
+    record_guardrail_action_span,
+    set_validation_result,
+)
+from ._tool_args import (
+    _call_key,
+    _cleared_call,
+    _cleared_key,
+    _tool_input,
+    _was_cleared,
+    _with_tool_args,
+)
 from ._utils import (
     convert_block_exception,
     create_modified_tool_request,
-    create_modified_tool_result,
     extract_text_from_messages,
     sanitize_tool_name,
 )
+from ._verdicts import (
+    _OUTPUT_ACTIONS_KEY,
+    _acting_on,
+    _checked_at,
+    _evaluation_error,
+    _last_ai_message,
+    _mark_pending,
+    _one_span_per_decision,
+    _pending,
+    _pending_answers,
+    _pending_key,
+    _record_decision,
+    _require_verdict,
+    _restored_error,
+    _review,
+    _saved_error,
+    _saving_verdicts,
+    _verdict_for_node,
+    _with_container,
+    _with_output_action,
+)
 
 logger = logging.getLogger(__name__)
+
 
 #: ``$guardrailType`` discriminator for built-in validator guardrails. Typed as
 #: a ``Literal`` so it satisfies ``BuiltInValidatorGuardrail.guardrail_type``.
@@ -145,7 +237,9 @@ class BuiltInGuardrailMiddlewareMixin:
     """Mixin providing shared evaluation logic for built-in guardrail middlewares.
 
     Subclasses must set:
-        _guardrail (BuiltInValidatorGuardrail): The guardrail configuration.
+        _guardrail (BuiltInValidatorGuardrail | DeterministicGuardrail): The
+            guardrail configuration. A ``DeterministicGuardrail`` is an
+            ``agent.json`` custom guardrail: Tool scope only, its rules run locally.
         _name (str): The guardrail name used in log messages.
         action (GuardrailAction): The action to take on violation.
         _tool_names (list[str] | None): Tool names to intercept; None skips all tools.
@@ -157,7 +251,7 @@ class BuiltInGuardrailMiddlewareMixin:
             ``detectionScope`` parameter.
     """
 
-    _guardrail: BuiltInValidatorGuardrail
+    _guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail
     _name: str
     action: GuardrailAction
     scopes: Sequence[GuardrailScope]
@@ -220,6 +314,12 @@ class BuiltInGuardrailMiddlewareMixin:
         Shared by the multi-scope built-in middlewares (PII / harmful content /
         LLM-as-judge) so their scope wiring stays consistent.
         """
+        if isinstance(self._guardrail, DeterministicGuardrail) and any(
+            scope != GuardrailScope.TOOL for scope in self.scopes
+        ):
+            raise ValueError(
+                f"Custom guardrail '{self._name}' can only be used with Tool scope."
+            )
         instances: list[AgentMiddleware] = []
         if GuardrailScope.AGENT in self.scopes:
             instances.extend(
@@ -234,7 +334,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
             )
         if GuardrailScope.TOOL in self.scopes:
-            instances.append(self._create_tool_wrap_hook(guardrail_name))
+            first, rest = self._build_tool_hooks(guardrail_name)
+            instances = [*first, *instances, *rest]
         return instances
 
     def _get_uipath(self) -> UiPath:
@@ -254,7 +355,39 @@ class BuiltInGuardrailMiddlewareMixin:
             stage=stage,
             action=self.action,
             guardrail_name=self._name,
-            guardrail_type=self._guardrail.validator_type,
+            guardrail_type=(
+                "custom"
+                if isinstance(self._guardrail, DeterministicGuardrail)
+                else self._guardrail.validator_type
+            ),
+        )
+
+    @property
+    def _pauses(self) -> bool:
+        """Whether the action may pause the run, so it acts in a node of its own.
+
+        An action that calls ``interrupt()`` declares ``pauses_run = True``, as
+        ``EscalateAction`` does. On resume a node runs again from its first
+        line, so its check must not run in the same node.
+        """
+        return getattr(self.action, "pauses_run", False) is True
+
+    def _evaluated(
+        self,
+        payload: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None,
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        tool_args: dict[str, Any] | None = None,
+    ) -> GuardrailValidationResult:
+        """The verdict on ``payload``: the saved one in an action's node, else a new one."""
+        review = _review.get()
+        if review is not None and review.verdict is not None:
+            return GuardrailValidationResult.model_validate(review.verdict["result"])
+        if scope == GuardrailScope.TOOL and stage is not None:
+            return self._evaluate_tool_call(stage, payload, attachments, tool_args)
+        return self._evaluate_guardrail(
+            payload, attachments, enforcement=self._enforcement(scope, stage)
         )
 
     def _evaluate_guardrail(
@@ -276,24 +409,36 @@ class BuiltInGuardrailMiddlewareMixin:
         organization's AI Trust Layer policy blocked is not retried: it stops the run.
         ``enforcement`` adds the check's ``scope``, ``execution_stage`` and
         ``action_type`` to the request.
+
+        A check that cannot run never lets the content through, as on low-code
+        agents: any other error ends the run with ``TERMINATION_GUARDRAIL_ERROR``.
         """
-        uipath = self._get_uipath()
-        options = enforcement.evaluation_options() if enforcement else {}
+        try:
+            return self._verdict_for(input_data, attachments, enforcement=enforcement)
+        except (AgentRuntimeError, GraphBubbleUp):
+            raise
+        except Exception as exc:
+            raise _evaluation_error(self._name, exc) from exc
 
-        def evaluate(**files: Any) -> GuardrailValidationResult:
-            try:
-                return uipath.guardrails.evaluate_guardrail(
-                    input_data, self._guardrail, **files, **options
-                )
-            except EnrichedException as exc:
-                if (blocked := centralized_guardrail_error(exc)) is not None:
-                    raise blocked from exc
-                raise
-
-        files_apply = detection_scope_includes_files(self._guardrail)
+    def _verdict_for(
+        self,
+        input_data: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None = None,
+        *,
+        enforcement: EnforcementContext | None = None,
+    ) -> GuardrailValidationResult:
+        """Ask the guardrail service for a verdict; any failure raises."""
+        guardrail = cast(BuiltInValidatorGuardrail, self._guardrail)
+        evaluate = partial(
+            self._send_for_evaluation,
+            self._get_uipath(),
+            input_data,
+            enforcement.evaluation_options() if enforcement else {},
+        )
+        files_apply = detection_scope_includes_files(guardrail)
         files_requested = files_apply and (
             self.detection_scope in (DetectionScope.FILES, DetectionScope.BOTH)
-            or _declares_detection_scope(self._guardrail)
+            or _declares_detection_scope(guardrail)
         )
         if not files_apply or attachments is None:
             return evaluate()
@@ -310,6 +455,89 @@ class BuiltInGuardrailMiddlewareMixin:
                 self._name,
             )
             return evaluate()
+
+    def _send_for_evaluation(
+        self,
+        uipath: UiPath,
+        input_data: str | dict[str, Any],
+        options: dict[str, Any],
+        **files: Any,
+    ) -> GuardrailValidationResult:
+        """Send one evaluation request; a centralized block raises its violation."""
+        try:
+            return uipath.guardrails.evaluate_guardrail(
+                input_data,
+                cast(BuiltInValidatorGuardrail, self._guardrail),
+                **files,
+                **options,
+            )
+        except EnrichedException as exc:
+            if (blocked := centralized_guardrail_error(exc)) is not None:
+                raise blocked from exc
+            raise
+
+    def _evaluate_rules(
+        self,
+        input_data: str | dict[str, Any],
+        tool_args: dict[str, Any] | None,
+        *,
+        enforcement: EnforcementContext,
+    ) -> GuardrailValidationResult:
+        """Evaluate a custom guardrail's rules locally, as the standard path does.
+
+        Before the tool runs ``input_data`` is the call's arguments. After it ran
+        ``input_data`` is the tool's output and ``tool_args`` the arguments the
+        tool received, so a rule can combine both. A rule engine that raises ends
+        the run with ``TERMINATION_GUARDRAIL_ERROR``.
+        """
+        guardrail = cast(DeterministicGuardrail, self._guardrail)
+        service = DeterministicGuardrailsService()
+        data = input_data if isinstance(input_data, dict) else {"input": input_data}
+        with guardrail_evaluation_span(self._name, guardrail.description) as span:
+            try:
+                if enforcement.stage == GuardrailExecutionStage.POST:
+                    result = service.evaluate_post_deterministic_guardrail(
+                        input_data=tool_args or {},
+                        output_data=data,
+                        guardrail=guardrail,
+                    )
+                else:
+                    result = service.evaluate_pre_deterministic_guardrail(
+                        input_data=data, guardrail=guardrail
+                    )
+            except Exception as exc:
+                # The engine's message can quote the checked tool data, so only its
+                # type is logged or raised, and the cause is not chained.
+                error_type = type(exc).__name__
+                logger.error(
+                    "Guardrail '%s' could not be evaluated (%s)", self._name, error_type
+                )
+                raise AgentRuntimeError(
+                    code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+                    title="Guardrail could not be evaluated",
+                    detail=(
+                        f"Guardrail '{self._name}' could not be evaluated "
+                        f"({error_type})."
+                    ),
+                    category=UiPathErrorCategory.SYSTEM,
+                ) from None
+            set_validation_result(span, result, enforcement)
+        return result
+
+    def _evaluate_tool_call(
+        self,
+        stage: GuardrailExecutionStage,
+        input_data: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None,
+        tool_args: dict[str, Any] | None,
+    ) -> GuardrailValidationResult:
+        """Evaluate one Tool scope check: custom rules locally, others via the API."""
+        enforcement = self._enforcement(GuardrailScope.TOOL, stage)
+        if isinstance(self._guardrail, DeterministicGuardrail):
+            return self._evaluate_rules(input_data, tool_args, enforcement=enforcement)
+        return self._evaluate_guardrail(
+            input_data, attachments, enforcement=enforcement
+        )
 
     def _attachments_for(
         self,
@@ -328,17 +556,26 @@ class BuiltInGuardrailMiddlewareMixin:
         ``None`` says nothing about files: the guardrail is scoped to text, by
         ``detection_scope`` or by a ``detectionScope`` validator parameter, or the
         state cannot be read, so the text is evaluated as before instead of failing.
+
+        The files of a tool result held for review count, except at the start of
+        a run, where an earlier run left it unreviewed and it is removed.
         """
         if (
-            self.detection_scope is DetectionScope.TEXT
+            isinstance(self._guardrail, DeterministicGuardrail)
+            or self.detection_scope is DetectionScope.TEXT
             or not detection_scope_includes_files(self._guardrail)
         ):
             return None
         try:
-            registry = build_registry(state)
+            run_starts = (
+                scope == GuardrailScope.AGENT and stage == GuardrailExecutionStage.PRE
+            )
+            registry = build_registry(
+                state if run_starts else _with_held_results(state)
+            )
             if scope == GuardrailScope.TOOL:
                 if stage == GuardrailExecutionStage.PRE:
-                    return referenced_attachments(tool_args, registry)
+                    return referenced_guardrail_attachments(tool_args, registry)
                 return tool_result_references(tool_result, registry)
             if stage == GuardrailExecutionStage.PRE:
                 return registry_references(registry)
@@ -383,9 +620,24 @@ class BuiltInGuardrailMiddlewareMixin:
         guardrail's description, plus the original ``input_payload`` on a POST
         output check) for the duration of the action call so context-aware
         actions (e.g. ``EscalateAction``) can read it instead of requiring it to
-        be hardcoded.
+        be hardcoded. A result without a verdict ends the run.
+
+        In a check node for an action that may pause the run, the failed verdict
+        is saved for the action's node instead.
         """
+        _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
+            return None
+        review = _review.get()
+        if review is not None and review.saved is not None:
+            review.saved.append(
+                _with_container(
+                    {
+                        "result": result.model_dump(mode="json"),
+                        "checked_at": _checked_at(),
+                    }
+                )
+            )
             return None
         token = _action_context.set(
             GuardrailActionContext(
@@ -397,6 +649,8 @@ class BuiltInGuardrailMiddlewareMixin:
             )
         )
         try:
+            if review is not None and review.verdict is not None:
+                return self._act_once(result, input_data, scope, stage, review.verdict)
             with guardrail_action_span(
                 self._name,
                 self.action,
@@ -408,6 +662,93 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
         finally:
             _action_context.reset(token)
+
+    def _act_once(
+        self,
+        result: GuardrailValidationResult,
+        input_data: str | dict[str, Any],
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        verdict: Mapping[str, Any],
+    ) -> str | dict[str, Any] | None:
+        """Run the action in its own node; record its span once it decides.
+
+        The node runs again from its first line on resume, so a span opened
+        before a pause would be recorded twice. The span starts at the check.
+
+        A runtime that traces reviews is told when the review waits and when it
+        is decided, in place of the span.
+        """
+        context = checked_container_context() or current_span_context()
+        tracker = review_tracker()
+        if tracker is not None:
+            review = self._review_of(result, scope, stage, context, verdict)
+            return self._act_tracked(tracker, review, result, input_data)
+        record = partial(
+            record_guardrail_action_span,
+            self._name,
+            self.action,
+            result,
+            self._enforcement(scope, stage),
+            verdict.get("checked_at"),
+            context=context,
+        )
+        try:
+            modified = self.action.handle_validation_result(
+                result, input_data, self._name
+            )
+        except GraphBubbleUp:
+            raise
+        except Exception as error:
+            _record_decision(partial(record, error, end_time=time.time_ns()))
+            raise
+        _record_decision(partial(record, end_time=time.time_ns()))
+        return modified
+
+    def _act_tracked(
+        self,
+        tracker: GuardrailReviewTracker,
+        review: GuardrailReview,
+        result: GuardrailValidationResult,
+        input_data: str | dict[str, Any],
+    ) -> str | dict[str, Any] | None:
+        """Run the action, telling ``tracker`` when its review waits and ends.
+
+        A decision a later pass replays is told again; the tracker ignores it.
+        """
+        with noting_review_outcomes() as outcomes:
+            try:
+                modified = self.action.handle_validation_result(
+                    result, input_data, self._name
+                )
+            except GraphBubbleUp:
+                tracker.paused(review)
+                raise
+            except Exception as error:
+                tracker.decided(review, review_outcome(outcomes, error))
+                raise
+        tracker.decided(review, review_outcome(outcomes, None))
+        return modified
+
+    def _review_of(
+        self,
+        result: GuardrailValidationResult,
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        context: otel_context.Context,
+        verdict: Mapping[str, Any],
+    ) -> GuardrailReview:
+        parent = trace.get_current_span(context).get_span_context()
+        return GuardrailReview(
+            guardrail_name=self._name,
+            scope=scope,
+            stage=stage,
+            evaluation_span_id=result.span_id,
+            parent=parent if parent.is_valid else None,
+            attributes=self._enforcement(scope, stage).attributes(result),
+            assigned_to=action_assignee(self.action),
+            checked_at=verdict.get("checked_at"),
+        )
 
     def _extract_tool_output_data(
         self, result: ToolMessage | Command[Any]
@@ -432,121 +773,262 @@ class BuiltInGuardrailMiddlewareMixin:
             return args
         return str(args)
 
+    async def _check_tool_input(
+        self,
+        tool_call: Mapping[str, Any],
+        input_data: str | dict[str, Any],
+        state: Mapping[str, Any] | None,
+        *,
+        beside_node: bool = False,
+    ) -> str | dict[str, Any] | None:
+        """Check a tool call's arguments; the arguments the action changed, if any."""
+        tool_name = tool_call.get("name", "")
+        attachments = self._attachments_for(
+            scope=GuardrailScope.TOOL,
+            stage=GuardrailExecutionStage.PRE,
+            state=state,
+            tool_args=input_data,
+        )
+        with (
+            self._guardrail_errors(),
+            guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                beside_node=beside_node,
+                component=tool_name,
+                call_id=tool_call.get("id"),
+            ),
+        ):
+            result = await asyncio.to_thread(
+                self._evaluated,
+                input_data,
+                attachments,
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+            )
+            return self._handle_validation_result(
+                result,
+                input_data,
+                scope=GuardrailScope.TOOL,
+                stage=GuardrailExecutionStage.PRE,
+                component=tool_name,
+            )
+
+    async def _check_tool_output(
+        self,
+        tool_name: str,
+        call_id: str | None,
+        output_data: dict[str, Any],
+        input_payload: str | None,
+        state: Mapping[str, Any] | None,
+        *,
+        beside_node: bool = False,
+        call_args: dict[str, Any] | None = None,
+    ) -> str | dict[str, Any] | None:
+        """Check a tool's result; the result the action changed, if any.
+
+        ``call_args`` are the tool call's arguments, for rules that read them.
+        """
+        attachments = self._attachments_for(
+            scope=GuardrailScope.TOOL,
+            stage=GuardrailExecutionStage.POST,
+            state=state,
+            tool_result=output_data,
+        )
+        with (
+            self._guardrail_errors(),
+            guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                beside_node=beside_node,
+                component=tool_name,
+                call_id=call_id,
+            ),
+        ):
+            result = await asyncio.to_thread(
+                self._evaluated,
+                output_data,
+                attachments,
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                call_args,
+            )
+            return self._handle_validation_result(
+                result,
+                output_data,
+                scope=GuardrailScope.TOOL,
+                stage=GuardrailExecutionStage.POST,
+                component=tool_name,
+                input_payload=input_payload,
+            )
+
+    def _checks_tool(self, tool_name: str) -> bool:
+        return (
+            self._tool_names is not None
+            and sanitize_tool_name(tool_name) in self._tool_names
+        )
+
+    def _checks_tool_stage(self, stage: GuardrailExecutionStage) -> bool:
+        return self._tool_stage in (stage, GuardrailExecutionStage.PRE_AND_POST)
+
     async def _run_tool_guardrail(
         self, request: ToolCallRequest, handler: Any
     ) -> ToolMessage | Command[Any]:
-        """Execute PRE guardrail check, run tool handler, then POST guardrail check."""
+        """Execute PRE guardrail check, run tool handler, then POST guardrail check.
+
+        For an action that may pause the run, the arguments were already checked
+        after the model, and a failed result is held out of the messages for a
+        later node, so the tool's task never pauses and the tool runs once.
+        """
         tool_call = request.tool_call
         tool_name = tool_call.get("name", "")
-        sanitized_tool_name = sanitize_tool_name(tool_name)
-
-        if self._tool_names is None or sanitized_tool_name not in self._tool_names:
+        if not self._checks_tool(tool_name):
             return await handler(request)
+        token = _tool_checks.set({}) if _tool_checks.get() is None else None
+        try:
+            return await self._guard_tool_call(request, handler)
+        finally:
+            if token is not None:
+                _tool_checks.reset(token)
 
-        if self._tool_stage in (
-            GuardrailExecutionStage.PRE,
-            GuardrailExecutionStage.PRE_AND_POST,
-        ):
-            input_data = self._extract_tool_input_data(request)
-            attachments = self._attachments_for(
-                scope=GuardrailScope.TOOL,
-                stage=GuardrailExecutionStage.PRE,
-                state=getattr(request, "state", None),
-                tool_args=input_data,
+    async def _guard_tool_call(
+        self, request: ToolCallRequest, handler: Any
+    ) -> ToolMessage | Command[Any]:
+        tool_call = request.tool_call
+        tool_name = tool_call.get("name", "")
+        call_id = str(tool_call.get("id"))
+        state = getattr(request, "state", None)
+
+        if self._checks_tool_stage(GuardrailExecutionStage.PRE) and not self._pauses:
+            modified_input = await self._check_tool_input(
+                tool_call, self._extract_tool_input_data(request), state
             )
-            try:
-                with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.PRE):
-                    result = await asyncio.to_thread(
-                        self._evaluate_guardrail,
-                        input_data,
-                        attachments,
-                        enforcement=self._enforcement(
-                            GuardrailScope.TOOL, GuardrailExecutionStage.PRE
-                        ),
-                    )
-                    modified_input = self._handle_validation_result(
-                        result,
-                        input_data,
-                        scope=GuardrailScope.TOOL,
-                        stage=GuardrailExecutionStage.PRE,
-                        component=tool_name,
-                    )
-                if modified_input is not None:
-                    request = create_modified_tool_request(request, modified_input)
-            except GuardrailBlockException as exc:
-                raise convert_block_exception(exc) from exc
-            except AgentRuntimeError:
-                raise
-            except GraphBubbleUp:
-                # LangGraph control-flow signals (e.g. interrupt() from an
-                # escalation action). Must bubble up so the run can suspend.
-                raise
-            except Exception:
-                logger.exception(
-                    f"Error evaluating '{self._name}' guardrail (PRE)"
-                    f" for tool '{tool_name}'"
-                )
+            if modified_input is not None:
+                request = create_modified_tool_request(request, modified_input)
+        elif self._checks_tool_stage(GuardrailExecutionStage.PRE):
+            await self._check_uncleared_call(request, state)
 
         tool_result = await handler(request)
 
-        if self._tool_stage in (
-            GuardrailExecutionStage.POST,
-            GuardrailExecutionStage.PRE_AND_POST,
-        ):
-            output_data = self._extract_tool_output_data(tool_result)
-            if output_data:
-                attachments = self._attachments_for(
-                    scope=GuardrailScope.TOOL,
-                    stage=GuardrailExecutionStage.POST,
-                    state=getattr(request, "state", None),
-                    tool_result=output_data,
-                )
-                try:
-                    with guardrail_stage(
-                        GuardrailScope.TOOL, GuardrailExecutionStage.POST
-                    ):
-                        result = await asyncio.to_thread(
-                            self._evaluate_guardrail,
-                            output_data,
-                            attachments,
-                            enforcement=self._enforcement(
-                                GuardrailScope.TOOL, GuardrailExecutionStage.POST
-                            ),
-                        )
-                        modified_output = self._handle_validation_result(
-                            result,
-                            output_data,
-                            scope=GuardrailScope.TOOL,
-                            stage=GuardrailExecutionStage.POST,
-                            component=tool_name,
-                            input_payload=json.dumps(
-                                self._extract_tool_input_data(request)
-                            ),
-                        )
-                    if modified_output is not None:
-                        tool_result = create_modified_tool_result(
-                            tool_result, modified_output
-                        )
-                except GuardrailBlockException as exc:
-                    raise convert_block_exception(exc) from exc
-                except AgentRuntimeError:
-                    raise
-                except GraphBubbleUp:
-                    # LangGraph control-flow signals (e.g. interrupt() from an
-                    # escalation action). Must bubble up so the run can suspend.
-                    raise
-                except Exception:
-                    logger.exception(
-                        f"Error evaluating '{self._name}' guardrail (POST)"
-                        f" for tool '{tool_name}'"
-                    )
+        if not self._checks_tool_stage(GuardrailExecutionStage.POST):
+            return tool_result
+        held = _held_in(tool_result, call_id)
+        checked = (
+            ToolMessage(content=held["content"], tool_call_id=call_id)
+            if held is not None
+            else tool_result
+        )
+        output_data = self._extract_tool_output_data(checked)
+        if not output_data:
+            return tool_result
+        call_args = _tool_input(request.tool_call)
+        input_payload = json.dumps(call_args, default=str)
+        args = call_args if isinstance(call_args, dict) else None
+        if not self._pauses:
+            modified_output = await self._check_tool_output(
+                tool_name, call_id, output_data, input_payload, state, call_args=args
+            )
+            return _with_output_edit(
+                tool_result, call_id, held, modified_output, self._name
+            )
+        with _saving_verdicts() as saved:
+            await self._check_tool_output(
+                tool_name, call_id, output_data, input_payload, state, call_args=args
+            )
+        return self._held_for_review(
+            tool_result, call_id, held, saved, tool_name, input_payload, args
+        )
 
-        return tool_result
+    async def _check_uncleared_call(
+        self, request: ToolCallRequest, state: Mapping[str, Any] | None
+    ) -> None:
+        """Check a call the nodes after the model didn't clear with these arguments.
+
+        A hook after them can add or change a call. It can't be reviewed in the
+        tool's task, where a resume would check it again, so a failed check ends
+        the run.
+        """
+        tool_call = request.tool_call
+        cleared = ((state or {}).get(_OUTPUT_ACTIONS_KEY) or {}).get(
+            _cleared_key(self._tool_input_action_name())
+        )
+        if _was_cleared(cleared, tool_call):
+            return
+        with _saving_verdicts() as saved:
+            await self._check_tool_input(
+                tool_call, self._extract_tool_input_data(request), state
+            )
+        if not saved:
+            return
+        tool_name = tool_call.get("name", "")
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+            title="Guardrail violation could not be reviewed",
+            detail=(
+                f"Guardrail '{self._name}' flagged the arguments of tool "
+                f"'{tool_name}', which were added or changed after its review."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
+
+    def _held_for_review(
+        self,
+        tool_result: ToolMessage | Command[Any],
+        call_id: str,
+        held: dict[str, Any] | None,
+        saved: list[dict[str, Any]],
+        tool_name: str,
+        input_payload: str,
+        call_args: dict[str, Any] | None,
+    ) -> ToolMessage | Command[Any]:
+        """``tool_result`` held with this guardrail's failed verdict, if any.
+
+        A result passes as it is unless the check failed or a guardrail inside
+        this one held it.
+        """
+        action_name = self._tool_output_action_name()
+        checks = _tool_checks.get()
+        if held is None and not saved:
+            if checks is not None:
+                checks.setdefault(call_id, {})[action_name] = 0
+            return tool_result
+        if held is None:
+            held = {
+                "content": _get_tool_message_content(tool_result),
+                "version": 0,
+                "seen": {**((checks or {}).get(call_id) or {})},
+                "visited": [],
+                "tool_name": tool_name,
+                "input_payload": input_payload,
+                "call_args": call_args,
+            }
+        held = {**held, "seen": {**held["seen"], action_name: held["version"]}}
+        verdicts = (
+            {f"{action_name}:{call_id}": {**saved[0], "tool_name": tool_name}}
+            if saved
+            else {}
+        )
+        holding = _hold(tool_result, call_id, held, verdicts)
+        if holding is not None or not saved:
+            return holding or tool_result
+        # Reviewed in this task, a resume would run the tool and its check again,
+        # and a check that passed then would skip the reviewer's Reject.
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+            title="Guardrail violation could not be reviewed",
+            detail=(
+                f"Guardrail '{self._name}' flagged the result of tool '{tool_name}', "
+                "which can't be held for review: a Command that routes the run, "
+                "whose update isn't a dict, or that has no message for the call."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
 
     def _create_tool_wrap_hook(self, guardrail_name: str) -> AgentMiddleware:
         """Create a wrap_tool_call hook that delegates to _run_tool_guardrail."""
         guardrails_in_use()
         middleware_instance = self
+        self._tool_hook_prefix = guardrail_name
 
         async def _wrap_tool_call_func(
             request: ToolCallRequest,
@@ -557,19 +1039,332 @@ class BuiltInGuardrailMiddlewareMixin:
         _wrap_tool_call_func.__name__ = f"{guardrail_name}_wrap_tool_call"
         return wrap_tool_call(_wrap_tool_call_func)
 
+    _tool_hook_prefix: str = ""
+
+    def _tool_output_action_name(self) -> str:
+        return f"{self._tool_hook_prefix}_tool_output_action"
+
+    def _tool_input_action_name(self) -> str:
+        return f"{self._tool_hook_prefix}_tool_input_action"
+
+    def _build_tool_hooks(
+        self, guardrail_name: str
+    ) -> tuple[list[AgentMiddleware], list[AgentMiddleware]]:
+        """The Tool scope hooks: those to list first, and the rest.
+
+        An action that may pause the run gets nodes of its own, listed first:
+
+        - A result is checked in the tool's task. Before the next model call, or
+          when the run ends, it is checked again if an earlier guardrail's
+          reviewer edited it, then acted on; so before this guardrail's LLM input
+          check reads it.
+        - The arguments are checked, then acted on, after the model, before the
+          tool runs; after_model hooks run in reverse list order, so after this
+          guardrail's LLM output review.
+        """
+        wrap = self._create_tool_wrap_hook(guardrail_name)
+        if not self._pauses:
+            return [], [wrap]
+        first: list[AgentMiddleware] = []
+        tool, pre, post = (
+            GuardrailScope.TOOL,
+            GuardrailExecutionStage.PRE,
+            GuardrailExecutionStage.POST,
+        )
+        if self._checks_tool_stage(post):
+            action_name = self._tool_output_action_name()
+            check_name = f"{guardrail_name}_tool_output_check"
+            act = partial(self._act_on_tool_output, action_name)
+            recheck = partial(self._recheck_tool_outputs, action_name)
+            for node in (check_name, action_name):
+                register_guardrail_node(f"{node}.before_model", tool, post)
+                register_guardrail_node(f"{node}.after_agent", tool, post)
+            register_guardrail_node(f"{action_name}.before_agent", tool, post)
+            first.append(_ToolOutputNode(check_name, recheck, act))
+            first.append(
+                _ToolOutputActionNode(
+                    action_name, act, recheck, self._drop_unfinished_reviews
+                )
+            )
+        if self._checks_tool_stage(pre):
+            action_name = self._tool_input_action_name()
+            check_name = f"{guardrail_name}_tool_input_check"
+            register_guardrail_node(f"{action_name}.after_model", tool, pre)
+            register_guardrail_node(f"{check_name}.after_model", tool, pre)
+            # after_model hooks run in reverse list order: the check, then the action.
+            first.append(
+                _AfterModelNode(
+                    action_name, partial(self._act_on_tool_input, action_name)
+                )
+            )
+            first.append(
+                _AfterModelNode(
+                    check_name, partial(self._check_tool_calls, action_name)
+                )
+            )
+        return first, [wrap]
+
+    def _tool_calls_to_check(
+        self, state: Mapping[str, Any]
+    ) -> tuple[AIMessage | None, list[tuple[str, Mapping[str, Any]]]]:
+        """The model's last answer, and its calls this guardrail checks, by key."""
+        answer = next(
+            (
+                m
+                for m in reversed(state.get("messages", []))
+                if isinstance(m, AIMessage)
+            ),
+            None,
+        )
+        if answer is None:
+            return None, []
+        return answer, [
+            (_call_key(call, position), call)
+            for position, call in enumerate(answer.tool_calls)
+            if self._checks_tool(call.get("name", ""))
+        ]
+
+    async def _check_tool_calls(
+        self, action_name: str, state: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Check the arguments of the model's tool calls; save the failed verdicts.
+
+        The calls that passed are cleared with their arguments, for the tool.
+        """
+        answer, calls = self._tool_calls_to_check(state)
+
+        async def check(call: Mapping[str, Any]) -> list[dict[str, Any]]:
+            with _saving_verdicts() as saved:
+                await self._check_tool_input(
+                    call, _tool_input(call), state, beside_node=True
+                )
+            return saved
+
+        verdicts = await asyncio.gather(*(check(call) for _, call in calls))
+        failed = {
+            key: saved[0]
+            for (key, _), saved in zip(calls, verdicts, strict=True)
+            if saved
+        }
+        cleared = {
+            key: _cleared_call(call)
+            for (key, call), saved in zip(calls, verdicts, strict=True)
+            if not saved
+        }
+        update = _pending(
+            action_name,
+            {"message_id": answer.id, "calls": failed}
+            if answer is not None and failed
+            else None,
+        )
+        update[_OUTPUT_ACTIONS_KEY][_cleared_key(action_name)] = (
+            {"calls": cleared} if calls else None
+        )
+        return update
+
+    async def _act_on_tool_input(
+        self, action_name: str, state: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Act on the failed tool calls, one after another; rewrite their arguments.
+
+        A call the action lets through is cleared with the arguments it runs with.
+        """
+        pending = _verdict_for_node(state, action_name)
+        if not pending:
+            return None
+        done = _pending(action_name, None)
+        answer, calls = self._tool_calls_to_check(state)
+        if answer is None or answer.id != pending["message_id"]:
+            return done
+        reviewed_args: dict[str, dict[str, Any]] = {}
+        cleared_key = _cleared_key(action_name)
+        record = (state.get(_OUTPUT_ACTIONS_KEY) or {}).get(cleared_key) or {}
+        cleared = dict(record.get("calls") or {})
+        for key, call in calls:
+            verdict = pending["calls"].get(key)
+            if verdict is None:
+                continue
+            with _acting_on(verdict):
+                modified = await self._check_tool_input(
+                    call, _tool_input(call), state, beside_node=True
+                )
+            cleared[key] = _cleared_call(call)
+            if isinstance(modified, dict) and modified != call.get("args"):
+                reviewed_args[key] = modified
+                cleared[key] = _cleared_call({**call, "args": modified})
+            elif modified is not None and not isinstance(modified, dict):
+                raise AgentRuntimeError(
+                    code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
+                    title="Reviewed tool arguments are not an object",
+                    detail=(
+                        f"Guardrail '{self._name}': the reviewer's arguments for tool "
+                        f"'{call.get('name', '')}' are not a JSON object."
+                    ),
+                    category=UiPathErrorCategory.USER,
+                )
+        done[_OUTPUT_ACTIONS_KEY][cleared_key] = {"calls": cleared}
+        if not reviewed_args:
+            return done
+        return {"messages": [_with_tool_args(answer, reviewed_args)], **done}
+
+    async def _act_on_tool_output(
+        self, action_name: str, state: Mapping[str, Any]
+    ) -> dict[str, Any] | Command[Any] | None:
+        """Act on this guardrail's failed held results, one after another.
+
+        An edit becomes the held content, so the guardrails after this one check
+        it again. A result is released into its message once no review is left.
+        """
+        actions = dict(state.get(_OUTPUT_ACTIONS_KEY) or {})
+        prefix = f"{action_name}:"
+        mine = [
+            key.removeprefix(prefix)
+            for key, verdict in actions.items()
+            if key.startswith(prefix) and verdict
+        ]
+        if not mine:
+            return None
+        update: dict[str, Any] = {}
+        for call_id in self._in_message_order(state, mine):
+            key = f"{prefix}{call_id}"
+            verdict = actions[key]
+            held = actions.get(_held_key(call_id))
+            actions[key] = update[key] = None
+            if not held:
+                continue
+            with _acting_on(verdict):
+                modified = await self._check_tool_output(
+                    held.get("tool_name", ""),
+                    call_id,
+                    self._extract_tool_output_data(
+                        ToolMessage(content=held["content"], tool_call_id=call_id)
+                    ),
+                    held.get("input_payload"),
+                    state,
+                    beside_node=True,
+                    call_args=held.get("call_args"),
+                )
+            if modified is not None:
+                version = held["version"] + 1
+                held = {
+                    **held,
+                    "content": _content_after(held["content"], modified, call_id),
+                    "version": version,
+                    "seen": {**held["seen"], action_name: version},
+                }
+            actions[_held_key(call_id)] = update[_held_key(call_id)] = held
+        return _released(state, actions, update)
+
+    async def _recheck_tool_outputs(
+        self, action_name: str, state: Mapping[str, Any]
+    ) -> dict[str, Any] | Command[Any] | None:
+        """Check again a held result an earlier guardrail's reviewer edited.
+
+        Its own node, before this guardrail's action: the action then acts on a
+        verdict about the result as it is now. A guardrail whose turn came before
+        the edit doesn't check it again.
+        """
+        actions = dict(state.get(_OUTPUT_ACTIONS_KEY) or {})
+        held_ids = [
+            key.removeprefix(_HELD_PREFIX)
+            for key, held in actions.items()
+            if key.startswith(_HELD_PREFIX) and held
+        ]
+        if not held_ids:
+            return None
+        update: dict[str, Any] = {}
+        for call_id in self._in_message_order(state, held_ids):
+            held = actions[_held_key(call_id)]
+            seen = held["seen"].get(action_name)
+            if seen is not None and seen < held["version"]:
+                with _saving_verdicts() as saved:
+                    await self._check_tool_output(
+                        held.get("tool_name", ""),
+                        call_id,
+                        self._extract_tool_output_data(
+                            ToolMessage(content=held["content"], tool_call_id=call_id)
+                        ),
+                        held.get("input_payload"),
+                        state,
+                        beside_node=True,
+                        call_args=held.get("call_args"),
+                    )
+                key = f"{action_name}:{call_id}"
+                actions[key] = update[key] = (
+                    {**saved[0], "tool_name": held.get("tool_name", "")}
+                    if saved
+                    else None
+                )
+                held = {**held, "seen": {**held["seen"], action_name: held["version"]}}
+            held = {**held, "visited": [*held["visited"], action_name]}
+            actions[_held_key(call_id)] = update[_held_key(call_id)] = held
+        return _released(state, actions, update)
+
+    def _in_message_order(
+        self, state: Mapping[str, Any], call_ids: Sequence[str]
+    ) -> list[str]:
+        """``call_ids`` in the order of their results in the messages."""
+        order = {
+            m.tool_call_id: i
+            for i, m in enumerate(state.get("messages", []))
+            if isinstance(m, ToolMessage)
+        }
+        return sorted(call_ids, key=lambda call_id: order.get(call_id, len(order)))
+
+    def _drop_unfinished_reviews(
+        self, state: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """At the start of a run, remove the results an earlier run left held.
+
+        Their review never finished (a Reject, or a run that wasn't resumed), so
+        their placeholder becomes a note, and nothing they held is ever released.
+        """
+        actions = state.get(_OUTPUT_ACTIONS_KEY) or {}
+        held_ids = [
+            key.removeprefix(_HELD_PREFIX)
+            for key, held in actions.items()
+            if key.startswith(_HELD_PREFIX) and held
+        ]
+        if not held_ids:
+            return None
+        messages = state.get("messages", [])
+        update: dict[str, Any] = {
+            key: None
+            for key in actions
+            if any(key.endswith(f":{call_id}") for call_id in held_ids)
+        }
+        removed = []
+        for call_id in held_ids:
+            message = _tool_message(messages, call_id)
+            if message is not None:
+                removed.append(
+                    message.model_copy(
+                        update={"content": _REVIEW_UNFINISHED, "artifact": None}
+                    )
+                )
+        result: dict[str, Any] = {_OUTPUT_ACTIONS_KEY: update}
+        if removed:
+            logger.warning(
+                "Guardrail '%s': %d tool result(s) left waiting for review by an "
+                "earlier run were removed.",
+                self._name,
+                len(removed),
+            )
+            result["messages"] = removed
+        return result
+
     def _build_message_hooks(
         self,
         scope: GuardrailScope,
         stage: GuardrailExecutionStage,
         guardrail_name: str,
     ) -> list[AgentMiddleware]:
-        """Build stage-gated before/after message hooks for an AGENT or LLM scope.
+        """Build stage-gated message hooks for an AGENT or LLM scope.
 
-        ``PRE`` registers only the ``before_*`` hook, ``POST`` only the
-        ``after_*`` hook, and ``PRE_AND_POST`` both — so a guardrail validates
-        (and acts, e.g. escalates) at a single checkpoint instead of twice per
-        run. Shared by the message-based middlewares (PII / harmful content /
-        intellectual property) so their hook wiring can't drift apart.
+        AGENT: ``PRE`` registers only ``before_agent``, ``POST`` only
+        ``after_agent``, and ``PRE_AND_POST`` both. LLM: one model hook that
+        checks the input, the output or both. Shared by the message-based
+        middlewares (PII / harmful content / intellectual property).
         """
         include_pre = stage in (
             GuardrailExecutionStage.PRE,
@@ -579,134 +1374,527 @@ class BuiltInGuardrailMiddlewareMixin:
             GuardrailExecutionStage.POST,
             GuardrailExecutionStage.PRE_AND_POST,
         )
-        mw = self
         hooks: list[AgentMiddleware] = []
 
         if scope == GuardrailScope.AGENT:
             if include_pre:
-
-                async def _before_agent_func(
-                    state: AgentState[Any], runtime: Runtime
-                ) -> None:
-                    messages = state.get("messages", [])
-                    mw._check_messages(
-                        list(messages),
-                        scope=GuardrailScope.AGENT,
-                        stage=GuardrailExecutionStage.PRE,
-                        attachments=mw._attachments_for(
-                            scope=GuardrailScope.AGENT,
-                            stage=GuardrailExecutionStage.PRE,
-                            state=state,
-                        ),
-                    )
-
-                _before_agent_func.__name__ = f"{guardrail_name}_before_agent"
-                register_guardrail_node(
-                    f"{_before_agent_func.__name__}.before_agent",
-                    GuardrailScope.AGENT,
-                    GuardrailExecutionStage.PRE,
-                )
-                hooks.append(before_agent(_before_agent_func))
-
+                hooks.extend(self._agent_input_hooks(guardrail_name))
             if include_post:
-
-                async def _after_agent_func(
-                    state: AgentState[Any], runtime: Runtime
-                ) -> None:
-                    # POST validates the agent's OUTPUT — the final AI message —
-                    # not the whole conversation, so the flagged content maps back
-                    # to a single message (an escalation's ReviewedOutputs edit can
-                    # be applied) and the original input is carried separately as
-                    # input_text. Mirrors the LLM-scope after_model behavior.
-                    messages = state.get("messages", [])
-                    ai_messages = [m for m in messages if isinstance(m, AIMessage)]
-                    if ai_messages:
-                        mw._check_messages(
-                            [ai_messages[-1]],
-                            scope=GuardrailScope.AGENT,
-                            stage=GuardrailExecutionStage.POST,
-                            input_text=mw._last_input_text(messages),
-                            attachments=mw._attachments_for(
-                                scope=GuardrailScope.AGENT,
-                                stage=GuardrailExecutionStage.POST,
-                                state=state,
-                            ),
-                        )
-
-                _after_agent_func.__name__ = f"{guardrail_name}_after_agent"
-                register_guardrail_node(
-                    f"{_after_agent_func.__name__}.after_agent",
-                    GuardrailScope.AGENT,
-                    GuardrailExecutionStage.POST,
-                )
-                hooks.append(after_agent(_after_agent_func))
+                hooks.extend(self._agent_output_hooks(guardrail_name))
 
         elif scope == GuardrailScope.LLM:
-            if include_pre:
-
-                async def _before_model_func(
-                    state: AgentState[Any], runtime: Runtime
-                ) -> None:
-                    messages = state.get("messages", [])
-                    mw._check_messages(
-                        list(messages),
-                        scope=GuardrailScope.LLM,
-                        stage=GuardrailExecutionStage.PRE,
-                        attachments=mw._attachments_for(
-                            scope=GuardrailScope.LLM,
-                            stage=GuardrailExecutionStage.PRE,
-                            state=state,
-                        ),
-                    )
-
-                _before_model_func.__name__ = f"{guardrail_name}_before_model"
-                register_guardrail_node(
-                    f"{_before_model_func.__name__}.before_model",
-                    GuardrailScope.LLM,
-                    GuardrailExecutionStage.PRE,
+            hooks.append(
+                self._create_model_wrap_hook(guardrail_name, include_pre, include_post)
+            )
+            if self._pauses:
+                hooks.extend(
+                    self._model_review_hooks(guardrail_name, include_pre, include_post)
                 )
-                hooks.append(before_model(_before_model_func))
-
-            if include_post:
-
-                async def _after_model_func(
-                    state: AgentState[Any], runtime: Runtime
-                ) -> None:
-                    messages = state.get("messages", [])
-                    ai_messages = [m for m in messages if isinstance(m, AIMessage)]
-                    if ai_messages:
-                        mw._check_messages(
-                            [ai_messages[-1]],
-                            scope=GuardrailScope.LLM,
-                            stage=GuardrailExecutionStage.POST,
-                            input_text=mw._last_input_text(messages),
-                            attachments=mw._attachments_for(
-                                scope=GuardrailScope.LLM,
-                                stage=GuardrailExecutionStage.POST,
-                                state=state,
-                            ),
-                        )
-
-                _after_model_func.__name__ = f"{guardrail_name}_after_model"
-                register_guardrail_node(
-                    f"{_after_model_func.__name__}.after_model",
-                    GuardrailScope.LLM,
-                    GuardrailExecutionStage.POST,
-                )
-                hooks.append(after_model(_after_model_func))
 
         return hooks
+
+    def _agent_input_hooks(self, guardrail_name: str) -> list[AgentMiddleware]:
+        """The Agent input check, and its action's node if the action may pause."""
+        mw = self
+        pauses = self._pauses
+        action_name = f"{guardrail_name}_before_agent_action"
+
+        async def _before_agent_func(
+            state: AgentState[Any], runtime: Runtime
+        ) -> dict[str, Any] | None:
+            if not pauses:
+                return mw._run_agent_input_check(state)
+            with _saving_verdicts() as saved:
+                mw._run_agent_input_check(state)
+            return _pending(action_name, saved[0] if saved else None)
+
+        _before_agent_func.__name__ = f"{guardrail_name}_before_agent"
+        register_guardrail_node(
+            f"{_before_agent_func.__name__}.before_agent",
+            GuardrailScope.AGENT,
+            GuardrailExecutionStage.PRE,
+        )
+        check = before_agent(_before_agent_func)
+        if not pauses:
+            return [check]
+
+        def act(state: Mapping[str, Any]) -> dict[str, Any] | None:
+            verdict = _verdict_for_node(state, action_name)
+            if not verdict:
+                return None
+            with _acting_on(verdict):
+                update = mw._run_agent_input_check(state) or {}
+            return {**update, **_pending(action_name, None)}
+
+        register_guardrail_node(
+            f"{action_name}.before_agent",
+            GuardrailScope.AGENT,
+            GuardrailExecutionStage.PRE,
+        )
+        return [check, _BeforeAgentNode(action_name, act)]
+
+    def _run_agent_input_check(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Check the agent's input; return the messages the action edited."""
+        messages = list(state.get("messages", []))
+        checked = [message.model_copy() for message in messages]
+        self._check_messages(
+            checked,
+            scope=GuardrailScope.AGENT,
+            stage=GuardrailExecutionStage.PRE,
+            attachments=self._attachments_for(
+                scope=GuardrailScope.AGENT,
+                stage=GuardrailExecutionStage.PRE,
+                state=state,
+            ),
+        )
+        edited = [
+            copy
+            for copy, message in zip(checked, messages, strict=True)
+            if copy.content != message.content
+        ]
+        return {"messages": edited} if edited else None
+
+    def _agent_output_hooks(self, guardrail_name: str) -> list[AgentMiddleware]:
+        """The Agent output check, and its action's node if the action may pause."""
+        mw = self
+        pauses = self._pauses
+        action_name = f"{guardrail_name}_after_agent_action"
+
+        async def _after_agent_func(
+            state: AgentState[Any], runtime: Runtime
+        ) -> dict[str, Any] | None:
+            if not pauses:
+                return mw._check_agent_output(state)
+            with _saving_verdicts() as saved:
+                mw._check_agent_output(state)
+            return _pending(action_name, saved[0] if saved else None)
+
+        _after_agent_func.__name__ = f"{guardrail_name}_after_agent"
+        register_guardrail_node(
+            f"{_after_agent_func.__name__}.after_agent",
+            GuardrailScope.AGENT,
+            GuardrailExecutionStage.POST,
+        )
+        check = after_agent(_after_agent_func)
+        if not pauses:
+            return [check]
+
+        def act(state: Mapping[str, Any]) -> dict[str, Any] | None:
+            verdict = _verdict_for_node(state, action_name)
+            if not verdict:
+                return None
+            with _acting_on(verdict):
+                update = mw._check_agent_output(state) or {}
+            return {**update, **_pending(action_name, None)}
+
+        register_guardrail_node(
+            f"{action_name}.after_agent",
+            GuardrailScope.AGENT,
+            GuardrailExecutionStage.POST,
+        )
+        # after_agent hooks run in reverse list order: the check, then the action.
+        return [_AfterAgentNode(action_name, act), check]
+
+    def _model_review_hooks(
+        self, guardrail_name: str, include_pre: bool, include_post: bool
+    ) -> list[AgentMiddleware]:
+        """The nodes an LLM check gets when its action may pause the run.
+
+        The input check runs in the model hook's ``before_model`` node, and its
+        action in the next one. The output is checked in an ``after_model`` node
+        of its own, which runs before the model hook's, where the action runs.
+        """
+        hook_name = (
+            f"{guardrail_name}_{_HOOK_STAGES[(include_pre, include_post)]}"
+            "_wrap_model_call"
+        )
+        hooks: list[AgentMiddleware] = []
+        if include_pre:
+            action_name = f"{hook_name}_input_action"
+
+            def act_on_input(state: Mapping[str, Any]) -> dict[str, Any] | None:
+                verdict = _verdict_for_node(state, action_name)
+                if not verdict:
+                    return None
+                with _acting_on(verdict):
+                    update = self._run_input_check(state) or {}
+                done = {**(update.get(_OUTPUT_ACTIONS_KEY) or {}), action_name: None}
+                return {**update, _OUTPUT_ACTIONS_KEY: done}
+
+            register_guardrail_node(
+                f"{action_name}.before_model",
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+            )
+            hooks.append(_BeforeModelNode(action_name, act_on_input))
+        if include_post:
+            check_name = f"{hook_name}_output_check"
+
+            def check_output(state: Mapping[str, Any]) -> dict[str, Any]:
+                return self._save_output_verdict(state, hook_name)
+
+            register_guardrail_node(
+                f"{check_name}.after_model",
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+            )
+            hooks.append(_AfterModelNode(check_name, check_output))
+        return hooks
+
+    def _save_input_verdict(
+        self, action_name: str, state: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Check the model's input; leave a failed verdict for the action's node."""
+        with _saving_verdicts() as saved:
+            self._run_input_check(state)
+        return _pending(action_name, saved[0] if saved else None)
+
+    def _save_output_verdict(
+        self, state: Mapping[str, Any], hook_name: str
+    ) -> dict[str, Any]:
+        """Check the model's answer; leave a failed verdict for the action's node."""
+        messages = state.get("messages", [])
+        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+        if answer is None:
+            return _pending(hook_name, None)
+        if answer.id is not None:
+            _pending_answers.discard(_pending_key(answer.id))
+        violation = self._failed_output_check(
+            answer,
+            self._attachments_for(
+                scope=GuardrailScope.LLM,
+                stage=GuardrailExecutionStage.POST,
+                state=state,
+            ),
+            beside_node=True,
+        )
+        if violation is not None:
+            violation.update(
+                message_id=answer.id,
+                input_text=self._last_input_text(messages),
+                checked_at=_checked_at(),
+            )
+        return _pending(hook_name, violation)
+
+    def _create_model_wrap_hook(
+        self, guardrail_name: str, include_pre: bool, include_post: bool
+    ) -> AgentMiddleware:
+        """Create the hook that checks the model's input and output in the model node.
+
+        Only the built-in Log acts there. Any other action may pause the run or
+        raise, and inside the model call a retry or fallback middleware could
+        catch that: its input check runs in the hook's ``before_model`` node and
+        its output action in the ``after_model`` node. An output check that
+        cannot run is raised in the ``after_model`` node too, whatever the action.
+        """
+        guardrails_in_use()
+        mw = self
+        # The stage keeps same-named PRE and POST guardrails distinct.
+        stage = _HOOK_STAGES[(include_pre, include_post)]
+        hook_name = f"{guardrail_name}_{stage}_wrap_model_call"
+        # Exactly LogAction: a subclass may pause the run.
+        outside_model = type(self.action) is not LogAction
+        check_before_model = include_pre and outside_model
+        act_after_model = include_post and outside_model
+        # An action that may pause has its output checked in a node of its own.
+        check_in_call = include_post and not self._pauses
+
+        async def _wrap_model_call_func(request: ModelRequest, handler: Any) -> Any:
+            if include_pre and not check_before_model:
+                mw._check_model_input(request)
+            response = await handler(request)
+            if not include_post:
+                return response
+            if not check_in_call:
+                # Checked after the model: outer checks wait for its action.
+                _mark_pending(response)
+                return response
+            return mw._check_model_output(
+                request, response, hook_name, act_after_model=act_after_model
+            )
+
+        before: StateHook | None = None
+        after: StateHook | None = None
+        if check_before_model:
+            register_guardrail_node(
+                f"{hook_name}.before_model",
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+            )
+            before = (
+                partial(mw._save_input_verdict, f"{hook_name}_input_action")
+                if self._pauses
+                else mw._run_input_check
+            )
+        if include_post:
+            register_guardrail_node(
+                f"{hook_name}.after_model",
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+            )
+
+            def after(state: Mapping[str, Any]) -> dict[str, Any] | None:
+                return mw._run_output_action(state, hook_name)
+
+        hook_class = {
+            (False, False): _ModelGuardrailHook,
+            (True, False): _WithInputCheck,
+            (False, True): _WithOutputAction,
+            (True, True): _WithInputCheckAndOutputAction,
+        }[(before is not None, after is not None)]
+        return hook_class(hook_name, _wrap_model_call_func, before, after)
+
+    def _check_model_input(self, request: ModelRequest) -> None:
+        """Check the messages the model gets (Log only: no edits, no raise)."""
+        self._check_messages(
+            cast(list[BaseMessage], request.messages),
+            scope=GuardrailScope.LLM,
+            stage=GuardrailExecutionStage.PRE,
+            attachments=self._attachments_for(
+                scope=GuardrailScope.LLM,
+                stage=GuardrailExecutionStage.PRE,
+                state=request.state,
+            ),
+        )
+
+    def _run_input_check(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Check the saved messages before the model; return the edited ones.
+
+        A tool result held for review is checked as the model will read it once
+        released, with what else the tool returned: a guardrail listed before
+        the one reviewing it runs first. An edit of it goes into the held result,
+        as a new version its reviewers check again; its placeholder stays.
+        """
+        viewed = _as_released(state)
+        checked = [view.message.model_copy() for view in viewed]
+        self._check_messages(
+            checked,
+            scope=GuardrailScope.LLM,
+            stage=GuardrailExecutionStage.PRE,
+            attachments=self._attachments_for(
+                scope=GuardrailScope.LLM,
+                stage=GuardrailExecutionStage.PRE,
+                state=state,
+            ),
+            beside_node=True,
+        )
+        changed = [
+            (view, copy)
+            for copy, view in zip(checked, viewed, strict=True)
+            if copy.content != view.message.content
+        ]
+        update: dict[str, Any] = {}
+        edited = [copy for view, copy in changed if not view.held]
+        if edited:
+            update["messages"] = edited
+        held = _held_after_edits(state, [(v, c) for v, c in changed if v.held])
+        if held:
+            update[_OUTPUT_ACTIONS_KEY] = held
+        return update or None
+
+    def _check_model_output(
+        self,
+        request: ModelRequest,
+        response: Any,
+        hook_name: str,
+        *,
+        act_after_model: bool,
+    ) -> Any:
+        """Check the answer; leave a failed check's action, or the check itself if an
+        inner action is pending, for the hook's node."""
+        answer = _last_ai_message(response)
+        state: Mapping[str, Any] = request.state or {}
+        # A new turn's check replaces an earlier one's action (an answer from the
+        # model cache can repeat its message id).
+        stale = hook_name in (state.get(_OUTPUT_ACTIONS_KEY) or {})
+        if answer is None:
+            return _with_output_action(response, hook_name, None) if stale else response
+        # The question from the state if an earlier middleware trimmed the request.
+        input_text = self._last_input_text(request.messages) or self._last_input_text(
+            state.get("messages", [])
+        )
+        attachments = self._attachments_for(
+            scope=GuardrailScope.LLM,
+            stage=GuardrailExecutionStage.POST,
+            # The full history: an earlier middleware may have trimmed the request.
+            state={**state, "messages": [*state.get("messages", []), answer]},
+        )
+        after_inner_action = (
+            answer.id is not None and _pending_key(answer.id) in _pending_answers
+        )
+        violation: dict[str, Any] | None = None
+        try:
+            if after_inner_action:
+                violation = {}  # checked in this hook's node, after the inner action
+            elif act_after_model:
+                violation = self._failed_output_check(answer, attachments)
+            else:
+                self._check_messages(
+                    [answer],
+                    scope=GuardrailScope.LLM,
+                    stage=GuardrailExecutionStage.POST,
+                    input_text=input_text,
+                    attachments=attachments,
+                )
+        except AgentRuntimeError as error:
+            # Raised in the hook's node, as a Block is, so a retry or fallback
+            # middleware around the model call can't catch it.
+            violation = {"error": _saved_error(error)}
+        if violation is None:
+            return _with_output_action(response, hook_name, None) if stale else response
+        if answer.id is None:
+            answer.id = str(uuid4())  # so the action's node finds it
+        _pending_answers.add(_pending_key(answer.id))
+        violation.update(message_id=answer.id, input_text=input_text)
+        return _with_output_action(response, hook_name, violation)
+
+    def _failed_output_check(
+        self,
+        answer: AIMessage,
+        attachments: list[GuardrailAttachment] | None,
+        *,
+        beside_node: bool = False,
+    ) -> dict[str, Any] | None:
+        """Check the model's answer; if it fails, what its action's node needs."""
+        text = extract_text_from_messages([answer])
+        if not text and not attachments:
+            return None
+        payload = text or NO_TEXT_PLACEHOLDER
+        scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
+        with self._guardrail_errors():
+            with guardrail_stage(scope, stage, beside_node=beside_node):
+                result = self._evaluated(payload, attachments, scope, stage)
+                failed = _with_container(
+                    {
+                        "result": result.model_dump(mode="json"),
+                        "payload": payload,
+                        "has_text": bool(text),
+                    }
+                )
+            _require_verdict(result)
+            if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
+                return failed
+        return None
+
+    def _run_output_action(
+        self, state: Mapping[str, Any], hook_name: str
+    ) -> dict[str, Any] | None:
+        """Run the output action left for this node and return the state update.
+
+        Dropped if a later model turn replaced its answer.
+        """
+        violation = (state.get(_OUTPUT_ACTIONS_KEY) or {}).get(hook_name)
+        if not violation:
+            return None
+        done: dict[str, Any] = {_OUTPUT_ACTIONS_KEY: {hook_name: None}}
+        _pending_answers.discard(_pending_key(violation["message_id"]))
+        answer = next(
+            (
+                message
+                for message in reversed(state.get("messages", []))
+                if isinstance(message, AIMessage)
+            ),
+            None,
+        )
+        if answer is None or answer.id != violation["message_id"]:
+            return done
+        if "error" in violation:
+            raise _restored_error(violation["error"])
+        if not self._pauses:
+            violation = self._violation_now(violation, answer, state)
+            if violation is None:
+                return done
+        scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
+        payload = violation["payload"]
+        input_text = violation.get("input_text")
+        reviewed = answer.model_copy()
+        review = _acting_on(violation) if self._pauses else nullcontext()
+        once = _one_span_per_decision() if self._pauses else nullcontext()
+        with self._guardrail_errors(), once, review:
+            with guardrail_stage(scope, stage, beside_node=True):
+                modified_text = self._handle_validation_result(
+                    GuardrailValidationResult.model_validate(violation["result"]),
+                    payload,
+                    scope=scope,
+                    stage=stage,
+                    component=component_label(scope),
+                    input_payload=json.dumps(input_text) if input_text else None,
+                )
+            if violation.get("has_text"):
+                _apply_text_modification([reviewed], payload, modified_text)
+        if reviewed.content == answer.content:
+            return done
+        return {"messages": [reviewed], **done}
+
+    def _violation_now(
+        self,
+        violation: dict[str, Any],
+        answer: AIMessage,
+        state: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """The violation for the answer as it is now; re-checks it if it changed."""
+        checked = "result" in violation and not (
+            violation.get("has_text")
+            and extract_text_from_messages([answer]) != violation["payload"]
+        )
+        if checked:
+            return violation
+        rechecked = self._failed_output_check(
+            answer,
+            self._attachments_for(
+                scope=GuardrailScope.LLM,
+                stage=GuardrailExecutionStage.POST,
+                state=state,
+            ),
+            beside_node=True,
+        )
+        return None if rechecked is None else {**violation, **rechecked}
+
+    def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Check the agent's output at Agent POST; return any state update."""
+        # POST validates the agent's OUTPUT — the final AI message —
+        # not the whole conversation, so the flagged content maps back
+        # to a single message (an escalation's ReviewedOutputs edit can
+        # be applied) and the original input is carried separately as
+        # input_text. Mirrors the LLM-scope output check.
+        messages = state.get("messages", [])
+        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+        if answer is None:
+            return None
+        reviewed = answer.model_copy()
+        self._check_messages(
+            [reviewed],
+            scope=GuardrailScope.AGENT,
+            stage=GuardrailExecutionStage.POST,
+            input_text=self._last_input_text(messages),
+            attachments=self._attachments_for(
+                scope=GuardrailScope.AGENT,
+                stage=GuardrailExecutionStage.POST,
+                state=state,
+            ),
+        )
+        if reviewed.content == answer.content:
+            return None
+        return {"messages": [reviewed]}
 
     def _last_input_text(self, messages: Sequence[BaseMessage]) -> str | None:
         """Return the last HumanMessage text — the input for a POST check.
 
-        Used by ``after_*`` hooks to supply the original input alongside the
-        flagged output when escalating an output (POST) violation.
+        Used by output (POST) checks to supply the original input alongside the
+        flagged output when escalating an output violation.
         """
         for msg in reversed(messages):
             if isinstance(msg, HumanMessage):
                 return extract_text_from_messages([msg]) or None
         return None
+
+    @contextmanager
+    def _guardrail_errors(self) -> Generator[None]:
+        """Turn an action's block into the run's guardrail violation."""
+        try:
+            yield
+        except GuardrailBlockException as exc:
+            raise convert_block_exception(exc) from exc
 
     def _check_messages(
         self,
@@ -715,6 +1903,8 @@ class BuiltInGuardrailMiddlewareMixin:
         stage: GuardrailExecutionStage | None = None,
         input_text: str | None = None,
         attachments: list[GuardrailAttachment] | None = None,
+        *,
+        beside_node: bool = False,
     ) -> None:
         """Evaluate guardrail against message text; apply action on violation.
 
@@ -729,11 +1919,9 @@ class BuiltInGuardrailMiddlewareMixin:
             return
         payload = text or NO_TEXT_PLACEHOLDER
 
-        try:
-            with guardrail_stage(scope, stage):
-                result = self._evaluate_guardrail(
-                    payload, attachments, enforcement=self._enforcement(scope, stage)
-                )
+        with self._guardrail_errors():
+            with guardrail_stage(scope, stage, beside_node=beside_node):
+                result = self._evaluated(payload, attachments, scope, stage)
                 modified_text = self._handle_validation_result(
                     result,
                     payload,
@@ -744,13 +1932,3 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
             if text:
                 _apply_text_modification(messages, text, modified_text)
-        except GuardrailBlockException as exc:
-            raise convert_block_exception(exc) from exc
-        except AgentRuntimeError:
-            raise
-        except GraphBubbleUp:
-            # LangGraph control-flow signals (e.g. interrupt() from an
-            # escalation action). Must bubble up so the run can suspend.
-            raise
-        except Exception:
-            logger.exception(f"Error evaluating guardrail '{self._name}'")

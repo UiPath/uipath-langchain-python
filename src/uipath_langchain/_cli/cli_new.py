@@ -52,6 +52,20 @@ def langgraph_new_middleware(name: str) -> MiddlewareResult:
 
     directory = os.getcwd()
 
+    existing = [
+        f
+        for f in ("main.py", "langgraph.json")
+        if os.path.lexists(os.path.join(directory, f))
+    ]
+    if existing:
+        return MiddlewareResult(
+            should_continue=False,
+            error_message=(
+                f"Refusing to overwrite existing {', '.join(repr(f) for f in existing)} "
+                "in the current directory. Run `uipath new` in an empty folder."
+            ),
+        )
+
     try:
         with console.spinner(f"Creating new agent {name} in current directory ..."):
             generate_script(directory)

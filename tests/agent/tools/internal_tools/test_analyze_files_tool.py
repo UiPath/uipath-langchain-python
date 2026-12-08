@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import io
 import json
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,29 +10,41 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 import openai
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.messages.content import (
     ImageContentBlock,
     create_file_block,
     create_image_block,
 )
+from langchain_core.messages.tool import tool_call
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
 from pydantic import BaseModel, ConfigDict, Field
+from pytest_httpx import HTTPXMock
 from uipath.agent.models.agent import (
     AgentInternalAnalyzeFilesToolProperties,
     AgentInternalToolResourceConfig,
     AgentInternalToolType,
+    AgentToolStaticArgumentProperties,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError
 from uipath.platform.errors import EnrichedException
+from uipath.platform.pii_detection import (
+    PiiDetectionResponse,
+    PiiDocumentResult,
+    PiiFileResult,
+)
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
-from uipath_langchain.agent.multimodal import FileInfo
+from uipath_langchain.agent.multimodal import (
+    FileInfo,
+    build_file_content_blocks_for,
+    normalize_mime_type,
+)
 from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     ANALYZE_FILES_SYSTEM_MESSAGE,
     LLM_CALL_ATTACHMENTS_METADATA_KEY,
@@ -98,9 +111,27 @@ class MockBlobInfo(BaseModel):
     name: str
 
 
+_ATTACHMENT_ARG = {
+    "ID": "6f1d2c3b-0a9e-4b8c-9d7e-5f4a3b2c1d0e",
+    "FullName": "test.pdf",
+    "MimeType": "application/pdf",
+}
+
 _TEST_PDF = FileInfo(
     url="https://example.com/file.pdf", name="test.pdf", mime_type="application/pdf"
 )
+
+
+@pytest.fixture(autouse=True)
+def _offline_policy_client():
+    """Keep the deployed-policy lookup off the network."""
+    client = Mock()
+    client.automation_ops.get_deployed_policy_async = AsyncMock(return_value=None)
+    with patch(
+        "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.UiPath",
+        return_value=client,
+    ):
+        yield client
 
 
 class TestCreateAnalyzeFileTool:
@@ -420,6 +451,42 @@ class TestCreateAnalyzeFileTool:
         assert info.detail.endswith("Centralized guardrails harmful_content")
         assert "test.pdf" not in info.detail
 
+    async def test_raw_passthrough_guardrail_block_without_a_code_is_a_violation(
+        self, resource_config, mock_llm
+    ):
+        """The OpenAI passthrough body has ``"code": null`` and no header arrives."""
+        request = httpx.Request("POST", "http://llm-gateway/completions")
+        response = httpx.Response(
+            400,
+            request=request,
+            json={
+                "error": {
+                    "message": "Request rejected due to Centralized guardrails "
+                    "harmful_content: Content safety violations detected: Violence "
+                    "found with a severity level of 4 >= configured threshold of 2 "
+                    "(inspected together with the attached file attachment-1-1.png)",
+                    "type": None,
+                    "code": None,
+                    "param": None,
+                }
+            },
+        )
+        error = UiPathAPIError.from_response(response)
+        file = FileInfo(
+            url="https://example.com/t.imgx", name="threat-note.imgx", mime_type=""
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await self._invoke_with_llm_error(resource_config, mock_llm, error, file)
+
+        info = exc_info.value.error_info
+        assert info.code.endswith(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION.value
+        )
+        assert info.title == "Guardrail violation"
+        assert info.detail.endswith("Centralized guardrails harmful_content")
+        assert "attachment-1-1" not in info.detail
+
     async def test_raw_provider_400_names_the_attached_file(
         self, resource_config, mock_llm
     ):
@@ -479,7 +546,10 @@ class TestCreateAnalyzeFileTool:
         )
 
         mock_accepts_only_pdf.assert_called_once_with(mock_llm)
-        assert mock_add_files.call_args.kwargs == {"pdf_only_documents": pdf_only}
+        assert mock_add_files.call_args.kwargs == {
+            "pdf_only_documents": pdf_only,
+            "content_typing": True,
+        }
 
     @patch(
         "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.accepts_only_pdf_documents",
@@ -533,24 +603,83 @@ class TestCreateAnalyzeFileTool:
     @patch(
         "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
     )
-    async def test_create_analyze_file_tool_missing_analysis_task(
-        self, mock_get_wrapper, resource_config, mock_llm
+    @pytest.mark.parametrize("analysis_task", ["", "  \n"])
+    async def test_empty_llm_analysis_task_is_a_tool_error(
+        self, mock_get_wrapper, resource_config, mock_llm, analysis_task
     ):
-        """Test tool execution fails when analysisTask is missing."""
-        mock_wrapper = Mock()
-        mock_get_wrapper.return_value = mock_wrapper
-
         tool = create_analyze_file_tool(resource_config, mock_llm)
 
-        mock_attachment = MockAttachment(
-            ID=str(uuid.uuid4()), FullName="test.pdf", MimeType="application/pdf"
+        result = await tool.ainvoke(
+            tool_call(
+                name=tool.name,
+                args={
+                    "analysisTask": analysis_task,
+                    "attachments": [_ATTACHMENT_ARG],
+                },
+                id="call-1",
+            )
         )
 
-        assert tool.coroutine is not None
-        with pytest.raises(
-            ValueError, match="Argument 'analysisTask' is not available"
-        ):
-            await tool.coroutine(attachments=[mock_attachment])
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert "Argument 'analysisTask' is empty" in result.content
+        assert "call the tool again" in result.content
+        mock_llm.ainvoke.assert_not_awaited()
+
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
+    async def test_unparseable_argument_path_is_ignored_for_empty_analysis_task(
+        self, mock_get_wrapper, resource_config, mock_llm
+    ):
+        resource_config.argument_properties = {
+            "$[": AgentToolStaticArgumentProperties(value="", is_sensitive=False)
+        }
+        tool = create_analyze_file_tool(resource_config, mock_llm)
+
+        result = await tool.ainvoke(
+            tool_call(
+                name=tool.name,
+                args={"analysisTask": "", "attachments": [_ATTACHMENT_ARG]},
+                id="call-1",
+            )
+        )
+
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert "Argument 'analysisTask' is empty" in result.content
+        mock_llm.ainvoke.assert_not_awaited()
+
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
+    @pytest.mark.parametrize(
+        "path",
+        ["$['analysisTask']", "$.analysisTask", '$["analysisTask"]', "analysisTask"],
+        ids=["bracket", "dot", "double-quoted", "bare"],
+    )
+    async def test_empty_configured_analysis_task_is_a_user_error(
+        self, mock_get_wrapper, resource_config, mock_llm, path
+    ):
+        resource_config.argument_properties = {
+            path: AgentToolStaticArgumentProperties(value="", is_sensitive=False)
+        }
+        tool = create_analyze_file_tool(resource_config, mock_llm)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool.ainvoke(
+                tool_call(
+                    name=tool.name,
+                    args={"analysisTask": "", "attachments": [_ATTACHMENT_ARG]},
+                    id="call-1",
+                )
+            )
+
+        error = exc_info.value.error_info
+        assert error.code.endswith(AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT.value)
+        assert error.category == UiPathErrorCategory.USER
+        assert "analyze_files" in error.detail
+        mock_llm.ainvoke.assert_not_awaited()
 
     @patch(
         "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
@@ -841,7 +970,7 @@ class TestResolveJobAttachmentArguments:
 
         assert len(result) == 0
 
-    async def test_resolve_attachment_with_missing_mime_type_guesses_from_filename(
+    async def test_resolve_attachment_with_missing_mime_type_leaves_it_to_the_extension(
         self, mock_uipath_client
     ):
         """Test resolving attachment with missing MimeType guesses from blob name."""
@@ -868,9 +997,10 @@ class TestResolveJobAttachmentArguments:
         result = await _resolve_job_attachment_arguments([mock_attachment])
 
         assert len(result) == 1
-        assert result[0].mime_type == "application/pdf"
+        assert result[0].mime_type == ""
+        assert normalize_mime_type("", result[0].name) == "application/pdf"
 
-    async def test_resolve_attachment_with_none_mime_type_guesses_from_filename(
+    async def test_resolve_attachment_with_none_mime_type_leaves_it_to_the_extension(
         self, mock_uipath_client
     ):
         """Test that a None MimeType attribute is handled by guessing from filename."""
@@ -900,9 +1030,10 @@ class TestResolveJobAttachmentArguments:
         result = await _resolve_job_attachment_arguments([mock_attachment])
 
         assert len(result) == 1
-        assert result[0].mime_type == "image/png"
+        assert result[0].mime_type == ""
+        assert normalize_mime_type("", result[0].name) == "image/png"
 
-    async def test_resolve_attachment_with_empty_mime_type_guesses_from_filename(
+    async def test_resolve_attachment_with_empty_mime_type_leaves_it_to_the_extension(
         self, mock_uipath_client
     ):
         """Test that an empty string MimeType is handled by guessing from filename."""
@@ -932,7 +1063,75 @@ class TestResolveJobAttachmentArguments:
         result = await _resolve_job_attachment_arguments([mock_attachment])
 
         assert len(result) == 1
-        assert result[0].mime_type == "image/jpeg"
+        assert result[0].mime_type == ""
+        assert normalize_mime_type("", result[0].name) == "image/jpeg"
+
+    async def test_resolved_tiff_with_an_empty_mime_type_is_streamed(
+        self, mock_uipath_client, httpx_mock: HTTPXMock
+    ):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        frames = [Image.new("RGB", (2, 2)), Image.new("RGB", (2, 2), "red")]
+        frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
+        url = "https://blob.storage.com/files/scan.tif"
+        httpx_mock.add_response(url=url, content=buf.getvalue())
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=MockBlobInfo(uri=url, name="scan.tif")
+        )
+        attachment = {"ID": str(uuid.uuid4()), "FullName": "scan.tif", "MimeType": ""}
+
+        (file,) = await _resolve_job_attachment_arguments([attachment])
+        with patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64"
+        ) as download:
+            blocks = await build_file_content_blocks_for(file)
+
+        download.assert_not_called()
+        assert file.mime_type == ""
+        assert [block["mime_type"] for block in blocks] == ["image/png", "image/png"]
+
+    @pytest.mark.parametrize(
+        ("name", "guessed"),
+        [("archive.zip", "application/zip"), ("feed.xml", "text/xml")],
+    )
+    async def test_resolve_attachment_with_no_mime_type_keeps_a_guess_the_extension_lacks(
+        self, mock_uipath_client, name, guessed
+    ):
+        """A guess the extension table would not give is kept as before."""
+        mock_attachment = MockAttachment(
+            ID=str(uuid.uuid4()), FullName=name, MimeType=""
+        )
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=MockBlobInfo(uri=f"https://blob/{name}", name=name)
+        )
+
+        with patch(
+            "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.mimetypes.guess_type",
+            return_value=(guessed, None),
+        ):
+            result = await _resolve_job_attachment_arguments([mock_attachment])
+
+        assert result[0].mime_type == guessed
+
+    async def test_an_untyped_pdf_that_kept_its_source_name_is_sent_as_pdf(
+        self, mock_uipath_client
+    ):
+        mock_attachment = MockAttachment(
+            ID=str(uuid.uuid4()), FullName="Budget.docx", MimeType=""
+        )
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=MockBlobInfo(uri="https://blob/budget", name="Budget.docx")
+        )
+        [file] = await _resolve_job_attachment_arguments([mock_attachment])
+
+        with patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            AsyncMock(return_value=base64.b64encode(b"%PDF-1.7\n%x").decode()),
+        ):
+            await add_files_to_message(HumanMessage(content="t"), [file])
+
+        assert file.sent_mime_type == "application/pdf"
 
     async def test_resolve_attachment_with_no_mime_type_and_unknown_extension(
         self, mock_uipath_client
@@ -1227,6 +1426,7 @@ class TestCreateAnalyzeFileToolWithPiiMasking:
         message_arg, files_arg = mock_add_files.call_args[0]
         assert message_arg.content == "contact [EMAIL]"
         assert files_arg[0].name == "pii_masked_doc.pdf"
+        assert mock_add_files.call_args.kwargs["content_typing"] is False
 
         assert result == {
             "analysis": "Sent to john@example.com",
@@ -1541,6 +1741,262 @@ class TestCreateAnalyzeFileToolWithPiiMasking:
         masker_instance.apply.assert_awaited_once()
 
 
+class TestPiiMaskingRejectsUnlabeledFiles:
+    """An unlabeled file is typed by its name for PII detection, as on main."""
+
+    @pytest.mark.parametrize(
+        ("name", "content"),
+        [
+            ("receipt.imgx", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16),
+            ("scan.imgx", b"%PDF-1.7\n%x"),
+        ],
+    )
+    async def test_the_service_rejects_it_before_any_model_call(
+        self, httpx_mock: HTTPXMock, name: str, content: bytes
+    ) -> None:
+        request = httpx.Request("POST", "https://cloud/llmopstenant_/api/pii-detection")
+        response = httpx.Response(
+            400,
+            request=request,
+            json={
+                "code": "OPS0006",
+                "errorMessage": "Path: $.files[0].fileType | LineNumber: 0",
+            },
+        )
+        rejection = EnrichedException(
+            httpx.HTTPStatusError("400", request=request, response=response)
+        )
+        client = Mock()
+        client.automation_ops.get_deployed_policy_async = AsyncMock(
+            return_value={
+                "data": {
+                    "container": {"pii-in-flight-agents": True},
+                    "pii-detection-scope": "Files",
+                }
+            }
+        )
+        client.pii_detection.detect_pii_async = AsyncMock(side_effect=rejection)
+        llm = AsyncMock()
+        llm.model_copy = Mock(return_value=llm)
+        download = AsyncMock(return_value=base64.b64encode(content).decode())
+        resource = AgentInternalToolResourceConfig(
+            name="analyze_files",
+            description="Analyze files",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "analysisTask": {"type": "string"},
+                    "attachments": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+            output_schema={"type": "object", "properties": {}},
+            properties=AgentInternalAnalyzeFilesToolProperties(
+                tool_type=AgentInternalToolType.ANALYZE_FILES
+            ),
+        )
+        module = "uipath_langchain.agent.tools.internal_tools.analyze_files_tool"
+        with (
+            patch(f"{module}.UiPath", return_value=client),
+            patch(f"{module}.PiiMasker.is_policy_enabled", return_value=True),
+            patch(
+                f"{module}._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[
+                        FileInfo(url=f"https://blob/{name}", name=name, mime_type="")
+                    ]
+                ),
+            ),
+            patch(
+                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+                download,
+            ),
+            patch("uipath_langchain.agent.multimodal.utils._stream_download") as stream,
+            patch(
+                "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+            ),
+        ):
+            tool = create_analyze_file_tool(resource, llm)
+            assert tool.coroutine is not None
+            attachments = [
+                MockAttachment(ID=str(uuid.uuid4()), FullName=name, MimeType="")
+            ]
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await tool.coroutine(analysisTask="task", attachments=attachments)
+
+        assert (
+            exc_info.value.error_info.title == "File type not supported by PII masking"
+        )
+        sent = client.pii_detection.detect_pii_async.call_args[0][0]
+        assert [f.file_type for f in sent.files] == ["imgx"]
+        download.assert_not_called()
+        stream.assert_not_called()
+        assert httpx_mock.get_requests() == []
+        llm.ainvoke.assert_not_called()
+
+
+_PDF_BYTES = b"%PDF-1.7\n%x"
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+class TestPiiMaskingTypesFilesAsMain:
+    """After PII masking a file is sent with the type the masker used, not its content's."""
+
+    @staticmethod
+    async def _sent_parts(
+        name: str, data: bytes, *, masking: bool, reply: str, declared: str = ""
+    ) -> list[tuple[str, str]]:
+        files = {
+            "redacted": [
+                PiiFileResult(
+                    file_name=name, file_url="https://redacted/x", pii_entities=[]
+                )
+            ],
+            "omitted": [
+                PiiFileResult(
+                    file_name="other.pdf",
+                    file_url="https://redacted/o",
+                    pii_entities=[],
+                )
+            ],
+        }[reply]
+        client = Mock()
+        client.automation_ops.get_deployed_policy_async = AsyncMock(
+            return_value={
+                "data": {
+                    "container": {"pii-in-flight-agents": True},
+                    "pii-detection-scope": "Files",
+                }
+            }
+        )
+        client.pii_detection.detect_pii_async = AsyncMock(
+            return_value=PiiDetectionResponse(
+                response=[
+                    PiiDocumentResult(
+                        id="user-prompt",
+                        role="user",
+                        masked_document="task",
+                        initial_document="task",
+                        pii_entities=[],
+                    )
+                ],
+                files=files,
+            )
+        )
+        client.jobs.create_attachment_async = AsyncMock(return_value=uuid.uuid4())
+        llm = AsyncMock()
+        llm.model_copy = Mock(return_value=llm)
+        llm.ainvoke = AsyncMock(return_value=AIMessage(content="ok"))
+        download = AsyncMock(return_value=base64.b64encode(data).decode())
+        resource = AgentInternalToolResourceConfig(
+            name="analyze_files",
+            description="Analyze files",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "analysisTask": {"type": "string"},
+                    "attachments": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+            output_schema={"type": "object", "properties": {}},
+            properties=AgentInternalAnalyzeFilesToolProperties(
+                tool_type=AgentInternalToolType.ANALYZE_FILES
+            ),
+        )
+        module = "uipath_langchain.agent.tools.internal_tools"
+        with (
+            patch(f"{module}.analyze_files_tool.UiPath", return_value=client),
+            patch(
+                f"{module}.analyze_files_tool.PiiMasker.is_policy_enabled",
+                return_value=masking,
+            ),
+            patch(
+                f"{module}.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[
+                        FileInfo(
+                            url=f"https://blob/{name}", name=name, mime_type=declared
+                        )
+                    ]
+                ),
+            ),
+            patch(
+                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+                download,
+            ),
+            patch(f"{module}.pii_masker.download_file_base64", download),
+            patch(
+                "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+            ),
+        ):
+            tool = create_analyze_file_tool(resource, llm)
+            assert tool.coroutine is not None
+            await tool.coroutine(
+                analysisTask="task",
+                attachments=[
+                    MockAttachment(ID=str(uuid.uuid4()), FullName=name, MimeType="")
+                ],
+            )
+        message = llm.ainvoke.await_args.args[0][-1]
+        return [
+            (part["type"], part["mime_type"])
+            for part in message.content
+            if isinstance(part, dict) and part.get("type") != "text"
+        ]
+
+    @pytest.mark.parametrize("reply", ["redacted", "omitted"])
+    async def test_a_pdf_named_png_is_sent_as_png(self, reply: str) -> None:
+        parts = await self._sent_parts(
+            "photo.png", _PDF_BYTES, masking=True, reply=reply
+        )
+
+        assert parts == [("image", "image/png")]
+
+    @pytest.mark.parametrize("reply", ["redacted", "omitted"])
+    async def test_a_pdf_declared_octet_stream_named_png_is_sent_as_png(
+        self, reply: str
+    ) -> None:
+        parts = await self._sent_parts(
+            "photo.png",
+            _PDF_BYTES,
+            masking=True,
+            reply=reply,
+            declared="application/octet-stream",
+        )
+
+        assert parts == [("image", "image/png")]
+
+    @pytest.mark.parametrize("reply", ["redacted", "omitted"])
+    @pytest.mark.parametrize(
+        ("declared", "data"),
+        [
+            ("application/octet-stream", _PDF_BYTES),
+            ("text/plain", b"hello, world\n"),
+        ],
+    )
+    async def test_a_jpe_file_is_sent_as_the_jpeg_the_masker_scanned(
+        self, reply: str, declared: str, data: bytes
+    ) -> None:
+        parts = await self._sent_parts(
+            "x.jpe", data, masking=True, reply=reply, declared=declared
+        )
+
+        assert parts == [("image", "image/jpeg")]
+
+    async def test_a_png_named_pdf_is_sent_as_pdf(self) -> None:
+        parts = await self._sent_parts(
+            "scan.pdf", _PNG_BYTES, masking=True, reply="redacted"
+        )
+
+        assert parts == [("file", "application/pdf")]
+
+    async def test_without_masking_the_content_decides(self) -> None:
+        parts = await self._sent_parts(
+            "photo.png", _PDF_BYTES, masking=False, reply="redacted"
+        )
+
+        assert parts == [("file", "application/pdf")]
+
+
 class TestIsPiiScopeForFiles:
     """Tests for the _is_pii_scope_for_files policy gate."""
 
@@ -1637,6 +2093,122 @@ class TestConfigWithLlmCallAttachments:
         attachments = json.loads(payload)
         assert attachments[0]["id"] == masked_id
         assert attachments[0]["fileName"] == "pii_masked_doc.pdf"
+
+
+_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode()
+
+
+class TestSentTypeInTracesAndErrors:
+    """A file sniffed as an image is described by the type it is sent as."""
+
+    @pytest.fixture
+    def mock_llm(self):
+        llm = AsyncMock()
+        llm.ainvoke = AsyncMock(return_value=AIMessage(content="Analyzed result"))
+        llm.model_copy = Mock(return_value=llm)
+        return llm
+
+    @pytest.fixture
+    def resource_config(self):
+        schema = {
+            "type": "object",
+            "properties": {
+                "analysisTask": {"type": "string"},
+                "attachments": {"type": "array", "items": {"type": "object"}},
+            },
+        }
+        return AgentInternalToolResourceConfig(
+            name="analyze_files",
+            description="Analyze files",
+            input_schema=schema,
+            output_schema={"type": "object", "properties": {}},
+            properties=AgentInternalAnalyzeFilesToolProperties(
+                tool_type=AgentInternalToolType.ANALYZE_FILES
+            ),
+        )
+
+    async def _run(self, resource_config, mock_llm, file: FileInfo):
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(return_value=[file]),
+            ),
+            patch(
+                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+                AsyncMock(return_value=_PNG_B64),
+            ),
+            patch(
+                "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+            ),
+        ):
+            tool = create_analyze_file_tool(resource_config, mock_llm)
+            assert tool.coroutine is not None
+            return await tool.coroutine(
+                analysisTask="Summarize",
+                attachments=[
+                    MockAttachment(
+                        ID=str(uuid.uuid4()), FullName=file.name, MimeType=""
+                    )
+                ],
+            )
+
+    @staticmethod
+    def _file() -> FileInfo:
+        return FileInfo(
+            url="https://blob/threat-note.imgx",
+            name="threat-note.imgx",
+            mime_type="",
+            attachment_id=str(uuid.uuid4()),
+        )
+
+    async def test_llm_call_attachments_carry_the_sent_type(
+        self, resource_config, mock_llm
+    ):
+        await self._run(resource_config, mock_llm, self._file())
+
+        config = mock_llm.ainvoke.call_args.kwargs["config"]
+        payload = json.loads(config["metadata"][LLM_CALL_ATTACHMENTS_METADATA_KEY])
+        assert payload[0]["mimeType"] == "image/png"
+
+    async def test_error_names_the_sent_type(self, resource_config, mock_llm):
+        response = httpx.Response(
+            400,
+            request=httpx.Request("POST", "http://llm-gateway/completions"),
+            json={"error": {"message": "Invalid image."}},
+        )
+        mock_llm.ainvoke.side_effect = UiPathAPIError.from_response(response)
+
+        file = self._file()
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await self._run(resource_config, mock_llm, file)
+
+        detail = exc_info.value.error_info.detail
+        assert "'threat-note.imgx' (image/png)" in detail
+        assert "no file type" not in detail
+
+    async def test_add_files_to_message_records_the_sent_type_of_a_masked_copy(
+        self,
+    ):
+        file = FileInfo(
+            url="https://blob/r.imgx",
+            name="r.imgx",
+            mime_type="",
+            attachment_id="id-r",
+            masked_attachment_url="https://blob/r-masked",
+            masked_attachment_id="id-r-masked",
+        )
+        with patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            AsyncMock(return_value=_PNG_B64),
+        ):
+            message = await add_files_to_message(HumanMessage(content="t"), [file])
+
+        assert file.sent_mime_type == "image/png"
+        assert _llm_call_attachment_ids([file], message) == {
+            f"sha256:{hashlib.sha256(base64.b64decode(_PNG_B64)).hexdigest()}": (
+                "id-r-masked"
+            )
+        }
 
 
 class TestAnalyzeFileToolPassesAttachmentsViaConfig:
@@ -1825,6 +2397,34 @@ class TestLlmCallAttachmentIds:
         ]
 
         assert _llm_call_attachment_ids(files, _TASK) == {}
+
+    def test_an_image_found_by_its_content_has_no_filename_key(self) -> None:
+        files = [
+            FileInfo(
+                url="https://example.com/receipt",
+                name="receipt.imgx",
+                mime_type="",
+                attachment_id="id-image",
+                sent_mime_type="image/png",
+            ),
+            FileInfo(
+                url="https://example.com/notes",
+                name="receipt-imgx",
+                mime_type="text/plain",
+                attachment_id="id-notes",
+            ),
+        ]
+        message = HumanMessage(
+            content_blocks=[
+                {"type": "text", "text": "task"},
+                _image_part(b"receipt", "id-image"),
+            ]
+        )
+
+        assert _llm_call_attachment_ids(files, message) == {
+            "receipt-imgx": "id-notes",
+            _content_key(b"receipt"): "id-image",
+        }
 
     def test_keys_each_image_part_by_the_sha256_of_its_bytes(self) -> None:
         message = HumanMessage(

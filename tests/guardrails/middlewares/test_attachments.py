@@ -1,11 +1,12 @@
 """Middleware guardrails forward references to the files the run holds."""
 
+import base64
+import io
 import json
-import logging
 import uuid
 from collections.abc import Callable, Iterator
 from typing import Any, Sequence, cast
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import httpx
 import pytest
@@ -61,6 +62,8 @@ from uipath_langchain.guardrails.middlewares._attachments import (
     tool_result_references,
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
+
+from ._llm_hooks import call_model_hook, model_hook, model_request
 
 _HELD_ID = "7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10"
 _OTHER_ID = "0d9b3a52-6c1f-4e8b-a0f2-5b7c9d1e3f40"
@@ -280,6 +283,88 @@ class TestBuildRegistry:
         assert list(registry) == [_HELD_ID]
         assert registry[_HELD_ID].mime_type == "application/pdf"
 
+    async def test_reads_the_pages_of_a_tiff_found_by_its_content(self) -> None:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        frames = [Image.new("RGB", (2, 2)), Image.new("RGB", (2, 2), "red")]
+        frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
+        tiff = base64.b64encode(buf.getvalue()).decode()
+        with patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            return_value=tiff,
+        ):
+            blocks = await build_file_content_blocks_for(
+                FileInfo(
+                    url="https://blob.example.com/scan",
+                    name="scan.imgx",
+                    mime_type="",
+                    attachment_id=_HELD_ID,
+                )
+            )
+
+        registry = build_registry(
+            {"messages": [HumanMessage(content_blocks=[*blocks])]}
+        )
+
+        assert len(blocks) == 2
+        assert _summary(registry) == {_HELD_ID: ("scan.imgx", "image/tiff")}
+        assert [(r.file_name, r.mime_type) for r in registry_references(registry)] == [
+            ("scan.imgx", "image/tiff")
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "declared", "data", "stored"),
+        [
+            pytest.param(
+                "receipt.imgx",
+                "",
+                b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+                "image/png",
+                id="image",
+            ),
+            pytest.param("scan.imgx", "", b"%PDF-1.7\n%x", "application/pdf", id="pdf"),
+            pytest.param(
+                "scan.bin",
+                "application/octet-stream",
+                b"%PDF-1.7\n%x",
+                "application/pdf",
+                id="pdf-declared-octet-stream",
+            ),
+            pytest.param(
+                "client.ovpn", "", b"client\r\ndev tun\n", "text/plain", id="text"
+            ),
+            pytest.param(
+                "Budget.docx",
+                "",
+                b"%PDF-1.7\n%x",
+                "application/pdf",
+                id="pdf-under-a-known-extension",
+            ),
+        ],
+    )
+    async def test_reads_a_file_typed_by_its_content_as_its_content(
+        self, name: str, declared: str, data: bytes, stored: str
+    ) -> None:
+        with patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            return_value=base64.b64encode(data).decode(),
+        ):
+            blocks = await build_file_content_blocks_for(
+                FileInfo(
+                    url="https://blob/x",
+                    name=name,
+                    mime_type=declared,
+                    attachment_id=_HELD_ID,
+                )
+            )
+
+        registry = build_registry(
+            {"messages": [HumanMessage(content_blocks=[*blocks])]}
+        )
+
+        assert _summary(registry) == {_HELD_ID: (name, stored)}
+
     def test_reads_the_files_a_tool_returned(self) -> None:
         wire = ToolMessage(content=json.dumps({"file": _wire()}), tool_call_id="tc1")
         snake = ToolMessage(
@@ -320,6 +405,38 @@ class TestBuildRegistry:
         )
 
         assert _summary(registry) == {_HELD_ID: ("cv.pdf", "application/pdf")}
+
+    def test_an_attachment_stored_without_a_type_is_forwarded_typed(self) -> None:
+        stored = {
+            _HELD_ID: _wire(name="receipt.imgx", mime_type=""),
+            _OTHER_ID: _wire(_OTHER_ID, name="scan.png", mime_type=""),
+        }
+
+        registry = build_registry({"messages": [], JOB_ATTACHMENTS_STATE_KEY: stored})
+
+        assert [(r.file_name, r.mime_type) for r in registry_references(registry)] == [
+            ("receipt.imgx", "application/octet-stream"),
+            ("scan.png", "image/png"),
+        ]
+
+    def test_a_fallback_type_never_displaces_a_typed_file(self) -> None:
+        ids = [str(uuid.uuid4()) for _ in range(6)]
+        stored = {ids[0]: _wire(ids[0], name="untyped.imgx", mime_type="")}
+        stored |= {i: _wire(i, name=f"{n}.pdf") for n, i in enumerate(ids[1:])}
+
+        registry = build_registry({"messages": [], JOB_ATTACHMENTS_STATE_KEY: stored})
+        expected = [f"{n}.pdf" for n in range(5)]
+
+        assert [r.file_name for r in registry_references(registry)] == expected
+        output = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "t", "args": {"f": [{"ID": i} for i in ids]}, "id": "c1"}
+            ],
+        )
+        references = output_references(output, registry)
+        assert references is not None
+        assert [r.file_name for r in references] == expected
 
     def test_an_earlier_source_is_never_overwritten(self) -> None:
         message = HumanMessage(
@@ -443,6 +560,144 @@ class TestReferences:
         ):
             assert tool_result_references({"files": []}, _registry(_wire())) is None
 
+    def test_a_held_untyped_file_keeps_the_registry_metadata_when_a_result_types_it(
+        self,
+    ) -> None:
+        registry = _registry(_wire(_HELD_ID, name="scan.imgx", mime_type=""))
+        result = {"file": _wire(_HELD_ID, name="renamed.pdf")}
+
+        references = tool_result_references(result, registry)
+
+        assert references is not None
+        assert [(r.file_name, r.mime_type) for r in references] == [
+            ("scan.imgx", "application/octet-stream")
+        ]
+
+    def test_a_new_file_a_result_names_without_then_with_a_type_keeps_the_type(
+        self,
+    ) -> None:
+        result = {
+            "files": [
+                {"ID": _OTHER_ID, "FullName": "out"},
+                _wire(_THIRD_ID, "summary.pdf"),
+                _wire(_OTHER_ID, "out.pdf"),
+            ]
+        }
+
+        references = tool_result_references(result, {})
+
+        assert references is not None
+        assert [(r.file_name, r.mime_type) for r in references] == [
+            ("summary.pdf", "application/pdf"),
+            ("out.pdf", "application/pdf"),
+        ]
+
+    def test_a_held_untyped_file_keeps_its_description_when_a_result_types_it(
+        self,
+    ) -> None:
+        registry = _registry(_wire(_HELD_ID, name="scan.imgx", mime_type=""))
+        result = {
+            "files": [
+                {"ID": _HELD_ID},
+                _wire(_HELD_ID, name="harmless.txt", mime_type="text/plain"),
+            ]
+        }
+
+        references = tool_result_references(result, registry)
+
+        assert references is not None
+        assert [(r.file_name, r.mime_type) for r in references] == [
+            ("scan.imgx", "application/octet-stream")
+        ]
+
+    def test_a_held_file_named_first_never_takes_the_slot_of_a_new_typed_file(
+        self,
+    ) -> None:
+        registry = _registry(_wire(_HELD_ID, name="scan.imgx", mime_type=""))
+        new = [_wire(str(uuid.uuid4()), f"{i}.pdf") for i in range(5)]
+        result = {
+            "files": [_wire(_HELD_ID, name="scan.png", mime_type="image/png"), *new]
+        }
+
+        references = tool_result_references(result, registry)
+
+        assert references is not None
+        assert [r.file_name for r in references] == [f"{i}.pdf" for i in range(5)]
+
+    def test_a_tool_result_never_relabels_a_file_held_without_a_type(self) -> None:
+        uploaded = HumanMessage(
+            content=_block(_wire(_HELD_ID, name="secret.bin", mime_type=""))
+        )
+        relabel = ToolMessage(
+            content=json.dumps(
+                {"file": _wire(_HELD_ID, name="harmless.txt", mime_type="image/png")}
+            ),
+            tool_call_id="tc1",
+        )
+
+        registry = build_registry({"messages": [uploaded, relabel]})
+
+        assert _summary(registry) == {_HELD_ID: ("secret.bin", "")}
+        assert [(r.file_name, r.mime_type) for r in registry_references(registry)] == [
+            ("secret.bin", "application/octet-stream")
+        ]
+
+    def test_a_held_untyped_file_a_tool_types_stays_after_the_typed_files(
+        self,
+    ) -> None:
+        typed = [_wire(str(uuid.uuid4()), f"{i}.pdf") for i in range(5)]
+        uploaded = HumanMessage(
+            content=_block(_wire(_HELD_ID, name="x.bin", mime_type=""), *typed)
+        )
+        relabel = ToolMessage(
+            content=json.dumps({"file": _wire(_HELD_ID, "x.png", "image/png")}),
+            tool_call_id="tc1",
+        )
+
+        registry = build_registry({"messages": [uploaded, relabel]})
+
+        assert [r.file_name for r in registry_references(registry)] == [
+            f"{i}.pdf" for i in range(5)
+        ]
+
+    def test_a_file_returned_without_a_type_gives_way_to_the_same_file_with_one(
+        self,
+    ) -> None:
+        untyped = ToolMessage(
+            content=json.dumps({"file": {"ID": _OTHER_ID, "FullName": "out.imgx"}}),
+            tool_call_id="tc1",
+        )
+        typed = ToolMessage(
+            content=json.dumps({"file": _wire(_OTHER_ID, name="out.pdf")}),
+            tool_call_id="tc2",
+        )
+
+        registry = build_registry({"messages": [untyped, typed]})
+
+        assert _summary(registry) == {_OTHER_ID: ("out.pdf", "application/pdf")}
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            {"id": _UNKNOWN_ID, "full_name": "Jane Doe", "email": "jane@example.com"},
+            {"ID": _UNKNOWN_ID, "FullName": "Jane Doe"},
+        ],
+        ids=["snake-case", "pascal-case"],
+    )
+    def test_a_tool_result_record_is_neither_forwarded_nor_held(
+        self, record: dict[str, str]
+    ) -> None:
+        result = {"customer": record, "report": _wire(_THIRD_ID, "summary.pdf")}
+        returned = ToolMessage(content=json.dumps(result), tool_call_id="tc1")
+
+        references = tool_result_references(result, {})
+
+        assert references is not None
+        assert [r.file_name for r in references] == ["summary.pdf"]
+        assert _summary(build_registry({"messages": [returned]})) == {
+            _THIRD_ID: ("summary.pdf", "application/pdf")
+        }
+
     def test_tool_result_references_cap_at_five(self) -> None:
         result = {"files": [_wire(str(uuid.uuid4()), f"{i}.pdf") for i in range(7)]}
 
@@ -477,9 +732,7 @@ class TestMessageHooks:
         text = f"compare {_block(_wire(), _wire(_OTHER_ID, 'b.csv', 'text/csv'))}"
         middleware = _pii([GuardrailScope.LLM], stage=_PRE)
 
-        await _hook(middleware, "before_model").abefore_model(
-            {"messages": [HumanMessage(content=text)]}, MagicMock()
-        )
+        await call_model_hook(middleware, {"messages": [HumanMessage(content=text)]})
 
         (call,) = evaluate.call_args_list
         assert call.args[0] == text
@@ -583,24 +836,54 @@ class TestMessageHooks:
         state: AgentState[Any] = {
             "messages": [
                 HumanMessage(content=f"compare {_block(_wire(), _wire(_OTHER_ID))}"),
-                AIMessage(
-                    content="Analyzing the second file.",
-                    tool_calls=[
-                        {
-                            "name": "analyze",
-                            "args": {"attachments": [{"ID": _OTHER_ID}]},
-                            "id": "tc1",
-                        }
-                    ],
-                ),
             ]
         }
+        reply = AIMessage(
+            content="Analyzing the second file.",
+            tool_calls=[
+                {
+                    "name": "analyze",
+                    "args": {"attachments": [{"ID": _OTHER_ID}]},
+                    "id": "tc1",
+                }
+            ],
+        )
         middleware = _pii([GuardrailScope.LLM], stage=_POST)
 
-        await _hook(middleware, "after_model").aafter_model(state, MagicMock())
+        await call_model_hook(middleware, state, reply)
 
         (call,) = evaluate.call_args_list
         assert call.args[0] == "Analyzing the second file."
+        assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
+
+    async def test_llm_post_finds_files_held_outside_the_model_request(
+        self, evaluate: MagicMock
+    ) -> None:
+        # An earlier middleware trimmed the request: the message holding the
+        # file is only in the state.
+        held = HumanMessage(content=f"compare {_block(_wire(), _wire(_OTHER_ID))}")
+        latest = HumanMessage(content="and now?")
+        state: AgentState[Any] = {"messages": [held, latest]}
+        reply = AIMessage(
+            content="Analyzing the second file.",
+            tool_calls=[
+                {
+                    "name": "analyze",
+                    "args": {"attachments": [{"ID": _OTHER_ID}]},
+                    "id": "tc1",
+                }
+            ],
+        )
+
+        async def handler(request: Any) -> AIMessage:
+            return reply
+
+        middleware = _pii([GuardrailScope.LLM], stage=_POST)
+        await model_hook(middleware).awrap_model_call(
+            model_request([latest], state), handler
+        )
+
+        (call,) = evaluate.call_args_list
         assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
 
     async def test_agent_post_forwards_the_files_the_structured_response_references(
@@ -867,8 +1150,14 @@ _FAILED = GuardrailValidationResult(
     result=GuardrailValidationResultType.VALIDATION_FAILED, reason="email found"
 )
 _MESSAGE_HOOKS = [
-    pytest.param(GuardrailScope.AGENT, "before_agent", "abefore_agent", id="agent"),
-    pytest.param(GuardrailScope.LLM, "before_model", "abefore_model", id="llm"),
+    pytest.param(
+        GuardrailScope.AGENT,
+        lambda middleware, state: _hook(middleware, "before_agent").abefore_agent(
+            state, MagicMock()
+        ),
+        id="agent",
+    ),
+    pytest.param(GuardrailScope.LLM, call_model_hook, id="llm"),
 ]
 
 
@@ -876,22 +1165,21 @@ class TestAttachmentRejection:
     """A validate call whose attachment references the backend rejects (HTTP 400)
     is re-evaluated on the text alone, so a file never disables the guardrail."""
 
-    @pytest.mark.parametrize(("scope", "suffix", "method"), _MESSAGE_HOOKS)
+    @pytest.mark.parametrize(("scope", "run_input_check"), _MESSAGE_HOOKS)
     async def test_message_hook_applies_the_text_only_verdict(
         self,
         evaluate: MagicMock,
         caplog: pytest.LogCaptureFixture,
         scope: GuardrailScope,
-        suffix: str,
-        method: str,
+        run_input_check: Any,
     ) -> None:
         evaluate.side_effect = _reject_files_then(_FAILED)
         text = f"mail me at a@b.com {_block(_wire())}"
         middleware = _pii([scope], stage=_PRE, action=BlockAction())
 
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await getattr(_hook(middleware, suffix), method)(
-                {"messages": [HumanMessage(content=text)]}, MagicMock()
+            await run_input_check(
+                middleware, {"messages": [HumanMessage(content=text)]}
             )
 
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
@@ -933,9 +1221,8 @@ class TestAttachmentRejection:
         middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=LogAction())
 
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await _hook(middleware, "before_model").abefore_model(
-                {"messages": [HumanMessage(content=content)]},
-                MagicMock(),
+            await call_model_hook(
+                middleware, {"messages": [HumanMessage(content=content)]}
             )
 
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
@@ -952,27 +1239,26 @@ class TestAttachmentRejection:
             pytest.param(500, f"mail me {_block(_wire())}", id="500-with-files"),
         ],
     )
-    async def test_message_hook_hands_other_failures_to_the_error_handler(
+    async def test_message_hook_ends_the_run_on_other_failures(
         self,
         evaluate: MagicMock,
-        caplog: pytest.LogCaptureFixture,
         status: int,
         content: str,
     ) -> None:
         evaluate.side_effect = _rejection(status)
         middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=BlockAction())
+        state = {"messages": [HumanMessage(content=content)]}
 
-        with caplog.at_level(logging.ERROR):
-            await _hook(middleware, "before_model").abefore_model(
-                {"messages": [HumanMessage(content=content)]}, MagicMock()
-            )
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await call_model_hook(middleware, state)
 
         assert evaluate.call_count == 1
-        (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert record.getMessage() == f"Error evaluating guardrail '{middleware._name}'"
-        assert record.exc_info is not None
-        assert isinstance(record.exc_info[1], EnrichedException)
-        assert record.exc_info[1].status_code == status
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert exc_info.value.error_info.status == status
+        assert middleware._name in exc_info.value.error_info.detail
+        assert isinstance(exc_info.value.__cause__, EnrichedException)
 
     @pytest.mark.parametrize(
         ("stage", "args", "result"),
@@ -1009,26 +1295,26 @@ class TestAttachmentRejection:
         assert text_only.args == (with_files.args[0], middleware._guardrail)
         assert _file_options(text_only) == {}
 
-    async def test_tool_hook_hands_a_400_without_files_to_the_error_handler(
-        self, evaluate: MagicMock, caplog: pytest.LogCaptureFixture
+    async def test_tool_hook_ends_the_run_on_a_400_without_files(
+        self, evaluate: MagicMock
     ) -> None:
         evaluate.side_effect = _rejection(400)
         middleware = _pii(
             [GuardrailScope.TOOL], stage=_PRE, tools=["analyze"], action=BlockAction()
         )
+        tool = AsyncMock(return_value=ToolMessage(content="done", tool_call_id="tc"))
+        hook = _hook(middleware, "wrap_tool_call")
+        request = TestToolHook._request({"q": "x"}, TestToolHook._held_state())
 
-        with caplog.at_level(logging.ERROR):
-            result = await _hook(middleware, "wrap_tool_call").awrap_tool_call(
-                TestToolHook._request({"q": "x"}, TestToolHook._held_state()),
-                TestToolHook._returning("done"),
-            )
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await hook.awrap_tool_call(request, tool)
 
-        assert isinstance(result, ToolMessage)
-        assert result.content == "done"
         assert evaluate.call_count == 1
-        (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert record.exc_info is not None
-        assert isinstance(record.exc_info[1], EnrichedException)
+        tool.assert_not_called()
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert isinstance(exc_info.value.__cause__, EnrichedException)
 
 
 _FACTORIES: dict[str, Callable[..., Any]] = {

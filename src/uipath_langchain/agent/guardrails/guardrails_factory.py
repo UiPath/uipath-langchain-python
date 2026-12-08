@@ -1,4 +1,3 @@
-import logging
 import re
 from typing import Callable, Sequence
 
@@ -33,6 +32,7 @@ from uipath.core.guardrails import (
     WordRule,
 )
 from uipath.platform.guardrails import BaseGuardrail, GuardrailScope
+from uipath.platform.guardrails.decorators import LoggingSeverityLevel
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
@@ -501,6 +501,40 @@ def _convert_agent_custom_guardrail_to_deterministic(
     )
 
 
+_SEVERITY_LEVELS = {
+    AgentGuardrailSeverityLevel.ERROR: LoggingSeverityLevel.ERROR,
+    AgentGuardrailSeverityLevel.WARNING: LoggingSeverityLevel.WARNING,
+    AgentGuardrailSeverityLevel.INFO: LoggingSeverityLevel.INFO,
+}
+
+
+def log_severity_level(
+    severity_level: AgentGuardrailSeverityLevel,
+) -> LoggingSeverityLevel:
+    """The logging level for an ``agent.json`` Log action's severity."""
+    return _SEVERITY_LEVELS.get(severity_level, LoggingSeverityLevel.INFO)
+
+
+def _require_tool_scope(guardrail: DeterministicGuardrail) -> None:
+    """Raise if a deterministic guardrail has any scope other than TOOL."""
+    non_tool_scopes = [
+        scope
+        for scope in (
+            guardrail.selector.scopes if guardrail.selector is not None else []
+        )
+        if scope != GuardrailScope.TOOL
+    ]
+    if non_tool_scopes:
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+            title="Invalid guardrail scope",
+            detail=f"Deterministic guardrail '{guardrail.name}' can only be used with TOOL scope. "
+            f"Found invalid scopes: {[scope.name for scope in non_tool_scopes]}. "
+            f"Please configure this guardrail to use only TOOL scope.",
+            category=UiPathErrorCategory.USER,
+        )
+
+
 def build_guardrails_with_actions(
     guardrails: Sequence[AgentGuardrail] | None, tools: list[BaseTool]
 ) -> list[tuple[BaseGuardrail, GuardrailAction]]:
@@ -525,26 +559,7 @@ def build_guardrails_with_actions(
             converted_guardrail = _convert_agent_custom_guardrail_to_deterministic(
                 guardrail, tools
             )
-            # Validate that DeterministicGuardrails only have TOOL scope
-            non_tool_scopes = [
-                scope
-                for scope in (
-                    converted_guardrail.selector.scopes
-                    if converted_guardrail.selector is not None
-                    else []
-                )
-                if scope != GuardrailScope.TOOL
-            ]
-
-            if non_tool_scopes:
-                raise AgentStartupError(
-                    code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
-                    title="Invalid guardrail scope",
-                    detail=f"Deterministic guardrail '{converted_guardrail.name}' can only be used with TOOL scope. "
-                    f"Found invalid scopes: {[scope.name for scope in non_tool_scopes]}. "
-                    f"Please configure this guardrail to use only TOOL scope.",
-                    category=UiPathErrorCategory.USER,
-                )
+            _require_tool_scope(converted_guardrail)
         else:
             converted_guardrail = guardrail
             _sanitize_selector_tool_names(converted_guardrail.selector)
@@ -554,12 +569,7 @@ def build_guardrails_with_actions(
         if isinstance(action, AgentGuardrailBlockAction):
             result.append((converted_guardrail, BlockAction(action.reason)))
         elif isinstance(action, AgentGuardrailLogAction):
-            severity_level_map = {
-                AgentGuardrailSeverityLevel.ERROR: logging.ERROR,
-                AgentGuardrailSeverityLevel.WARNING: logging.WARNING,
-                AgentGuardrailSeverityLevel.INFO: logging.INFO,
-            }
-            level = severity_level_map.get(action.severity_level, logging.INFO)
+            level = log_severity_level(action.severity_level)
             result.append(
                 (
                     converted_guardrail,
