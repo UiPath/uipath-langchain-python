@@ -228,7 +228,7 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         self.initial_message_count_key = initial_message_count_key
         annotations: dict[str, Any] = {
             _SUBAGENT_ITERATIONS_KEY: NotRequired[
-                Annotated[int, operator.add, PrivateStateAttr]
+                Annotated[int, PrivateStateAttr, operator.add]
             ]
         }
         if initial_message_count_key is not None:
