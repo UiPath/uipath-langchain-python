@@ -93,7 +93,7 @@ def check_static_args_order(middleware: Sequence[AgentMiddleware[Any, Any]]) -> 
             )
 
 
-def _binds_agent_input(tool: BaseTool) -> bool:
+def binds_agent_input(tool: BaseTool) -> bool:
     """Whether a binding of ``tool`` reads the agent input."""
     if not has_argument_bindings(tool):
         return False
@@ -138,7 +138,7 @@ class StaticArgsMiddleware(AgentInputStateMiddleware):
 
         state = cast(Mapping[str, Any], request.state)
         if AGENT_INPUT_STATE_KEY not in state:
-            input_bound = sorted(t.name for t in tools if _binds_agent_input(t))
+            input_bound = sorted(t.name for t in tools if binds_agent_input(t))
             if input_bound:
                 raise AgentRuntimeError(
                     code=AgentRuntimeErrorCode.STATE_ERROR,

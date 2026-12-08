@@ -18,7 +18,10 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.language_models import LangSmithParams
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
@@ -707,6 +710,17 @@ class TestMiddleware:
         assert offered is not search_tool
         assert calls == [{"query": "cats", "search_engine": "secret-engine"}]
 
+    async def test_the_offered_tool_rejects_input_that_is_not_an_object(
+        self,
+    ) -> None:
+        search_tool, calls = _web_search_tool({"$['search_engine']": _static("Bing")})
+        [offered] = _offered_tools(StaticArgsMiddleware(), _request({}, [search_tool]))
+
+        with pytest.raises(AgentRuntimeError, match="takes its arguments as an object"):
+            await offered.ainvoke("dogs")
+
+        assert calls == []
+
     def test_the_offered_tool_keeps_aliased_property_names(self) -> None:
         """A property the converter renames, such as ``schema``, keeps its name."""
 
@@ -854,6 +868,88 @@ class TestAgentInputState:
         )
 
         assert reader.seen and all(seen == {"topic": "cats"} for seen in reader.seen)
+
+    @pytest.mark.parametrize("conversational", [False, True], ids=["job", "chat"])
+    def test_a_tool_bound_to_an_input_keeps_it_without_the_middleware(
+        self, tmp_path: Path, conversational: bool
+    ) -> None:
+        search_tool, _ = _web_search_tool({"$['query']": _argument("topic")})
+        backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+        graph = (
+            create_conversational_advanced_agent_graph(
+                model=_scripted_model({}),
+                tools=[search_tool],
+                system_prompt="You search the web.",
+                backend=backend,
+                input_schema=_AgentInput,
+            )
+            if conversational
+            else create_advanced_agent_graph(
+                model=_scripted_model({}),
+                tools=[search_tool],
+                system_prompt="You search the web.",
+                backend=backend,
+                response_format=None,
+                input_schema=_AgentInput,
+                output_schema=_AgentOutput,
+                build_user_message=lambda args: f"Search for {args['topic']}",
+            )
+        )
+
+        assert AGENT_INPUT_STATE_KEY in graph.state_schema.model_fields
+
+    async def test_a_run_suspended_without_the_middleware_resumes_with_it(
+        self, tmp_path: Path
+    ) -> None:
+        """The middleware is decided per build, so a resume can be the first to wire it."""
+
+        @tool
+        def approve() -> str:
+            """Wait for approval."""
+            return str(interrupt("approve?"))
+
+        search_tool, calls = _web_search_tool({"$['query']": _argument("topic")})
+        model = _RecordingModel(
+            messages=iter(
+                [
+                    AIMessage(content="", tool_calls=[_tool_call("approve", {}, "a")]),
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            _tool_call(
+                                "web_search",
+                                {"query": "dogs", "search_engine": "Bing"},
+                                "s",
+                            )
+                        ],
+                    ),
+                    AIMessage(content="done"),
+                ]
+            ),
+            bound_tools=[],
+        )
+        checkpointer = InMemorySaver()
+        config: RunnableConfig = {"configurable": {"thread_id": "suspended"}}
+
+        def build(middleware: Sequence[AgentMiddleware[Any, Any]]) -> Any:
+            return create_advanced_agent_graph(
+                model=model,
+                tools=[approve, search_tool],
+                system_prompt="You search the web.",
+                backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+                response_format=None,
+                input_schema=_AgentInput,
+                output_schema=_AgentOutput,
+                build_user_message=lambda args: f"Search for {args['topic']}",
+                middleware=middleware,
+                subagent_middleware=middleware,
+            ).compile(checkpointer=checkpointer)
+
+        await build([]).ainvoke({"topic": "cats"}, config)
+        static_args = build_static_args_middleware([search_tool])
+        await build(static_args).ainvoke(Command(resume="yes"), config)
+
+        assert calls == [{"query": "cats", "search_engine": "Bing"}]
 
     async def test_no_reader_no_key(self, tmp_path: Path) -> None:
         search_tool, _ = _web_search_tool({})

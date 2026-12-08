@@ -380,9 +380,14 @@ class _ToolWithBoundArguments(BaseTool):
 
     def _with_bound_values(self, tool_input: str | dict[str, Any]) -> dict[str, Any]:
         if not isinstance(tool_input, dict):
-            raise ValueError(
-                f"Tool '{self.name}' takes its arguments as an object, "
-                f"not {type(tool_input).__name__}"
+            raise AgentRuntimeError(
+                code=AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT,
+                title=f"Invalid input for tool '{self.name}'",
+                detail=(
+                    f"Tool '{self.name}' takes its arguments as an object, "
+                    f"not {type(tool_input).__name__}."
+                ),
+                category=UiPathErrorCategory.USER,
             )
         return apply_static_args(self.bound_values, tool_input)
 

@@ -79,7 +79,7 @@ from .job_attachments_middleware import (
     JobAttachmentsMiddleware,
     dump_attachments,
 )
-from .static_args import check_static_args_order
+from .static_args import binds_agent_input, check_static_args_order
 from .tool_choice import ToolChoiceMiddleware
 from .types import (
     AdvancedAgentGraphState,
@@ -661,9 +661,11 @@ def create_advanced_agent(
     subagent, or a ``SubAgentMiddleware`` in ``middleware``, is rejected while
     ``built_in_tools`` is given: its subagents keep their own tools.
 
-    ``subagent_middleware`` goes on every declarative subagent. A
-    ``StaticArgsMiddleware`` in ``middleware`` must come before the code
-    interpreter's; see ``check_static_args_order``.
+    ``subagent_middleware`` goes on every declarative subagent, ahead of the
+    subagent's own middleware, so a code interpreter the subagent brings runs the
+    tools it offers. A ``StaticArgsMiddleware`` must come before the code
+    interpreter's, in ``middleware`` and in every subagent; see
+    ``check_static_args_order``.
     """
     check_static_args_order(middleware)
     tools = [
@@ -688,17 +690,21 @@ def create_advanced_agent(
     main_budget, subagent_budget = _iteration_budget_middleware(
         max_iterations, initial_message_count_key
     )
+    resolved_subagents = _resolve_subagent_specs(
+        subagents,
+        tools,
+        skills,
+        shared_middleware,
+        leading_middleware=[*subagent_budget, *tool_filter, *subagent_middleware],
+    )
+    for spec in resolved_subagents:
+        if not _is_opaque(spec):
+            check_static_args_order(spec.get("middleware", []))
     return _create_deep_agent(
         model=model,
         system_prompt=system_prompt,
         tools=list(tools),
-        subagents=_resolve_subagent_specs(
-            subagents,
-            tools,
-            skills,
-            [*subagent_budget, *subagent_middleware, *shared_middleware],
-            leading_middleware=tool_filter,
-        ),
+        subagents=resolved_subagents,
         backend=backend,
         response_format=response_format,
         memory=list(memory) or None,
@@ -715,6 +721,20 @@ def create_advanced_agent(
 
 def _reads_agent_input(middleware: Sequence[AgentMiddleware[Any, Any]]) -> bool:
     return any(isinstance(m, AgentInputStateMiddleware) for m in middleware)
+
+
+def _declaring_agent_input(
+    middleware: Sequence[AgentMiddleware[Any, Any]], tools: Sequence[BaseTool]
+) -> list[AgentMiddleware[Any, Any]]:
+    """``middleware``, declaring the agent input key when a tool binds agent inputs.
+
+    The key goes in state whether or not the static-args middleware is wired, so
+    a run checkpointed without it still holds the input when a build that wires
+    it resumes the run.
+    """
+    if _reads_agent_input(middleware) or not any(map(binds_agent_input, tools)):
+        return list(middleware)
+    return [AgentInputStateMiddleware(), *middleware]
 
 
 def create_advanced_agent_graph(
@@ -756,9 +776,12 @@ def create_advanced_agent_graph(
     subagent.
 
     When ``middleware`` holds an ``AgentInputStateMiddleware``, such as the
-    static-args middleware, the invocation's input is kept in the agent's state,
-    which deepagents also hands to every subagent.
+    static-args middleware, or a tool binds an argument to an agent input, the
+    invocation's input is kept in the agent's state, which deepagents also hands to
+    every subagent.
     """
+    middleware = _declaring_agent_input(middleware, tools)
+    subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
     memory_sources = (
         [MEMORY_INDEX_VIRTUAL_PATH] if isinstance(backend, FilesystemBackend) else []
     )
@@ -926,9 +949,12 @@ def create_conversational_advanced_agent_graph(
     subagent.
 
     When ``middleware`` holds an ``AgentInputStateMiddleware``, such as the
-    static-args middleware, the exchange's input is kept in the agent's state,
-    which deepagents also hands to every subagent.
+    static-args middleware, or a tool binds an argument to an agent input, the
+    exchange's input is kept in the agent's state, which deepagents also hands to
+    every subagent.
     """
+    middleware = _declaring_agent_input(middleware, tools)
+    subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
     memory_sources = (
         [MEMORY_INDEX_VIRTUAL_PATH] if isinstance(backend, FilesystemBackend) else []
     )

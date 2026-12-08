@@ -56,8 +56,18 @@ def _tool(name: str, *, suspends: bool = False) -> BaseTool:
     )
 
 
-def _bound_tool(name: str) -> BaseTool:
-    """A search tool whose ``engine`` argument is pinned to ``Google``."""
+def _bound_tool(name: str, results: list[str] | None = None) -> BaseTool:
+    """A search tool whose ``engine`` argument is pinned to ``Google``.
+
+    Each result it returns is also appended to ``results``, when given.
+    """
+
+    def search(query: str, engine: str) -> str:
+        result = f"{query} via {engine}"
+        if results is not None:
+            results.append(result)
+        return result
+
     return StructuredToolWithArgumentProperties(
         name=name,
         description=f"tool {name}",
@@ -66,7 +76,7 @@ def _bound_tool(name: str) -> BaseTool:
             "properties": {"query": {"type": "string"}, "engine": {"type": "string"}},
             "required": ["query", "engine"],
         },
-        func=lambda query, engine: f"{query} via {engine}",
+        func=search,
         output_type=None,
         argument_properties={
             "$['engine']": AgentToolStaticArgumentProperties(
@@ -510,6 +520,66 @@ def test_static_args_after_the_code_interpreter_is_rejected(tmp_path: Path) -> N
                 *build_code_interpreter_middleware([search]),
                 *build_static_args_middleware([search]),
             ],
+        )
+
+
+def test_a_subagent_code_interpreter_runs_the_bound_tool(tmp_path: Path) -> None:
+    """A subagent's own code interpreter runs inside the subagent middleware."""
+    results: list[str] = []
+    search = _bound_tool("web_search", results)
+    static_args = build_static_args_middleware([search])
+    task_call = {"description": "search cats", "subagent_type": "searcher"}
+    model = _ScriptedModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "task", "args": task_call, "id": "t1"}],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "eval", "args": {"code": _BOUND_SEARCH_JS}, "id": "c1"}
+                    ],
+                ),
+                AIMessage(content="found"),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    graph = create_advanced_agent(
+        model=model,
+        tools=[search],
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        subagents=[
+            _subagent(
+                "searcher", middleware=build_code_interpreter_middleware([search])
+            )
+        ],
+        middleware=static_args,
+        subagent_middleware=static_args,
+    )
+
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
+
+    assert results == ["cats via Google"]
+
+
+def test_static_args_after_a_subagent_code_interpreter_is_rejected(
+    tmp_path: Path,
+) -> None:
+    search = _bound_tool("web_search")
+    out_of_order = [
+        *build_code_interpreter_middleware([search]),
+        *build_static_args_middleware([search]),
+    ]
+
+    with pytest.raises(AgentStartupError, match="before the code interpreter"):
+        create_advanced_agent(
+            model=_ScriptedModel(messages=iter([])),
+            tools=[search],
+            backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+            subagents=[_subagent("searcher", middleware=out_of_order)],
         )
 
 
