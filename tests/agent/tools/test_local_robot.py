@@ -815,7 +815,11 @@ class TestResolveToolFromSubgraph:
 
         from langchain_core.tools import BaseTool
         from langgraph._internal._runnable import RunnableCallable
-        from langgraph.graph.state import END, START, StateGraph  # type: ignore[attr-defined]
+        from langgraph.graph.state import (  # type: ignore[attr-defined]
+            END,
+            START,
+            StateGraph,
+        )
 
         from uipath_langchain.agent.tools.tool_node import _resolve_tool_from_subgraph
 
@@ -843,7 +847,11 @@ class TestResolveToolFromSubgraph:
         from typing import TypedDict
 
         from langgraph._internal._runnable import RunnableCallable
-        from langgraph.graph.state import END, START, StateGraph  # type: ignore[attr-defined]
+        from langgraph.graph.state import (  # type: ignore[attr-defined]
+            END,
+            START,
+            StateGraph,
+        )
 
         class S(TypedDict):
             x: str
