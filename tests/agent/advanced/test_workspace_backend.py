@@ -1,7 +1,10 @@
 import logging
+import shutil
 import tempfile
+import threading
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, Iterator, TypedDict
 
 import pytest
@@ -288,6 +291,49 @@ async def test_disposing_an_unmanaged_run_deletes_only_its_folder(
     finally:
         await second_runtime.dispose()
     assert not second.exists()
+
+
+async def test_disposing_a_runtime_keeps_the_folder_of_another_with_the_same_id(
+    temp_folders: Path,
+) -> None:
+    graph = _recording_graph(UiPathWorkspaceBackend())
+    first_runtime, first = await _unmanaged_run(graph, "default")
+    second_runtime, second = await _unmanaged_run(graph, "default")
+
+    await first_runtime.dispose()
+    try:
+        assert not first.exists()
+        assert (second / "notes.md").read_text() == "draft"
+    finally:
+        await second_runtime.dispose()
+    assert not second.exists()
+
+
+async def test_a_folder_that_failed_to_delete_is_deleted_on_the_next_dispose(
+    temp_folders: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delete_threads: list[threading.Thread] = []
+
+    def locked_once(path: str) -> None:
+        delete_threads.append(threading.current_thread())
+        if len(delete_threads) == 1:
+            raise PermissionError(f"{path} is in use")
+        shutil.rmtree(path)
+
+    monkeypatch.setattr(
+        "uipath_langchain._utils._fallback_workspace.shutil",
+        SimpleNamespace(rmtree=locked_once),
+    )
+    runtime, folder = await _unmanaged_run(
+        _recording_graph(UiPathWorkspaceBackend()), "run-a"
+    )
+
+    await runtime.dispose()
+    assert (folder / "notes.md").read_text() == "draft"
+
+    await runtime.dispose()
+    assert not folder.exists()
+    assert threading.main_thread() not in delete_threads
 
 
 @pytest.fixture

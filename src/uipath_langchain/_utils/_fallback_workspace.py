@@ -9,6 +9,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+WORKSPACE_ID_KEY = "uipath_workspace_id"
+
 _folders: dict[str, Path] = {}
 _lock = threading.Lock()
 
@@ -35,15 +37,25 @@ def fallback_workspace(run_id: str) -> Path:
 
 
 def release_fallback_workspace(run_id: str) -> None:
-    """Delete the temporary folder of ``run_id``, if one was made."""
+    """Delete the temporary folder of ``run_id``, if one was made.
+
+    A folder that fails to delete stays registered, so a later release or the
+    sweep at exit tries again.
+    """
     with _lock:
-        folder = _folders.pop(run_id, None)
+        folder = _folders.get(run_id)
     if folder is None:
         return
     try:
         shutil.rmtree(folder)
+    except FileNotFoundError:
+        pass
     except OSError as exc:
         logger.warning("Could not delete workspace folder %s: %s", folder, exc)
+        return
+    with _lock:
+        if _folders.get(run_id) == folder:
+            del _folders[run_id]
 
 
 @atexit.register
