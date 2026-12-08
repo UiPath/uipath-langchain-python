@@ -1,4 +1,3 @@
-import asyncio
 import contextvars
 import logging
 import os
@@ -34,10 +33,6 @@ from uipath.runtime.events import (
 )
 from uipath.runtime.schema import UiPathRuntimeSchema
 
-from uipath_langchain._utils._fallback_workspace import (
-    WORKSPACE_ID_KEY,
-    release_fallback_workspace,
-)
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
@@ -145,7 +140,6 @@ class UiPathLangGraphRuntime:
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
         self._middleware_node_names: set[str] = self._detect_middleware_nodes()
-        self._workspace_id = uuid4()
 
     def _push_reference_context(self) -> "contextvars.Token[Any]":
         """Append this runtime's own entry to the ambient ReferenceContext.
@@ -423,10 +417,7 @@ class UiPathLangGraphRuntime:
     def _get_graph_config(self) -> RunnableConfig:
         """Build graph execution configuration."""
         graph_config: RunnableConfig = {
-            "configurable": {
-                "thread_id": self.runtime_id,
-                WORKSPACE_ID_KEY: self._workspace_id,
-            },
+            "configurable": {"thread_id": self.runtime_id},
             "callbacks": self.callbacks,
         }
         if self.metadata:
@@ -789,4 +780,4 @@ class UiPathLangGraphRuntime:
 
     async def dispose(self) -> None:
         """Cleanup runtime resources."""
-        await asyncio.to_thread(release_fallback_workspace, str(self._workspace_id))
+        pass

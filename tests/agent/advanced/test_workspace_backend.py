@@ -1,11 +1,10 @@
 import logging
-import shutil
+import subprocess
+import sys
 import tempfile
-import threading
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, AsyncGenerator, Awaitable, Callable, Iterator, TypedDict
+from typing import Any, AsyncGenerator, Awaitable, Callable, TypedDict
 
 import pytest
 from deepagents import create_deep_agent
@@ -29,7 +28,7 @@ from uipath.runtime import (
 )
 from uipath.runtime.events import UiPathRuntimeEvent
 
-from uipath_langchain._utils._fallback_workspace import release_fallback_workspace
+from uipath_langchain._utils import _fallback_workspace
 from uipath_langchain.agent.advanced import UiPathWorkspaceBackend
 from uipath_langchain.runtime import UiPathLangGraphRuntime
 
@@ -234,6 +233,7 @@ def temp_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "temp"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    monkeypatch.setattr(_fallback_workspace, "_folders", {})
     return folder
 
 
@@ -265,98 +265,68 @@ async def test_each_unmanaged_run_gets_its_own_temp_folder(
 ) -> None:
     graph = _recording_graph(UiPathWorkspaceBackend())
 
-    first_runtime, first = await _unmanaged_run(graph, "run-a")
-    second_runtime, second = await _unmanaged_run(graph, "run-b")
-    try:
-        assert first != second
-        assert first.is_relative_to(temp_folders.resolve())
-        assert (first / "notes.md").read_text() == "draft"
-        assert (second / "notes.md").read_text() == "draft"
-    finally:
-        await first_runtime.dispose()
-        await second_runtime.dispose()
+    _, first = await _unmanaged_run(graph, "run-a")
+    _, second = await _unmanaged_run(graph, "run-b")
+
+    assert first != second
+    assert first.is_relative_to(temp_folders.resolve())
+    assert (first / "notes.md").read_text() == "draft"
+    assert (second / "notes.md").read_text() == "draft"
 
 
-async def test_disposing_an_unmanaged_run_deletes_only_its_folder(
+async def test_a_new_runtime_for_the_same_thread_finds_its_files(
     temp_folders: Path,
 ) -> None:
     graph = _recording_graph(UiPathWorkspaceBackend())
     first_runtime, first = await _unmanaged_run(graph, "run-a")
-    second_runtime, second = await _unmanaged_run(graph, "run-b")
-
+    (first / "draft.md").write_text("kept")
     await first_runtime.dispose()
-    try:
-        assert not first.exists()
-        assert (second / "notes.md").read_text() == "draft"
-    finally:
-        await second_runtime.dispose()
-    assert not second.exists()
+
+    second_runtime, second = await _unmanaged_run(graph, "run-a")
+    await second_runtime.dispose()
+
+    assert second == first
+    assert (second / "draft.md").read_text() == "kept"
 
 
-async def test_disposing_a_runtime_keeps_the_folder_of_another_with_the_same_id(
-    temp_folders: Path,
-) -> None:
-    graph = _recording_graph(UiPathWorkspaceBackend())
-    first_runtime, first = await _unmanaged_run(graph, "default")
-    second_runtime, second = await _unmanaged_run(graph, "default")
-
-    await first_runtime.dispose()
-    try:
-        assert not first.exists()
-        assert (second / "notes.md").read_text() == "draft"
-    finally:
-        await second_runtime.dispose()
-    assert not second.exists()
-
-
-async def test_a_folder_that_failed_to_delete_is_deleted_on_the_next_dispose(
-    temp_folders: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    delete_threads: list[threading.Thread] = []
-
-    def locked_once(path: str) -> None:
-        delete_threads.append(threading.current_thread())
-        if len(delete_threads) == 1:
-            raise PermissionError(f"{path} is in use")
-        shutil.rmtree(path)
-
-    monkeypatch.setattr(
-        "uipath_langchain._utils._fallback_workspace.shutil",
-        SimpleNamespace(rmtree=locked_once),
-    )
-    runtime, folder = await _unmanaged_run(
-        _recording_graph(UiPathWorkspaceBackend()), "run-a"
+def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None:
+    script = (
+        "import sys, tempfile\n"
+        "tempfile.tempdir = sys.argv[1]\n"
+        "from uipath_langchain._utils._fallback_workspace import fallback_workspace\n"
+        "folder = fallback_workspace('run-a')\n"
+        "(folder / 'notes.md').write_text('draft')\n"
+        "print(folder)\n"
     )
 
-    await runtime.dispose()
-    assert (folder / "notes.md").read_text() == "draft"
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
-    await runtime.dispose()
+    folder = Path(finished.stdout.strip())
+    assert folder.is_relative_to(tmp_path)
     assert not folder.exists()
-    assert threading.main_thread() not in delete_threads
 
 
-@pytest.fixture
-def no_run_folder() -> Iterator[None]:
-    release_fallback_workspace("")
-    yield
-    release_fallback_workspace("")
-
-
-@pytest.mark.usefixtures("no_run_folder")
+@pytest.mark.usefixtures("temp_folders")
 def test_outside_a_run_files_go_to_one_temp_folder_without_a_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.chdir(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
     backend = UiPathWorkspaceBackend()
 
     with caplog.at_level(logging.WARNING):
         backend.write("/a.md", "one")
         backend.write("/b.md", "two")
 
-    assert list(tmp_path.iterdir()) == []
+    assert list(work.iterdir()) == []
     assert backend.cwd.is_relative_to(Path(tempfile.gettempdir()).resolve())
     assert (backend.cwd / "a.md").read_text() == "one"
     assert (backend.cwd / "b.md").read_text() == "two"
@@ -369,8 +339,8 @@ async def test_an_unmanaged_run_warns_once_with_its_folder(
     graph = _recording_graph(UiPathWorkspaceBackend())
 
     with caplog.at_level(logging.WARNING):
-        runtime, folder = await _unmanaged_run(graph, "run-a")
-    await runtime.dispose()
+        _, folder = await _unmanaged_run(graph, "run-a")
+        await _unmanaged_run(graph, "run-a")
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1

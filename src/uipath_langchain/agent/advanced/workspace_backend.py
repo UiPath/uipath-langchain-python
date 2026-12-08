@@ -7,10 +7,7 @@ from langgraph.config import get_config
 from uipath.runtime import get_workspace_path
 from uipath.runtime.errors import UiPathRuntimeError
 
-from uipath_langchain._utils._fallback_workspace import (
-    WORKSPACE_ID_KEY,
-    fallback_workspace,
-)
+from uipath_langchain._utils._fallback_workspace import fallback_workspace
 
 
 class UiPathWorkspaceBackend(FilesystemBackend):
@@ -19,9 +16,9 @@ class UiPathWorkspaceBackend(FilesystemBackend):
     The root folder is looked up on every file operation, so one backend
     created when the graph is built follows the workspace of whichever run is
     executing. In a UiPath job the host persists that folder across suspend
-    and resume. Outside a managed run each runtime gets its own temporary
-    folder, which is not persisted and is deleted when the runtime is
-    disposed.
+    and resume. Outside a managed run each LangGraph thread gets its own
+    temporary folder, which is not persisted and is deleted when the process
+    exits.
 
     Args:
         virtual_mode: Resolve agent paths under the workspace root and block
@@ -38,18 +35,16 @@ class UiPathWorkspaceBackend(FilesystemBackend):
         try:
             return get_workspace_path().resolve()
         except UiPathRuntimeError:
-            return fallback_workspace(_run_key())
+            return fallback_workspace(_thread_id())
 
     @cwd.setter
     def cwd(self, value: Path) -> None:
         """Ignore assignments; the root always comes from the current run."""
 
 
-def _run_key() -> str:
+def _thread_id() -> str:
     try:
         configurable = get_config().get("configurable") or {}
     except RuntimeError:
         return ""
-    return str(
-        configurable.get(WORKSPACE_ID_KEY) or configurable.get("thread_id") or ""
-    )
+    return str(configurable.get("thread_id") or "")
