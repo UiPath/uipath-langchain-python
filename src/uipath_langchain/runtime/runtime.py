@@ -717,6 +717,14 @@ class UiPathLangGraphRuntime:
             if tool_call_id in self._signaled_local_tool_calls:
                 continue
 
+            # Confirmed tools already received executingToolCall from the chat runtime
+            # when the user approved the confirmation prompt. Emitting another one here
+            # would cause the client to launch Robot.js a second time.
+            tool_name = interrupt_value.get("tool_name")
+            if tool_name and tool_name in self.chat.tools_requiring_confirmation:
+                self._signaled_local_tool_calls.add(tool_call_id)
+                continue
+
             message_id = await self.chat.peek_message_id_for_tool_call(tool_call_id)
             if not message_id:
                 logger.warning(
