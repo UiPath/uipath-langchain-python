@@ -599,4 +599,3 @@ class TestCreateAgentUnknownTool:
         assert tool_message.name == replayed_name
         assert tool_message.status == "error"
         assert f"{replayed_name} is not a valid tool" in tool_message.content
-        assert "end_execution" in tool_message.content

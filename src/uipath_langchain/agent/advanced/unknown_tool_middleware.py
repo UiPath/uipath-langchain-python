@@ -6,17 +6,12 @@ from typing import Any, cast
 
 from deepagents.middleware.skills import disclosed_skill_tool_names
 from langchain.agents.middleware import AgentMiddleware, AgentState
-from langchain.agents.middleware.types import (
-    ModelRequest,
-    ModelResponse,
-    ToolCallRequest,
-)
+from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import AIMessage, ToolCall, ToolMessage
 from langgraph.types import Command
 
 from ..messages.message_utils import replace_tool_calls
 from ..tools.utils import to_replayable_tool_name, unknown_tool_message
-from .built_in_tools import _tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -25,32 +20,8 @@ class UnknownToolMiddleware(AgentMiddleware[AgentState[Any], Any]):
     """Answer an unknown tool call with a tool error and a provider-valid name.
 
     Every replacement renames all calls of the AIMessage, so replacements from
-    parallel unknown calls are identical. Use one instance per agent: the tool
-    names come from the agent's last model call.
+    parallel unknown calls are identical.
     """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._tool_names: list[str] = []
-
-    def _record_tools(self, request: ModelRequest[Any]) -> None:
-        self._tool_names = [n for t in request.tools if (n := _tool_name(t))]
-
-    def wrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
-    ) -> Any:
-        self._record_tools(request)
-        return handler(request)
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
-    ) -> Any:
-        self._record_tools(request)
-        return await handler(request)
 
     def _answer(self, request: ToolCallRequest) -> Command[Any] | None:
         call = request.tool_call
@@ -79,9 +50,7 @@ class UnknownToolMiddleware(AgentMiddleware[AgentState[Any], Any]):
                 messages.append(replace_tool_calls(ai_message, renamed))
         messages.append(
             unknown_tool_message(
-                to_replayable_tool_name(call["name"]),
-                cast(str, call["id"]),
-                self._tool_names,
+                to_replayable_tool_name(call["name"]), cast(str, call["id"])
             )
         )
         return Command(update={"messages": messages})

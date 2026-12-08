@@ -1,7 +1,7 @@
 """Tool-related utility functions."""
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any, cast
 
 from langchain_core.messages import ToolMessage
@@ -48,13 +48,10 @@ def to_replayable_tool_name(name: str) -> str:
     return sanitize_tool_name(name) or UNKNOWN_TOOL_FALLBACK_NAME
 
 
-def unknown_tool_message(
-    tool_name: str, tool_call_id: str, available_tools: Sequence[str]
-) -> ToolMessage:
+def unknown_tool_message(tool_name: str, tool_call_id: str) -> ToolMessage:
     """Build the tool error that answers a call to a tool the model was not given."""
-    tools = ", ".join(available_tools)
     return ToolMessage(
-        content=f"Error: {tool_name} is not a valid tool, try one of [{tools}].",
+        content=f"Error: {tool_name} is not a valid tool. Call only the tools you were given.",
         tool_call_id=tool_call_id,
         name=tool_name,
         status="error",

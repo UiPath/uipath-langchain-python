@@ -14,10 +14,12 @@ from uipath_langchain.agent.tools.utils import (
 )
 
 
-def test_unknown_tool_message_lists_the_available_tools() -> None:
-    message = unknown_tool_message("foo", "c1", ["a", "b"])
+def test_unknown_tool_message_does_not_list_tools() -> None:
+    message = unknown_tool_message("foo", "c1")
 
-    assert message.content == "Error: foo is not a valid tool, try one of [a, b]."
+    assert message.content == (
+        "Error: foo is not a valid tool. Call only the tools you were given."
+    )
     assert (message.tool_call_id, message.name, message.status) == (
         "c1",
         "foo",

@@ -100,11 +100,9 @@ def test_unknown_tool_gets_a_tool_error_and_a_valid_name() -> None:
     answer = _tool_messages(result)["c1"]
     assert answer.status == "error"
     assert answer.name == "Slack_Notifier"
-    assert str(answer.content).startswith(
-        "Error: Slack_Notifier is not a valid tool, try one of ["
+    assert answer.content == (
+        "Error: Slack_Notifier is not a valid tool. Call only the tools you were given."
     )
-    assert "get_weather" in str(answer.content)
-    assert "read_file" in str(answer.content)
     assert _ai_names(result) == ["Slack_Notifier"]
     assert all(_VALID_NAME.match(n) for n in _ai_names(result))
     assert result["messages"][-1].content == "done"

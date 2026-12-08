@@ -53,7 +53,7 @@ from .types import (
     AgentGraphState,
     MemoryConfig,
 )
-from .unknown_tool_node import create_unknown_tool_node
+from .unknown_tool_node import unknown_tool_node
 from .utils import (
     create_state_with_input,
     has_custom_conversational_output_fields,
@@ -234,9 +234,7 @@ def create_agent(
     builder.add_edge(AgentGraphNode.INIT, AgentGraphNode.AGENT)
 
     llm_tool_names = [tool.name for tool in llm_tools]
-    builder.add_node(
-        AgentGraphNode.UNKNOWN_TOOL, create_unknown_tool_node(llm_tool_names)
-    )
+    builder.add_node(AgentGraphNode.UNKNOWN_TOOL, unknown_tool_node)
 
     tool_node_names = list(tool_nodes_with_guardrails.keys())
 
