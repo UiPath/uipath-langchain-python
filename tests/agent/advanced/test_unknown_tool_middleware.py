@@ -158,16 +158,17 @@ def test_parallel_replacements_are_identical() -> None:
         assert isinstance(result, Command)
         return result
 
-    first, second = answer("c1"), answer("c2")
+    first, second = answer("c1").update, answer("c2").update
+    assert isinstance(first, dict) and isinstance(second, dict)
 
-    first_ai, second_ai = first.update["messages"][0], second.update["messages"][0]
+    first_ai, second_ai = first["messages"][0], second["messages"][0]
     assert first_ai.id == second_ai.id == "ai1"
     assert first_ai.tool_calls == second_ai.tool_calls
     assert [c["name"] for c in first_ai.tool_calls] == ["Slack_Notifier", "Jira_Bot"]
-    assert [
-        m.tool_call_id
-        for m in (first.update["messages"][1], second.update["messages"][1])
-    ] == ["c1", "c2"]
+    assert [m.tool_call_id for m in (first["messages"][1], second["messages"][1])] == [
+        "c1",
+        "c2",
+    ]
 
 
 def test_other_tool_middleware_is_skipped_for_unknown_calls_only() -> None:
@@ -227,6 +228,6 @@ def test_disclosed_skill_tool_is_passed_to_the_handler(
     request = type("R", (), {"tool": None, "tool_call": call, "state": {}})()
     sentinel = ToolMessage(content="ok", tool_call_id="c1")
 
-    result = UnknownToolMiddleware().wrap_tool_call(request, lambda r: sentinel)  # type: ignore[arg-type]
+    result = UnknownToolMiddleware().wrap_tool_call(request, lambda r: sentinel)
 
     assert result is sentinel
