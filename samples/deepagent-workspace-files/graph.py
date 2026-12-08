@@ -24,8 +24,9 @@ backend = UiPathWorkspaceBackend()
 def request_review() -> str:
     """Send the current draft of the report to a human reviewer and return their feedback."""
     report = backend.cwd / REPORT
-    draft = report.read_text() if report.exists() else "(no draft found)"
-    answer = interrupt({"message": "Review the draft report", "draft": draft})
+    if not report.exists():
+        return f"There is no draft at /{REPORT}. Write it with write_file, then call request_review again."
+    answer = interrupt({"message": "Review the draft report", "draft": report.read_text()})
     if isinstance(answer, dict):
         return str(answer.get("feedback", answer))
     return str(answer)

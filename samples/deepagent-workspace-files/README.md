@@ -47,7 +47,7 @@ uipath run agent '{"messages": [{"type": "human", "content": "Write a short repo
 uipath run agent '{"feedback": "Add a section on test speed"}' --resume
 ```
 
-Outside a job the backend uses a temporary folder and logs a warning naming it. Each local run gets a new folder, so after `--resume` the draft is gone: `edit_file` reports `/report.md` as not found, and the agent writes a new report from scratch. Only jobs keep the workspace: the UiPath CLI turns it on only for Orchestrator jobs.
+Outside a job each run gets a new temporary folder, named in a warning and deleted when the run ends. After `--resume` the draft is gone, so `request_review` asks the agent to write it again and the run suspends for another review. Only jobs keep the workspace: the UiPath CLI turns it on only for Orchestrator jobs. `request_review` refuses to start a review without a draft. In a job the draft is restored before the tool runs again on resume, so the pending review picks up the reviewer's answer.
 
 ## How it works
 

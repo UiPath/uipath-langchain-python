@@ -2,10 +2,16 @@ import logging
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, AsyncGenerator, Awaitable, Callable
+from typing import Any, AsyncGenerator, Awaitable, Callable, Iterator, TypedDict
 
 import pytest
+from deepagents import create_deep_agent
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
 from uipath.runtime import (
     HydrationRuntime,
     UiPathExecuteOptions,
@@ -20,7 +26,9 @@ from uipath.runtime import (
 )
 from uipath.runtime.events import UiPathRuntimeEvent
 
+from uipath_langchain._utils._fallback_workspace import release_fallback_workspace
 from uipath_langchain.agent.advanced import UiPathWorkspaceBackend
+from uipath_langchain.runtime import UiPathLangGraphRuntime
 
 
 class MemoryStorage:
@@ -218,7 +226,79 @@ async def test_paths_cannot_leave_the_managed_workspace(
     assert not (workspace.path.parent / "escaped.md").exists()
 
 
-def test_outside_a_managed_run_files_go_to_one_temp_folder(
+@pytest.fixture
+def temp_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    folder = tmp_path / "temp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+class _Recorded(TypedDict, total=False):
+    cwd: str
+
+
+def _recording_graph(backend: UiPathWorkspaceBackend) -> Any:
+    def write(state: _Recorded) -> _Recorded:
+        backend.write("/notes.md", "draft")
+        return {"cwd": str(backend.cwd)}
+
+    graph = StateGraph(_Recorded)
+    graph.add_node("write", write)
+    graph.add_edge(START, "write")
+    graph.add_edge("write", END)
+    return graph.compile()
+
+
+async def _unmanaged_run(graph: Any, runtime_id: str) -> tuple[Any, Path]:
+    runtime = UiPathLangGraphRuntime(graph=graph, runtime_id=runtime_id)
+    result = await runtime.execute({})
+    assert isinstance(result.output, dict)
+    return runtime, Path(result.output["cwd"])
+
+
+async def test_each_unmanaged_run_gets_its_own_temp_folder(
+    temp_folders: Path,
+) -> None:
+    graph = _recording_graph(UiPathWorkspaceBackend())
+
+    first_runtime, first = await _unmanaged_run(graph, "run-a")
+    second_runtime, second = await _unmanaged_run(graph, "run-b")
+    try:
+        assert first != second
+        assert first.is_relative_to(temp_folders.resolve())
+        assert (first / "notes.md").read_text() == "draft"
+        assert (second / "notes.md").read_text() == "draft"
+    finally:
+        await first_runtime.dispose()
+        await second_runtime.dispose()
+
+
+async def test_disposing_an_unmanaged_run_deletes_only_its_folder(
+    temp_folders: Path,
+) -> None:
+    graph = _recording_graph(UiPathWorkspaceBackend())
+    first_runtime, first = await _unmanaged_run(graph, "run-a")
+    second_runtime, second = await _unmanaged_run(graph, "run-b")
+
+    await first_runtime.dispose()
+    try:
+        assert not first.exists()
+        assert (second / "notes.md").read_text() == "draft"
+    finally:
+        await second_runtime.dispose()
+    assert not second.exists()
+
+
+@pytest.fixture
+def no_run_folder() -> Iterator[None]:
+    release_fallback_workspace("")
+    yield
+    release_fallback_workspace("")
+
+
+@pytest.mark.usefixtures("no_run_folder")
+def test_outside_a_run_files_go_to_one_temp_folder_without_a_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -234,9 +314,21 @@ def test_outside_a_managed_run_files_go_to_one_temp_folder(
     assert backend.cwd.is_relative_to(Path(tempfile.gettempdir()).resolve())
     assert (backend.cwd / "a.md").read_text() == "one"
     assert (backend.cwd / "b.md").read_text() == "two"
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+async def test_an_unmanaged_run_warns_once_with_its_folder(
+    temp_folders: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    graph = _recording_graph(UiPathWorkspaceBackend())
+
+    with caplog.at_level(logging.WARNING):
+        runtime, folder = await _unmanaged_run(graph, "run-a")
+    await runtime.dispose()
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert str(backend.cwd) in warnings[0].getMessage()
+    assert str(folder) in warnings[0]
 
 
 async def test_sync_tools_run_by_langchain_can_use_the_workspace(
@@ -255,3 +347,106 @@ async def test_sync_tools_run_by_langchain_can_use_the_workspace(
     await _run_managed(workspace, call_tool)
 
     assert (workspace.path / "report.md").read_text() == "from a tool"
+
+
+class _ScriptedModel(GenericFakeChatModel):
+    model_name: str = "test-model-workspace-files"
+    disable_streaming: bool = True
+
+    def _get_ls_params(self, stop: Any = None, **kwargs: Any) -> Any:
+        return {"ls_provider": "openai", "ls_model_name": self.model_name}
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "_ScriptedModel":
+        return self
+
+
+@tool
+def wait_for_review() -> str:
+    """Pause until a reviewer answers."""
+    return str(interrupt("review the plan"))
+
+
+def _call(name: str, args: dict[str, Any]) -> AIMessage:
+    return AIMessage(
+        content="", tool_calls=[{"name": name, "args": args, "id": f"call-{name}"}]
+    )
+
+
+async def _stream_turn(
+    graph: Any,
+    workspace: Workspace,
+    attachments: Any,
+    storage: MemoryStorage,
+    input: dict[str, Any],
+    *,
+    resume: bool,
+) -> UiPathRuntimeResult:
+    runtime = HydrationRuntime(
+        UiPathLangGraphRuntime(graph=graph, runtime_id="thread-1"),
+        workspace=workspace,
+        hydrator=WorkspaceHydrator(
+            workspace_path=workspace.path, attachments=attachments
+        ),
+        registry_store=WorkspaceRegistryStore(storage, "thread-1"),
+    )
+    result: UiPathRuntimeResult | None = None
+    try:
+        async for event in runtime.stream(
+            input, options=UiPathStreamOptions(resume=resume)
+        ):
+            if isinstance(event, UiPathRuntimeResult):
+                result = event
+    finally:
+        await runtime.dispose()
+    assert result is not None
+    return result
+
+
+async def test_deep_agent_reads_a_file_written_before_a_streamed_suspend(
+    tmp_path: Path,
+) -> None:
+    graph = create_deep_agent(
+        model=_ScriptedModel(
+            messages=iter(
+                [
+                    _call("write_file", {"file_path": "/plan.md", "content": "step 1"}),
+                    _call("wait_for_review", {}),
+                    _call("read_file", {"file_path": "/plan.md"}),
+                    AIMessage(content="done"),
+                ]
+            )
+        ),
+        tools=[wait_for_review],
+        backend=UiPathWorkspaceBackend(),
+        checkpointer=InMemorySaver(),
+    )
+    attachments, storage = StoredAttachments(), MemoryStorage()
+
+    suspended = await _stream_turn(
+        graph,
+        Workspace.create(tmp_path / "first"),
+        attachments,
+        storage,
+        {"messages": [{"type": "human", "content": "write a plan"}]},
+        resume=False,
+    )
+    resumed = await _stream_turn(
+        graph,
+        Workspace.create(tmp_path / "second"),
+        attachments,
+        storage,
+        {"answer": "looks good"},
+        resume=True,
+    )
+
+    assert suspended.status == UiPathRuntimeStatus.SUSPENDED
+    assert list(attachments.blobs.values()) == [b"step 1"]
+    assert resumed.status == UiPathRuntimeStatus.SUCCESSFUL
+    state = await graph.aget_state({"configurable": {"thread_id": "thread-1"}})
+    reads = [
+        message.content
+        for message in state.values["messages"]
+        if message.type == "tool" and message.name == "read_file"
+    ]
+    assert len(reads) == 1
+    assert "step 1" in reads[0]

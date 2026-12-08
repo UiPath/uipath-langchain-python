@@ -33,6 +33,7 @@ from uipath.runtime.events import (
 )
 from uipath.runtime.schema import UiPathRuntimeSchema
 
+from uipath_langchain._utils._fallback_workspace import release_fallback_workspace
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
@@ -780,4 +781,4 @@ class UiPathLangGraphRuntime:
 
     async def dispose(self) -> None:
         """Cleanup runtime resources."""
-        pass
+        release_fallback_workspace(self.runtime_id)
