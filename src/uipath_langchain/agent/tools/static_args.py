@@ -4,10 +4,10 @@ import copy
 import logging
 import re
 from typing import (
-    TYPE_CHECKING,
     Any,
     Iterator,
     Mapping,
+    NoReturn,
     Sequence,
     TypeGuard,
     TypeVar,
@@ -17,6 +17,7 @@ from jsonpath_ng import parse  # type: ignore[import-untyped]
 from jsonpath_ng.exceptions import JsonPathParserError  # type: ignore[import-untyped]
 from langchain_core.messages import ToolCall
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools.base import ArgsSchema
 from pydantic import BaseModel
 from typing_extensions import deprecated
 from uipath.agent.models.agent import (
@@ -42,18 +43,15 @@ from uipath_langchain.agent.tools.schema_editing import (
     apply_static_value_to_schema,
 )
 
+from .argument_properties_mixin import (
+    ArgumentPropertiesMixin as ArgumentPropertiesMixin,
+)
+from .structured_tool_with_argument_properties import (
+    StructuredToolWithArgumentProperties,
+)
 from .utils import sanitize_dict_for_serialization
 
-if TYPE_CHECKING:
-    from .structured_tool_with_argument_properties import (
-        StructuredToolWithArgumentProperties,
-    )
-
 logger = logging.getLogger(__name__)
-
-
-class ArgumentPropertiesMixin:
-    argument_properties: dict[str, AgentToolArgumentProperties]
 
 
 class ToolStaticArgument(BaseModel):
@@ -71,7 +69,7 @@ _SENSITIVE_ITEM_PLACEHOLDER = "<hidden>"
 
 def has_argument_bindings(
     tool: BaseTool,
-) -> TypeGuard["StructuredToolWithArgumentProperties"]:
+) -> TypeGuard[StructuredToolWithArgumentProperties]:
     """Whether ``tool`` carries configured argument bindings.
 
     True for a structured tool whose ``argument_properties`` bind at least one
@@ -95,15 +93,18 @@ def _agent_input_from_state(
     (``schema``), so the input is dumped by alias. Only the input schema's fields
     are read: channels the graph owns (``messages`` and the rest of
     ``AgentGraphState``) are left out even when the input schema also declares
-    them, and the message history is neither dumped nor validated.
+    them, and the message history is neither dumped nor validated. Defaults are
+    kept, nested ones included, so a binding to a field the caller left out
+    resolves to the field's default.
     """
+    graph_channels = set(input_schema.model_fields) & set(AgentGraphState.model_fields)
     fields = {
         name: getattr(state, name)
         for name in input_schema.model_fields
-        if name not in AgentGraphState.model_fields and hasattr(state, name)
+        if name not in graph_channels and hasattr(state, name)
     }
     return input_schema.model_construct(**fields).model_dump(
-        by_alias=True, exclude_unset=True
+        by_alias=True, exclude=graph_channels
     )
 
 
@@ -359,6 +360,46 @@ def apply_static_args(
     return sanitized_args
 
 
+class _ToolWithBoundArguments(BaseTool):
+    """A tool with argument bindings, as one model call offers it.
+
+    The model sees the pinned copy's schema. Running it writes the resolved
+    values over the input and runs the original tool, which validates the merged
+    arguments against its own schema. The tool node runs the original on the
+    model's rewritten tool call; running this covers a caller that runs an
+    offered tool itself, such as the code interpreter's bridge.
+    """
+
+    pinned: BaseTool
+    original: BaseTool
+    bound_values: dict[str, Any]
+
+    @property
+    def tool_call_schema(self) -> ArgsSchema:
+        return self.pinned.tool_call_schema
+
+    def _with_bound_values(self, tool_input: str | dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(tool_input, dict):
+            raise ValueError(
+                f"Tool '{self.name}' takes its arguments as an object, "
+                f"not {type(tool_input).__name__}"
+            )
+        return apply_static_args(self.bound_values, tool_input)
+
+    def run(self, tool_input: str | dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        return self.original.run(self._with_bound_values(tool_input), *args, **kwargs)
+
+    async def arun(
+        self, tool_input: str | dict[str, Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        return await self.original.arun(
+            self._with_bound_values(tool_input), *args, **kwargs
+        )
+
+    def _run(self, *args: Any, **kwargs: Any) -> NoReturn:
+        raise NotImplementedError("run and arun delegate to the original tool")
+
+
 class StaticArgsResolution:
     """Configured argument bindings resolved against one agent input.
 
@@ -370,6 +411,7 @@ class StaticArgsResolution:
     def __init__(self, agent_input: Mapping[str, Any]) -> None:
         self._agent_input = dict(agent_input)
         self._pinned_tools: dict[str, BaseTool] = {}
+        self._bound_tools: dict[str, BaseTool] = {}
         self._sanitized_static_values: dict[str, dict[str, Any]] = {}
 
     def pin(self, tools: Sequence[BaseTool]) -> list[BaseTool]:
@@ -388,7 +430,37 @@ class StaticArgsResolution:
             pinned.append(self._pinned_tools[tool.name])
         return pinned
 
-    def _resolve(self, tool: "StructuredToolWithArgumentProperties") -> None:
+    def bind(self, tools: Sequence[BaseTool]) -> list[BaseTool]:
+        """``tools`` in order, each tool with bindings swapped for one that applies them.
+
+        The swapped-in tool has the schema :meth:`pin` gives, and running it
+        writes the resolved values over its input before the original tool runs.
+        A tool whose bindings resolve to nothing is returned as is.
+        """
+        bound: list[BaseTool] = []
+        for tool, pinned in zip(tools, self.pin(tools), strict=True):
+            values = self._sanitized_static_values.get(tool.name)
+            if pinned is tool or not values:
+                bound.append(tool)
+                continue
+            if tool.name not in self._bound_tools:
+                self._bound_tools[tool.name] = _ToolWithBoundArguments(
+                    name=pinned.name,
+                    description=pinned.description,
+                    args_schema=pinned.args_schema,
+                    return_direct=pinned.return_direct,
+                    response_format=pinned.response_format,
+                    tags=pinned.tags,
+                    metadata=pinned.metadata,
+                    extras=pinned.extras,
+                    pinned=pinned,
+                    original=tool,
+                    bound_values=values,
+                )
+            bound.append(self._bound_tools[tool.name])
+        return bound
+
+    def _resolve(self, tool: StructuredToolWithArgumentProperties) -> None:
         static_args = _resolve_argument_properties(
             tool.argument_properties, self._agent_input, tool_name=tool.name
         )

@@ -40,6 +40,8 @@ from uipath_langchain.agent.advanced.guardrails._escalate import (
     AGENT_INPUT_STATE_KEY,
     AgentInputStateMiddleware,
 )
+from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.agent.tools.schema_editing import STATIC_ARGUMENT_DESCRIPTION
 from uipath_langchain.agent.tools.static_args import has_argument_bindings
@@ -519,14 +521,59 @@ class TestConversationalAdvancedAgent:
 
         assert calls == [{"query": "cats", "search_engine": "Bing"}]
 
+    async def test_a_nested_default_the_exchange_left_out_is_bound(
+        self, tmp_path: Path
+    ) -> None:
+        class _Customer(BaseModel):
+            name: str
+            tier: str = "gold"
 
-def _request(agent_input: dict[str, Any], tools: Sequence[BaseTool]) -> ModelRequest:
+        class _CustomerInput(BaseModel):
+            customer: _Customer
+
+        search_tool, calls = _web_search_tool(
+            {"$['query']": _argument("customer.tier")}
+        )
+        model = _scripted_model({"query": "dogs", "search_engine": "Bing"})
+        graph = _conversational_graph(tmp_path, model, search_tool, _CustomerInput)
+
+        await graph.ainvoke(
+            {
+                "messages": [HumanMessage(content="find cats")],
+                "customer": {"name": "Ana"},
+            }
+        )
+
+        assert calls == [{"query": "gold", "search_engine": "Bing"}]
+
+
+def _request(
+    agent_input: dict[str, Any] | None, tools: Sequence[BaseTool]
+) -> ModelRequest:
+    """A model request whose state holds ``agent_input``, or no input key for None."""
+    state: dict[str, Any] = {"messages": []}
+    if agent_input is not None:
+        state[AGENT_INPUT_STATE_KEY] = agent_input
     return ModelRequest(
         model=MagicMock(),
         messages=[],
         tools=list(tools),
-        state=cast(Any, {"messages": [], AGENT_INPUT_STATE_KEY: agent_input}),
+        state=cast(Any, state),
     )
+
+
+def _offered_tools(
+    middleware: StaticArgsMiddleware, request: ModelRequest[Any]
+) -> list[BaseTool]:
+    """The tools ``middleware`` hands the model for ``request``."""
+    offered: list[BaseTool] = []
+
+    def model(prepared: ModelRequest[Any]) -> ModelResponse[Any]:
+        offered.extend(t for t in prepared.tools if isinstance(t, BaseTool))
+        return ModelResponse(result=[])
+
+    middleware.wrap_model_call(request, model)
+    return offered
 
 
 def _response(call_id: str, query: str) -> ModelResponse[Any]:
@@ -619,27 +666,101 @@ class TestMiddleware:
 
         assert seen == [request]
 
-    def test_a_state_without_the_agent_input_is_reported_once(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    def test_an_input_binding_without_the_agent_input_in_state_fails(self) -> None:
+        """Resolving against nothing would hand the field back to the model."""
         search_tool, _ = _web_search_tool({"$['query']": _argument("topic")})
-        middleware = StaticArgsMiddleware()
-        request = ModelRequest(
-            model=MagicMock(),
-            messages=[],
-            tools=[search_tool],
-            state=cast(Any, {"messages": []}),
+
+        with pytest.raises(AgentRuntimeError, match="web_search"):
+            _offered_tools(StaticArgsMiddleware(), _request(None, [search_tool]))
+
+    def test_static_values_apply_without_the_agent_input_in_state(self) -> None:
+        search_tool, _ = _web_search_tool(
+            {"$['search_engine']": _static("GoogleSearchCustom")}
         )
 
-        def model(prepared: ModelRequest[Any]) -> ModelResponse[Any]:
-            return ModelResponse(result=[])
+        response = StaticArgsMiddleware().wrap_model_call(
+            _request(None, [search_tool]), lambda _: _response("a", "cats")
+        )
 
-        with caplog.at_level("WARNING"):
-            middleware.wrap_model_call(request, model)
-            middleware.wrap_model_call(request, model)
+        message = response.result[0]
+        assert isinstance(message, AIMessage)
+        assert message.tool_calls[0]["args"]["search_engine"] == "GoogleSearchCustom"
 
-        missing = [r for r in caplog.records if "not in the graph state" in r.message]
-        assert len(missing) == 1
+    async def test_the_offered_tool_runs_with_the_bound_values(self) -> None:
+        """A caller that runs the offered tool itself gets the bound values.
+
+        The code interpreter's bridge is one: it runs the tools of the request it
+        receives, with the script's arguments, and no tool call is rewritten.
+        """
+        search_tool, calls = _web_search_tool(
+            {
+                "$['query']": _argument("topic"),
+                "$['search_engine']": _static("secret-engine", is_sensitive=True),
+            }
+        )
+        [offered] = _offered_tools(
+            StaticArgsMiddleware(), _request({"topic": "cats"}, [search_tool])
+        )
+
+        await offered.ainvoke({"query": "dogs"})
+
+        assert offered is not search_tool
+        assert calls == [{"query": "cats", "search_engine": "secret-engine"}]
+
+    def test_the_offered_tool_keeps_aliased_property_names(self) -> None:
+        """A property the converter renames, such as ``schema``, keeps its name."""
+
+        async def validate(**kwargs: Any) -> str:
+            return "ok"
+
+        validator = StructuredToolWithArgumentProperties(
+            name="validator",
+            description="Validate a document",
+            args_schema=create_model(
+                {
+                    "type": "object",
+                    "properties": {
+                        "schema": {"type": "string"},
+                        "engine": {"type": "string"},
+                    },
+                    "required": ["schema", "engine"],
+                }
+            ),
+            coroutine=validate,
+            output_type=None,
+            argument_properties={"$['engine']": _static("strict")},
+        )
+        [offered] = _offered_tools(StaticArgsMiddleware(), _request({}, [validator]))
+
+        assert offered is not validator
+        assert set(_bound_schema(offered)["properties"]) == {"schema", "engine"}
+
+    async def test_an_offered_array_binding_reaches_the_tool_as_an_array(
+        self,
+    ) -> None:
+        """The model sees a pinned array as a JSON string; the tool gets the list."""
+        received: list[list[str]] = []
+
+        class _TaggedInput(BaseModel):
+            tags: list[str]
+
+        async def tagged(tags: list[str]) -> str:
+            received.append(tags)
+            return "ok"
+
+        tagged_tool = StructuredToolWithArgumentProperties(
+            name="tagged",
+            description="Tag something",
+            args_schema=_TaggedInput,
+            coroutine=tagged,
+            output_type=None,
+            argument_properties={"$['tags']": _static(["a", "b"])},
+        )
+        [offered] = _offered_tools(StaticArgsMiddleware(), _request({}, [tagged_tool]))
+
+        await offered.ainvoke({"tags": '["a", "b"]'})
+
+        assert received == [["a", "b"]]
 
     def test_declares_the_agent_input_state_key(self) -> None:
         middleware = StaticArgsMiddleware()

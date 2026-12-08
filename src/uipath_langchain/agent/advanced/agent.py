@@ -79,6 +79,7 @@ from .job_attachments_middleware import (
     JobAttachmentsMiddleware,
     dump_attachments,
 )
+from .static_args import check_static_args_order
 from .tool_choice import ToolChoiceMiddleware
 from .types import (
     AdvancedAgentGraphState,
@@ -660,8 +661,11 @@ def create_advanced_agent(
     subagent, or a ``SubAgentMiddleware`` in ``middleware``, is rejected while
     ``built_in_tools`` is given: its subagents keep their own tools.
 
-    ``subagent_middleware`` goes on every declarative subagent.
+    ``subagent_middleware`` goes on every declarative subagent. A
+    ``StaticArgsMiddleware`` in ``middleware`` must come before the code
+    interpreter's; see ``check_static_args_order``.
     """
+    check_static_args_order(middleware)
     tools = [
         tool.with_workspace(backend)
         if isinstance(tool, CreateFileTool)
@@ -1017,13 +1021,14 @@ def create_conversational_advanced_agent_graph(
         """The exchange input as declared by the agent, without the wrapper's fields."""
         if input_schema is None:
             return {}
+        wrapper_fields = set(input_schema.model_fields) & internal_fields
         return input_schema.model_construct(
             **{
                 field_name: getattr(state, field_name)
                 for field_name in input_schema.model_fields
-                if field_name not in internal_fields
+                if field_name not in wrapper_fields
             }
-        ).model_dump(by_alias=True, exclude_unset=True)
+        ).model_dump(by_alias=True, exclude=wrapper_fields)
 
     async def capture_exchange_start(state: BaseModel) -> dict[str, Any]:
         messages = cast(ConversationalAdvancedAgentGraphState, state).messages

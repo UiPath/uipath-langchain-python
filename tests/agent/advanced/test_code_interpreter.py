@@ -17,6 +17,7 @@ from typing import Any, Sequence, cast, get_args
 import pytest
 from deepagents import CompiledSubAgent, SubAgent
 from deepagents.backends import FilesystemBackend
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool, StructuredTool, tool
@@ -27,6 +28,7 @@ from uipath_langchain.agent.advanced import (
     PTC_FILESYSTEM_TOOLS,
     PersistenceMode,
     build_code_interpreter_middleware,
+    build_static_args_middleware,
     create_advanced_agent,
     ptc_tool_names,
     subagent_dispatch_is_replay_safe,
@@ -36,6 +38,7 @@ from uipath_langchain.agent.advanced.code_interpreter import (
     EVAL_TOOL_NAME,
     SINGLE_IN_FLIGHT_NOTE,
 )
+from uipath_langchain.agent.exceptions import AgentStartupError
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
@@ -54,16 +57,20 @@ def _tool(name: str, *, suspends: bool = False) -> BaseTool:
 
 
 def _bound_tool(name: str) -> BaseTool:
-    """An agent tool with one argument pinned to a static value."""
+    """A search tool whose ``engine`` argument is pinned to ``Google``."""
     return StructuredToolWithArgumentProperties(
         name=name,
         description=f"tool {name}",
-        args_schema={"type": "object", "properties": {"value": {"type": "string"}}},
-        func=lambda value="": value,
+        args_schema={
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "engine": {"type": "string"}},
+            "required": ["query", "engine"],
+        },
+        func=lambda query, engine: f"{query} via {engine}",
         output_type=None,
         argument_properties={
-            "$['value']": AgentToolStaticArgumentProperties(
-                value="pinned", is_sensitive=False
+            "$['engine']": AgentToolStaticArgumentProperties(
+                value="Google", is_sensitive=False
             )
         },
     )
@@ -99,8 +106,12 @@ def _run_js(
     workspace: Path,
     tools: Sequence[BaseTool] = (),
     subagents: Sequence[SubAgent | CompiledSubAgent] = (),
+    middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> str:
-    """Run one ``eval`` call through a real advanced agent, return the tool output."""
+    """Run one ``eval`` call through a real advanced agent, return the tool output.
+
+    ``middleware`` goes ahead of the code interpreter's.
+    """
     model = _ScriptedModel(
         messages=iter(
             [
@@ -117,9 +128,10 @@ def _run_js(
         tools=list(tools),
         backend=FilesystemBackend(root_dir=workspace, virtual_mode=True),
         subagents=list(subagents),
-        middleware=build_code_interpreter_middleware(
-            list(tools), subagents=list(subagents)
-        ),
+        middleware=[
+            *middleware,
+            *build_code_interpreter_middleware(list(tools), subagents=list(subagents)),
+        ],
     )
     result = asyncio.run(
         graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
@@ -145,22 +157,9 @@ def test_suspending_tools_are_withheld() -> None:
     ) == ["read_invoice"]
 
 
-def test_tools_with_argument_bindings_are_withheld() -> None:
-    """A bound argument is enforced on the model's tool calls, not on a bridged call.
-
-    ``StaticArgsMiddleware`` rewrites what the model returns; the REPL invokes the
-    tool object directly with whatever the script passes, so the pin would not
-    hold there. The tool stays available as an ordinary tool call.
-    """
+def test_tools_with_argument_bindings_stay_in_ptc() -> None:
+    """The bindings apply on the bridged call, so a bound tool is not withheld."""
     assert ptc_tool_names([_tool("read_invoice"), _bound_tool("web_search")]) == [
-        "read_invoice"
-    ]
-
-
-def test_bound_tools_stay_in_ptc_when_bindings_are_not_enforced() -> None:
-    tools = [_tool("read_invoice"), _bound_tool("web_search")]
-
-    assert ptc_tool_names(tools, withhold_bound_tools=False) == [
         "read_invoice",
         "web_search",
     ]
@@ -469,6 +468,49 @@ def test_programmatic_tool_calling_collapses_round_trips(tmp_path: Path) -> None
     """
     assert "<result>320</result>" in _run_js(code, tmp_path, [lookup_price])
     assert sorted(seen) == ["A", "B"]
+
+
+_BOUND_SEARCH_JS = 'await tools.webSearch({ query: "cats", engine: "Bing" })'
+
+
+def test_a_bound_tool_called_from_the_repl_gets_its_bound_value(
+    tmp_path: Path,
+) -> None:
+    """The REPL runs the tool the static-args middleware offered, bindings applied."""
+    search = _bound_tool("web_search")
+
+    output = _run_js(
+        _BOUND_SEARCH_JS,
+        tmp_path,
+        [search],
+        middleware=build_static_args_middleware([search]),
+    )
+
+    assert "cats via Google" in output
+
+
+def test_without_the_static_args_middleware_the_script_value_is_used(
+    tmp_path: Path,
+) -> None:
+    assert "cats via Bing" in _run_js(
+        _BOUND_SEARCH_JS, tmp_path, [_bound_tool("web_search")]
+    )
+
+
+def test_static_args_after_the_code_interpreter_is_rejected(tmp_path: Path) -> None:
+    """Listed later, it would swap the tools after the REPL took them."""
+    search = _bound_tool("web_search")
+
+    with pytest.raises(AgentStartupError, match="before the code interpreter"):
+        create_advanced_agent(
+            model=_ScriptedModel(messages=iter([])),
+            tools=[search],
+            backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+            middleware=[
+                *build_code_interpreter_middleware([search]),
+                *build_static_args_middleware([search]),
+            ],
+        )
 
 
 def test_workspace_files_are_reachable_through_the_file_tools(tmp_path: Path) -> None:

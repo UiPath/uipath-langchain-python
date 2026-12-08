@@ -27,8 +27,10 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     DATAMODEL_CODE_GENERATOR_CONVERTER_FF,
     create_model,
 )
-from uipath_langchain.agent.tools.static_args import (
+from uipath_langchain.agent.tools.argument_properties_mixin import (
     ArgumentPropertiesMixin,
+)
+from uipath_langchain.agent.tools.static_args import (
     StaticArgsHandler,
     apply_static_args,
     resolve_static_args,
@@ -1257,6 +1259,30 @@ class TestStaticArgsHandlerFollowsTheInput:
         handler.initialize([tool], state, input_schema)
 
         assert self._applied_host(handler) == "tenant.example.com"
+
+    def test_binds_a_nested_default_the_caller_left_out(self) -> None:
+        class Server(BaseModel):
+            name: str
+            host: str = "default.example.com"
+
+        class ServerInput(BaseModel):
+            server: Server
+
+        tool = _create_tool(
+            "t",
+            {
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    is_sensitive=False, argument_path="$['server']['host']"
+                )
+            },
+        )
+        handler = StaticArgsHandler()
+
+        handler.initialize(
+            [tool], ServerInput.model_validate({"server": {"name": "a"}}), ServerInput
+        )
+
+        assert self._applied_host(handler) == "default.example.com"
 
     def test_inputs_that_only_look_alike_are_told_apart(self) -> None:
         handler = StaticArgsHandler()
