@@ -236,7 +236,6 @@ def temp_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
     monkeypatch.setattr(_fallback_workspace, "_folders", weakref.WeakKeyDictionary())
-    monkeypatch.setattr(_fallback_workspace, "_created", [])
     return folder
 
 
@@ -317,12 +316,25 @@ def test_a_discarded_backend_is_freed() -> None:
     assert discarded() is None
 
 
+@pytest.mark.usefixtures("temp_folders")
+def test_a_discarded_backends_folders_are_deleted() -> None:
+    backend = UiPathWorkspaceBackend()
+    folder = backend.cwd
+    (folder / "notes.md").write_text("draft")
+
+    del backend
+    gc.collect()
+
+    assert not folder.exists()
+
+
 def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None:
     script = (
         "import sys, tempfile\n"
         "tempfile.tempdir = sys.argv[1]\n"
         "from uipath_langchain.agent.advanced import UiPathWorkspaceBackend\n"
-        "folder = UiPathWorkspaceBackend().cwd\n"
+        "backend = UiPathWorkspaceBackend()\n"
+        "folder = backend.cwd\n"
         "(folder / 'notes.md').write_text('draft')\n"
         "print(folder)\n"
     )
@@ -350,7 +362,8 @@ def test_a_folder_that_cannot_be_deleted_at_exit_is_reported(tmp_path: Path) -> 
         "def locked(path):\n"
         "    raise PermissionError(f'{path} is in use')\n"
         "_fallback_workspace.shutil = SimpleNamespace(rmtree=locked)\n"
-        "print(UiPathWorkspaceBackend().cwd)\n"
+        "backend = UiPathWorkspaceBackend()\n"
+        "print(backend.cwd)\n"
     )
 
     finished = subprocess.run(

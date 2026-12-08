@@ -47,7 +47,7 @@ uipath run agent '{"messages": [{"type": "human", "content": "Write a short repo
 uipath run agent '{"feedback": "Add a section on test speed"}' --resume
 ```
 
-Outside a job each run gets a temporary folder, named in a warning and deleted when the process exits. `uipath run --resume` starts a new process, so the draft is gone: `request_review` asks the agent to write it again and the run suspends for another review. In `uipath dev` the folder lasts for the whole session, so a resumed run still finds the draft. Only jobs keep the workspace across processes: the UiPath CLI turns it on only for Orchestrator jobs. `request_review` refuses to start a review without a draft. In a job the draft is restored before the tool runs again on resume, so the pending review picks up the reviewer's answer.
+Outside a job each run gets a temporary folder, named in a warning and deleted when the graph is discarded or the process exits. `uipath run --resume` starts a new process, so the draft is gone: `request_review` asks the agent to write it again and the run suspends for another review. In `uipath dev` the folder lasts for the whole session, so a resumed run still finds the draft. Only jobs keep the workspace across processes: the UiPath CLI turns it on only for Orchestrator jobs. `request_review` refuses to start a review without a draft. In a job the draft is restored before the tool runs again on resume, so the pending review picks up the reviewer's answer.
 
 ## How it works
 

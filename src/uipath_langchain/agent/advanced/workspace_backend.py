@@ -18,7 +18,7 @@ class UiPathWorkspaceBackend(FilesystemBackend):
     executing. In a UiPath job the host persists that folder across suspend
     and resume. Outside a managed run each LangGraph thread gets its own
     temporary folder per backend, which is not persisted and is deleted when
-    the process exits.
+    the backend is freed or the process exits.
 
     Args:
         virtual_mode: Resolve agent paths under the workspace root and block
