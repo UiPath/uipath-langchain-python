@@ -6,6 +6,7 @@ from typing import Any, AsyncGenerator
 from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.errors import EmptyInputError, GraphRecursionError, InvalidUpdateError
@@ -53,6 +54,18 @@ def _without_guardrail_state(value: Any) -> Any:
     if isinstance(value, dict) and GUARDRAIL_STATE_KEY in value:
         return {key: item for key, item in value.items() if key != GUARDRAIL_STATE_KEY}
     return value
+
+
+def _with_last_answer(values: Any) -> Any:
+    """The state ``values`` with only the last answer in their messages.
+
+    The shape of a run's output: the model's node outputs the message it added.
+    """
+    messages = values.get("messages") if isinstance(values, dict) else None
+    if not isinstance(messages, list):
+        return values
+    answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+    return values if answer is None else {**values, "messages": [answer]}
 
 
 # Guarded import: ReferenceContext was added to uipath.tracing in a later release.
@@ -326,11 +339,17 @@ class UiPathLangGraphRuntime:
             # Extract output from final chunk
             if final_chunk is None:
                 # Only middleware nodes ran, e.g. a resumed guardrail review.
+                values = await self._final_values(graph_config)
                 graph_output = self._extract_graph_result(
-                    await self._final_values(graph_config)
+                    _with_last_answer(_without_guardrail_state(values))
                 )
             else:
-                graph_output = self._extract_graph_result(final_chunk)
+                graph_output = self._extract_graph_result(
+                    {
+                        node: _without_guardrail_state(update)
+                        for node, update in final_chunk.items()
+                    }
+                )
 
             # Get final state and create result
             result = await self._create_runtime_result(graph_config, graph_output)

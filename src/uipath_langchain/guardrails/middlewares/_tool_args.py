@@ -22,6 +22,31 @@ def _call_key(call: Mapping[str, Any], position: int) -> str:
     return str(call_id) if call_id is not None else f"#{position}"
 
 
+def _cleared_key(action_name: str) -> str:
+    """Where the tool calls an action node cleared are kept, with their arguments."""
+    return f"cleared:{action_name}"
+
+
+def _cleared_call(call: Mapping[str, Any]) -> dict[str, Any]:
+    return {"name": call.get("name", ""), "args": call.get("args")}
+
+
+def _was_cleared(record: Mapping[str, Any] | None, call: Mapping[str, Any]) -> bool:
+    """Whether ``call`` is one ``record`` cleared, with these arguments.
+
+    A call without an id matches a cleared call without one that has the same name
+    and arguments.
+    """
+    cleared = (record or {}).get("calls") or {}
+    expected = _cleared_call(call)
+    call_id = call.get("id")
+    if call_id is not None:
+        return cleared.get(str(call_id)) == expected
+    return any(
+        key.startswith("#") and value == expected for key, value in cleared.items()
+    )
+
+
 def _reviewed_args(
     args: Mapping[str, dict[str, Any]], call_id: Any
 ) -> dict[str, Any] | None:

@@ -8,7 +8,7 @@ import asyncio
 import operator
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Annotated, Any, NotRequired
+from typing import Annotated, Any, NotRequired, TypedDict
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -19,6 +19,8 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, InjectedToolCallId, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from langgraph.types import Command, StateSnapshot
 from pydantic import BaseModel
 from uipath.core.guardrails import (
@@ -400,3 +402,79 @@ def test_a_streamed_redaction_keeps_the_structured_response(
     output: Any = result.output or {}
     assert output.get("structured_response") == {"text": "done"}
     assert _last_text(result) == "mail a at b.com"
+
+
+def _resumed_after_an_agent_output_review(
+    monkeypatch: pytest.MonkeyPatch, runtime: UiPathLangGraphRuntime
+) -> UiPathRuntimeResult:
+    _service(monkeypatch, {"all done"})
+    first = asyncio.run(_streamed(runtime, {"messages": [("user", "hi")]}))
+    (interrupt_id,) = list(first.output or {})
+    _service(monkeypatch, set())
+    return asyncio.run(
+        _streamed(
+            runtime,
+            {interrupt_id: Task(action="Approve", data={})},
+            UiPathExecuteOptions(resume=True),
+        )
+    )
+
+
+def _texts(output: Any) -> list[Any]:
+    return [
+        m.get("content") if isinstance(m, dict) else m.content
+        for m in output.get("messages") or []
+    ]
+
+
+def test_a_streamed_resume_that_only_runs_a_guardrail_outputs_only_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _runtime(GuardrailScope.AGENT, _POST)
+
+    resumed = _resumed_after_an_agent_output_review(monkeypatch, runtime)
+
+    assert _texts(resumed.output or {}) == ["all done"]
+
+
+def test_a_streamed_resume_never_outputs_the_guardrail_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = _runtime(GuardrailScope.AGENT, _POST)
+
+    async def final_values(graph_config: Any) -> dict[str, Any]:
+        return {GUARDRAIL_STATE_KEY: {"held:c1": {"content": "secret"}}, "notes": "x"}
+
+    monkeypatch.setattr(runtime, "_final_values", final_values)
+
+    resumed = _resumed_after_an_agent_output_review(monkeypatch, runtime)
+
+    assert resumed.output == {"notes": "x"}
+
+
+class _WithGuardrailState(TypedDict):
+    messages: Annotated[list[Any], add_messages]
+    uipath_guardrail_output_actions: dict[str, Any]
+
+
+def test_a_streamed_run_never_outputs_the_guardrail_state_a_node_wrote() -> None:
+    def worker(state: _WithGuardrailState) -> dict[str, Any]:
+        return {
+            "messages": [AIMessage("done")],
+            GUARDRAIL_STATE_KEY: {"held:c1": {"content": "secret"}},
+        }
+
+    builder = StateGraph(_WithGuardrailState)
+    builder.add_node("worker", worker)
+    builder.add_edge(START, "worker")
+    builder.add_edge("worker", END)
+    runtime = UiPathLangGraphRuntime(
+        graph=builder.compile(checkpointer=InMemorySaver()),
+        runtime_id=str(uuid4()),
+        storage=_Storage(),
+    )
+
+    result = asyncio.run(_streamed(runtime, {"messages": [("user", "hi")]}))
+
+    assert GUARDRAIL_STATE_KEY not in (result.output or {})
+    assert _texts(result.output or {}) == ["done"]

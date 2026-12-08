@@ -80,8 +80,7 @@ def _restored_error(saved: Mapping[str, Any]) -> AgentRuntimeError:
 def _require_verdict(result: GuardrailValidationResult) -> None:
     """End the run on a result that is neither a pass nor a failure.
 
-    ``ENTITLEMENTS_MISSING`` and ``FEATURE_DISABLED`` end it the way the
-    low-code guardrail nodes do.
+    ``ENTITLEMENTS_MISSING`` and ``FEATURE_DISABLED`` end the run.
     """
     if result.result in _VERDICTS:
         return

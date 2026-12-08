@@ -97,6 +97,7 @@ from ._held_results import (
     _REVIEW_UNFINISHED,
     _as_released,
     _content_after,
+    _held_after_edits,
     _held_in,
     _held_key,
     _hold,
@@ -129,7 +130,10 @@ from ._spans import (
 )
 from ._tool_args import (
     _call_key,
+    _cleared_call,
+    _cleared_key,
     _tool_input,
+    _was_cleared,
     _with_tool_args,
 )
 from ._utils import (
@@ -900,6 +904,8 @@ class BuiltInGuardrailMiddlewareMixin:
             )
             if modified_input is not None:
                 request = create_modified_tool_request(request, modified_input)
+        elif self._checks_tool_stage(GuardrailExecutionStage.PRE):
+            await self._check_uncleared_call(request, state)
 
         tool_result = await handler(request)
 
@@ -921,13 +927,47 @@ class BuiltInGuardrailMiddlewareMixin:
             modified_output = await self._check_tool_output(
                 tool_name, call_id, output_data, input_payload, state, call_args=args
             )
-            return _with_output_edit(tool_result, call_id, held, modified_output)
+            return _with_output_edit(
+                tool_result, call_id, held, modified_output, self._name
+            )
         with _saving_verdicts() as saved:
             await self._check_tool_output(
                 tool_name, call_id, output_data, input_payload, state, call_args=args
             )
         return self._held_for_review(
             tool_result, call_id, held, saved, tool_name, input_payload, args
+        )
+
+    async def _check_uncleared_call(
+        self, request: ToolCallRequest, state: Mapping[str, Any] | None
+    ) -> None:
+        """Check a call the nodes after the model didn't clear with these arguments.
+
+        A hook after them can add or change a call. It can't be reviewed in the
+        tool's task, where a resume would check it again, so a failed check ends
+        the run.
+        """
+        tool_call = request.tool_call
+        cleared = ((state or {}).get(_OUTPUT_ACTIONS_KEY) or {}).get(
+            _cleared_key(self._tool_input_action_name())
+        )
+        if _was_cleared(cleared, tool_call):
+            return
+        with _saving_verdicts() as saved:
+            await self._check_tool_input(
+                tool_call, self._extract_tool_input_data(request), state
+            )
+        if not saved:
+            return
+        tool_name = tool_call.get("name", "")
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+            title="Guardrail violation could not be reviewed",
+            detail=(
+                f"Guardrail '{self._name}' flagged the arguments of tool "
+                f"'{tool_name}', which were added or changed after its review."
+            ),
+            category=UiPathErrorCategory.USER,
         )
 
     def _held_for_review(
@@ -1003,6 +1043,9 @@ class BuiltInGuardrailMiddlewareMixin:
     def _tool_output_action_name(self) -> str:
         return f"{self._tool_hook_prefix}_tool_output_action"
 
+    def _tool_input_action_name(self) -> str:
+        return f"{self._tool_hook_prefix}_tool_input_action"
+
     def _build_tool_hooks(
         self, guardrail_name: str
     ) -> tuple[list[AgentMiddleware], list[AgentMiddleware]]:
@@ -1043,7 +1086,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
             )
         if self._checks_tool_stage(pre):
-            action_name = f"{guardrail_name}_tool_input_action"
+            action_name = self._tool_input_action_name()
             check_name = f"{guardrail_name}_tool_input_check"
             register_guardrail_node(f"{action_name}.after_model", tool, pre)
             register_guardrail_node(f"{check_name}.after_model", tool, pre)
@@ -1083,7 +1126,10 @@ class BuiltInGuardrailMiddlewareMixin:
     async def _check_tool_calls(
         self, action_name: str, state: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """Check the arguments of the model's tool calls; save the failed verdicts."""
+        """Check the arguments of the model's tool calls; save the failed verdicts.
+
+        The calls that passed are cleared with their arguments, for the tool.
+        """
         answer, calls = self._tool_calls_to_check(state)
 
         async def check(call: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1099,14 +1145,29 @@ class BuiltInGuardrailMiddlewareMixin:
             for (key, _), saved in zip(calls, verdicts, strict=True)
             if saved
         }
-        if answer is None or not failed:
-            return _pending(action_name, None)
-        return _pending(action_name, {"message_id": answer.id, "calls": failed})
+        cleared = {
+            key: _cleared_call(call)
+            for (key, call), saved in zip(calls, verdicts, strict=True)
+            if not saved
+        }
+        update = _pending(
+            action_name,
+            {"message_id": answer.id, "calls": failed}
+            if answer is not None and failed
+            else None,
+        )
+        update[_OUTPUT_ACTIONS_KEY][_cleared_key(action_name)] = (
+            {"calls": cleared} if calls else None
+        )
+        return update
 
     async def _act_on_tool_input(
         self, action_name: str, state: Mapping[str, Any]
     ) -> dict[str, Any] | None:
-        """Act on the failed tool calls, one after another; rewrite their arguments."""
+        """Act on the failed tool calls, one after another; rewrite their arguments.
+
+        A call the action lets through is cleared with the arguments it runs with.
+        """
         pending = _verdict_for_node(state, action_name)
         if not pending:
             return None
@@ -1115,6 +1176,9 @@ class BuiltInGuardrailMiddlewareMixin:
         if answer is None or answer.id != pending["message_id"]:
             return done
         reviewed_args: dict[str, dict[str, Any]] = {}
+        cleared_key = _cleared_key(action_name)
+        record = (state.get(_OUTPUT_ACTIONS_KEY) or {}).get(cleared_key) or {}
+        cleared = dict(record.get("calls") or {})
         for key, call in calls:
             verdict = pending["calls"].get(key)
             if verdict is None:
@@ -1123,8 +1187,10 @@ class BuiltInGuardrailMiddlewareMixin:
                 modified = await self._check_tool_input(
                     call, _tool_input(call), state, beside_node=True
                 )
+            cleared[key] = _cleared_call(call)
             if isinstance(modified, dict) and modified != call.get("args"):
                 reviewed_args[key] = modified
+                cleared[key] = _cleared_call({**call, "args": modified})
             elif modified is not None and not isinstance(modified, dict):
                 raise AgentRuntimeError(
                     code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
@@ -1135,6 +1201,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     ),
                     category=UiPathErrorCategory.USER,
                 )
+        done[_OUTPUT_ACTIONS_KEY][cleared_key] = {"calls": cleared}
         if not reviewed_args:
             return done
         return {"messages": [_with_tool_args(answer, reviewed_args)], **done}
@@ -1274,14 +1341,14 @@ class BuiltInGuardrailMiddlewareMixin:
                         update={"content": _REVIEW_UNFINISHED, "artifact": None}
                     )
                 )
-        logger.warning(
-            "Guardrail '%s': %d tool result(s) left waiting for review by an earlier "
-            "run were removed.",
-            self._name,
-            len(removed),
-        )
         result: dict[str, Any] = {_OUTPUT_ACTIONS_KEY: update}
         if removed:
+            logger.warning(
+                "Guardrail '%s': %d tool result(s) left waiting for review by an "
+                "earlier run were removed.",
+                self._name,
+                len(removed),
+            )
             result["messages"] = removed
         return result
 
@@ -1450,7 +1517,8 @@ class BuiltInGuardrailMiddlewareMixin:
                     return None
                 with _acting_on(verdict):
                     update = self._run_input_check(state) or {}
-                return {**update, **_pending(action_name, None)}
+                done = {**(update.get(_OUTPUT_ACTIONS_KEY) or {}), action_name: None}
+                return {**update, _OUTPUT_ACTIONS_KEY: done}
 
             register_guardrail_node(
                 f"{action_name}.before_model",
@@ -1593,7 +1661,8 @@ class BuiltInGuardrailMiddlewareMixin:
 
         A tool result held for review is checked as the model will read it once
         released, with what else the tool returned: a guardrail listed before
-        the one reviewing it runs first. Its own messages are never written here.
+        the one reviewing it runs first. An edit of it goes into the held result,
+        as a new version its reviewers check again; its placeholder stays.
         """
         viewed = _as_released(state)
         checked = [view.message.model_copy() for view in viewed]
@@ -1608,12 +1677,19 @@ class BuiltInGuardrailMiddlewareMixin:
             ),
             beside_node=True,
         )
-        edited = [
-            copy
+        changed = [
+            (view, copy)
             for copy, view in zip(checked, viewed, strict=True)
-            if not view.held and copy.content != view.message.content
+            if copy.content != view.message.content
         ]
-        return {"messages": edited} if edited else None
+        update: dict[str, Any] = {}
+        edited = [copy for view, copy in changed if not view.held]
+        if edited:
+            update["messages"] = edited
+        held = _held_after_edits(state, [(v, c) for v, c in changed if v.held])
+        if held:
+            update[_OUTPUT_ACTIONS_KEY] = held
+        return update or None
 
     def _check_model_output(
         self,

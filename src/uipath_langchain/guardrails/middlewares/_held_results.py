@@ -1,5 +1,6 @@
 """Tool results held back from the model until a guardrail review is decided."""
 
+import logging
 from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any, NamedTuple, Sequence
@@ -10,9 +11,17 @@ from langchain_core.messages import (
     convert_to_messages,
 )
 from langgraph.types import Command
+from uipath.runtime.errors import UiPathErrorCategory
+
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+)
 
 from ._utils import create_modified_tool_result
 from ._verdicts import _OUTPUT_ACTIONS_KEY
+
+logger = logging.getLogger(__name__)
 
 _REVIEW_PENDING = "This tool result is waiting for a guardrail review."
 
@@ -113,10 +122,12 @@ def _with_output_edit(
     call_id: str,
     held: dict[str, Any] | None,
     modified: str | dict[str, Any] | None,
+    guardrail_name: str,
 ) -> ToolMessage | Command[Any]:
     """``tool_result`` once an action that doesn't pause changed it, if it did.
 
-    A held result gets the change in its held content, as a new version.
+    A held result gets the change in its held content, as a new version. One
+    that can't be held again ends the run: it would be released unchanged.
     """
     if modified is None:
         return tool_result
@@ -130,7 +141,20 @@ def _with_output_edit(
         "content": _content_after(held["content"], modified, call_id),
         "version": held["version"] + 1,
     }
-    return _hold(tool_result, call_id, edited, {}) or tool_result
+    holding = _hold(tool_result, call_id, edited, {})
+    if holding is not None:
+        return holding
+    raise AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title="Guardrail edit could not be applied",
+        detail=(
+            f"Guardrail '{guardrail_name}' changed the result of tool call "
+            f"'{call_id}', which is held for review but can no longer be held: "
+            "a Command that routes the run, whose update isn't a dict, or that "
+            "has no message for the call."
+        ),
+        category=UiPathErrorCategory.USER,
+    )
 
 
 def _tool_message(messages: Sequence[BaseMessage], call_id: str) -> ToolMessage | None:
@@ -164,7 +188,8 @@ def _released(
     returned it: its content into its message, then its other messages and writes.
 
     A review waits while a guardrail has a verdict on the result, or while one that
-    checked an older version of it hasn't had its turn to check it again.
+    checked an older version of it hasn't had its turn to check it again. A result
+    whose message is no longer in the messages still writes the rest of its state.
     """
     messages = state.get("messages", [])
     released: list[BaseMessage] = []
@@ -177,18 +202,24 @@ def _released(
             continue
         message = _tool_message(messages, call_id)
         update[key] = None
-        if message is not None:
-            released.append(
-                message.model_copy(
-                    update={
-                        "content": held["content"],
-                        "artifact": held.get("artifact"),
-                    }
-                )
+        writes.extend((name, value) for name, value in held.get("writes") or [])
+        if message is None:
+            logger.warning(
+                "The result of tool call '%s' was approved, but its message is no "
+                "longer in the messages; its content and messages were not released.",
+                call_id,
             )
-            released.extend(held.get("messages") or [])
-            writes.extend((name, value) for name, value in held.get("writes") or [])
-    if not update and not released:
+            continue
+        released.append(
+            message.model_copy(
+                update={
+                    "content": held["content"],
+                    "artifact": held.get("artifact"),
+                }
+            )
+        )
+        released.extend(held.get("messages") or [])
+    if not update and not released and not writes:
         return None
     result: dict[str, Any] = {_OUTPUT_ACTIONS_KEY: update}
     if released:
@@ -199,10 +230,16 @@ def _released(
 
 
 class _Viewed(NamedTuple):
-    """A message as the model will read it once the held results are released."""
+    """A message as the model will read it once the held results are released.
+
+    A held one names its result's call, and its place among the result's other
+    messages if it is one of them.
+    """
 
     message: BaseMessage
     held: bool = False
+    call_id: str | None = None
+    extra: int | None = None
 
 
 def _held_results(state: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -234,11 +271,41 @@ def _as_released(state: Mapping[str, Any] | None) -> list[_Viewed]:
             viewed.append(_Viewed(message))
             continue
         content = {"content": record["content"], "artifact": record.get("artifact")}
-        viewed.append(_Viewed(message.model_copy(update=content), held=True))
+        viewed.append(
+            _Viewed(message.model_copy(update=content), held=True, call_id=call_id)
+        )
         extras.extend(
-            _Viewed(extra, held=True) for extra in record.get("messages") or []
+            _Viewed(extra, held=True, call_id=call_id, extra=position)
+            for position, extra in enumerate(record.get("messages") or [])
         )
     return [*viewed, *extras]
+
+
+def _held_after_edits(
+    state: Mapping[str, Any] | None, edits: Sequence[tuple[_Viewed, BaseMessage]]
+) -> dict[str, dict[str, Any]]:
+    """The held results a check changed, by key, each as a new version.
+
+    The guardrails that reviewed an older version check it again before it is
+    released, as they do after an edit of its review.
+    """
+    held = _held_results(state)
+    changed: dict[str, dict[str, Any]] = {}
+    for view, edited in edits:
+        if view.call_id is None or view.call_id not in held:
+            continue
+        record = changed.get(view.call_id)
+        if record is None:
+            record = held[view.call_id]
+            record = {**record, "version": record["version"] + 1}
+        if view.extra is None:
+            record = {**record, "content": edited.content}
+        else:
+            messages = list(record.get("messages") or [])
+            messages[view.extra] = edited
+            record = {**record, "messages": messages}
+        changed[view.call_id] = record
+    return {_held_key(call_id): record for call_id, record in changed.items()}
 
 
 def _with_held_results(state: Mapping[str, Any] | None) -> Mapping[str, Any] | None:

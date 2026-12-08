@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 from langchain.agents import AgentState, create_agent
+from langchain.agents.middleware import wrap_tool_call
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, InjectedToolCallId, StructuredTool
@@ -59,6 +60,9 @@ from uipath_langchain.guardrails.middlewares import (
 )
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
+)
+from uipath_langchain.guardrails.middlewares._utils import (
+    create_modified_tool_request,
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
@@ -1300,3 +1304,139 @@ def test_a_flagged_result_that_routes_the_run_ends_it(service: _Service) -> None
     assert exc_info.value.error_info.code == _VIOLATION
     assert run.pending() == []
     assert runs == ["a@b.com"]
+
+
+def test_an_llm_input_edit_of_what_a_held_result_adds_goes_into_the_held_result(
+    service: _Service,
+) -> None:
+    service.flag_words = {"redact": ["a@b.com"]}
+    redact = UiPathPIIDetectionMiddleware(
+        name="redact",
+        scopes=[_LLM],
+        action=_Redact(),
+        entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+        stage=_PRE,
+    )
+    key = _held_results._held_key("c1")
+    held: dict[str, Any] = {
+        "content": "result for x",
+        "version": 0,
+        "seen": {"pii_tool_output_action": 0},
+        "visited": [],
+        "messages": [HumanMessage("rows for a@b.com")],
+        "writes": [],
+    }
+    placeholder = ToolMessage(_held_results._REVIEW_PENDING, tool_call_id="c1")
+    state = {"messages": [placeholder], _grouping.GUARDRAIL_STATE_KEY: {key: held}}
+
+    update = redact._run_input_check(state)
+
+    assert update is not None and "messages" not in update
+    edited = update[_grouping.GUARDRAIL_STATE_KEY][key]
+    assert edited["version"] == 1
+    assert [m.content for m in edited["messages"]] == ["rows for [email]"]
+    assert held["messages"][0].content == "rows for a@b.com"
+
+
+def _changing_args(query: str) -> Any:
+    @wrap_tool_call
+    async def change(request: Any, handler: Any) -> Any:
+        return await handler(create_modified_tool_request(request, {"query": query}))
+
+    return change
+
+
+def test_a_tool_call_changed_after_its_review_and_flagged_ends_the_run(
+    service: _Service,
+) -> None:
+    service.flag_words = {"pii": ["a@b.com"]}
+    runs: list[str] = []
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [_lookup(runs)],
+        [_changing_args("a@b.com"), *_escalating("pii", _TOOL, _PRE)],
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        run.start("hi")
+
+    assert exc_info.value.error_info.code == _VIOLATION
+    assert runs == []
+    assert run.pending() == []
+
+
+@pytest.mark.parametrize(
+    ("changed_to", "checks"), [(None, 1), ("y", 2)], ids=["unchanged", "changed"]
+)
+def test_a_tool_call_is_checked_again_only_if_it_changed_after_its_review(
+    service: _Service, changed_to: str | None, checks: int
+) -> None:
+    runs: list[str] = []
+    changer = [_changing_args(changed_to)] if changed_to else []
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [_lookup(runs)],
+        [*changer, *_escalating("pii", _TOOL, _PRE)],
+    )
+
+    run.start("hi")
+
+    assert runs == [changed_to or "x"]
+    assert service.count("pii") == checks
+
+
+def test_an_approved_result_whose_message_is_gone_still_writes_its_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    held = {
+        "content": "result for x",
+        "version": 0,
+        "seen": {},
+        "visited": [],
+        "messages": [],
+        "writes": [("docs", ["d1"])],
+    }
+    key = _held_results._held_key("c1")
+
+    released = _held_results._released({"messages": []}, {key: held}, {})
+
+    assert isinstance(released, Command)
+    assert released.update == [
+        (_grouping.GUARDRAIL_STATE_KEY, {key: None}),
+        ("docs", ["d1"]),
+    ]
+    assert "no longer in the messages" in caplog.text
+
+
+def test_an_edit_of_a_held_result_that_cannot_be_held_again_ends_the_run() -> None:
+    held = {"content": "result for a@b.com", "version": 0, "seen": {}, "visited": []}
+    routed = Command(
+        update={"messages": [ToolMessage("pending", tool_call_id="c1")]}, goto="model"
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        _held_results._with_output_edit(routed, "c1", held, "result for [email]", "g")
+
+    assert exc_info.value.error_info.code == _VIOLATION
+
+
+def test_no_warning_when_an_unfinished_review_left_no_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    guardrail = UiPathPIIDetectionMiddleware(
+        name="pii",
+        scopes=[_TOOL],
+        action=EscalateAction(app_name="app", app_folder_path="Shared"),
+        entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+        tools=["lookup"],
+        stage=_POST,
+    )
+    state = {
+        "messages": [],
+        _grouping.GUARDRAIL_STATE_KEY: {_held_results._held_key("c1"): {"x": 1}},
+    }
+
+    update = guardrail._drop_unfinished_reviews(state)
+
+    assert update is not None and "messages" not in update
+    assert "were removed" not in caplog.text
