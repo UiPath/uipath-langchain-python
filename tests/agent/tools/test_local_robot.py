@@ -735,6 +735,30 @@ class TestEmitLocalRobotExecutingEvents:
         assert events == []
 
     @pytest.mark.asyncio
+    async def test_skips_confirmed_tools_already_signaled_by_chat_runtime(self):
+        """Confirmed tools already get executingToolCall from the chat runtime on approval.
+
+        Emitting another one here would cause the client to launch Robot.js twice.
+        """
+        runtime = self._runtime_with_mapper()
+        runtime.chat.tools_requiring_confirmation = {"Save_note": None}
+        result = self._suspended_result(
+            {
+                "__interrupt__0": {
+                    "tool_call_id": "tc-1",
+                    "tool_name": "Save_note",
+                    "input": {"in_Text": "hello"},
+                    "local_execution": SAVE_NOTE,
+                }
+            }
+        )
+
+        events = await runtime._emit_local_robot_executing_events(result)
+
+        assert len(events) == 0
+        assert "tc-1" in runtime._signaled_local_tool_calls
+
+    @pytest.mark.asyncio
     async def test_does_not_duplicate_signal_on_second_call(self):
         """Calling _emit twice with the same tool_call_id only emits once (de-dup guard)."""
         runtime = self._runtime_with_mapper()
