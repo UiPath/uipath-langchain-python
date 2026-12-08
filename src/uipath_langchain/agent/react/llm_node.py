@@ -158,11 +158,11 @@ class LLMNode(ABC, Generic[StateT]):
         if agent_ai_messages >= self.llm_messages_limit:
             raise max_iterations_error(self.llm_messages_limit)
 
-        static_schema_tools = self.static_args_handler.initialize(
-            self.tools, state, self.input_schema or type(state)
+        static_args = self.static_args_handler.resolution_from_state(
+            state, self.input_schema or type(state)
         )
 
-        response = await self.get_response(messages, static_schema_tools)
+        response = await self.get_response(messages, static_args.pin(self.tools))
 
         # filter out flow control tools when multiple tool calls exist
         if response.tool_calls:
@@ -170,7 +170,7 @@ class LLMNode(ABC, Generic[StateT]):
             if len(filtered_tool_calls) != len(response.tool_calls):
                 response = replace_tool_calls(response, filtered_tool_calls)
 
-        self.static_args_handler.apply_to_response(response.tool_calls)
+        static_args.apply_to_response(response.tool_calls)
         return {"messages": [response]}
 
     async def get_response(

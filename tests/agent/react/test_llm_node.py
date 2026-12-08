@@ -1,5 +1,6 @@
 """Tests for LLM node tool call filtering functionality."""
 
+import asyncio
 import json
 from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
@@ -21,6 +22,7 @@ from langchain_core.messages.content import create_text_block, create_tool_call
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import AzureChatOpenAI
 from pydantic import BaseModel
+from uipath.agent.models.agent import AgentToolArgumentArgumentProperties
 from uipath.agent.react import END_EXECUTION_TOOL, RAISE_ERROR_TOOL
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
@@ -37,6 +39,9 @@ from uipath_langchain.agent.react.llm_node import (
 )
 from uipath_langchain.agent.react.tools import create_flow_control_tools
 from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
+    StructuredToolWithArgumentProperties,
+)
 from uipath_langchain.chat.exceptions import ChatModelError
 
 
@@ -1320,3 +1325,70 @@ class TestBedrockPromptCaching:
         turn, finish = client.converse.call_args_list
         assert _cache_point_count(turn.kwargs) == 3
         assert _cache_point_count(finish.kwargs) == 0
+
+
+class TestLLMNodeArgumentBindings:
+    """The llm node applies the bindings of the run that made the model call."""
+
+    @pytest.mark.asyncio
+    async def test_interleaved_runs_keep_their_own_values(self) -> None:
+        class Input(BaseModel):
+            hostName: str
+
+        class State(AgentGraphState):
+            hostName: str
+
+        tool = StructuredToolWithArgumentProperties(
+            name="connect",
+            description="Connect to a host",
+            args_schema={"type": "object", "properties": {"host": {"type": "string"}}},
+            func=lambda host="": host,
+            output_type=None,
+            argument_properties={
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    argument_path="hostName", is_sensitive=False
+                )
+            },
+        )
+        model: Any = _StubAzureChatOpenAI.model_construct()
+        model.bind_tools = Mock(return_value=model)
+        model.bind = Mock(return_value=model)
+        first_called, release_first = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def ainvoke(*args: Any, **kwargs: Any) -> AIMessage:
+            nonlocal calls
+            calls += 1
+            call_id = f"c{calls}"
+            if calls == 1:
+                first_called.set()
+                await release_first.wait()
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "connect",
+                        "args": {"host": "from-model"},
+                        "id": call_id,
+                        "type": "tool_call",
+                    }
+                ],
+            )
+
+        model.ainvoke = ainvoke
+        node = create_llm_node(model, [tool], input_schema=Input)
+
+        first = asyncio.create_task(
+            node(State(messages=[HumanMessage(content="a")], hostName="a.example.com"))
+        )
+        await first_called.wait()
+        second = await node(
+            State(messages=[HumanMessage(content="b")], hostName="b.example.com")
+        )
+        release_first.set()
+
+        def host(result: dict[str, list[AIMessage]]) -> Any:
+            return result["messages"][0].tool_calls[0]["args"]["host"]
+
+        assert host(await first) == "a.example.com"
+        assert host(second) == "b.example.com"

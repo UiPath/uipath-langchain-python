@@ -23,6 +23,7 @@ from .code_interpreter import (
     warm_code_interpreter,
 )
 from .guardrails import AdvancedAgentGuardrails, build_advanced_agent_guardrails
+from .static_args import StaticArgsMiddleware, build_static_args_middleware
 from .types import AdvancedAgentGraphState, ConversationalAdvancedAgentGraphState
 from .utils import (
     MEMORY_DIR_NAME,
@@ -47,9 +48,11 @@ __all__ = [
     "ConversationalAdvancedAgentGraphState",
     "FilesystemBackend",
     "ResolvedBuiltInTools",
+    "StaticArgsMiddleware",
     "SubAgent",
     "build_advanced_agent_guardrails",
     "build_code_interpreter_middleware",
+    "build_static_args_middleware",
     "create_advanced_agent",
     "create_advanced_agent_graph",
     "create_conversational_advanced_agent_graph",
