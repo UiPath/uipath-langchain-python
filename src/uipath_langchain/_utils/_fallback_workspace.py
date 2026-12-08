@@ -5,11 +5,15 @@ import logging
 import shutil
 import tempfile
 import threading
+import weakref
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_folders: dict[tuple[object, str], Path] = {}
+_folders: weakref.WeakKeyDictionary[object, dict[str, Path]] = (
+    weakref.WeakKeyDictionary()
+)
+_created: list[Path] = []
 _lock = threading.Lock()
 
 
@@ -27,10 +31,12 @@ def fallback_workspace(owner: object, thread_id: str) -> Path:
     graph reads the backend's root even in a managed job.
     """
     with _lock:
-        folder = _folders.get((owner, thread_id))
+        by_thread = _folders.setdefault(owner, {})
+        folder = by_thread.get(thread_id)
         if folder is None:
             folder = Path(tempfile.mkdtemp(prefix="uipath-workspace-")).resolve()
-            _folders[(owner, thread_id)] = folder
+            by_thread[thread_id] = folder
+            _created.append(folder)
             if thread_id:
                 logger.warning(
                     "No managed workspace in this run. Agent files go to %s "
@@ -42,7 +48,7 @@ def fallback_workspace(owner: object, thread_id: str) -> Path:
 
 @atexit.register
 def _delete_all() -> None:
-    for folder in list(_folders.values()):
+    for folder in list(_created):
         try:
             shutil.rmtree(folder)
         except FileNotFoundError:

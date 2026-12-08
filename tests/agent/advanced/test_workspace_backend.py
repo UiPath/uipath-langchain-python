@@ -1,8 +1,10 @@
+import gc
 import logging
 import subprocess
 import sys
 import tempfile
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable, TypedDict
 
@@ -233,7 +235,8 @@ def temp_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "temp"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
-    monkeypatch.setattr(_fallback_workspace, "_folders", {})
+    monkeypatch.setattr(_fallback_workspace, "_folders", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(_fallback_workspace, "_created", [])
     return folder
 
 
@@ -300,6 +303,18 @@ async def test_independent_graphs_on_the_same_thread_get_separate_folders(
     )
 
     assert first != second
+
+
+@pytest.mark.usefixtures("temp_folders")
+def test_a_discarded_backend_is_freed() -> None:
+    backend = UiPathWorkspaceBackend()
+    assert backend.cwd.is_dir()
+    discarded = weakref.ref(backend)
+
+    del backend
+    gc.collect()
+
+    assert discarded() is None
 
 
 def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None:
