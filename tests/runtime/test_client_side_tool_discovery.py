@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.tools import BaseTool
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
+from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel, Field
 
 from uipath_langchain.agent.tools.tool_node import (
@@ -45,6 +46,10 @@ class _NormalTool(BaseTool):
 
     def _run(self) -> str:
         return "done"
+
+
+class _DottedTool(_NormalTool):
+    name: str = "github.search"
 
 
 class _MinimalState(BaseModel):
@@ -104,3 +109,20 @@ class TestRegisteredToolNames:
         runtime = UiPathLangGraphRuntime(graph)
 
         assert runtime.chat.registered_tool_names == frozenset({"client_tool"})
+
+    def test_includes_tools_of_subgraphs(self):
+        inner: StateGraph[_MinimalState] = StateGraph(_MinimalState)
+        inner.add_node("tools", ToolNode([_DottedTool(), _ClientSideTool()]))
+        inner.add_edge(START, "tools")
+        inner.add_edge("tools", END)
+        outer: StateGraph[_MinimalState] = StateGraph(_MinimalState)
+        outer.add_node("agent", inner.compile())
+        outer.add_edge(START, "agent")
+        outer.add_edge("agent", END)
+
+        runtime = UiPathLangGraphRuntime(outer.compile())
+
+        assert runtime.chat.registered_tool_names == frozenset(
+            {"github.search", "client_tool"}
+        )
+        assert runtime.chat.client_side_tools == {}

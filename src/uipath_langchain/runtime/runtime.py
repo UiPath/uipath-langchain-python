@@ -11,6 +11,7 @@ from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.errors import EmptyInputError, GraphRecursionError, InvalidUpdateError
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.pregel import Pregel
 from langgraph.types import Command, Interrupt, StateSnapshot
 from uipath.runtime import (
     UiPathBreakpointResult,
@@ -140,7 +141,7 @@ class UiPathLangGraphRuntime:
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
         self.chat.registered_tool_names = frozenset(
-            tool.name for tool in self._iter_graph_tools()
+            tool.name for tool in self._iter_graph_tools(include_subgraphs=True)
         )
         self._middleware_node_names: set[str] = self._detect_middleware_nodes()
 
@@ -642,11 +643,19 @@ class UiPathLangGraphRuntime:
 
         return middleware_nodes
 
-    def _iter_graph_tools(self) -> Iterator[BaseTool]:
+    def _iter_graph_tools(
+        self,
+        graph: Pregel[Any, Any, Any, Any] | None = None,
+        include_subgraphs: bool = False,
+    ) -> Iterator[BaseTool]:
         """Yield all BaseTool instances from compiled graph nodes."""
-        for node_spec in self.graph.nodes.values():
+        for node_spec in (graph or self.graph).nodes.values():
             bound = getattr(node_spec, "bound", None)
             if bound is None:
+                continue
+
+            if include_subgraphs and isinstance(bound, Pregel):
+                yield from self._iter_graph_tools(bound, include_subgraphs=True)
                 continue
 
             tool = getattr(bound, "tool", None)
