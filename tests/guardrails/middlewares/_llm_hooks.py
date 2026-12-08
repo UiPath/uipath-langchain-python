@@ -10,7 +10,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage
 from uipath.core.guardrails import GuardrailScope
 
-from uipath_langchain.guardrails.middlewares import _base
+from uipath_langchain.guardrails.middlewares import _base, _verdicts
 
 WRAP_MODEL_CALL = "_wrap_model_call"
 
@@ -53,7 +53,7 @@ async def run_model_hook(hook: Any, state: Mapping[str, Any], handler: Any) -> A
     if _has(hook, "aafter_model"):
         command = getattr(result, "command", None)
         update = command.update if command is not None else {}
-        reply = _base._last_ai_message(getattr(result, "model_response", result))
+        reply = _verdicts._last_ai_message(getattr(result, "model_response", result))
         await hook.aafter_model(
             {**state, **update, "messages": [*state["messages"], reply]}, None
         )

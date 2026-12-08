@@ -1008,3 +1008,87 @@ def test_a_custom_rule_that_cannot_be_evaluated_ends_the_run(
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
     assert "'rule" in exc.value.error_info.detail
     assert calls == []
+
+
+_REVIEW = {
+    "$actionType": "escalate",
+    "app": {"name": "App", "folderName": "Shared", "version": 1},
+    "recipient": {"type": "UserEmail", "value": "reviewer@example.com"},
+}
+
+
+def test_a_custom_rule_checks_an_edited_tool_result_with_the_call_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    def pii_service(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        failed = "a@b.com" in str(input_data)
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_verdict_for", pii_service)
+    calls: list[str] = []
+
+    def lookup(query: str) -> str:
+        calls.append(query)
+        return "apollo budget is 5M, owner a@b.com"
+
+    tool = StructuredTool.from_function(func=lookup, name="lookup", description="x")
+    guardrails = [
+        _guardrail("pii", ["Tool"], _REVIEW, match_names=["lookup"]),
+        _guardrail(
+            "secret_project",
+            ["Tool"],
+            _REVIEW,
+            match_names=["lookup"],
+            guardrail_type="custom",
+            rules=[
+                _word_rule("input", "query", "apollo"),
+                _word_rule("output", "output", "budget"),
+            ],
+        ),
+    ]
+    model = _Model(messages=iter([_lookup("apollo"), *[AIMessage(content="done")] * 5]))
+    graph = create_advanced_agent(
+        model=model,
+        tools=[tool],
+        middleware=build_advanced_agent_guardrails(guardrails, [tool]).main,
+    )
+    graph.checkpointer = InMemorySaver()
+    config: Any = {"configurable": {"thread_id": "custom-recheck"}}
+
+    def pending() -> list[Any]:
+        snapshot = graph.get_state(config, subgraphs=True)
+        found = {i.id: i for i in snapshot.interrupts}
+        for task in snapshot.tasks:
+            found.update({i.id: i for i in task.interrupts})
+        return list(found.values())
+
+    asyncio.run(
+        graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}, config)
+    )
+    (first,) = pending()
+    assert first.value.data["GuardrailName"] == "pii"
+    # The PII reviewer removes the email; the budget for 'apollo' is still there.
+    edit = {"ReviewedOutputs": json.dumps({"output": "apollo budget is 5M"})}
+    asyncio.run(
+        graph.ainvoke(
+            Command(resume={first.id: {"action": "Approve", "data": edit}}), config
+        )
+    )
+
+    (second,) = pending()
+    assert second.value.data["GuardrailName"] == "secret_project"
+    assert calls == ["apollo"]

@@ -471,6 +471,30 @@ Parameters:
 
 > ⚠️ **Requires a published Action App.** The target app must exist in the configured folder for the task to be created. Resume is durable — the run suspends on `interrupt()` and resumes when the task is completed. See [Human In The Loop](https://uipath.github.io/uipath-python/langchain/human_in_the_loop/) for the underlying primitive.
 
+#### How an escalation resumes
+
+On resume, LangGraph runs the paused node again from its first line. So an escalating guardrail checks in one node and escalates in the next one. The verdict is saved in the run's state, so the check is never evaluated again: the reviewer's decision is always the one that counts, and an escalation shows one evaluation span and one `Escalate` span. The `Escalate` span is recorded once the reviewer decides, though in the container the check ran in, next to its evaluation: a resumed run doesn't open a container of its own for it. When one node reviews several tool calls or results in turn, their `Escalate` spans are recorded once the last of them is decided. A runtime that shows the review while the run waits registers a tracker with `uipath_langchain.guardrails.tracing.register_guardrail_review_tracker`: it is told when each review waits and when it is decided, and no `Escalate` span is recorded. The UiPath agents runtime does this and shows the review as a `Review task` span, as it does for agents built with the standard harness.
+
+| Check | Checked in | Escalated in |
+|---|---|---|
+| Agent input | `before_agent` node | the next `before_agent` node |
+| LLM input | `before_model` node | the next `before_model` node |
+| LLM output | an `after_model` node after the model | the next `after_model` node |
+| Tool input | an `after_model` node, before the tool runs | the next `after_model` node; an approved edit is written into the tool call |
+| Tool output | the tool's task, which holds a failed result out of the messages; again in a node of its own if an earlier guardrail's reviewer edited it | the next `before_model` node, or `after_agent` when the run ends there. The tool runs once, and the result reaches the messages only once its reviews are done |
+| Agent output | `after_agent` node | the next `after_agent` node |
+
+- **One review at a time.** Several tool calls or tool results that one guardrail flags are reviewed one after another.
+- **Order after the model.** Hooks after the model run in reverse list order, so of two escalating guardrails on the same LLM output or tool call, the one listed last reviews first. The other then checks the reviewed content. One guardrail reviews the model's answer before its tool calls. A Log or Block LLM output check listed before an escalating one checks the answer after the model call, in a node of its own, so its span sits beside the model span instead of inside it.
+- **A held tool result.** While a tool result waits for review, its message holds a placeholder ("This tool result is waiting for a guardrail review."). This is the text a conversation shows as the tool's output and what other middleware in the tool call sees. Everything else the tool returned waits with it: the message's artifact and, when the tool returns a `Command`, its other messages and state updates. They are written when the result is approved. Other guardrails on the tool check the held result in the tool's task: a Log logs it, a Block ends the run and a Filter edits it. A rejected result never reaches the state. If a run ends while a result is still held (a Reject, or a run that wasn't resumed), the next run on the thread replaces the placeholder with a note. Debug state events and breakpoint state leave the held result out.
+- **A `Command` that routes the run.** A tool result that is a `Command` with `goto`, `graph` or `resume`, or whose update isn't a dict, can't be held. When an escalating guardrail flags one, the run ends with `TERMINATION_GUARDRAIL_VIOLATION`: a review inside the tool's task would run the tool and the check again on resume.
+- **Input checks listed first.** An LLM input check runs before the model, in list order. When it comes before an escalating Tool output guardrail, it checks a held result, with its files and its other messages, as the model will read it once released. It checks before the review, so not a reviewer's edit.
+- **An edited tool result is checked again.** Of two escalating guardrails on one tool result, the one whose turn comes after a reviewer's edit checks the edited result before it acts. A Log, Block or Filter guardrail checks the tool's result in the tool's task, not a later edit.
+- **Arguments are checked after the model.** The model's tool-call arguments are checked before `wrap_tool_call` middleware runs, so a change that middleware makes later (for example a `HumanInTheLoopMiddleware` edit) isn't checked by the escalating guardrail. A Log, Block or Filter guardrail on tool input still acts in the tool call, after the escalation's review. A reviewer's arguments must be a JSON object, or the run ends with `TERMINATION_ESCALATION_ERROR`.
+- **A large result.** An approved result goes into the messages as it is. A deep agent doesn't move it to a file the way it moves a large tool result.
+- **Tools that suspend.** A tool that suspends the run itself (an escalation, process or context tool) still creates its own task after a guardrail review, because the guardrail no longer pauses inside the tool's task.
+- **Custom actions.** An action that calls `interrupt()` itself should set the class attribute `pauses_run = True` to get the same nodes. `EscalateAction` sets it.
+
 ### Custom actions
 
 Both the built-in middleware and `UiPathDeterministicGuardrailMiddleware` accept any `GuardrailAction` subclass as the `action` parameter. This lets you implement content sanitisation, redaction, or any other custom response to a violation:
