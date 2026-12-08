@@ -709,6 +709,10 @@ def create_advanced_agent(
     )
 
 
+def _reads_agent_input(middleware: Sequence[AgentMiddleware[Any, Any]]) -> bool:
+    return any(isinstance(m, AgentInputStateMiddleware) for m in middleware)
+
+
 def create_advanced_agent_graph(
     model: BaseChatModel,
     tools: Sequence[BaseTool],
@@ -744,7 +748,12 @@ def create_advanced_agent_graph(
     ``create_advanced_agent``.
 
     ``built_in_tools`` is passed to ``create_advanced_agent``, which can also
-    drop memory (see there).
+    drop memory (see there). ``subagent_middleware`` goes on every declarative
+    subagent.
+
+    When ``middleware`` holds an ``AgentInputStateMiddleware``, such as the
+    static-args middleware, the invocation's input is kept in the agent's state,
+    which deepagents also hands to every subagent.
     """
     memory_sources = (
         [MEMORY_INDEX_VIRTUAL_PATH] if isinstance(backend, FilesystemBackend) else []
@@ -781,9 +790,7 @@ def create_advanced_agent_graph(
         get_job_attachment_paths(input_schema) if input_schema is not None else []
     )
     state_fields[JOB_ATTACHMENTS_STATE_KEY] = (dict[str, dict[str, Any]], {})
-    keeps_agent_input = any(
-        isinstance(m, AgentInputStateMiddleware) for m in middleware
-    )
+    keeps_agent_input = _reads_agent_input(middleware)
     if keeps_agent_input:
         state_fields[AGENT_INPUT_STATE_KEY] = (dict[str, Any], {})
 
@@ -892,6 +899,7 @@ def create_conversational_advanced_agent_graph(
     max_iterations: int | None = None,
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     built_in_tools: ResolvedBuiltInTools | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that speaks the conversational contract.
 
@@ -910,7 +918,12 @@ def create_conversational_advanced_agent_graph(
     subagent calls included; ``None`` leaves it uncapped.
 
     ``built_in_tools`` is passed to ``create_advanced_agent``, which can also
-    drop memory (see there).
+    drop memory (see there). ``subagent_middleware`` goes on every declarative
+    subagent.
+
+    When ``middleware`` holds an ``AgentInputStateMiddleware``, such as the
+    static-args middleware, the exchange's input is kept in the agent's state,
+    which deepagents also hands to every subagent.
     """
     memory_sources = (
         [MEMORY_INDEX_VIRTUAL_PATH] if isinstance(backend, FilesystemBackend) else []
@@ -935,6 +948,7 @@ def create_conversational_advanced_agent_graph(
         max_iterations=max_iterations,
         initial_message_count_key=initial_message_count_key,
         built_in_tools=built_in_tools,
+        subagent_middleware=subagent_middleware,
     )
 
     class ConversationalAdvancedAgentOutput(BaseModel):
@@ -983,6 +997,9 @@ def create_conversational_advanced_agent_graph(
     }
     if with_output_extraction:
         state_fields[conversational_output_key] = (dict[str, Any] | None, None)
+    keeps_agent_input = _reads_agent_input(middleware)
+    if keeps_agent_input:
+        state_fields[AGENT_INPUT_STATE_KEY] = (dict[str, Any], {})
     wrapper_state = cast(
         type[BaseModel],
         create_model(
@@ -1014,6 +1031,8 @@ def create_conversational_advanced_agent_graph(
         hydrated_messages = await resolve_message_attachments(backend, messages)
         if hydrated_messages:
             update["messages"] = hydrated_messages
+        if keeps_agent_input:
+            update[AGENT_INPUT_STATE_KEY] = declared_input(state)
         if runtime_prompt.build_prompt is not None:
             update.update(runtime_prompt.resolve(declared_input(state)))
         return update

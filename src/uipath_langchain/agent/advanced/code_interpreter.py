@@ -27,6 +27,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.tools import BaseTool
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
+from uipath_langchain.agent.tools.static_args import has_argument_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +81,12 @@ calls and loses a turn to ``ConcurrentEvalError``.
 """
 
 
-def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
+def ptc_tool_names(
+    tools: Sequence[BaseTool], *, withhold_bound_tools: bool = True
+) -> list[str]:
     """Names of the agent tools that may be called from inside the REPL.
 
-    Three exclusions, each for a different reason:
+    Four exclusions, each for a different reason:
 
     - **Tools that suspend the run.** One raising ``GraphInterrupt`` never returns
       a value into the JS ``await``. Worse, the node is replayed from its
@@ -91,6 +94,14 @@ def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
       call made before the interrupt fires a second time. Upstream also documents
       that PTC bridges bypass ``interrupt_on`` approval hooks, so an escalation
       reached this way would skip its own approval.
+    - **Tools with configured argument bindings.** A bound argument is pinned
+      at the model-call boundary by
+      :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`,
+      which rewrites the tool calls the model returns. The REPL bridge invokes
+      the tool object directly with whatever the script passes, so a bound
+      value would not be enforced on that path. ``withhold_bound_tools=False``
+      lifts this exclusion for an agent that does not enforce bindings, where a
+      bound tool is called like any other.
     - **Names that cannot be JavaScript identifiers.** A tool name is caller
       supplied and may hold spaces, dots or non-ASCII characters. Upstream raises
       ``ValueError`` for those from inside ``wrap_model_call``, faulting the run
@@ -115,6 +126,12 @@ def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
             continue
         if suspends_run(tool):
             logger.debug("Tool %r withheld from PTC: it suspends the run", tool.name)
+            continue
+        if withhold_bound_tools and has_argument_bindings(tool):
+            logger.debug(
+                "Tool %r withheld from PTC: it has configured argument bindings",
+                tool.name,
+            )
             continue
         if not is_valid(tool.name):
             logger.info(
@@ -194,6 +211,7 @@ def build_code_interpreter_middleware(
     subagents: Sequence[SubAgent | CompiledSubAgent] = (),
     mode: PersistenceMode = "thread",
     timeout: float = DEFAULT_EVAL_TIMEOUT_SECONDS,
+    withhold_bound_tools: bool = True,
 ) -> list[AgentMiddleware[Any, Any]]:
     """The code-interpreter middleware for ``tools``, ready to pass as ``middleware``.
 
@@ -210,13 +228,17 @@ def build_code_interpreter_middleware(
             inside the REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
+        withhold_bound_tools: Whether tools with configured argument bindings are
+            kept out of the REPL. Pass ``False`` when the agent runs without
+            :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`;
+            see :func:`ptc_tool_names`.
 
     Raises:
         ImportError: If the ``code-interpreter`` extra is not installed.
     """
     middleware_cls = _code_interpreter_middleware_cls()
     warm_code_interpreter()
-    exposed = ptc_tool_names(tools)
+    exposed = ptc_tool_names(tools, withhold_bound_tools=withhold_bound_tools)
     dispatch = subagent_dispatch_is_replay_safe(subagents, tools)
     logger.info(
         "Code interpreter enabled: %d of %d agent tools exposed for PTC, "
