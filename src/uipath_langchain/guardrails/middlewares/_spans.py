@@ -27,9 +27,20 @@ def new_span(
     **attributes: Any,
 ) -> Span:
     """Start a span under the deepest active span, as ``@traced`` does."""
+    return _start_span(name, span_type, attributes, context)
+
+
+def _start_span(
+    name: str,
+    span_type: str,
+    attributes: dict[str, Any],
+    context: otel_context.Context | None = None,
+    start_time: int | None = None,
+) -> Span:
     return trace.get_tracer(__name__).start_span(
         name,
         context=context or UiPathSpanUtils.get_parent_context(),
+        start_time=start_time,
         attributes={
             "type": span_type,
             "span_type": span_type,
@@ -74,6 +85,37 @@ def action_name(action: Any) -> str:
     return name.removesuffix("Action") or name
 
 
+def _action_span(
+    guardrail_name: str,
+    action: Any,
+    result: GuardrailValidationResult,
+    evaluation_span_id: str | None = None,
+    enforcement: EnforcementContext | None = None,
+    start_time: int | None = None,
+    context: otel_context.Context | None = None,
+) -> Span:
+    severity = getattr(action, "severity_level", None)
+    enforcement_attributes = enforcement.attributes(result) if enforcement else {}
+    return _start_span(
+        action_name(action),
+        SpanType.GUARDRAIL_ACTION,
+        {
+            "guardrailName": guardrail_name,
+            "action": action_name(action),
+            "guardrailSpanId": evaluation_span_id or result.span_id,
+            "reason": result.reason or None,
+            "severityLevel": (
+                severity.name.title()
+                if isinstance(severity, LoggingSeverityLevel)
+                else None
+            ),
+            **enforcement_attributes,
+        },
+        context=context,
+        start_time=start_time,
+    )
+
+
 @contextmanager
 def guardrail_action_span(
     guardrail_name: str,
@@ -83,24 +125,46 @@ def guardrail_action_span(
     enforcement: EnforcementContext | None = None,
 ) -> Generator[Span]:
     """Record the action taken on a failed ``result``."""
-    severity = getattr(action, "severity_level", None)
-    enforcement_attributes = enforcement.attributes(result) if enforcement else {}
-    span = new_span(
-        action_name(action),
-        SpanType.GUARDRAIL_ACTION,
-        guardrailName=guardrail_name,
-        action=action_name(action),
-        guardrailSpanId=evaluation_span_id or result.span_id,
-        reason=result.reason or None,
-        severityLevel=(
-            severity.name.title()
-            if isinstance(severity, LoggingSeverityLevel)
-            else None
-        ),
-        **enforcement_attributes,
-    )
+    span = _action_span(guardrail_name, action, result, evaluation_span_id, enforcement)
     with _active(span):
         yield span
+
+
+def current_span_context() -> otel_context.Context:
+    """The context a span started now would get its parent from."""
+    return UiPathSpanUtils.get_parent_context()
+
+
+def record_guardrail_action_span(
+    guardrail_name: str,
+    action: Any,
+    result: GuardrailValidationResult,
+    enforcement: EnforcementContext | None,
+    start_time: int | None,
+    error: BaseException | None = None,
+    *,
+    context: otel_context.Context | None = None,
+    end_time: int | None = None,
+) -> None:
+    """Record an action that ran in its own node, once it has decided.
+
+    ``context`` is where the span goes: the container its check ran in, when the
+    check saved it. ``end_time`` is when the deciding node's pass ended, for a
+    node that reviews several items.
+    """
+    span = _action_span(
+        guardrail_name,
+        action,
+        result,
+        enforcement=enforcement,
+        start_time=start_time,
+        context=context,
+    )
+    if error is None:
+        span.set_status(StatusCode.OK)
+    else:
+        span.set_status(StatusCode.ERROR, error_text(error))
+    span.end(end_time=end_time)
 
 
 @contextmanager
