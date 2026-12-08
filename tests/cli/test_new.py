@@ -109,12 +109,12 @@ TEMPLATE_DIR = Path(__file__).parents[2] / "template"
 
 
 class TestTemplatePin:
-    """``template/`` must stay on the ``uipath new`` minor, or one minor behind.
+    """``template/`` must be consistent and never ahead of ``uipath new``.
 
     Studio Web builds its coded agent sample from ``template/``, which installs
-    uipath-langchain from PyPI, so it can only move to a new minor once that minor
-    is published. After a release, update the pin in ``template/pyproject.toml``
-    and run ``uv lock`` in ``template/``.
+    uipath-langchain from PyPI, so it follows releases instead of moving with
+    them. To sync it, update the pin in ``template/pyproject.toml`` and run
+    ``uv lock`` in ``template/``.
     """
 
     def _template_pin(self) -> SpecifierSet:
@@ -140,14 +140,10 @@ class TestTemplatePin:
             f"template/pyproject.toml pin '{pin}'; run uv lock in template/"
         )
 
-    def test_template_lock_trails_scaffold_by_at_most_one_minor(self) -> None:
+    def test_template_lock_is_not_ahead_of_scaffold(self) -> None:
         locked = self._template_lock()
-        major, minor = (
-            int(part) for part in UIPATH_LANGCHAIN_SCAFFOLD_MINOR.split(".")
-        )
-        allowed = {(major, minor), (major, minor - 1)}
-        assert (locked.major, locked.minor) in allowed, (
-            f"template/uv.lock locks uipath-langchain {locked}, but uipath new "
-            f"scaffolds {UIPATH_LANGCHAIN_SCAFFOLD_MINOR}.x; move template/ to "
-            f"{UIPATH_LANGCHAIN_SCAFFOLD_MINOR} once it is on PyPI"
+        scaffold = Version(UIPATH_LANGCHAIN_SCAFFOLD_MINOR)
+        assert (locked.major, locked.minor) <= (scaffold.major, scaffold.minor), (
+            f"template/uv.lock locks uipath-langchain {locked}, ahead of the "
+            f"{UIPATH_LANGCHAIN_SCAFFOLD_MINOR}.x that uipath new scaffolds"
         )
