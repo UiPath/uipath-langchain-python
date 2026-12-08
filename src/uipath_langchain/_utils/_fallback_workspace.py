@@ -9,26 +9,28 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_folders: dict[str, Path] = {}
+_folders: dict[tuple[object, str], Path] = {}
 _lock = threading.Lock()
 
 
-def fallback_workspace(thread_id: str) -> Path:
-    """Return the temporary folder for a LangGraph thread, creating it on first use.
+def fallback_workspace(owner: object, thread_id: str) -> Path:
+    """Return the temporary folder of ``owner`` for a LangGraph thread.
 
-    The folder lasts until the process exits, so a new runtime that resumes or
-    continues the same thread in this process, as ``uipath dev`` does, still
-    finds its files.
+    ``owner`` is the backend asking, so two graphs built with their own
+    backends never share a folder, even on the same thread id. The folder is
+    created on first use and lasts until the process exits, so a new runtime
+    that resumes or continues the same thread in this process, as
+    ``uipath dev`` does, still finds its files.
 
     An empty ``thread_id`` means no run is executing, for example while a graph
     is being built. That folder is made without a warning, because building a
     graph reads the backend's root even in a managed job.
     """
     with _lock:
-        folder = _folders.get(thread_id)
+        folder = _folders.get((owner, thread_id))
         if folder is None:
             folder = Path(tempfile.mkdtemp(prefix="uipath-workspace-")).resolve()
-            _folders[thread_id] = folder
+            _folders[(owner, thread_id)] = folder
             if thread_id:
                 logger.warning(
                     "No managed workspace in this run. Agent files go to %s "
@@ -40,5 +42,10 @@ def fallback_workspace(thread_id: str) -> Path:
 
 @atexit.register
 def _delete_all() -> None:
-    for folder in _folders.values():
-        shutil.rmtree(folder, ignore_errors=True)
+    for folder in list(_folders.values()):
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("Could not delete workspace folder %s: %s", folder, exc)

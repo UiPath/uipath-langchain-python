@@ -289,12 +289,25 @@ async def test_a_new_runtime_for_the_same_thread_finds_its_files(
     assert (second / "draft.md").read_text() == "kept"
 
 
+async def test_independent_graphs_on_the_same_thread_get_separate_folders(
+    temp_folders: Path,
+) -> None:
+    _, first = await _unmanaged_run(
+        _recording_graph(UiPathWorkspaceBackend()), "default"
+    )
+    _, second = await _unmanaged_run(
+        _recording_graph(UiPathWorkspaceBackend()), "default"
+    )
+
+    assert first != second
+
+
 def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None:
     script = (
         "import sys, tempfile\n"
         "tempfile.tempdir = sys.argv[1]\n"
-        "from uipath_langchain._utils._fallback_workspace import fallback_workspace\n"
-        "folder = fallback_workspace('run-a')\n"
+        "from uipath_langchain.agent.advanced import UiPathWorkspaceBackend\n"
+        "folder = UiPathWorkspaceBackend().cwd\n"
         "(folder / 'notes.md').write_text('draft')\n"
         "print(folder)\n"
     )
@@ -303,12 +316,39 @@ def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None
         [sys.executable, "-c", script, str(tmp_path)],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
 
+    assert finished.returncode == 0, finished.stderr
     folder = Path(finished.stdout.strip())
     assert folder.is_relative_to(tmp_path)
     assert not folder.exists()
+
+
+def test_a_folder_that_cannot_be_deleted_at_exit_is_reported(tmp_path: Path) -> None:
+    script = (
+        "import sys, tempfile\n"
+        "from types import SimpleNamespace\n"
+        "tempfile.tempdir = sys.argv[1]\n"
+        "from uipath_langchain._utils import _fallback_workspace\n"
+        "from uipath_langchain.agent.advanced import UiPathWorkspaceBackend\n"
+        "def locked(path):\n"
+        "    raise PermissionError(f'{path} is in use')\n"
+        "_fallback_workspace.shutil = SimpleNamespace(rmtree=locked)\n"
+        "print(UiPathWorkspaceBackend().cwd)\n"
+    )
+
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    folder = Path(finished.stdout.strip())
+    assert folder.exists()
+    assert f"{folder} is in use" in finished.stderr
 
 
 @pytest.mark.usefixtures("temp_folders")

@@ -17,8 +17,8 @@ class UiPathWorkspaceBackend(FilesystemBackend):
     created when the graph is built follows the workspace of whichever run is
     executing. In a UiPath job the host persists that folder across suspend
     and resume. Outside a managed run each LangGraph thread gets its own
-    temporary folder, which is not persisted and is deleted when the process
-    exits.
+    temporary folder per backend, which is not persisted and is deleted when
+    the process exits.
 
     Args:
         virtual_mode: Resolve agent paths under the workspace root and block
@@ -35,7 +35,7 @@ class UiPathWorkspaceBackend(FilesystemBackend):
         try:
             return get_workspace_path().resolve()
         except UiPathRuntimeError:
-            return fallback_workspace(_thread_id())
+            return fallback_workspace(self, _thread_id())
 
     @cwd.setter
     def cwd(self, value: Path) -> None:
