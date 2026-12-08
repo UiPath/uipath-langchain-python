@@ -69,6 +69,8 @@ from uipath_langchain.agent.exceptions import (
 from uipath_langchain.agent.react.conversational_output_node import (
     create_conversational_output_extractor,
 )
+from uipath_langchain.agent.react.memory_node import recall_memory_injection
+from uipath_langchain.agent.react.types import MemoryConfig
 from uipath_langchain.agent.react.utils import (
     has_custom_conversational_output_fields,
 )
@@ -104,34 +106,38 @@ from .utils import (
 )
 
 
-class _RuntimeSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
-    """Attach a once-resolved invocation prompt to every model request."""
+def _add_to_system_message(
+    request: ModelRequest[Any], text: str, *, prepend: bool
+) -> ModelRequest[Any]:
+    """Return ``request`` with ``text`` added before or after its system message."""
+    if request.system_message is None:
+        return request.override(system_message=SystemMessage(content=text))
+    existing = request.system_message.content_blocks
+    if prepend:
+        content = [{"type": "text", "text": f"{text}\n\n"}, *existing]
+    else:
+        content = [*existing, {"type": "text", "text": text}]
+    return request.override(
+        system_message=request.system_message.model_copy(update={"content": content})
+    )
+
+
+class _StateSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Add text kept in a graph state key to the system message of every call."""
+
+    _schema_name: str
+    _annotation: Any
 
     def __init__(self, state_key: str) -> None:
         self.state_key = state_key
         self.state_schema = type(
-            "RuntimeSystemPromptState",
+            self._schema_name,
             (AgentState,),
-            {"__annotations__": {state_key: NotRequired[str | None]}},
+            {"__annotations__": {state_key: self._annotation}},
         )
 
     def _prepare_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
-        runtime_prompt = cast("str | None", request.state.get(self.state_key))
-        if runtime_prompt is None:
-            return request
-
-        if request.system_message is None:
-            system_message = SystemMessage(content=runtime_prompt)
-        else:
-            system_message = request.system_message.model_copy(
-                update={
-                    "content": [
-                        {"type": "text", "text": f"{runtime_prompt}\n\n"},
-                        *request.system_message.content_blocks,
-                    ]
-                }
-            )
-        return request.override(system_message=system_message)
+        raise NotImplementedError
 
     def wrap_model_call(
         self,
@@ -146,6 +152,36 @@ class _RuntimeSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
         return await handler(self._prepare_request(request))
+
+
+class _RuntimeSystemPromptMiddleware(_StateSystemPromptMiddleware):
+    """Attach a once-resolved invocation prompt to every model request."""
+
+    _schema_name = "RuntimeSystemPromptState"
+    _annotation = NotRequired[str | None]
+
+    def _prepare_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        runtime_prompt = cast("str | None", request.state.get(self.state_key))
+        if runtime_prompt is None:
+            return request
+        return _add_to_system_message(request, runtime_prompt, prepend=True)
+
+
+class _RecalledMemoryMiddleware(_StateSystemPromptMiddleware):
+    """Append the examples recalled from the memory space to every model request.
+
+    The standard agent appends the same ``systemPromptInjection`` to its system
+    prompt. Only the main agent gets it, as only the main agent fills the output.
+    """
+
+    _schema_name = "RecalledMemoryState"
+    _annotation = NotRequired[str]
+
+    def _prepare_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        injection = cast("str | None", request.state.get(self.state_key))
+        if not injection:
+            return request
+        return _add_to_system_message(request, injection, prepend=False)
 
 
 _SUBAGENT_ITERATIONS_KEY = "uipath__subagent_iterations"
@@ -501,6 +537,57 @@ def _resolve_runtime_system_prompt(
         "uipath__system_prompt", base_state, input_schema
     )
     return _RuntimeSystemPrompt(None, system_prompt, state_key)
+
+
+@dataclass(frozen=True)
+class _EpisodicMemory:
+    """Recall from the agent's memory space, kept in graph state.
+
+    The examples are searched once per run or exchange and stored under
+    ``state_key``, so a resumed run, which does not search again, still sends them.
+    """
+
+    config: MemoryConfig | None
+    state_key: str | None
+    input_schema: type[BaseModel] | None
+    model: BaseChatModel
+
+    @property
+    def middleware(self) -> list[AgentMiddleware[Any, Any]]:
+        if self.state_key is None:
+            return []
+        return [_RecalledMemoryMiddleware(self.state_key)]
+
+    @property
+    def state_fields(self) -> dict[str, Any]:
+        if self.state_key is None:
+            return {}
+        return {self.state_key: (str, "")}
+
+    async def recall(self, input_args: dict[str, Any]) -> dict[str, Any]:
+        """Build the state update carrying the examples for this invocation."""
+        if self.config is None or self.state_key is None:
+            return {}
+        injection = await recall_memory_injection(
+            self.config, input_args, input_schema=self.input_schema, model=self.model
+        )
+        return {self.state_key: injection}
+
+
+def _resolve_episodic_memory(
+    config: MemoryConfig | None,
+    base_state: type[BaseModel],
+    input_schema: type[BaseModel] | None,
+    model: BaseChatModel,
+) -> _EpisodicMemory:
+    state_key = (
+        get_unique_model_field_name(
+            "uipath__memory_injection", base_state, input_schema
+        )
+        if config is not None
+        else None
+    )
+    return _EpisodicMemory(config, state_key, input_schema, model)
 
 
 def _iteration_budget_middleware(
@@ -967,6 +1054,7 @@ def create_advanced_agent_graph(
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    episodic_memory: MemoryConfig | None = None,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that maps typed I/O to/from messages.
 
@@ -993,6 +1081,11 @@ def create_advanced_agent_graph(
     static-args middleware, or a tool binds an argument to an agent input, the
     invocation's input is kept in the agent's state, which deepagents also hands to
     every subagent.
+
+    ``episodic_memory`` enables recall from the agent's memory space. Before the
+    agent starts, the raw input is searched the way the standard agent's recall
+    node searches it, and the examples are appended to the system prompt of every
+    model call of the run, as the standard agent appends them.
     """
     middleware = _declaring_agent_input(middleware, tools)
     subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
@@ -1001,6 +1094,9 @@ def create_advanced_agent_graph(
     )
     runtime_prompt = _resolve_runtime_system_prompt(
         system_prompt, AdvancedAgentGraphState, input_schema
+    )
+    recalled = _resolve_episodic_memory(
+        episodic_memory, AdvancedAgentGraphState, input_schema, model
     )
     output_file_fields = (
         get_output_file_fields(output_schema) if output_files_enabled else []
@@ -1014,7 +1110,7 @@ def create_advanced_agent_graph(
         backend=backend,
         response_format=response_format,
         memory=memory_sources,
-        middleware=[*runtime_prompt.middleware, *middleware],
+        middleware=[*runtime_prompt.middleware, *recalled.middleware, *middleware],
         skills=skills,
         max_iterations=max_iterations,
         unforced_tool_choice=unforced_tool_choice,
@@ -1026,7 +1122,10 @@ def create_advanced_agent_graph(
     output_file_retries_key = get_unique_model_field_name(
         "uipath__output_file_retries", AdvancedAgentGraphState, input_schema
     )
-    state_fields: dict[str, Any] = dict(runtime_prompt.state_fields)
+    state_fields: dict[str, Any] = {
+        **runtime_prompt.state_fields,
+        **recalled.state_fields,
+    }
     if output_file_fields:
         state_fields[output_file_retries_key] = (int, 0)
     attachment_paths = (
@@ -1057,6 +1156,9 @@ def create_advanced_agent_graph(
         update: dict[str, Any] = {}
         if keeps_agent_input:
             update[AGENT_INPUT_STATE_KEY] = dict(input_args)
+        # Searched before attachments are downloaded: the memory key holds the
+        # attachment reference the standard agent searches on, not a FilePath.
+        update.update(await recalled.recall(input_args))
         if attachment_paths and input_schema is not None:
             update[JOB_ATTACHMENTS_STATE_KEY] = dump_attachments(
                 {
@@ -1145,6 +1247,7 @@ def create_conversational_advanced_agent_graph(
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    episodic_memory: MemoryConfig | None = None,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that speaks the conversational contract.
 
@@ -1170,6 +1273,10 @@ def create_conversational_advanced_agent_graph(
     static-args middleware, or a tool binds an argument to an agent input, the
     exchange's input is kept in the agent's state, which deepagents also hands to
     every subagent.
+
+    ``episodic_memory`` enables recall from the agent's memory space at the start
+    of every exchange, searched on the exchange's declared input (see
+    ``create_advanced_agent_graph``).
     """
     middleware = _declaring_agent_input(middleware, tools)
     subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
@@ -1178,6 +1285,9 @@ def create_conversational_advanced_agent_graph(
     )
     runtime_prompt = _resolve_runtime_system_prompt(
         system_prompt, _ConversationalAdvancedAgentGraphInput, input_schema
+    )
+    recalled = _resolve_episodic_memory(
+        episodic_memory, _ConversationalAdvancedAgentGraphInput, input_schema, model
     )
     initial_message_count_key = get_unique_model_field_name(
         "initial_message_count",
@@ -1192,7 +1302,7 @@ def create_conversational_advanced_agent_graph(
         system_prompt=runtime_prompt.static_prompt,
         backend=backend,
         memory=memory_sources,
-        middleware=[*runtime_prompt.middleware, *middleware],
+        middleware=[*runtime_prompt.middleware, *recalled.middleware, *middleware],
         skills=skills,
         max_iterations=max_iterations,
         initial_message_count_key=initial_message_count_key,
@@ -1244,6 +1354,7 @@ def create_conversational_advanced_agent_graph(
     state_fields: dict[str, Any] = {
         initial_message_count_key: (int | None, None),
         **runtime_prompt.state_fields,
+        **recalled.state_fields,
     }
     if with_output_extraction:
         state_fields[conversational_output_key] = (dict[str, Any] | None, None)
@@ -1286,6 +1397,7 @@ def create_conversational_advanced_agent_graph(
             update[AGENT_INPUT_STATE_KEY] = declared_input(state)
         if runtime_prompt.build_prompt is not None:
             update.update(runtime_prompt.resolve(declared_input(state)))
+        update.update(await recalled.recall(declared_input(state)))
         return update
 
     def _new_messages(state: BaseModel) -> list[Any]:
