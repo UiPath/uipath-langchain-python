@@ -145,6 +145,7 @@ from ._utils import (
 from ._verdicts import (
     _OUTPUT_ACTIONS_KEY,
     _acting_on,
+    _checked_at,
     _evaluation_error,
     _last_ai_message,
     _mark_pending,
@@ -633,7 +634,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 _with_container(
                     {
                         "result": result.model_dump(mode="json"),
-                        "checked_at": time.time_ns(),
+                        "checked_at": _checked_at(),
                     }
                 )
             )
@@ -1571,7 +1572,7 @@ class BuiltInGuardrailMiddlewareMixin:
             violation.update(
                 message_id=answer.id,
                 input_text=self._last_input_text(messages),
-                checked_at=time.time_ns(),
+                checked_at=_checked_at(),
             )
         return _pending(hook_name, violation)
 

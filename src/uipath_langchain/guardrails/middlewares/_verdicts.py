@@ -1,6 +1,7 @@
 """Verdicts, decisions and errors that guardrail check and action nodes share."""
 
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -195,6 +196,22 @@ def _record_decision(record: Callable[[], None]) -> None:
         record()
     else:
         decided.append(record)
+
+
+_last_check = 0
+_last_check_lock = threading.Lock()
+
+
+def _checked_at() -> int:
+    """The time of a check, in ns, later than every check before it.
+
+    It also tells apart the reviews of one node: two checks can read the same
+    clock value, as on Windows.
+    """
+    global _last_check
+    with _last_check_lock:
+        _last_check = max(time.time_ns(), _last_check + 1)
+        return _last_check
 
 
 def _pending(node: str, verdict: dict[str, Any] | None) -> dict[str, Any]:

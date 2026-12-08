@@ -57,6 +57,7 @@ from uipath_langchain.guardrails.middlewares import (
     _grouping,
     _held_results,
     _tool_args,
+    _verdicts,
 )
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
@@ -653,6 +654,29 @@ def test_a_runtime_tracing_reviews_tells_the_reviews_of_one_node_apart(
     decided = [review.checked_at for review, _ in reviews.decisions]
     assert set(decided) == {first, second}
     assert decided[-1] == second
+
+
+def test_the_reviews_of_one_node_are_told_apart_when_the_clock_reads_the_same(
+    service: _Service, reviews: ReviewTracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_verdicts, "time", SimpleNamespace(time_ns=lambda: 1))
+    service.failing_each = {"pii"}
+    run = _Run(
+        _model(
+            AIMessage(
+                "looking",
+                tool_calls=[_call("a@b.com", "c1"), _call("c@d.com", "c2")],
+            )
+        ),
+        [_lookup([])],
+        _escalating("pii", _TOOL, _PRE),
+    )
+    run.start()
+    run.answer(_APPROVE)
+    run.answer(_APPROVE)
+
+    first, second = (review.checked_at for review in reviews.pauses)
+    assert first != second
 
 
 def test_a_review_names_the_actions_assignee(
