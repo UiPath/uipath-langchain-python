@@ -192,19 +192,15 @@ class TestRouting:
         assert kwargs["folder_path"] == "Finance"
 
     @pytest.mark.anyio
-    async def test_falls_back_to_the_execution_folder(self):
+    async def test_sends_no_folder_when_the_tool_names_none(self):
+        """Naming any folder tells the service to run a deployed rule, so defaulting one would stop
+        a debug session reaching the undeployed rule in the solution being debugged. The service
+        falls back to the execution folder itself when none is sent."""
         result = BusinessRuleRunResult(status=BusinessRuleStatus.SUCCESS, decisions=[])
 
-        with patch(
-            "uipath_langchain.agent.tools.business_rule_tool.get_execution_folder_path",
-            return_value="Agent Folder",
-        ):
-            _, client = await _invoke(_resource(folderPath=None), result)
+        _, client = await _invoke(_resource(folderPath=None), result)
 
-        assert (
-            client.business_rules.run_async.call_args.kwargs["folder_path"]
-            == "Agent Folder"
-        )
+        assert client.business_rules.run_async.call_args.kwargs["folder_path"] is None
 
 
 class TestErrorMapping:

@@ -14,7 +14,6 @@ from uipath.platform.business_rules import (
 from uipath.platform.errors import EnrichedException
 from uipath.runtime.errors import UiPathErrorCategory
 
-from uipath_langchain._utils import get_execution_folder_path
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -97,8 +96,11 @@ def create_business_rule_tool(
     """Evaluate a deployed business rule. A direct call, so the graph never suspends."""
     tool_name: str = sanitize_tool_name(resource.name)
     rule_name = resource.properties.business_rule_name or resource.name
-    # The tool's own folder wins; absent, the rule resolves in the folder the agent runs in.
-    folder_path = resource.properties.folder_path or get_execution_folder_path()
+    # Only the folder the tool names. Deliberately not defaulted to the agent's folder: naming any
+    # folder tells the service to run a deployed rule, which would stop a debug session reaching the
+    # undeployed rule in the solution being debugged. Left unset, the service routes to that rule
+    # during a debug run and otherwise falls back to the execution folder itself.
+    folder_path = resource.properties.folder_path
     version = resource.properties.version
     decision_names = resource.properties.decision_names
 
