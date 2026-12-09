@@ -3,7 +3,7 @@
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -18,7 +18,6 @@ from langchain.agents.middleware import (
 from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import AIMessage
 from langgraph.config import get_config
-from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from uipath.core.guardrails import (
     GuardrailValidationResult,
@@ -157,45 +156,6 @@ def _with_container(verdict: dict[str, Any]) -> dict[str, Any]:
     """``verdict`` with the running check's container, if it runs in one."""
     container = checking_container()
     return {**verdict, "container": container} if container else verdict
-
-
-_decisions: ContextVar[list[Callable[[], None]] | None] = ContextVar(
-    "uipath_guardrail_decisions", default=None
-)
-
-
-@contextmanager
-def _one_span_per_decision() -> Generator[None]:
-    """Record the actions of a node pass only once the pass ends.
-
-    A node that reviews several items runs again from its first line on each
-    resume, so the items decided before replay their answer: recording them only
-    when the pass ends (or fails) records each decision once.
-    """
-    decided: list[Callable[[], None]] = []
-    token = _decisions.set(decided)
-    try:
-        yield
-    except GraphBubbleUp:
-        raise
-    except BaseException:
-        for record in decided:
-            record()
-        raise
-    else:
-        for record in decided:
-            record()
-    finally:
-        _decisions.reset(token)
-
-
-def _record_decision(record: Callable[[], None]) -> None:
-    """Record now, or when the node pass ends if one is collecting."""
-    decided = _decisions.get()
-    if decided is None:
-        record()
-    else:
-        decided.append(record)
 
 
 _last_check = 0
