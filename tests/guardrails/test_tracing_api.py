@@ -10,6 +10,7 @@ _SIGNATURES = {
     "close_deferred_guardrail_containers": ["parent"],
     "close_guardrail_container_under": ["span"],
     "enable_guardrail_grouping": ["trace_manager", "current_span_provider"],
+    "last_guardrail_check_end_under": ["span"],
     "register_guardrail_parent_resolver": ["resolver"],
     "register_guardrail_review_tracker": ["tracker"],
 }

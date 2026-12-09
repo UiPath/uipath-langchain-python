@@ -360,7 +360,7 @@ def apply_static_args(
     return sanitized_args
 
 
-class _ToolWithBoundArguments(BaseTool):
+class ToolWithBoundArguments(BaseTool):
     """A tool with argument bindings, as one model call offers it.
 
     The model sees the pinned copy's schema. Running it writes the resolved
@@ -400,6 +400,10 @@ class _ToolWithBoundArguments(BaseTool):
         return await self.original.arun(
             self._with_bound_values(tool_input), *args, **kwargs
         )
+
+    def with_original(self, original: BaseTool) -> "ToolWithBoundArguments":
+        """This tool, applying its bindings around ``original`` instead."""
+        return self.model_copy(update={"original": original})
 
     def _run(self, *args: Any, **kwargs: Any) -> NoReturn:
         raise NotImplementedError("run and arun delegate to the original tool")
@@ -449,7 +453,7 @@ class StaticArgsResolution:
                 bound.append(tool)
                 continue
             if tool.name not in self._bound_tools:
-                self._bound_tools[tool.name] = _ToolWithBoundArguments(
+                self._bound_tools[tool.name] = ToolWithBoundArguments(
                     name=pinned.name,
                     description=pinned.description,
                     args_schema=pinned.args_schema,

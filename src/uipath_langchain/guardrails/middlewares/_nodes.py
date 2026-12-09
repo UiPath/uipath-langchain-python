@@ -12,10 +12,7 @@ from langchain.agents.middleware import (
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from ._verdicts import (
-    _one_span_per_decision,
-    _OutputActionState,
-)
+from ._verdicts import _OutputActionState
 
 ModelHandler = Callable[[ModelRequest], Awaitable[Any]]
 
@@ -103,10 +100,9 @@ class _GuardrailNode(AgentMiddleware):
     async def _run(
         self, state: Mapping[str, Any], hook: NodeHook | None = None
     ) -> dict[str, Any] | None:
-        with _one_span_per_decision():
-            update = (hook or self._hook)(state)
-            if inspect.isawaitable(update):
-                update = await update
+        update = (hook or self._hook)(state)
+        if inspect.isawaitable(update):
+            update = await update
         # LangGraph applies a node's Command as it does a dict: a released tool
         # result replays the tool's own writes, which may share a key.
         return cast(dict[str, Any] | None, update)

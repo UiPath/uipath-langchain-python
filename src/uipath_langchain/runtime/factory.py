@@ -35,6 +35,7 @@ from uipath_langchain.guardrails.middlewares._grouping import (
 from uipath_langchain.runtime.config import LangGraphConfig
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.graph import LangGraphLoader
+from uipath_langchain.runtime.review_tasks import UiPathReviewTaskRuntime
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 from uipath_langchain.runtime.storage import SqliteResumableStorage
 
@@ -321,11 +322,13 @@ class UiPathLangGraphRuntimeFactory:
             ),
         )
 
-        return UiPathResumableRuntime(
-            delegate=base_runtime,
-            storage=storage,
-            trigger_manager=trigger_manager,
-            runtime_id=runtime_id,
+        return UiPathReviewTaskRuntime(
+            UiPathResumableRuntime(
+                delegate=base_runtime,
+                storage=storage,
+                trigger_manager=trigger_manager,
+                runtime_id=runtime_id,
+            )
         )
 
     async def new_runtime(

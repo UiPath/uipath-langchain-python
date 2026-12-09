@@ -177,6 +177,13 @@ def close_guardrail_container_under(span: Span) -> None:
         container.end(time.time_ns())
 
 
+def last_guardrail_check_end_under(span: Span) -> int | None:
+    """When the last check of the open container under ``span`` ended, in ns."""
+    with _state.lock:
+        container = _state.containers.get(span.get_span_context().span_id)
+    return (container.last_check_end or None) if container is not None else None
+
+
 _current_container: ContextVar[Span | None] = ContextVar(
     "uipath_guardrail_container", default=None
 )
@@ -244,11 +251,23 @@ def _saved_container(saved: Mapping[str, Any] | None) -> Span | None:
     return NonRecordingSpan(context) if context.is_valid else None
 
 
-# Set while a container that waits for the model starts: ``is_exported`` holds
-# its upload back until it ends, when its parent is final.
-_starting_before_model: ContextVar[bool] = ContextVar(
-    "uipath_guardrail_container_before_model", default=False
+# Set while a span starts whose upload ``is_exported`` holds back until it ends:
+# a container that waits for the model, whose parent is final only then, and a
+# span that ends as soon as it starts, whose upload at its start could land
+# after the one at its end.
+_held_until_end: ContextVar[bool] = ContextVar(
+    "uipath_guardrail_held_until_end", default=False
 )
+
+
+@contextmanager
+def held_until_end() -> Generator[None]:
+    """Upload the spans started inside only when they end."""
+    token = _held_until_end.set(True)
+    try:
+        yield
+    finally:
+        _held_until_end.reset(token)
 
 
 def enable_guardrail_grouping(
@@ -440,7 +459,7 @@ def _open_container(
         # Out while the new one starts, so the closer doesn't end it under the
         # lock; back in if the start fails.
         _state.containers.pop(parent.span_id, None)
-        token = _starting_before_model.set(awaits_model)
+        token = _held_until_end.set(awaits_model)
         try:
             container = _start_container(stage, parent, node)
             container.awaits_model = awaits_model
@@ -449,7 +468,7 @@ def _open_container(
                 _state.containers[parent.span_id] = previous
             raise
         finally:
-            _starting_before_model.reset(token)
+            _held_until_end.reset(token)
         _state.containers[parent.span_id] = container
     if previous is not None:
         previous.end(getattr(container.span, "start_time", None))
@@ -561,9 +580,9 @@ class GuardrailStageCloser(SpanProcessor):
 def is_exported(span: ReadableSpan) -> bool:
     """Hide guardrail node spans. Decided by name: a span uploads when it starts.
 
-    A container that waits for the model is held back at its start only.
+    A span started ``held_until_end`` is held back at its start only.
     """
-    if _starting_before_model.get():
+    if _held_until_end.get():
         return False
     if not _state.enabled or span.name not in _state.guardrail_nodes:
         return True

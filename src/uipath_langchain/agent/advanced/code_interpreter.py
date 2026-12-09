@@ -19,14 +19,17 @@ Requires the ``code-interpreter`` extra::
 import atexit
 import functools
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from typing import Any, Literal, get_args
 
 from deepagents import CompiledSubAgent, FsToolName, SubAgent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.tools import BaseTool
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
+from uipath_langchain.agent.tools.static_args import ToolWithBoundArguments
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +209,9 @@ def build_code_interpreter_middleware(
     subagents: Sequence[SubAgent | CompiledSubAgent] | None = None,
     mode: PersistenceMode = "thread",
     timeout: float = DEFAULT_EVAL_TIMEOUT_SECONDS,
+    exclude_from_ptc: Collection[str] = (),
+    ptc_tool_wrapper: Callable[[BaseTool], BaseTool] | None = None,
+    subagents_can_suspend: bool = False,
 ) -> list[AgentMiddleware[Any, Any]]:
     """The code-interpreter middleware for ``tools``, ready to pass as ``middleware``.
 
@@ -223,6 +229,13 @@ def build_code_interpreter_middleware(
             REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
+        exclude_from_ptc: Tool names not to expose in the REPL, though the agent
+            has them.
+        ptc_tool_wrapper: Maps each exposed tool to the object the REPL calls,
+            on each turn the tool is offered; a tool returned unchanged is
+            called as it is.
+        subagents_can_suspend: Whether something other than a tool, such as
+            subagent middleware, can suspend a subagent; withholds ``task()``.
 
     A :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`
     must come before the returned middleware, so that bound tools called from the
@@ -233,8 +246,22 @@ def build_code_interpreter_middleware(
     """
     middleware_cls = _code_interpreter_middleware_cls()
     warm_code_interpreter()
-    exposed = ptc_tool_names(tools)
-    dispatch = subagent_dispatch_is_replay_safe(subagents, tools)
+    excluded = {sanitize_tool_name(name) for name in exclude_from_ptc}
+    exposed = [
+        name
+        for name in ptc_tool_names(tools)
+        if sanitize_tool_name(name) not in excluded
+    ]
+    copies: dict[str, BaseTool] = {}
+    if ptc_tool_wrapper is not None:
+        by_name = {tool.name: tool for tool in tools}
+        for name in exposed:
+            wrapped = ptc_tool_wrapper(by_name[name])
+            if wrapped is not by_name[name]:
+                copies[name] = wrapped
+    dispatch = not subagents_can_suspend and subagent_dispatch_is_replay_safe(
+        subagents, tools
+    )
     logger.info(
         "Code interpreter enabled: %d of %d agent tools exposed for PTC, "
         "task() %s in the REPL",
@@ -250,7 +277,123 @@ def build_code_interpreter_middleware(
     )
     _append_single_in_flight_note(middleware)
     _close_at_exit(middleware)
-    return [middleware]
+    if not copies:
+        return [middleware]
+    swap = _PtcCopies(copies)
+    return [_SwapIn(swap), middleware, _SwapOut(swap)]
+
+
+class _PtcCopies:
+    """The copies the REPL calls in place of the offered tools, and what they replaced.
+
+    A tool with argument bindings is offered as a wrapper that applies them; the
+    copy goes inside it, so the copy sees the bound values the tool receives.
+    """
+
+    def __init__(self, copies: Mapping[str, BaseTool]) -> None:
+        self._copies = dict(copies)
+        self._replaced: ContextVar[dict[int, tuple[BaseTool, Any]] | None] = ContextVar(
+            f"uipath_ptc_replaced_{id(self)}", default=None
+        )
+
+    def _copy_of(self, tool: Any) -> Any:
+        copy = self._copies.get(getattr(tool, "name", ""))
+        if copy is None:
+            return tool
+        if isinstance(tool, ToolWithBoundArguments):
+            return tool.with_original(copy)
+        return copy
+
+    def swap_in(
+        self, request: ModelRequest[Any]
+    ) -> tuple[ModelRequest[Any], Token[Any]]:
+        replaced: dict[int, tuple[BaseTool, Any]] = {}
+        tools = []
+        for tool in request.tools:
+            copy = self._copy_of(tool)
+            if copy is not tool:
+                replaced[id(copy)] = (copy, tool)
+            tools.append(copy)
+        return request.override(tools=tools), self._replaced.set(replaced)
+
+    def reset(self, token: Token[Any]) -> None:
+        self._replaced.reset(token)
+
+    def swap_out(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        replaced = self._replaced.get() or {}
+        return request.override(
+            tools=[_restored(tool, replaced) for tool in request.tools]
+        )
+
+
+def _restored(tool: Any, replaced: Mapping[int, tuple[BaseTool, Any]]) -> Any:
+    """The tool ``tool`` replaced, or ``tool`` when it replaced none."""
+    entry = replaced.get(id(tool))
+    return entry[1] if entry is not None and entry[0] is tool else tool
+
+
+class _SwapIn(AgentMiddleware[Any, Any]):
+    """Hands the code interpreter the copies of the tools offered on this turn."""
+
+    def __init__(self, swap: _PtcCopies) -> None:
+        self._swap = swap
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return "uipath_ptc_copies_in"
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the copies swapped in."""
+        swapped, token = self._swap.swap_in(request)
+        try:
+            return handler(swapped)
+        finally:
+            self._swap.reset(token)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the copies swapped in."""
+        swapped, token = self._swap.swap_in(request)
+        try:
+            return await handler(swapped)
+        finally:
+            self._swap.reset(token)
+
+
+class _SwapOut(AgentMiddleware[Any, Any]):
+    """Gives the model back exactly the tools the copies replaced."""
+
+    def __init__(self, swap: _PtcCopies) -> None:
+        self._swap = swap
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return "uipath_ptc_copies_out"
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the replaced tools restored."""
+        return handler(self._swap.swap_out(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the replaced tools restored."""
+        return await handler(self._swap.swap_out(request))
 
 
 @functools.cache
@@ -345,7 +488,9 @@ def _without_camel_collisions(
 
 
 def is_code_interpreter_middleware(middleware: AgentMiddleware[Any, Any]) -> bool:
-    """Whether ``middleware`` is the code interpreter's."""
+    """Whether ``middleware`` is the code interpreter's, or hands it its tools."""
+    if isinstance(middleware, _SwapIn):
+        return True
     try:
         middleware_cls = _code_interpreter_middleware_cls()
     except ImportError:

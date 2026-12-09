@@ -4,8 +4,7 @@ import ast
 import asyncio
 import json
 import logging
-import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, Literal, Sequence, cast
@@ -74,6 +73,7 @@ from .._reviews import (
     GuardrailReviewTracker,
     action_assignee,
     noting_review_outcomes,
+    reading_answers,
     review_outcome,
     review_tracker,
 )
@@ -121,11 +121,12 @@ from ._nodes import (
     _WithInputCheckAndOutputAction,
     _WithOutputAction,
 )
+from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
     current_span_context,
     guardrail_action_span,
     guardrail_evaluation_span,
-    record_guardrail_action_span,
+    record_action_span,
     set_validation_result,
 )
 from ._tool_args import (
@@ -149,11 +150,9 @@ from ._verdicts import (
     _evaluation_error,
     _last_ai_message,
     _mark_pending,
-    _one_span_per_decision,
     _pending,
     _pending_answers,
     _pending_key,
-    _record_decision,
     _require_verdict,
     _restored_error,
     _review,
@@ -671,39 +670,25 @@ class BuiltInGuardrailMiddlewareMixin:
         stage: GuardrailExecutionStage | None,
         verdict: Mapping[str, Any],
     ) -> str | dict[str, Any] | None:
-        """Run the action in its own node; record its span once it decides.
-
-        The node runs again from its first line on resume, so a span opened
-        before a pause would be recorded twice. The span starts at the check.
+        """Run the action in its own node, as a review that starts at the check.
 
         A runtime that traces reviews is told when the review waits and when it
-        is decided, in place of the span.
+        is decided. Without one, the review is a 'Review task' span.
         """
         context = checked_container_context() or current_span_context()
-        tracker = review_tracker()
-        if tracker is not None:
-            review = self._review_of(result, scope, stage, context, verdict)
-            return self._act_tracked(tracker, review, result, input_data)
-        record = partial(
-            record_guardrail_action_span,
+        review = self._review_of(result, scope, stage, context, verdict)
+        tracker = review_tracker() or review_task_spans
+        unreviewed = partial(
+            record_action_span,
             self._name,
             self.action,
             result,
             self._enforcement(scope, stage),
-            verdict.get("checked_at"),
             context=context,
+            start_time=review.checked_at,
+            span_id=action_span_id(review),
         )
-        try:
-            modified = self.action.handle_validation_result(
-                result, input_data, self._name
-            )
-        except GraphBubbleUp:
-            raise
-        except Exception as error:
-            _record_decision(partial(record, error, end_time=time.time_ns()))
-            raise
-        _record_decision(partial(record, end_time=time.time_ns()))
-        return modified
+        return self._act_tracked(tracker, review, result, input_data, unreviewed)
 
     def _act_tracked(
         self,
@@ -711,12 +696,14 @@ class BuiltInGuardrailMiddlewareMixin:
         review: GuardrailReview,
         result: GuardrailValidationResult,
         input_data: str | dict[str, Any],
+        unreviewed: Callable[[BaseException | None], None],
     ) -> str | dict[str, Any] | None:
         """Run the action, telling ``tracker`` when its review waits and ends.
 
-        A decision a later pass replays is told again; the tracker ignores it.
+        A decision a later pass replays is told as not ``fresh``. One made
+        without asking anyone is no review: ``unreviewed`` records it.
         """
-        with noting_review_outcomes() as outcomes:
+        with noting_review_outcomes() as outcomes, reading_answers() as answers:
             try:
                 modified = self.action.handle_validation_result(
                     result, input_data, self._name
@@ -725,9 +712,17 @@ class BuiltInGuardrailMiddlewareMixin:
                 tracker.paused(review)
                 raise
             except Exception as error:
-                tracker.decided(review, review_outcome(outcomes, error))
+                if answers.read:
+                    outcome = review_outcome(outcomes, error, fresh=answers.fresh())
+                    tracker.decided(review, outcome)
+                else:
+                    unreviewed(error)
                 raise
-        tracker.decided(review, review_outcome(outcomes, None))
+        if answers.read:
+            outcome = review_outcome(outcomes, None, fresh=answers.fresh())
+            tracker.decided(review, outcome)
+        else:
+            unreviewed(None)
         return modified
 
     def _review_of(
@@ -1809,8 +1804,7 @@ class BuiltInGuardrailMiddlewareMixin:
         input_text = violation.get("input_text")
         reviewed = answer.model_copy()
         review = _acting_on(violation) if self._pauses else nullcontext()
-        once = _one_span_per_decision() if self._pauses else nullcontext()
-        with self._guardrail_errors(), once, review:
+        with self._guardrail_errors(), review:
             with guardrail_stage(scope, stage, beside_node=True):
                 modified_text = self._handle_validation_result(
                     GuardrailValidationResult.model_validate(violation["result"]),

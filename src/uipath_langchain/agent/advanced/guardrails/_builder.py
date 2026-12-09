@@ -28,12 +28,14 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
     log_severity_level,
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.guardrails.escalate_action import EscalateAction
 
 from ._custom import AgentJsonCustomGuardrailMiddleware
 from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
 from ._log import AgentJsonLogAction
 from ._middleware import AgentJsonGuardrailMiddleware
+from ._sandbox import SandboxGuardrailLatch, guarded_sandbox_tool
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +45,30 @@ Middleware = AgentMiddleware[Any, Any]
 
 
 class AdvancedAgentGuardrails(NamedTuple):
-    """Guardrail middleware for the main agent and subagents."""
+    """Guardrail middleware for the main agent and subagents.
+
+    ``escalated_tools`` are kept out of the code interpreter: an escalation inside
+    ``eval`` would replay the whole ``eval`` on resume. ``checked_tools`` go into
+    it as guarded copies. ``subagents_escalate`` withholds ``task()`` from it, for
+    the same reason.
+    """
 
     main: list[Middleware]
     subagents: list[Middleware]
+    escalated_tools: frozenset[str] = frozenset()
+    checked_tools: frozenset[str] = frozenset()
+    subagents_escalate: bool = False
+
+    def sandbox_tool(self, tool: BaseTool) -> BaseTool:
+        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it."""
+        if sanitize_tool_name(tool.name) not in self.checked_tools:
+            return tool
+        return guarded_sandbox_tool(tool, self.main)
+
+    @property
+    def sandbox_middleware(self) -> list[Middleware]:
+        """Goes with the code interpreter: ends the run on a Block the code caught."""
+        return [SandboxGuardrailLatch()] if self.main or self.subagents else []
 
 
 def build_advanced_agent_guardrails(
@@ -67,6 +89,9 @@ def build_advanced_agent_guardrails(
     """
     main: list[Middleware] = []
     subagents: list[Middleware] = []
+    escalated_tools: set[str] = set()
+    checked_tools: set[str] = set()
+    subagents_escalate = False
     reads_agent_input = False
     for index, guardrail in enumerate(guardrails or []):
         if for_evals and not getattr(guardrail, "enabled_for_evals", True):
@@ -76,13 +101,23 @@ def build_advanced_agent_guardrails(
             continue
         main.extend(hooks.main)
         subagents.extend(hooks.subagents)
+        escalated_tools |= hooks.escalated_tools
+        checked_tools |= hooks.checked_tools
+        subagents_escalate = subagents_escalate or hooks.subagents_escalate
         reads_agent_input = reads_agent_input or _reads_agent_input(guardrail)
 
     if reads_agent_input:
         main.append(AgentInputStateMiddleware())
         if subagents:
             subagents.append(AgentInputStateMiddleware())
-    return AdvancedAgentGuardrails(main=main, subagents=subagents)
+    return AdvancedAgentGuardrails(
+        main=main,
+        subagents=subagents,
+        escalated_tools=frozenset(escalated_tools),
+        # Any Escalate keeps a tool out of eval, whatever its other guardrails do.
+        checked_tools=frozenset(checked_tools - escalated_tools),
+        subagents_escalate=subagents_escalate,
+    )
 
 
 def _convert_guardrail(
@@ -116,9 +151,19 @@ def _convert_guardrail(
             return []
         return list(middleware_class(checked, action, on, hook_name, tool_names))
 
+    guarded = (
+        frozenset(tool_names or ())
+        if GuardrailScope.TOOL in scopes
+        else frozenset[str]()
+    )
+    escalates = isinstance(action, EscalateAction)
+    subagents = hooks([s for s in scopes if s in _SUBAGENT_SCOPES])
     return AdvancedAgentGuardrails(
         main=hooks(scopes),
-        subagents=hooks([s for s in scopes if s in _SUBAGENT_SCOPES]),
+        subagents=subagents,
+        escalated_tools=guarded if escalates else frozenset(),
+        checked_tools=frozenset() if escalates else guarded,
+        subagents_escalate=escalates and bool(subagents),
     )
 
 
