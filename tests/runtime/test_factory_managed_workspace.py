@@ -1,5 +1,4 @@
-import os
-import tempfile
+from pathlib import Path
 
 import pytest
 from uipath.runtime import UiPathRuntimeContext
@@ -8,12 +7,11 @@ from uipath_langchain.runtime.factory import UiPathLangGraphRuntimeFactory
 
 
 @pytest.fixture
-def factory() -> UiPathLangGraphRuntimeFactory:
-    tmpdir = tempfile.mkdtemp()
+def factory(tmp_path: Path) -> UiPathLangGraphRuntimeFactory:
     return UiPathLangGraphRuntimeFactory(
         UiPathRuntimeContext(
-            runtime_dir=tmpdir,
-            state_file=os.path.join(tmpdir, "state.db"),
+            runtime_dir=str(tmp_path),
+            state_file=str(tmp_path / "state.db"),
         )
     )
 
