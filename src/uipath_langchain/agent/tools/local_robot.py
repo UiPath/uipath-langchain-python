@@ -15,6 +15,7 @@ The extra fields travel in the existing event metadata:
 
 import json
 import logging
+import uuid as _uuid
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -112,6 +113,11 @@ def parse_local_robot_inputs(
             continue
         if not isinstance(release_key, str) or not release_key:
             logger.warning("[local-robot] Skipping entry without releaseKey: %r", entry)
+            continue
+        try:
+            _uuid.UUID(release_key)
+        except ValueError:
+            logger.warning("[local-robot] Skipping entry with invalid releaseKey (not a GUID): %r", entry)
             continue
         result[sanitize_tool_name(tool_name)] = LocalRobotProcess(
             toolName=tool_name,
