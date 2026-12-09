@@ -3,9 +3,12 @@
 import dataclasses
 import operator
 import threading
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, NotRequired, cast
+from uuid import uuid4
 
 from deepagents import (
     AsyncSubAgent,
@@ -28,14 +31,18 @@ from langchain.agents.middleware import (
     ToolCallRequest,
     ToolErrorMiddleware,
 )
-from langchain.agents.middleware.types import PrivateStateAttr
+from langchain.agents.middleware.types import ExtendedModelResponse, PrivateStateAttr
 from langchain.agents.structured_output import ResponseFormat
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
+from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.config import get_config
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.graph import END, START
 from langgraph.graph.state import CompiledStateGraph, StateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from typing_extensions import TypeIs
@@ -143,62 +150,151 @@ class _RuntimeSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
 
 _SUBAGENT_ITERATIONS_KEY = "uipath__subagent_iterations"
 _ITERATION_BUDGET_MIDDLEWARE_NAME = "UiPathIterationBudgetMiddleware"
+_SUBAGENT_CALLS_KEY = "uipath__subagent_model_calls"
 _TASK_TOOL_NAME = "task"
 
 
 @dataclass
-class _RunningSubagents:
+class _TaskCall:
+    calls: int = 0
+
+
+@dataclass
+class _Step:
     spent: int
-    subagents: int = 0
-    tasks: int = 0
+    tasks: dict[str, _TaskCall] = field(default_factory=dict)
+    open: int = 0
+
+
+@dataclass(frozen=True)
+class _TaskScope:
+    step_key: tuple[Any, str | None]
+    task_key: str
+    saver: BaseCheckpointSaver[Any] | None = None
+    checkpoint_config: RunnableConfig | None = None
+
+
+def _task_scope() -> _TaskScope:
+    """Locate the running task call and the main agent checkpoint it belongs to."""
+    configurable = get_config().get("configurable", {})
+    thread_id = configurable.get("thread_id")
+    namespace = configurable.get("checkpoint_ns")
+    if not namespace:
+        return _TaskScope((thread_id, None), uuid4().hex)
+    parent_ns, _, segment = namespace.rpartition("|")
+    task_key = segment.partition(":")[2] or segment
+    checkpoint_id = (configurable.get("checkpoint_map") or {}).get(parent_ns)
+    saver = configurable.get(CONFIG_KEY_CHECKPOINTER)
+    if saver is None or checkpoint_id is None:
+        return _TaskScope((thread_id, parent_ns), task_key)
+    return _TaskScope(
+        (thread_id, parent_ns),
+        task_key,
+        saver,
+        {
+            "configurable": {
+                "thread_id": str(thread_id),
+                "checkpoint_ns": parent_ns,
+                "checkpoint_id": checkpoint_id,
+            }
+        },
+    )
+
+
+def _finished_siblings(
+    checkpoint: CheckpointTuple | None, task_key: str
+) -> dict[str, int]:
+    """Subagent spend that sibling task calls of this step already wrote."""
+    if checkpoint is None or not checkpoint.pending_writes:
+        return {}
+    return {
+        task_id: value
+        for task_id, channel, value in checkpoint.pending_writes
+        if channel == _SUBAGENT_ITERATIONS_KEY and task_id != task_key
+    }
 
 
 class _IterationBudget:
-    """Model calls of subagents that are still running, per thread.
+    """Subagent model calls of the task calls in a step, shared by siblings.
 
-    A subagent's calls reach the main agent's state only when its task call
-    returns, so while it runs they are counted here, against what the turn had
-    spent when it was delegated. Entries live only while a task call runs.
+    Siblings that already finished are read from the pending writes of the
+    main agent's checkpoint when a task call opens.
     """
 
     def __init__(self, max_iterations: int) -> None:
         self.max_iterations = max_iterations
-        self._running: dict[Any, _RunningSubagents] = {}
+        self._running: dict[tuple[Any, str | None], _Step] = {}
         self._lock = threading.Lock()
-
-    def _thread_id(self) -> Any:
-        return get_config().get("configurable", {}).get("thread_id")
+        self._current: ContextVar[tuple[_Step, _TaskCall] | None] = ContextVar(
+            "uipath_iteration_budget_task", default=None
+        )
 
     def check(self, spent: int) -> None:
         if spent >= self.max_iterations:
             raise max_iterations_error(self.max_iterations)
 
-    def start_task(self, spent: int) -> None:
-        with self._lock:
-            running = self._running.setdefault(
-                self._thread_id(), _RunningSubagents(spent)
-            )
-            running.tasks += 1
+    @contextmanager
+    def task_call(self, spent: int) -> Iterator[_TaskCall]:
+        scope = _task_scope()
+        checkpoint = (
+            scope.saver.get_tuple(scope.checkpoint_config)
+            if scope.saver is not None and scope.checkpoint_config is not None
+            else None
+        )
+        with self._enter(spent, scope, checkpoint) as task:
+            yield task
 
-    def finish_task(self) -> int:
-        """End a task call and hand back the subagent calls not yet in state."""
-        with self._lock:
-            thread_id = self._thread_id()
-            running = self._running[thread_id]
-            drained, running.subagents = running.subagents, 0
-            running.spent += drained
-            running.tasks -= 1
-            if not running.tasks:
-                del self._running[thread_id]
-            return drained
+    @asynccontextmanager
+    async def atask_call(self, spent: int) -> AsyncIterator[_TaskCall]:
+        scope = _task_scope()
+        checkpoint = (
+            await scope.saver.aget_tuple(scope.checkpoint_config)
+            if scope.saver is not None and scope.checkpoint_config is not None
+            else None
+        )
+        with self._enter(spent, scope, checkpoint) as task:
+            yield task
 
-    def spend_subagent(self) -> None:
+    @contextmanager
+    def _enter(
+        self, spent: int, scope: _TaskScope, checkpoint: CheckpointTuple | None
+    ) -> Iterator[_TaskCall]:
+        finished = _finished_siblings(checkpoint, scope.task_key)
         with self._lock:
-            running = self._running.get(self._thread_id())
-            if running is None:
-                return
-            self.check(running.spent + running.subagents)
-            running.subagents += 1
+            step = self._running.setdefault(scope.step_key, _Step(spent))
+            for key, calls in finished.items():
+                sibling = step.tasks.setdefault(key, _TaskCall())
+                sibling.calls = max(sibling.calls, calls)
+            task = step.tasks.setdefault(scope.task_key, _TaskCall())
+            step.open += 1
+        token = self._current.set((step, task))
+        try:
+            yield task
+        finally:
+            self._current.reset(token)
+            with self._lock:
+                step.open -= 1
+                if not step.open:
+                    del self._running[scope.step_key]
+
+    def record_subagent_calls(self, calls: int) -> None:
+        current = self._current.get()
+        if current is None:
+            return
+        with self._lock:
+            current[1].calls = max(current[1].calls, calls)
+
+    def spend_subagent(self, calls: int) -> int:
+        """Charge one subagent model call and return the subagent's new count."""
+        current = self._current.get()
+        if current is None:
+            return calls + 1
+        step, task = current
+        with self._lock:
+            task.calls = max(task.calls, calls)
+            self.check(step.spent + sum(t.calls for t in step.tasks.values()))
+            task.calls += 1
+            return task.calls
 
 
 def _with_subagent_spend(result: ToolMessage | Command[Any], spent: int) -> Any:
@@ -280,12 +376,9 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     ) -> ToolMessage | Command[Any]:
         if request.tool_call["name"] != _TASK_TOOL_NAME:
             return handler(request)
-        self.budget.start_task(self._spent(request.state))
-        try:
+        with self.budget.task_call(self._spent(request.state)) as task:
             result = handler(request)
-        finally:
-            spent = self.budget.finish_task()
-        return _with_subagent_spend(result, spent)
+        return _with_subagent_spend(result, task.calls)
 
     async def awrap_tool_call(
         self,
@@ -294,16 +387,23 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     ) -> ToolMessage | Command[Any]:
         if request.tool_call["name"] != _TASK_TOOL_NAME:
             return await handler(request)
-        self.budget.start_task(self._spent(request.state))
-        try:
+        async with self.budget.atask_call(self._spent(request.state)) as task:
             result = await handler(request)
-        finally:
-            spent = self.budget.finish_task()
-        return _with_subagent_spend(result, spent)
+        return _with_subagent_spend(result, task.calls)
 
 
 class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
-    """Charge a subagent's model calls to the turn's iteration budget."""
+    """Charge a subagent's model calls, counted in its own state, to the turn's budget."""
+
+    state_schema = type(
+        "SubagentIterationsState",
+        (AgentState,),
+        {
+            "__annotations__": {
+                _SUBAGENT_CALLS_KEY: NotRequired[Annotated[int, PrivateStateAttr]]
+            }
+        },
+    )
 
     def __init__(self, budget: _IterationBudget) -> None:
         self.budget = budget
@@ -312,21 +412,55 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     def name(self) -> str:
         return _ITERATION_BUDGET_MIDDLEWARE_NAME
 
+    def _spend(self, state: Any) -> int:
+        return self.budget.spend_subagent(state.get(_SUBAGENT_CALLS_KEY) or 0)
+
+    def _record(self, state: Any) -> None:
+        self.budget.record_subagent_calls(state.get(_SUBAGENT_CALLS_KEY) or 0)
+
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
-    ) -> ModelResponse[Any]:
-        self.budget.spend_subagent()
-        return handler(request)
+    ) -> ExtendedModelResponse[Any]:
+        calls = self._spend(request.state)
+        return ExtendedModelResponse(
+            model_response=handler(request),
+            command=Command(update={_SUBAGENT_CALLS_KEY: calls}),
+        )
 
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
-    ) -> ModelResponse[Any]:
-        self.budget.spend_subagent()
+    ) -> ExtendedModelResponse[Any]:
+        calls = self._spend(request.state)
+        return ExtendedModelResponse(
+            model_response=await handler(request),
+            command=Command(update={_SUBAGENT_CALLS_KEY: calls}),
+        )
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        self._record(request.state)
+        return handler(request)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        self._record(request.state)
         return await handler(request)
+
+    def after_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
+        self._record(state)
+
+    async def aafter_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
+        self._record(state)
 
 
 @dataclass(frozen=True)
@@ -711,10 +845,10 @@ def create_advanced_agent(
     ``skills`` is a list of skill source paths for deepagents' ``SkillsMiddleware``;
     ``None`` or empty disables it (mirroring ``_create_deep_agent``'s contract).
 
-    ``max_iterations`` caps the model calls of a turn, subagent calls included;
-    ``None`` leaves it uncapped. ``initial_message_count_key`` names the state field
-    holding the message count at the start of the turn, for agents whose input
-    carries earlier turns.
+    ``max_iterations`` caps the model calls of a turn, declarative subagent calls
+    included; ``None`` leaves it uncapped. ``initial_message_count_key`` names the
+    state field holding the message count at the start of the turn, for agents
+    whose input carries earlier turns.
 
     ``unforced_tool_choice`` adds ``ToolChoiceMiddleware``, which sends the main
     agent's structured-output calls unforced on models that reject a forced tool
