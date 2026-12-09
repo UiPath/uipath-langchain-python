@@ -11,6 +11,7 @@ from uuid import UUID
 
 import pytest
 from deepagents.backends import FilesystemBackend
+from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.callbacks import BaseCallbackHandler
@@ -642,7 +643,7 @@ async def test_copy_outside_an_eval_refuses_to_run() -> None:
     copy = guarded_sandbox_tool(_lookup_tool(calls), [])
 
     pending = copy.arun({"query": "weather"}, config={})
-    with pytest.raises(AgentRuntimeError):
+    with pytest.raises(AgentRuntimeError, match="sync eval isn't supported"):
         await pending
     assert calls == []
 
@@ -864,3 +865,34 @@ def test_static_args_between_the_copies_and_the_interpreter_is_rejected() -> Non
 
     with pytest.raises(AgentStartupError):
         check_static_args_order(middleware)
+
+
+def test_sync_run_with_a_checked_tool_fails_before_eval(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    """A sync run never reaches a checked copy: the Tool guardrail hooks are async."""
+    calls: list[str] = []
+    tools = [_lookup_tool(calls)]
+    converted = build_advanced_agent_guardrails(
+        [_tool_guardrail("block", _BLOCK)], tools
+    )
+    sandbox = build_code_interpreter_middleware(
+        tools, ptc_tool_wrapper=converted.sandbox_tool
+    )
+    code = """
+        let r;
+        try { r = await tools.lookup({ query: "weather" }); } catch (e) { r = e.message; }
+        r
+    """
+    model = _Model(messages=iter([_eval(code), *[AIMessage(content="done")] * 5]))
+    graph = create_agent(
+        model=model,
+        tools=tools,
+        middleware=[*converted.main, *converted.sandbox_middleware, *sandbox],
+    )
+    message: Any = {"messages": [{"role": "user", "content": "go"}]}
+
+    with pytest.raises(NotImplementedError, match="wrap_tool_call"):
+        graph.invoke(message)
+    assert calls == []
+    assert evaluated == []

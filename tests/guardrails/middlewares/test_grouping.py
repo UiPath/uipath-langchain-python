@@ -72,6 +72,7 @@ from uipath_langchain.guardrails.middlewares._spans import (
     record_guardrail_action_span,
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
+from uipath_langchain.guardrails.tracing import last_guardrail_check_end_under
 
 from ._llm_hooks import model_hook, model_request
 from ._reviews import tracking_reviews
@@ -1545,6 +1546,39 @@ class TestParentResolver:
             (GuardrailScope.TOOL, GuardrailExecutionStage.PRE, "lookup", "call-1")
         ]
         assert _grouping._state.containers == {}
+
+    async def test_last_check_end_under_a_tool_call(self, graph: _Graph) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        register_guardrail_parent_resolver(lambda *_: call)
+
+        def check() -> Any:
+            return guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                component="lookup",
+                call_id="call-1",
+            )
+
+        assert last_guardrail_check_end_under(call) is None
+        with graph.node("tools"):
+            with check():
+                assert last_guardrail_check_end_under(call) is None
+            first = last_guardrail_check_end_under(call)
+            between = time.time_ns()
+            with check():
+                pass
+            second = last_guardrail_check_end_under(call)
+            close_guardrail_container_under(call)
+        call.end()
+        spans = graph.finish()
+
+        assert len(_named(spans, "Tool input guardrail check")) == 1
+        assert first is not None and second is not None
+        assert first <= between <= second
+        assert last_guardrail_check_end_under(call) is None
 
     async def test_no_resolved_span_keeps_the_default_place(
         self, graph: _Graph

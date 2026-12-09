@@ -196,7 +196,11 @@ class _GuardedSandboxTool(BaseTool):
         config = cast(RunnableConfig, kwargs.get("config") or {})
         scope = _scope_of(config)
         if scope is None:
-            raise _sandbox_error(self.name, "No eval call is running for this thread.")
+            raise _sandbox_error(
+                self.name,
+                "No async eval call is running: checked tools run only in an "
+                "async eval, and a sync eval isn't supported.",
+            )
         scope.ensure_open(self.name)
         call_id = f"ptc_{self.name}_{uuid.uuid4().hex[:8]}"
         request = ToolCallRequest(
