@@ -49,7 +49,7 @@ from uipath_langchain.agent.tools.tool_node import (
     ToolWrapperMixin,
     ToolWrapperReturnType,
 )
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 
 from .long_running import (
     A2aCallOutcome,
@@ -645,6 +645,7 @@ def create_a2a_tools_and_clients(
 
         a2a_client = A2aClient(agent_card, resource.name)
         tool = _create_a2a_tool(resource, a2a_client, agent_card)
+        stamp_resource_id([tool], resource)
         tools.append(tool)
         clients.append(a2a_client)
 
