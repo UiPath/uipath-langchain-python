@@ -237,8 +237,7 @@ def temp_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "temp"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
-    monkeypatch.setattr(_fallback_workspace, "_folders", weakref.WeakKeyDictionary())
-    monkeypatch.setattr(_fallback_workspace, "_pending", set())
+    monkeypatch.setattr(_fallback_workspace, "_sweep", _fallback_workspace._ExitSweep())
     return folder
 
 
@@ -292,6 +291,30 @@ async def test_a_new_runtime_for_the_same_thread_finds_its_files(
 
     assert second == first
     assert (second / "draft.md").read_text() == "kept"
+
+
+def _scoped(graph: Any, scope: _fallback_workspace.FallbackScope) -> Any:
+    return graph.with_config(
+        {"configurable": {_fallback_workspace.FALLBACK_SCOPE_KEY: scope}}
+    )
+
+
+async def test_a_backend_reused_after_its_scope_is_released_gets_a_new_folder(
+    temp_folders: Path,
+) -> None:
+    graph = _recording_graph(UiPathWorkspaceBackend())
+    first_scope = _fallback_workspace.FallbackScope()
+    _, first = await _unmanaged_run(_scoped(graph, first_scope), "run-a")
+
+    first_scope.release()
+    _wait_for_cleanup()
+    _, second = await _unmanaged_run(
+        _scoped(graph, _fallback_workspace.FallbackScope()), "run-a"
+    )
+
+    assert not first.exists()
+    assert second != first
+    assert (second / "notes.md").read_text() == "draft"
 
 
 async def test_independent_graphs_on_the_same_thread_get_separate_folders(

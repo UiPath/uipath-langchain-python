@@ -5,74 +5,126 @@ import logging
 import shutil
 import tempfile
 import threading
-import weakref
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_folders: weakref.WeakKeyDictionary[object, dict[str, Path]] = (
-    weakref.WeakKeyDictionary()
-)
-_pending: set[Path] = set()
-_lock = threading.Lock()
+FALLBACK_SCOPE_KEY = "__uipath_fallback_scope"
 
 
-def fallback_workspace(owner: object, thread_id: str) -> Path:
-    """Return the temporary folder of ``owner`` for a LangGraph thread.
+class _ExitSweep:
+    """Folders not deleted yet, so whatever is left goes when the process exits."""
 
-    ``owner`` is the backend asking, so two graphs built with their own
-    backends never share a folder, even on the same thread id. The folder is
-    created on first use and lasts until ``owner`` is freed or the process
-    exits, so a new runtime that resumes or continues the same thread in this
-    process, as ``uipath dev`` does, still finds its files.
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: set[Path] = set()
 
-    An empty ``thread_id`` means no run is executing, for example while a graph
-    is being built. That folder is made without a warning, because building a
-    graph reads the backend's root even in a managed job.
+    def track(self, folder: Path) -> None:
+        with self._lock:
+            self._pending.add(folder)
+
+    def delete_later(self, folders: list[Path]) -> None:
+        if folders:
+            threading.Thread(
+                target=self.delete,
+                args=(folders,),
+                name="uipath-workspace-cleanup",
+            ).start()
+
+    def delete(self, folders: list[Path]) -> None:
+        for folder in folders:
+            try:
+                shutil.rmtree(folder)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Could not delete workspace folder %s: %s", folder, exc)
+                continue
+            with self._lock:
+                self._pending.discard(folder)
+
+    def delete_all(self) -> None:
+        with self._lock:
+            folders = sorted(self._pending)
+        self.delete(folders)
+
+
+_sweep = _ExitSweep()
+atexit.register(_sweep.delete_all)
+
+
+class FallbackFolders:
+    """One backend's temporary folders, one per LangGraph thread.
+
+    A folder is created on first use and lasts until the runtime factory whose
+    run created it is disposed, the backend is freed, or the process exits. A
+    new runtime that resumes or continues the same thread under the same
+    factory, as ``uipath dev`` does, still finds its files.
     """
-    with _lock:
-        by_thread = _folders.get(owner)
-        if by_thread is None:
-            by_thread = _folders[owner] = {}
-            weakref.finalize(owner, _release, by_thread).atexit = False  # type: ignore[misc]
-        folder = by_thread.get(thread_id)
-        if folder is None:
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_thread: dict[str, Path] = {}
+
+    def folder(self, thread_id: str, scope: "FallbackScope | None") -> Path:
+        """Return the folder for ``thread_id``, creating it on first use.
+
+        An empty ``thread_id`` means no run is executing, for example while a
+        graph is being built. That folder is made without a warning, because
+        building a graph reads the backend's root even in a managed job.
+        """
+        with self._lock:
+            folder = self._by_thread.get(thread_id)
+            if folder is not None:
+                return folder
             folder = Path(tempfile.mkdtemp(prefix="uipath-workspace-")).resolve()
-            by_thread[thread_id] = folder
-            _pending.add(folder)
-            if thread_id:
-                logger.warning(
-                    "No managed workspace in this run. Agent files go to %s "
-                    "and are deleted when the agent's graph is discarded or the "
-                    "process exits.",
-                    folder,
-                )
+            self._by_thread[thread_id] = folder
+        _sweep.track(folder)
+        if scope is not None:
+            scope.add(self, thread_id, folder)
+        if thread_id:
+            logger.warning(
+                "No managed workspace in this run. Agent files go to %s and are "
+                "deleted when the runtime factory is disposed or the process exits.",
+                folder,
+            )
         return folder
 
+    def forget(self, thread_id: str, folder: Path) -> bool:
+        """Drop ``folder`` for ``thread_id`` if it is still the current one."""
+        with self._lock:
+            if self._by_thread.get(thread_id) != folder:
+                return False
+            del self._by_thread[thread_id]
+            return True
 
-def _release(folders: dict[str, Path]) -> None:
-    threading.Thread(
-        target=_delete,
-        args=(list(folders.values()),),
-        name="uipath-workspace-cleanup",
-    ).start()
-
-
-def _delete(folders: list[Path]) -> None:
-    for folder in folders:
-        try:
-            shutil.rmtree(folder)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning("Could not delete workspace folder %s: %s", folder, exc)
-            continue
-        with _lock:
-            _pending.discard(folder)
+    def release(self) -> None:
+        """Delete every folder, off the calling thread."""
+        with self._lock:
+            folders = list(self._by_thread.values())
+            self._by_thread.clear()
+        _sweep.delete_later(folders)
 
 
-@atexit.register
-def _delete_pending() -> None:
-    with _lock:
-        folders = sorted(_pending)
-    _delete(folders)
+class FallbackScope:
+    """The fallback folders created by one runtime factory's runs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._created: list[tuple[FallbackFolders, str, Path]] = []
+
+    def add(self, owner: FallbackFolders, thread_id: str, folder: Path) -> None:
+        with self._lock:
+            self._created.append((owner, thread_id, folder))
+
+    def release(self) -> None:
+        """Delete the folders this scope's runs created, off the calling thread."""
+        with self._lock:
+            created, self._created = self._created, []
+        _sweep.delete_later(
+            [
+                folder
+                for owner, thread_id, folder in created
+                if owner.forget(thread_id, folder)
+            ]
+        )
