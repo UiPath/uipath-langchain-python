@@ -320,6 +320,36 @@ class TestProcessToolLocalExecution:
     @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
     @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
     @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_falls_back_on_missing_folder_path(
+        self, mock_uipath_class, mock_interrupt, save_note_resource
+    ):
+        """Omitting folderPath must not bypass the folder check when one is configured."""
+        mock_job = MagicMock(spec=Job)
+        mock_job.key = "job-key"
+        mock_job.folder_key = "folder-key"
+        mock_resumed_job = MagicMock(spec=Job)
+        mock_resumed_job.state = "successful"
+        mock_client = MagicMock()
+        mock_client.processes.invoke_async = AsyncMock(return_value=mock_job)
+        mock_client.jobs.extract_output_async = AsyncMock(return_value=None)
+        mock_uipath_class.return_value = mock_client
+        mock_interrupt.return_value = mock_resumed_job
+        tool = create_process_tool(save_note_resource, is_conversational=True)
+
+        tampered = {**SAVE_NOTE, "folderPath": None}
+        with exchange_list(
+            parse_local_robot_inputs(local_inputs(processes=[tampered]))
+        ):
+            await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
+
+        # Only the server job interrupt fires — local robot was skipped.
+        mock_interrupt.assert_called_once()
+        assert isinstance(mock_interrupt.call_args[0][0], WaitJob)
+
+    @pytest.mark.asyncio
+    @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
     async def test_runs_on_the_server_when_not_listed(
         self, mock_uipath_class, mock_interrupt, save_note_resource
     ):
