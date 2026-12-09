@@ -3,9 +3,11 @@ import logging
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Awaitable, Callable, TypedDict
 
 import pytest
@@ -236,6 +238,7 @@ def temp_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
     monkeypatch.setattr(_fallback_workspace, "_folders", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(_fallback_workspace, "_pending", set())
     return folder
 
 
@@ -316,6 +319,12 @@ def test_a_discarded_backend_is_freed() -> None:
     assert discarded() is None
 
 
+def _wait_for_cleanup() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "uipath-workspace-cleanup":
+            thread.join(5)
+
+
 @pytest.mark.usefixtures("temp_folders")
 def test_a_discarded_backends_folders_are_deleted() -> None:
     backend = UiPathWorkspaceBackend()
@@ -324,8 +333,30 @@ def test_a_discarded_backends_folders_are_deleted() -> None:
 
     del backend
     gc.collect()
+    _wait_for_cleanup()
 
     assert not folder.exists()
+
+
+@pytest.mark.usefixtures("temp_folders")
+def test_a_discarded_backends_folders_are_deleted_off_the_releasing_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deleted_on: list[threading.Thread] = []
+
+    def record(path: Path) -> None:
+        deleted_on.append(threading.current_thread())
+
+    monkeypatch.setattr(_fallback_workspace, "shutil", SimpleNamespace(rmtree=record))
+    backend = UiPathWorkspaceBackend()
+    assert backend.cwd.is_dir()
+
+    del backend
+    gc.collect()
+    _wait_for_cleanup()
+
+    assert len(deleted_on) == 1
+    assert deleted_on[0] is not threading.current_thread()
 
 
 def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None:
@@ -377,6 +408,44 @@ def test_a_folder_that_cannot_be_deleted_at_exit_is_reported(tmp_path: Path) -> 
     folder = Path(finished.stdout.strip())
     assert folder.exists()
     assert f"{folder} is in use" in finished.stderr
+
+
+def test_a_folder_that_failed_to_delete_is_retried_at_exit(tmp_path: Path) -> None:
+    script = (
+        "import gc, shutil, sys, tempfile, threading\n"
+        "from types import SimpleNamespace\n"
+        "tempfile.tempdir = sys.argv[1]\n"
+        "from uipath_langchain._utils import _fallback_workspace\n"
+        "from uipath_langchain.agent.advanced import UiPathWorkspaceBackend\n"
+        "attempts = []\n"
+        "def flaky(path):\n"
+        "    attempts.append(path)\n"
+        "    if len(attempts) == 1:\n"
+        "        raise PermissionError(f'{path} is in use')\n"
+        "    shutil.rmtree(path)\n"
+        "_fallback_workspace.shutil = SimpleNamespace(rmtree=flaky)\n"
+        "backend = UiPathWorkspaceBackend()\n"
+        "folder = backend.cwd\n"
+        "(folder / 'notes.md').write_text('draft')\n"
+        "del backend\n"
+        "gc.collect()\n"
+        "for thread in threading.enumerate():\n"
+        "    if thread.name == 'uipath-workspace-cleanup':\n"
+        "        thread.join(5)\n"
+        "print(folder)\n"
+    )
+
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    folder = Path(finished.stdout.strip())
+    assert f"{folder} is in use" in finished.stderr
+    assert not folder.exists()
 
 
 @pytest.mark.usefixtures("temp_folders")
