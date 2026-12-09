@@ -8,6 +8,7 @@ from .a2a import (
     open_a2a_tools,
     open_conversational_agent_tools,
 )
+from .business_rule_tool import create_business_rule_tool
 from .context_tool import create_context_tool
 from .datafabric_tool import create_datafabric_tool
 from .datafabric_tool.ontology import create_ontology_tool
@@ -37,6 +38,7 @@ __all__ = [
     "open_conversational_agent_tools",
     "create_tools_from_resources",
     "create_tool_node",
+    "create_business_rule_tool",
     "create_context_tool",
     "create_datafabric_tool",
     "create_ontology_tool",

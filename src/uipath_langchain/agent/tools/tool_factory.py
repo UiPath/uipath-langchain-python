@@ -5,6 +5,7 @@ from logging import getLogger
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import (
+    AgentBusinessRuleToolResourceConfig,
     AgentClientSideToolResourceConfig,
     AgentContextResourceConfig,
     AgentEscalationResourceConfig,
@@ -19,6 +20,7 @@ from uipath.agent.models.agent import (
 
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
+from .business_rule_tool import create_business_rule_tool
 from .client_side_tool import create_client_side_tool
 from .context_tool import create_context_tool
 from .escalation_tool import create_escalation_tool
@@ -126,6 +128,9 @@ async def _build_tool_for_resource(
 
     elif isinstance(resource, AgentClientSideToolResourceConfig):
         return create_client_side_tool(resource)
+
+    elif isinstance(resource, AgentBusinessRuleToolResourceConfig):
+        return create_business_rule_tool(resource)
 
     # AgentConversationalAgentToolResourceConfig is built by
     # create_conversational_agent_tools_and_clients.

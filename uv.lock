@@ -5026,7 +5026,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.15.17"
+version = "2.15.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "applicationinsights" },
@@ -5052,9 +5052,9 @@ dependencies = [
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/af/047f60f498689c22160db2c550c5aeb7a70b3b9146529a059b5e39171232/uipath-2.15.17.tar.gz", hash = "sha256:c06f99e086bf5e32e020d3d79e10917f7b9959f4d227d46f7935ffb82a9ab8e2", size = 4675510, upload-time = "2026-12-07T16:35:14.186Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a7/f4/84d1384945929ffcaeb3355de7a7dfa80d957262ee1ba367c7521c0bd076/uipath-2.15.19.tar.gz", hash = "sha256:50ad3555fb4d201e4755d18c65fda3e30f44842460361ce41545ddf1de024bae", size = 4678341, upload-time = "2026-12-09T09:48:18.381Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f9/c4/2ebb7d0b223f5b64c049911fc86b0d9ea40f86b8fc82875be25e54a8f306/uipath-2.15.17-py3-none-any.whl", hash = "sha256:93cd32e91204cd8c463e8683c4d3ea7cd454adb1b76f358be66ca8494afed50a", size = 478482, upload-time = "2026-12-07T16:35:11.646Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/84/9bfeee8a6848a821f93c40e35f3bdd6e2c1a07fce1ba8d01d89d41c8a513/uipath-2.15.19-py3-none-any.whl", hash = "sha256:8de5155488675c1bffff720095815a1cb7d558b8275d5ed66c580bb7b47a8580", size = 479466, upload-time = "2026-12-09T09:48:16.082Z" },
 ]
 
 [[package]]
@@ -5181,7 +5181,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "python-dotenv", specifier = ">=1.2.2,<2.0.0" },
     { name = "rdflib", specifier = ">=7.0.0,<8.0.0" },
-    { name = "uipath", specifier = ">=2.15.17,<2.16.0" },
+    { name = "uipath", specifier = ">=2.15.19,<2.16.0" },
     { name = "uipath-core", specifier = ">=0.5.34,<0.6.0" },
     { name = "uipath-langchain", extras = ["code-interpreter"], marker = "extra == 'all'" },
     { name = "uipath-langchain", extras = ["video"], marker = "extra == 'all'" },
