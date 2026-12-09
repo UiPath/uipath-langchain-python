@@ -202,6 +202,22 @@ class TestRouting:
 
         assert client.business_rules.run_async.call_args.kwargs["folder_path"] is None
 
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("sentinel", ["solution_folder", ".", ""])
+    async def test_sends_no_folder_for_a_rule_that_lives_in_the_solution(
+        self, sentinel
+    ):
+        """The designer stores a sentinel until the solution is deployed and the folder is known.
+
+        Forwarding it would have the service look up a folder by that literal name, and naming any
+        folder also defeats the debug route the rule can only be reached through.
+        """
+        result = BusinessRuleRunResult(status=BusinessRuleStatus.SUCCESS, decisions=[])
+
+        _, client = await _invoke(_resource(folderPath=sentinel), result)
+
+        assert client.business_rules.run_async.call_args.kwargs["folder_path"] is None
+
 
 class TestErrorMapping:
     @pytest.mark.anyio
