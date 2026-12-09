@@ -116,6 +116,7 @@ def test_tool_is_named_after_the_resource_and_titled_by_the_card() -> None:
         "slug": "remote-agent-slug",
         "resource_name": "Research Briefing",
         "suspends_run": True,
+        "resource_id": "resource-id",
     }
 
 
