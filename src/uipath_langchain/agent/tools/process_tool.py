@@ -126,9 +126,10 @@ def create_process_tool(
             # a tampered input could match while pointing releaseKey at a different folder.
             if local_request is not None:
                 local_exec = local_request["local_execution"]
-                if local_exec["processName"] != process_name or local_exec.get(
-                    "folderPath"
-                ) not in (None, folder_path):
+                if (
+                    local_exec["processName"] != process_name
+                    or local_exec.get("folderPath") != folder_path
+                ):
                     logger.warning(
                         "[local-robot] %s: process/folder mismatch (job_input=%r/%r, configured=%r/%r); falling back to server",
                         tool_name,
