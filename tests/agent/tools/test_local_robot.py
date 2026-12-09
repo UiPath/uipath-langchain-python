@@ -123,9 +123,7 @@ class TestParseLocalRobotInputs:
 
     def test_skips_invalid_guid_release_key(self):
         processes = parse_local_robot_inputs(
-            local_inputs(
-                processes=[{**SAVE_NOTE, "releaseKey": "not-a-guid"}]
-            )
+            local_inputs(processes=[{**SAVE_NOTE, "releaseKey": "not-a-guid"}])
         )
 
         assert processes == {}
