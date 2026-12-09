@@ -376,12 +376,14 @@ class UiPathLangGraphRuntimeFactory:
 
     async def dispose(self) -> None:
         """Cleanup factory resources."""
-        for loader in self._graph_loaders.values():
-            await loader.cleanup()
+        try:
+            for loader in self._graph_loaders.values():
+                await loader.cleanup()
+        finally:
+            self._fallback_scope.release()
 
         self._graph_loaders.clear()
         self._graph_cache.clear()
-        self._fallback_scope.release()
 
         if self._memory_cm is not None:
             await self._memory_cm.__aexit__(None, None, None)

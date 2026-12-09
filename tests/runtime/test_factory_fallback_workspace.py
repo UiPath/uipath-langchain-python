@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import threading
@@ -36,14 +37,35 @@ builder.add_edge("write", END)
 graph = builder
 """
 
+CANCELLED_EXIT = """
+
+import asyncio
+
+
+class _StoppedOnExit:
+    async def __aenter__(self):
+        return builder
+
+    async def __aexit__(self, *exc_info):
+        raise asyncio.CancelledError()
+
+
+graph = _StoppedOnExit()
+"""
+
 
 @pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def graph_source() -> str:
+    return GRAPH_MODULE
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graph_source: str) -> Path:
     temp = tmp_path / "temp"
     temp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(temp))
     module = f"graph_{uuid.uuid4().hex}"
-    (tmp_path / f"{module}.py").write_text(GRAPH_MODULE)
+    (tmp_path / f"{module}.py").write_text(graph_source)
     (tmp_path / "langgraph.json").write_text(
         json.dumps({"graphs": {"agent": f"./{module}.py:graph"}})
     )
@@ -118,3 +140,19 @@ async def test_a_later_factory_gets_a_new_folder_for_the_same_thread(
         assert (second / "draft.md").read_text() == "draft"
     finally:
         await second_factory.dispose()
+
+
+@pytest.mark.parametrize(
+    "graph_source", [GRAPH_MODULE + CANCELLED_EXIT], ids=["cancelled-exit"]
+)
+async def test_a_cancelled_graph_exit_still_deletes_the_fallback_folders(
+    project: Path,
+) -> None:
+    factory = _factory(project)
+    folder = await _run(factory, "thread-1")
+
+    with pytest.raises(asyncio.CancelledError):
+        await factory.dispose()
+    _wait_for_cleanup()
+
+    assert not folder.exists()
