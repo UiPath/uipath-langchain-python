@@ -66,6 +66,7 @@ from uipath_langchain.agent.exceptions import (
     AgentStartupErrorCode,
     max_iterations_error,
 )
+from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
 from uipath_langchain.agent.react.conversational_output_node import (
     create_conversational_output_extractor,
 )
@@ -614,6 +615,37 @@ def _tool_error_content(exc: Exception, request: ToolCallRequest) -> str | None:
     return str(exc)
 
 
+class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Map a failed model call the way the standard agent's llm node maps it.
+
+    A provider 400 becomes a user error with actionable detail instead of the
+    gateway's raw body, and a centralized guardrail block ends the run, in a
+    subagent too. Errors with no mapping propagate unchanged.
+    """
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        try:
+            return handler(request)
+        except Exception as error:
+            raise_for_llm_call_error(error)
+            raise
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        try:
+            return await handler(request)
+        except Exception as error:
+            raise_for_llm_call_error(error)
+            raise
+
+
 _OUTPUT_TOOL_NUDGE = (
     "Call a tool to continue. Terminal tool calls must contain the final output."
 )
@@ -934,6 +966,8 @@ def create_advanced_agent(
     built_in_tools: ResolvedBuiltInTools | None = None,
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    thinking_tool_choice: bool = False,
+    map_provider_errors: bool = False,
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Create a deepagents agent with planning, filesystem, and sub-agent tools.
 
@@ -946,14 +980,25 @@ def create_advanced_agent(
     ``None`` or empty disables it (mirroring ``_create_deep_agent``'s contract).
 
     ``max_iterations`` caps the model calls of a turn, declarative subagent calls
-    included; ``None`` leaves it uncapped. ``initial_message_count_key`` names the
-    state field holding the message count at the start of the turn, for agents
-    whose input carries earlier turns.
+    included, checked before each model call the loop makes. The main agent counts
+    the AI messages its turn keeps in its history. A retry whose message a later
+    retry replaces is not counted (``_PayloadHandlerMiddleware``'s nudge replaces
+    ``ToolChoiceMiddleware``'s calls), so a loop step can make up to three model
+    calls for each message it counts. ``None`` leaves it uncapped.
+    ``initial_message_count_key`` names the state field holding the message count
+    at the start of the turn, for agents whose input carries earlier turns.
 
     ``unforced_tool_choice`` adds ``ToolChoiceMiddleware``, which sends the main
     agent's structured-output calls unforced on models that reject a forced tool
     choice. It must stay after ``shared_middleware`` so that
     ``_PayloadHandlerMiddleware`` sees the original ``response_format``.
+    ``thinking_tool_choice`` adds it for models with thinking on, whose text replies
+    get a thinking-off forced retry, on the main agent and on every declarative
+    subagent, whose structured-output calls it unforces the same way.
+
+    ``map_provider_errors`` maps a failed model call the way the standard agent
+    maps it (see ``_ProviderErrorMiddleware``), on the main agent and every
+    subagent. Off, the error reaches the runtime unchanged.
 
     ``built_in_tools`` applies the agent's built-in tool settings (see
     ``resolve_built_in_tools``) to the main agent and every subagent; ``None``
@@ -987,6 +1032,7 @@ def create_advanced_agent(
     ]
     shared_middleware: list[AgentMiddleware[Any, Any]] = [
         ToolErrorMiddleware(_tool_error_content),
+        *([_ProviderErrorMiddleware()] if map_provider_errors else []),
         _PayloadHandlerMiddleware(),
         JobAttachmentsMiddleware(),
     ]
@@ -1005,7 +1051,14 @@ def create_advanced_agent(
         subagents,
         tools,
         skills,
-        shared_middleware,
+        [
+            *shared_middleware,
+            *(
+                [ToolChoiceMiddleware(skip_forced=False, thinking=True)]
+                if thinking_tool_choice
+                else []
+            ),
+        ],
         leading_middleware=[*subagent_budget, *tool_filter, *subagent_middleware],
         isolated_middleware=isolated_subagent_middleware,
     )
@@ -1025,7 +1078,16 @@ def create_advanced_agent(
             *tool_filter,
             *middleware,
             *shared_middleware,
-            *([ToolChoiceMiddleware()] if unforced_tool_choice else []),
+            *(
+                [
+                    ToolChoiceMiddleware(
+                        skip_forced=unforced_tool_choice,
+                        thinking=thinking_tool_choice,
+                    )
+                ]
+                if unforced_tool_choice or thinking_tool_choice
+                else []
+            ),
         ],
         skills=list(skills) if skills else None,
     )
@@ -1068,6 +1130,8 @@ def create_advanced_agent_graph(
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     episodic_memory: MemoryConfig | None = None,
+    thinking_tool_choice: bool = False,
+    map_provider_errors: bool = False,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that maps typed I/O to/from messages.
 
@@ -1082,8 +1146,9 @@ def create_advanced_agent_graph(
     reference to an attachment that is not linked to this job, sends the agent
     back for another turn instead of emitting an output it cannot honor.
 
-    ``max_iterations`` caps the model calls the agent loop may make, subagent calls
-    included; ``None`` leaves it uncapped. ``unforced_tool_choice`` is passed to
+    ``max_iterations`` is ``create_advanced_agent``'s iteration budget, subagent
+    calls included; ``None`` leaves it uncapped. ``unforced_tool_choice``,
+    ``thinking_tool_choice`` and ``map_provider_errors`` are passed to
     ``create_advanced_agent``.
 
     ``built_in_tools`` is passed to ``create_advanced_agent``, which can also
@@ -1130,6 +1195,8 @@ def create_advanced_agent_graph(
         built_in_tools=built_in_tools,
         subagent_middleware=subagent_middleware,
         isolated_subagent_middleware=isolated_subagent_middleware,
+        thinking_tool_choice=thinking_tool_choice,
+        map_provider_errors=map_provider_errors,
     )
 
     output_file_retries_key = get_unique_model_field_name(
@@ -1261,6 +1328,7 @@ def create_conversational_advanced_agent_graph(
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     episodic_memory: MemoryConfig | None = None,
+    map_provider_errors: bool = False,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that speaks the conversational contract.
 
@@ -1279,8 +1347,8 @@ def create_conversational_advanced_agent_graph(
     subagent calls included; ``None`` leaves it uncapped.
 
     ``built_in_tools`` is passed to ``create_advanced_agent``, which can also
-    drop memory (see there). ``subagent_middleware`` goes on every declarative
-    subagent.
+    drop memory (see there), and so is ``map_provider_errors``.
+    ``subagent_middleware`` goes on every declarative subagent.
 
     When ``middleware`` holds an ``AgentInputStateMiddleware``, such as the
     static-args middleware, or a tool binds an argument to an agent input, the
@@ -1322,6 +1390,7 @@ def create_conversational_advanced_agent_graph(
         built_in_tools=built_in_tools,
         subagent_middleware=subagent_middleware,
         isolated_subagent_middleware=isolated_subagent_middleware,
+        map_provider_errors=map_provider_errors,
     )
 
     class ConversationalAdvancedAgentOutput(BaseModel):
