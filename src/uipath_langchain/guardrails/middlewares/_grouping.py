@@ -177,6 +177,13 @@ def close_guardrail_container_under(span: Span) -> None:
         container.end(time.time_ns())
 
 
+def last_guardrail_check_end_under(span: Span) -> int | None:
+    """When the last check of the open container under ``span`` ended, in ns."""
+    with _state.lock:
+        container = _state.containers.get(span.get_span_context().span_id)
+    return (container.last_check_end or None) if container is not None else None
+
+
 _current_container: ContextVar[Span | None] = ContextVar(
     "uipath_guardrail_container", default=None
 )
