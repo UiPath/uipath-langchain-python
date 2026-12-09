@@ -455,15 +455,27 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     def _record(self, state: Any) -> None:
         self.budget.record_subagent_calls(state.get(_SUBAGENT_CALLS_KEY) or 0)
 
+    def _charge_retries(self, calls: int, response: ModelResponse[Any]) -> int:
+        """Charge the model calls a retry inside this one made, one per AI message."""
+        replies = sum(isinstance(m, AIMessage) for m in response.result)
+        if replies <= 1:
+            return calls
+        calls += replies - 1
+        self.budget.record_subagent_calls(calls)
+        return calls
+
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ExtendedModelResponse[Any]:
         calls = self._spend(request.state)
+        response = handler(request)
         return ExtendedModelResponse(
-            model_response=handler(request),
-            command=Command(update={_SUBAGENT_CALLS_KEY: calls}),
+            model_response=response,
+            command=Command(
+                update={_SUBAGENT_CALLS_KEY: self._charge_retries(calls, response)}
+            ),
         )
 
     async def awrap_model_call(
@@ -472,9 +484,12 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ExtendedModelResponse[Any]:
         calls = self._spend(request.state)
+        response = await handler(request)
         return ExtendedModelResponse(
-            model_response=await handler(request),
-            command=Command(update={_SUBAGENT_CALLS_KEY: calls}),
+            model_response=response,
+            command=Command(
+                update={_SUBAGENT_CALLS_KEY: self._charge_retries(calls, response)}
+            ),
         )
 
     def wrap_tool_call(
@@ -981,10 +996,11 @@ def create_advanced_agent(
 
     ``max_iterations`` caps the model calls of a turn, declarative subagent calls
     included, checked before each model call the loop makes. The main agent counts
-    the AI messages its turn keeps in its history. A retry whose message a later
-    retry replaces is not counted (``_PayloadHandlerMiddleware``'s nudge replaces
-    ``ToolChoiceMiddleware``'s calls), so a loop step can make up to three model
-    calls for each message it counts. ``None`` leaves it uncapped.
+    the AI messages its turn keeps in its history, and a subagent charges each AI
+    message a model call returns. A retry whose message a later retry replaces is
+    not counted (``_PayloadHandlerMiddleware``'s nudge replaces
+    ``ToolChoiceMiddleware``'s calls), so a loop step can make up to four model
+    calls under one check and count two of them. ``None`` leaves it uncapped.
     ``initial_message_count_key`` names the state field holding the message count
     at the start of the turn, for agents whose input carries earlier turns.
 
