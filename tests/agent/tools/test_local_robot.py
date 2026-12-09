@@ -121,6 +121,15 @@ class TestParseLocalRobotInputs:
 
         assert processes == {}
 
+    def test_skips_invalid_guid_release_key(self):
+        processes = parse_local_robot_inputs(
+            local_inputs(
+                processes=[{**SAVE_NOTE, "releaseKey": "not-a-guid"}]
+            )
+        )
+
+        assert processes == {}
+
     def test_reads_graph_state_attributes(self):
         state = SimpleNamespace(**local_inputs())
 
