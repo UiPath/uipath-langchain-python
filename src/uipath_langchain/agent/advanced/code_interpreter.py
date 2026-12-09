@@ -314,13 +314,14 @@ class _PtcCopies:
     def swap_out(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
         replaced = self._replaced.get() or {}
         return request.override(
-            tools=[
-                entry[1]
-                if (entry := replaced.get(id(tool))) and entry[0] is tool
-                else tool
-                for tool in request.tools
-            ]
+            tools=[_restored(tool, replaced) for tool in request.tools]
         )
+
+
+def _restored(tool: Any, replaced: Mapping[int, tuple[BaseTool, Any]]) -> Any:
+    """The tool ``tool`` replaced, or ``tool`` when it replaced none."""
+    entry = replaced.get(id(tool))
+    return entry[1] if entry is not None and entry[0] is tool else tool
 
 
 class _SwapIn(AgentMiddleware[Any, Any]):

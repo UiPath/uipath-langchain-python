@@ -860,7 +860,7 @@ def test_static_args_between_the_copies_and_the_interpreter_is_rejected() -> Non
         tools, ptc_tool_wrapper=converted.sandbox_tool
     )
 
+    middleware = [swap_in, StaticArgsMiddleware(), interpreter, swap_out]
+
     with pytest.raises(AgentStartupError):
-        check_static_args_order(
-            [swap_in, StaticArgsMiddleware(), interpreter, swap_out]
-        )
+        check_static_args_order(middleware)
