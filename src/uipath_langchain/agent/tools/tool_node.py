@@ -329,7 +329,9 @@ def _resolve_tool_from_subgraph(
         return None
     inner_spec = nodes[tool_name]
     # StateGraph.nodes stores StateNodeSpec objects; the actual runnable is in .runnable
-    inner_node = getattr(inner_spec, "runnable", None) or getattr(inner_spec, "data", inner_spec)
+    inner_node = getattr(inner_spec, "runnable", None) or getattr(
+        inner_spec, "data", inner_spec
+    )
     tool = getattr(inner_node, "tool", None)
     return tool if isinstance(tool, BaseTool) else None
 

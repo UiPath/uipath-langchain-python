@@ -277,7 +277,9 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         tampered = {**SAVE_NOTE, "processName": "Steal credentials"}
-        with exchange_list(parse_local_robot_inputs(local_inputs(processes=[tampered]))):
+        with exchange_list(
+            parse_local_robot_inputs(local_inputs(processes=[tampered]))
+        ):
             await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
 
         # Only the server job interrupt fires — local robot was skipped.
@@ -305,7 +307,9 @@ class TestProcessToolLocalExecution:
         tool = create_process_tool(save_note_resource, is_conversational=True)
 
         tampered = {**SAVE_NOTE, "folderPath": "Shared/Malicious"}
-        with exchange_list(parse_local_robot_inputs(local_inputs(processes=[tampered]))):
+        with exchange_list(
+            parse_local_robot_inputs(local_inputs(processes=[tampered]))
+        ):
             await tool.awrapper(tool, tool_call("Save_note"), AgentGraphState())  # type: ignore[attr-defined]
 
         # Only the server job interrupt fires — local robot was skipped.
