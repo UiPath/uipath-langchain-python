@@ -119,10 +119,10 @@ class _Answers:
 
     def __init__(self, scratchpad: Any) -> None:
         self._scratchpad = scratchpad
-        self._before = len(self._answers())
+        self._before = len(self._resume_values())
         self.read: list[int] = []
 
-    def _answers(self) -> list[Any]:
+    def _resume_values(self) -> list[Any]:
         return getattr(self._scratchpad, "resume", None) or []
 
     def fresh(self) -> bool:
@@ -133,7 +133,7 @@ class _Answers:
         """
         if self._scratchpad is None:
             return False
-        answers = self._answers()
+        answers = self._resume_values()
         if len(answers) > self._before:
             return True
         if self._scratchpad.get_null_resume(False) is not None:

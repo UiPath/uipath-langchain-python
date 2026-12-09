@@ -610,7 +610,8 @@ def test_an_escalation_is_one_review_task_open_while_it_waits(
     assert done.context.span_id == waiting.context.span_id
     assert done.start_time == waiting.start_time
     assert done.parent == waiting.parent
-    assert done.end_time is not None and done.start_time is not None
+    assert done.end_time is not None
+    assert done.start_time is not None
     assert done.start_time <= done.end_time
     assert done.status.status_code == StatusCode.OK
     assert _attributes(done)["reviewStatus"] == "Completed"

@@ -202,6 +202,11 @@ async def test_a_task_that_cannot_be_read_leaves_the_review_waiting(
     assert len(spans.opened()) == 1
 
 
+async def _drain(events: AsyncGenerator[Any]) -> None:
+    async for _ in events:
+        pass
+
+
 @pytest.mark.parametrize("streamed", [False, True], ids=["execute", "stream"])
 async def test_a_run_that_fails_instead_of_waiting_ends_its_review_task_in_error(
     spans: _Spans, tasks: AsyncMock, streamed: bool
@@ -211,13 +216,10 @@ async def test_a_run_that_fails_instead_of_waiting_ends_its_review_task_in_error
         raise RuntimeError("could not create the task")
 
     runtime = UiPathReviewTaskRuntime(_Graph(pause_then_fail))
+    run = _drain(runtime.stream()) if streamed else runtime.execute()
 
     with pytest.raises(RuntimeError):
-        if streamed:
-            async for _ in runtime.stream():
-                pass
-        else:
-            await runtime.execute()
+        await run
 
     (failed,) = spans.ended()
     assert failed.status.status_code == StatusCode.ERROR
