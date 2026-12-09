@@ -122,6 +122,18 @@ _TEST_PDF = FileInfo(
 )
 
 
+@pytest.fixture(autouse=True)
+def _offline_policy_client():
+    """Keep the deployed-policy lookup off the network."""
+    client = Mock()
+    client.automation_ops.get_deployed_policy_async = AsyncMock(return_value=None)
+    with patch(
+        "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.UiPath",
+        return_value=client,
+    ):
+        yield client
+
+
 class TestCreateAnalyzeFileTool:
     """Test cases for create_analyze_file_tool function."""
 

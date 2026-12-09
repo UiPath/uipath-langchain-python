@@ -107,6 +107,11 @@ def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
 
     An excluded tool stays fully available as an ordinary tool call, so exclusion
     costs a model round trip, never a capability.
+
+    A tool with configured argument bindings is not excluded: the REPL runs the
+    tools of the model request it receives, and
+    :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`
+    listed ahead of the code interpreter swaps in tools that apply the bindings.
     """
     is_valid, to_camel = _name_validators()
 
@@ -221,6 +226,10 @@ def build_code_interpreter_middleware(
             called as it is.
         subagents_can_suspend: Whether something other than a tool, such as
             subagent middleware, can suspend a subagent; withholds ``task()``.
+
+    A :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`
+    must come before the returned middleware, so that bound tools called from the
+    REPL get their bound values; the graph builders reject the reverse order.
 
     Raises:
         ImportError: If the ``code-interpreter`` extra is not installed.
@@ -398,6 +407,15 @@ def _without_camel_collisions(
             continue
         kept.append(group[0])
     return kept
+
+
+def is_code_interpreter_middleware(middleware: AgentMiddleware[Any, Any]) -> bool:
+    """Whether ``middleware`` is the code interpreter's."""
+    try:
+        middleware_cls = _code_interpreter_middleware_cls()
+    except ImportError:
+        return False
+    return isinstance(middleware, middleware_cls)
 
 
 def _code_interpreter_middleware_cls() -> Any:
