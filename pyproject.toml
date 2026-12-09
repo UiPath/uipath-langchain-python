@@ -9,7 +9,7 @@ dependencies = [
     "uipath-core>=0.5.34, <0.6.0",
     "uipath-platform>=0.3.23, <0.4.0",
     "uipath-runtime>=0.13.5, <0.14.0",
-    "uipath-llm-client>=1.23.0, <1.24.0",
+    "uipath-llm-client>=1.24.0, <1.25.0",
     "langgraph>=1.2.14, <2.0.0",
     "langchain-core>=1.7.0, <2.0.0",
     "langgraph-checkpoint-sqlite>=3.1.2, <4.0.0",
@@ -30,7 +30,7 @@ dependencies = [
     # agents import rdflib without declaring it and get it through this package.
     "rdflib>=7.0.0, <8.0.0",
     "a2a-sdk>=1.1.2,<2.0.0",
-    "uipath-langchain-client[openai]>=1.23.2, <1.24.0",
+    "uipath-langchain-client[openai]>=1.24.0, <1.25.0",
 ]
 
 classifiers = [
@@ -47,17 +47,17 @@ maintainers = [
 
 [project.optional-dependencies]
 anthropic = [
-    "uipath-langchain-client[anthropic]>=1.23.2, <1.24.0",
+    "uipath-langchain-client[anthropic]>=1.24.0, <1.25.0",
 ]
 vertex = [
-    "uipath-langchain-client[google]>=1.23.2, <1.24.0",
+    "uipath-langchain-client[google]>=1.24.0, <1.25.0",
 ]
 bedrock = [
-    "uipath-langchain-client[bedrock]>=1.23.2, <1.24.0",
+    "uipath-langchain-client[bedrock]>=1.24.0, <1.25.0",
     "boto3-stubs>=1.41.4",
 ]
 fireworks = [
-    "uipath-langchain-client[fireworks]>=1.23.2, <1.24.0",
+    "uipath-langchain-client[fireworks]>=1.24.0, <1.25.0",
 ]
 code-interpreter = [
     "langchain-quickjs>=0.3.5, <0.4.0",
@@ -66,7 +66,7 @@ video = [
     "deepagents[video]>=0.7.13, <0.8.0",
 ]
 all = [
-    "uipath-langchain-client[all]>=1.23.2, <1.24.0",
+    "uipath-langchain-client[all]>=1.24.0, <1.25.0",
     "uipath-langchain[code-interpreter]",
     "uipath-langchain[video]",
 ]
