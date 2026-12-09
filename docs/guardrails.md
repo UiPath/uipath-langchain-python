@@ -41,7 +41,16 @@ agent = create_agent(
 | LLM input, before each model call | Everything new since the model's last answer, in one request: the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
 | LLM output, after each model call | The answer's text, then the JSON list of its tool calls' arguments on a line of its own. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
 
-A reviewer's edit (an approved escalation, or what a custom action returns) is applied when the check read one message's text: a single new input message, or an answer without tool calls. Otherwise the content goes on as it was.
+Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files, and reasoning is skipped. Any other part is read as its JSON.
+
+Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail.
+
+A reviewer's edit (an approved escalation, or what a custom action returns) goes back onto what was checked:
+
+- **Input:** each message takes back as many lines as it had.
+- **Output:** the lines before the last go back to the answer's text, and the last line, the JSON list of arguments, goes back to the tool calls in order.
+
+An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when it adds or removes lines, changes a part read as JSON, or its last line isn't a JSON list with one object per tool call. The run ends with `TERMINATION_ESCALATION_ERROR` after an escalation, and `TERMINATION_GUARDRAIL_ERROR` after a custom action.
 
 ### When a check cannot run
 

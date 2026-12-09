@@ -64,8 +64,9 @@ from uipath_langchain.agent.exceptions import (
 )
 from uipath_langchain.agent.messages.guardrail_payloads import (
     answer_payload,
+    apply_answer_edit,
+    apply_input_edit,
     input_payload,
-    new_input,
     tool_call_args,
 )
 
@@ -230,7 +231,7 @@ def _apply_text_modification(
         return
     for msg in messages:
         if (
-            isinstance(msg, (HumanMessage, AIMessage, ToolMessage))
+            isinstance(msg, (HumanMessage, AIMessage))
             and isinstance(msg.content, str)
             and original in msg.content
         ):
@@ -238,26 +239,8 @@ def _apply_text_modification(
             return
 
 
-def _payload_for(
-    messages: list[BaseMessage],
-    scope: GuardrailScope | None,
-    stage: GuardrailExecutionStage | None,
-) -> tuple[list[BaseMessage], str, bool]:
-    """The messages a check reads, their text, and whether an edit of it applies."""
-    if scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE:
-        checked = new_input(messages)
-        return checked, input_payload(checked), True
-    if scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.POST:
-        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
-        if answer is not None:
-            return messages, answer_payload(answer), not tool_call_args(answer)
-    return messages, extract_text_from_messages(messages), True
-
-
 def _model_input_text(messages: Sequence[BaseMessage]) -> str | None:
-    """The input the model answered: what was new before its answer."""
-    if messages and isinstance(messages[-1], AIMessage):
-        messages = messages[:-1]
+    """The input the model answered, from the messages before its answer."""
     return input_payload(messages) or None
 
 
@@ -658,14 +641,13 @@ class BuiltInGuardrailMiddlewareMixin:
             return None
         review = _review.get()
         if review is not None and review.saved is not None:
-            review.saved.append(
-                _with_container(
-                    {
-                        "result": result.model_dump(mode="json"),
-                        "checked_at": _checked_at(),
-                    }
-                )
-            )
+            saved: dict[str, Any] = {
+                "result": result.model_dump(mode="json"),
+                "checked_at": _checked_at(),
+            }
+            if isinstance(input_data, str):
+                saved["payload"] = input_data
+            review.saved.append(_with_container(saved))
             return None
         token = _action_context.set(
             GuardrailActionContext(
@@ -1578,9 +1560,17 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> dict[str, Any]:
         """Check the model's answer; leave a failed verdict for the action's node."""
         messages = state.get("messages", [])
-        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
-        if answer is None:
+        position = next(
+            (
+                i
+                for i in range(len(messages) - 1, -1, -1)
+                if isinstance(messages[i], AIMessage)
+            ),
+            None,
+        )
+        if position is None:
             return _pending(hook_name, None)
+        answer = messages[position]
         if answer.id is not None:
             _pending_answers.discard(_pending_key(answer.id))
         violation = self._failed_output_check(
@@ -1595,7 +1585,7 @@ class BuiltInGuardrailMiddlewareMixin:
         if violation is not None:
             violation.update(
                 message_id=answer.id,
-                input_text=_model_input_text(messages),
+                input_text=_model_input_text(messages[:position]),
                 checked_at=_checked_at(),
             )
         return _pending(hook_name, violation)
@@ -1781,9 +1771,9 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> dict[str, Any] | None:
         """Check the model's answer; if it fails, what its action's node needs.
 
-        ``has_text`` says the payload is the answer's text alone, so a reviewer's
-        edit of it can be applied; an answer with tool calls is checked as its
-        text and the calls' arguments, and an edit can't be mapped back.
+        The payload is the answer's text, then its tool calls' arguments.
+        ``has_text`` is for an earlier version resuming the verdict: it writes an
+        edit back only when the payload is the answer's text alone.
         """
         checked = answer_payload(answer)
         if not checked and not attachments:
@@ -1836,7 +1826,6 @@ class BuiltInGuardrailMiddlewareMixin:
         scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
         payload = violation["payload"]
         input_text = violation.get("input_text")
-        reviewed = answer.model_copy()
         review = _acting_on(violation) if self._pauses else nullcontext()
         with self._guardrail_errors(), review:
             with guardrail_stage(scope, stage, beside_node=True):
@@ -1848,9 +1837,14 @@ class BuiltInGuardrailMiddlewareMixin:
                     component=component_label(scope),
                     input_payload=json.dumps(input_text) if input_text else None,
                 )
-            if violation.get("has_text"):
-                _apply_text_modification([reviewed], payload, modified_text)
-        if reviewed.content == answer.content:
+        if not isinstance(modified_text, str) or modified_text == payload:
+            return done
+        reviewed = None
+        if payload == (answer_payload(answer) or NO_TEXT_PLACEHOLDER):
+            reviewed = apply_answer_edit(answer, modified_text)
+        if reviewed is None:
+            raise self._unapplied_edit("model's answer")
+        if reviewed is answer:
             return done
         return {"messages": [reviewed], **done}
 
@@ -1938,8 +1932,8 @@ class BuiltInGuardrailMiddlewareMixin:
 
         At LLM scope the input check reads only what is new since the model's last
         answer (tool results included), and the output check reads the answer's
-        text and its tool calls' arguments; a reviewer's edit applies when the
-        payload is one message's text.
+        text and its tool calls' arguments. An action's edit of the input is
+        written back line by line; one that can't be ends the run.
 
         ``input_text`` is the original input for a POST (output) check — the
         message that produced the flagged output — so an escalation can show it
@@ -1947,7 +1941,19 @@ class BuiltInGuardrailMiddlewareMixin:
         file references sent with the text; with files but no text, the
         placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead.
         """
-        checked, text, editable = _payload_for(messages, scope, stage)
+        llm_input = scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE
+        llm_output = (
+            scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.POST
+        )
+        if llm_input:
+            text = input_payload(messages)
+        elif llm_output:
+            answer = next(
+                (m for m in reversed(messages) if isinstance(m, AIMessage)), None
+            )
+            text = answer_payload(answer) if answer is not None else ""
+        else:
+            text = extract_text_from_messages(messages)
         if not text and not attachments:
             return
         payload = text or NO_TEXT_PLACEHOLDER
@@ -1963,5 +1969,45 @@ class BuiltInGuardrailMiddlewareMixin:
                     component=component_label(scope),
                     input_payload=json.dumps(input_text) if input_text else None,
                 )
-            if text and editable:
-                _apply_text_modification(checked, text, modified_text)
+            if not (llm_input or llm_output):
+                if text:
+                    _apply_text_modification(messages, text, modified_text)
+                return
+            if not text or not isinstance(modified_text, str) or modified_text == text:
+                return
+            if llm_output:
+                raise self._unapplied_edit("model's answer")
+            if self._reviewed_other_text(payload) or not apply_input_edit(
+                messages, modified_text
+            ):
+                raise self._unapplied_edit("model's input")
+
+    def _reviewed_other_text(self, payload: str) -> bool:
+        """Whether the verdict an action acts on was saved for other text.
+
+        A verdict saved by a version that checked a different payload has none.
+        """
+        review = _review.get()
+        return (
+            review is not None
+            and review.verdict is not None
+            and review.verdict.get("payload") != payload
+        )
+
+    def _unapplied_edit(self, what: str) -> AgentRuntimeError:
+        """The run's end when an edit can't be written back to what was checked."""
+        code = (
+            AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR
+            if self._pauses
+            else AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        return AgentRuntimeError(
+            code=code,
+            title="The guardrail's edit could not be applied",
+            detail=(
+                f"Guardrail '{self._name}': the edit of the {what} doesn't map back "
+                "onto what was checked, so the run stops rather than go on with "
+                "the unedited content."
+            ),
+            category=UiPathErrorCategory.USER,
+        )

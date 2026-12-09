@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import tool
 from uipath.core.guardrails import (
     GuardrailScope,
@@ -17,10 +17,11 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 
-from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.guardrails import GuardrailExecutionStage
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
 from uipath_langchain.guardrails.middlewares import UiPathPIIDetectionMiddleware, _base
+from uipath_langchain.guardrails.middlewares._verdicts import _acting_on
 from uipath_langchain.guardrails.models import GuardrailAction, PIIDetectionEntity
 
 _EMAIL = "jane.doe@example.com"
@@ -50,6 +51,21 @@ class _Redact(GuardrailAction):
         return str(data).replace(_EMAIL, "[email]")
 
 
+class _Rewrite(GuardrailAction):
+    """Replaces the whole checked text, so the edit can't be mapped back."""
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        return "[redacted]"
+
+
+def _ended_run(error: AgentRuntimeError) -> bool:
+    return error.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+    ) and "doesn't map back" in str(error.error_info.detail)
+
+
 @tool
 def lookup(query: str) -> str:
     """Look someone up."""
@@ -64,15 +80,24 @@ def _model(*answers: AIMessage) -> _Model:
     return _Model(messages=iter([*answers, AIMessage("done")]), seen=[], inputs=[])
 
 
-def _pii(stage: GuardrailExecutionStage, action: GuardrailAction) -> list[Any]:
-    return list(
-        UiPathPIIDetectionMiddleware(
-            scopes=[GuardrailScope.LLM],
-            action=action,
-            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
-            stage=stage,
-        )
+def _middleware(
+    stage: GuardrailExecutionStage, action: GuardrailAction
+) -> UiPathPIIDetectionMiddleware:
+    return UiPathPIIDetectionMiddleware(
+        scopes=[GuardrailScope.LLM],
+        action=action,
+        entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+        stage=stage,
     )
+
+
+def _pii(stage: GuardrailExecutionStage, action: GuardrailAction) -> list[Any]:
+    return list(_middleware(stage, action))
+
+
+_FAILED = GuardrailValidationResult(
+    result=GuardrailValidationResultType.VALIDATION_FAILED, reason="email"
+).model_dump(mode="json")
 
 
 @pytest.fixture
@@ -129,7 +154,7 @@ class TestOutput:
 
         assert model.seen == ["find Jane"]  # the model was never called again
 
-    async def test_an_edit_of_a_tool_call_answer_is_not_applied(
+    async def test_an_edit_of_the_arguments_reaches_the_tool(
         self, checked: list[str]
     ) -> None:
         result = await _run(
@@ -137,7 +162,31 @@ class TestOutput:
         )
 
         call = next(m for m in result["messages"] if getattr(m, "tool_calls", None))
-        assert call.tool_calls[0]["args"] == {"query": _EMAIL}
+        assert call.tool_calls[0]["args"] == {"query": "[email]"}
+        assert result["messages"][2].content == f"[email] is {_EMAIL}"
+
+    async def test_an_edit_of_the_text_and_the_arguments_is_applied_to_both(
+        self, checked: list[str]
+    ) -> None:
+        result = await _run(
+            _model(AIMessage(f"Mailing {_EMAIL}.", tool_calls=[_call(_EMAIL)])),
+            _pii(_POST, _Redact()),
+        )
+
+        call = result["messages"][1]
+        assert call.text == "Mailing [email]."
+        assert call.tool_calls[0]["args"] == {"query": "[email]"}
+
+    async def test_an_edit_that_breaks_the_arguments_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call(_EMAIL)]))
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await _run(model, _pii(_POST, _Rewrite()))
+
+        assert _ended_run(raised.value)
+        assert model.seen == ["find Jane"]
 
 
 class TestInput:
@@ -177,12 +226,64 @@ class TestInput:
 
         assert model.seen == ["find Jane", "Jane is [email]"]
 
-    async def test_an_edit_across_several_new_results_is_not_applied(
+    async def test_an_edit_across_several_new_results_is_written_to_each(
         self, checked: list[str]
     ) -> None:
         model = _model(AIMessage("", tool_calls=[_call("Jane"), _call("John", "c2")]))
 
         await _run(model, _pii(_PRE, _Redact()))
 
-        assert f"Jane is {_EMAIL}" in model.inputs[1]
-        assert checked[1] == f"Jane is {_EMAIL}\njohn.roe@example.com"
+        assert model.inputs[1][-2:] == ["Jane is [email]", "john.roe@example.com"]
+
+    async def test_an_edit_that_changes_the_line_count_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call("Jane"), _call("John", "c2")]))
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await _run(model, _pii(_PRE, _Rewrite()))
+
+        assert _ended_run(raised.value)
+        assert model.seen == ["find Jane"]
+
+
+class TestSavedVerdicts:
+    def test_an_answer_whose_arguments_changed_is_checked_again(
+        self, checked: list[str]
+    ) -> None:
+        middleware = _middleware(_POST, BlockAction())
+        answer = AIMessage("", tool_calls=[_call("Jane")], id="a1")
+        saved = {"result": _FAILED, "payload": json.dumps([{"query": _EMAIL}])}
+
+        assert middleware._violation_now(saved, answer, {"messages": [answer]}) is None
+        assert checked == ['[{"query": "Jane"}]']
+
+    def test_an_unchanged_answer_keeps_its_verdict(self, checked: list[str]) -> None:
+        middleware = _middleware(_POST, BlockAction())
+        answer = AIMessage("", tool_calls=[_call(_EMAIL)], id="a1")
+        saved = {"result": _FAILED, "payload": json.dumps([{"query": _EMAIL}])}
+
+        assert middleware._violation_now(saved, answer, {"messages": [answer]}) is saved
+        assert checked == []
+
+    def test_an_edit_on_a_verdict_saved_for_other_text_ends_the_run(self) -> None:
+        middleware = _middleware(_PRE, _Redact())
+        messages: list[BaseMessage] = [HumanMessage(f"mail {_EMAIL}")]
+
+        with _acting_on({"result": _FAILED, "payload": "an earlier input"}):
+            with pytest.raises(AgentRuntimeError) as raised:
+                middleware._check_messages(
+                    messages, scope=GuardrailScope.LLM, stage=_PRE
+                )
+
+        assert _ended_run(raised.value)
+        assert messages[0].content == f"mail {_EMAIL}"
+
+    def test_an_edit_on_the_verdict_for_this_text_is_applied(self) -> None:
+        middleware = _middleware(_PRE, _Redact())
+        messages: list[BaseMessage] = [HumanMessage(f"mail {_EMAIL}")]
+
+        with _acting_on({"result": _FAILED, "payload": f"mail {_EMAIL}"}):
+            middleware._check_messages(messages, scope=GuardrailScope.LLM, stage=_PRE)
+
+        assert messages[0].content == "mail [email]"

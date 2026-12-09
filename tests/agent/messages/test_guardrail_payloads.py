@@ -13,6 +13,8 @@ from langchain_core.messages import (
 
 from uipath_langchain.agent.messages.guardrail_payloads import (
     answer_payload,
+    apply_answer_edit,
+    apply_input_edit,
     input_payload,
     message_text,
     new_input,
@@ -89,6 +91,11 @@ class TestAnswerPayload:
     def test_an_empty_answer_has_nothing_to_check(self) -> None:
         assert answer_payload(AIMessage("")) == ""
 
+    def test_arguments_keep_their_characters(self) -> None:
+        answer = AIMessage("", tool_calls=_calls({"name": "José Müller"}))
+
+        assert answer_payload(answer) == '[{"name": "José Müller"}]'
+
 
 class TestNewInput:
     def test_before_the_first_answer_it_is_the_users_input(self) -> None:
@@ -141,3 +148,125 @@ class TestMessageText:
         )
 
         assert message_text(message) == "compare these\nand this"
+
+    def test_a_part_that_is_neither_text_nor_media_is_read_as_its_json(self) -> None:
+        part = {"type": "citation", "title": "Café menu"}
+        message = HumanMessage([{"type": "text", "text": "see"}, part])
+
+        assert (
+            message_text(message) == 'see\n{"type": "citation", "title": "Café menu"}'
+        )
+
+
+class TestApplyInputEdit:
+    def test_each_new_message_takes_back_its_own_lines(self) -> None:
+        messages = _turn("Jane is jane@x.com", "John is john@x.com")
+
+        assert apply_input_edit(messages, "Jane is [email]\nJohn is [email]")
+
+        assert [m.content for m in messages[-2:]] == [
+            "Jane is [email]",
+            "John is [email]",
+        ]
+
+    def test_a_multi_line_result_takes_back_as_many_lines(self) -> None:
+        messages = _turn("Jane\njane@x.com", "John")
+
+        assert apply_input_edit(messages, "Jane\n[email]\nJohn")
+
+        assert [m.content for m in messages[-2:]] == ["Jane\n[email]", "John"]
+
+    def test_a_text_block_keeps_its_other_keys(self) -> None:
+        block = {"type": "text", "text": "mail jane@x.com", "id": "b1"}
+        image = {"type": "image_url", "image_url": {"url": "data:,"}}
+        messages: list[BaseMessage] = [HumanMessage([block, image])]
+
+        assert apply_input_edit(messages, "mail [email]")
+
+        assert messages[0].content == [{**block, "text": "mail [email]"}, image]
+
+    def test_an_edit_that_changes_the_line_count_is_not_applied(self) -> None:
+        messages = _turn("Jane is jane@x.com", "John")
+
+        assert not apply_input_edit(messages, "[redacted]")
+
+        assert [m.content for m in messages[-2:]] == ["Jane is jane@x.com", "John"]
+
+    def test_an_edit_of_a_part_read_as_json_is_not_applied(self) -> None:
+        part = {"type": "citation", "title": "jane@x.com"}
+        messages: list[BaseMessage] = [HumanMessage([part])]
+
+        assert not apply_input_edit(
+            messages, '{"type": "citation", "title": "[email]"}'
+        )
+
+        assert messages[0].content == [part]
+
+    def test_an_unchanged_edit_changes_nothing(self) -> None:
+        messages = _turn("Jane", "John")
+
+        assert apply_input_edit(messages, "Jane\nJohn")
+
+
+class TestApplyAnswerEdit:
+    def test_an_answer_without_tool_calls_takes_the_edit_as_its_text(self) -> None:
+        answer = AIMessage("Write to jane@x.com", id="a1")
+
+        reviewed = apply_answer_edit(answer, "Write to [email]")
+
+        assert reviewed is not None
+        assert (reviewed.content, reviewed.id) == ("Write to [email]", "a1")
+        assert answer.content == "Write to jane@x.com"
+
+    def test_the_last_line_goes_back_to_the_calls_in_order(self) -> None:
+        answer = AIMessage(
+            "Looking them up.",
+            tool_calls=_calls({"query": "jane@x.com"}, {"query": "John"}),
+            id="a1",
+        )
+
+        reviewed = apply_answer_edit(
+            answer, 'Looking them up.\n[{"query": "[email]"}, {"query": "John"}]'
+        )
+
+        assert reviewed is not None
+        assert [c["args"] for c in reviewed.tool_calls] == [
+            {"query": "[email]"},
+            {"query": "John"},
+        ]
+        assert [c["id"] for c in reviewed.tool_calls] == ["c0", "c1"]
+        assert (reviewed.text, reviewed.id) == ("Looking them up.", "a1")
+
+    def test_the_text_and_the_arguments_can_both_change(self) -> None:
+        answer = AIMessage("Mail jane@x.com", tool_calls=_calls({"to": "jane@x.com"}))
+
+        reviewed = apply_answer_edit(answer, 'Mail [email]\n[{"to": "[email]"}]')
+
+        assert reviewed is not None
+        assert reviewed.text == "Mail [email]"
+        assert reviewed.tool_calls[0]["args"] == {"to": "[email]"}
+
+    def test_arguments_that_are_not_json_are_not_applied(self) -> None:
+        answer = AIMessage("", tool_calls=_calls({"query": "jane@x.com"}))
+
+        assert apply_answer_edit(answer, "[redacted]") is None
+
+    def test_a_different_number_of_calls_is_not_applied(self) -> None:
+        answer = AIMessage("", tool_calls=_calls({"query": "a"}, {"query": "b"}))
+
+        assert apply_answer_edit(answer, '[{"query": "a"}]') is None
+
+    def test_arguments_that_are_not_objects_are_not_applied(self) -> None:
+        answer = AIMessage("", tool_calls=_calls({"query": "a"}))
+
+        assert apply_answer_edit(answer, '["a"]') is None
+
+    def test_pretty_printed_arguments_are_not_applied(self) -> None:
+        answer = AIMessage("", tool_calls=_calls({"query": "a"}))
+
+        assert apply_answer_edit(answer, '[\n  {"query": "b"}\n]') is None
+
+    def test_an_unchanged_edit_returns_the_answer(self) -> None:
+        answer = AIMessage("Hi", tool_calls=_calls({"query": "José"}))
+
+        assert apply_answer_edit(answer, answer_payload(answer)) is answer
