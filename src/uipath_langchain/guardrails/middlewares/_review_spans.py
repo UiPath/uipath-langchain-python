@@ -21,6 +21,7 @@ from uipath.platform import UiPath
 from uipath.platform.common import UiPathConfig
 
 from .._reviews import GuardrailReview, GuardrailReviewOutcome
+from ._grouping import held_until_end
 from ._spans import _start_span, error_text
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,8 @@ class ReviewTaskSpans:
             waiting.remove(review)
         if not outcome.fresh:
             return  # the pass that read the answer wrote it
-        span = _review_span(review, _decision(outcome))
+        with held_until_end():
+            span = _review_span(review, _decision(outcome))
         if outcome.approved:
             span.set_status(StatusCode.OK)
         else:
@@ -105,9 +107,10 @@ async def link_review_tasks(
 def fail_waiting_reviews(waiting: list[GuardrailReview], error: BaseException) -> None:
     """End, as failed, the reviews of a run that failed instead of waiting."""
     for review in waiting:
-        span = _review_span(
-            review, {"reviewStatus": _WAITING, "error": error_text(error)}
-        )
+        with held_until_end():
+            span = _review_span(
+                review, {"reviewStatus": _WAITING, "error": error_text(error)}
+            )
         span.set_status(StatusCode.ERROR, error_text(error))
         span.end()
     waiting.clear()

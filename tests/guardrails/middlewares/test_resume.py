@@ -618,6 +618,45 @@ def test_an_escalation_is_one_review_task_open_while_it_waits(
     assert _named(spans.get_finished_spans(), "Escalate") == []
 
 
+class _LiveUpload(SpanProcessor):
+    """Uploads as the live tracking processor does: at start and at end."""
+
+    def __init__(self) -> None:
+        self.at_start: list[Any] = []
+        self.at_end: list[Any] = []
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        if _grouping.is_exported(span):
+            self.at_start.append(span)
+
+    def on_end(self, span: Any) -> None:
+        if _grouping.is_exported(span):
+            self.at_end.append(span)
+
+
+@pytest.mark.parametrize("decision", [_APPROVE, _REJECT], ids=["approve", "reject"])
+def test_a_decided_review_task_uploads_only_when_it_ends(
+    service: _Service, provider: TracerProvider, decision: Task
+) -> None:
+    # Started and ended at once, its upload at start could land after the one
+    # at its end, leaving the span running.
+    live = _LiveUpload()
+    provider.add_span_processor(live)
+    run, _ = _two_turns(service, _TOOL, _PRE)
+    run.start()
+
+    try:
+        run.answer(decision)
+    except AgentRuntimeError:
+        pass
+
+    (waiting,) = _review_tasks(live.at_start)
+    assert _attributes(waiting)["reviewStatus"] == "waiting"
+    (ended,) = _review_tasks(live.at_end)
+    assert ended.context.span_id == waiting.context.span_id
+    assert _attributes(ended)["reviewStatus"] == "Completed"
+
+
 def test_a_review_task_shows_the_reviewer_the_task_and_when_it_was_completed(
     service: _Service, spans: InMemorySpanExporter
 ) -> None:
