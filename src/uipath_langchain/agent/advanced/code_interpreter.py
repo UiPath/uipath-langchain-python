@@ -142,7 +142,7 @@ def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
 
 
 def subagent_dispatch_is_replay_safe(
-    subagents: Sequence[SubAgent | CompiledSubAgent],
+    subagents: Sequence[SubAgent | CompiledSubAgent] | None,
     shared_tools: Sequence[BaseTool],
 ) -> bool:
     """Whether ``task()`` can be offered inside the REPL.
@@ -156,9 +156,13 @@ def subagent_dispatch_is_replay_safe(
     Withholding ``task()`` costs single-turn orchestration, not subagent dispatch:
     ``task`` stays an ordinary tool, where the interrupt checkpoints correctly.
 
+    ``None`` means no subagents were configured, so the implicit
+    ``general-purpose`` one is dispatched to. An empty list means the agent has
+    no subagents and no ``task`` tool, so there is nothing to dispatch to.
+
     A subagent inherits ``shared_tools`` unless its spec declares ``tools``, and
-    deepagents adds a general-purpose subagent that inherits them too, so a
-    suspending tool on the main agent withholds dispatch on its own. A
+    the implicit general-purpose subagent inherits them too, so a suspending tool
+    on the main agent withholds dispatch on its own. A
     ``CompiledSubAgent`` brings a graph whose tools cannot be read, so it counts
     against dispatch rather than being assumed safe.
 
@@ -168,9 +172,12 @@ def subagent_dispatch_is_replay_safe(
     ``middleware`` can carry one directly. Each of those interrupts with no
     stamped tool involved, so declaring any of them withholds dispatch too.
     """
+    if subagents is not None and not subagents:
+        logger.info("task() withheld from the REPL: no subagents are configured")
+        return False
     if any(suspends_run(tool) for tool in shared_tools):
         return False
-    for spec in subagents:
+    for spec in subagents or ():
         name = spec.get("name", "<unnamed>")
         if "runnable" in spec:
             logger.info(
@@ -199,7 +206,7 @@ def subagent_dispatch_is_replay_safe(
 def build_code_interpreter_middleware(
     tools: Sequence[BaseTool],
     *,
-    subagents: Sequence[SubAgent | CompiledSubAgent] = (),
+    subagents: Sequence[SubAgent | CompiledSubAgent] | None = None,
     mode: PersistenceMode = "thread",
     timeout: float = DEFAULT_EVAL_TIMEOUT_SECONDS,
     exclude_from_ptc: Collection[str] = (),
@@ -217,8 +224,9 @@ def build_code_interpreter_middleware(
             caller whose runs do not share a checkpoint thread should pass
             ``"turn"``, since ``"thread"`` would pay the snapshot cost per run
             and never read it back.
-        subagents: The agent's subagent specs. Whether ``task()`` is offered
-            inside the REPL is derived from them; see
+        subagents: The agent's subagent specs, or ``None`` for the implicit
+            ``general-purpose`` one. Whether ``task()`` is offered inside the
+            REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
         exclude_from_ptc: Tool names not to expose in the REPL, though the agent

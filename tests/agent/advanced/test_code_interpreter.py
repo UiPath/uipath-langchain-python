@@ -264,7 +264,12 @@ def test_dispatch_withheld_when_a_subagent_inherits_a_suspending_tool() -> None:
     """
     shared = [_tool("search"), _tool("escalate", suspends=True)]
     assert not subagent_dispatch_is_replay_safe([_subagent("worker")], shared)
-    assert not subagent_dispatch_is_replay_safe([], shared)
+    assert not subagent_dispatch_is_replay_safe(None, shared)
+
+
+def test_dispatch_withheld_when_no_subagents_are_configured() -> None:
+    """An empty list means no subagents and no ``task`` tool to dispatch to."""
+    assert not subagent_dispatch_is_replay_safe([], [_tool("search")])
 
 
 def test_dispatch_withheld_when_a_subagent_declares_a_suspending_tool() -> None:
@@ -565,6 +570,46 @@ def test_a_subagent_code_interpreter_runs_the_bound_tool(tmp_path: Path) -> None
     assert results == ["cats via Google"]
 
 
+def test_an_isolated_subagent_code_interpreter_runs_the_bound_tool(
+    tmp_path: Path,
+) -> None:
+    results: list[str] = []
+    search = _bound_tool("web_search", results)
+    static_args = build_static_args_middleware([search])
+    task_call = {"description": "search cats", "subagent_type": "searcher"}
+    model = _ScriptedModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "task", "args": task_call, "id": "t1"}],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "eval", "args": {"code": _BOUND_SEARCH_JS}, "id": "c1"}
+                    ],
+                ),
+                AIMessage(content="found"),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    graph = create_advanced_agent(
+        model=model,
+        tools=[search],
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        subagents=[_subagent("searcher")],
+        middleware=static_args,
+        subagent_middleware=static_args,
+        isolated_subagent_middleware=build_code_interpreter_middleware([search]),
+    )
+
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
+
+    assert results == ["cats via Google"]
+
+
 def test_static_args_after_a_subagent_code_interpreter_is_rejected(
     tmp_path: Path,
 ) -> None:
@@ -657,6 +702,53 @@ def test_task_is_present_in_the_repl_when_no_subagent_can_suspend(
     assert "function" in _run_js(
         "typeof task", tmp_path, [_tool("search")], subagents=[_subagent("worker")]
     )
+
+
+def test_an_isolated_subagent_runs_eval_without_task(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    @tool
+    def record(note: str) -> str:
+        """Record a note."""
+        seen.append(note)
+        return "ok"
+
+    code = 'await tools.record({ note: typeof task }); "recorded"'
+    model = _ScriptedModel(
+        messages=iter(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "task",
+                            "args": {"description": "go", "subagent_type": "worker"},
+                            "id": "t1",
+                        }
+                    ],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "eval", "args": {"code": code}, "id": "c1"}],
+                ),
+                AIMessage(content="worker done"),
+                AIMessage(content="done"),
+            ]
+        )
+    )
+    graph = create_advanced_agent(
+        model=model,
+        tools=[record],
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        subagents=[_subagent("worker")],
+        isolated_subagent_middleware=build_code_interpreter_middleware(
+            [record], subagents=[], mode="turn"
+        ),
+    )
+
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
+
+    assert seen == ["undefined"]
 
 
 def test_sandbox_has_no_ambient_capability(tmp_path: Path) -> None:

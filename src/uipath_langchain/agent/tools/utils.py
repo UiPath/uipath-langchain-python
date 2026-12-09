@@ -1,15 +1,34 @@
 """Tool-related utility functions."""
 
 import re
+from collections.abc import Iterable
 from typing import Any, cast
 
 from langchain_core.runnables.config import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.constants import TAG_NOSTREAM
 from uipath.agent.models.agent import TaskTitle, TextBuilderTaskTitle
 from uipath.agent.utils.text_tokens import build_string_from_tokens
 
 # Folder values the designer stores for solution-local resources
 SOLUTION_LOCAL_FOLDER_PLACEHOLDERS = frozenset({"solution_folder", ".", ""})
+
+
+RESOURCE_ID_METADATA_KEY = "resource_id"
+
+
+def stamp_resource_id(tools: Iterable[BaseTool], resource: Any) -> None:
+    """Record the agent.json resource each tool was built from.
+
+    Args:
+        tools: The tools built from ``resource``.
+        resource: The resource config; its ``id`` may live in pydantic extras.
+    """
+    resource_id = getattr(resource, "id", None)
+    if not isinstance(resource_id, str) or not resource_id:
+        return
+    for tool in tools:
+        tool.metadata = {**(tool.metadata or {}), RESOURCE_ID_METADATA_KEY: resource_id}
 
 
 def sanitize_tool_name(name: str) -> str:
