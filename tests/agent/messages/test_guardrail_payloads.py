@@ -1,13 +1,14 @@
 """What an LLM-scope guardrail reads: the model's new input and its answer."""
 
 import json
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
     SystemMessage,
+    ToolCall,
     ToolMessage,
 )
 
@@ -161,6 +162,11 @@ class TestMessageText:
 
 
 class TestReasoning:
+    def test_reasoning_outside_an_answer_is_read_as_its_json(self) -> None:
+        part = {"type": "thinking", "thinking": "jane@x.com"}
+
+        assert message_text(HumanMessage([part])) == json.dumps(part)
+
     def test_bedrock_reasoning_is_skipped(self) -> None:
         answer = AIMessage(
             [
@@ -335,10 +341,10 @@ class TestApplyTextEdit:
 
 
 class TestWithToolCalls:
-    def test_the_providers_copy_of_the_calls_is_dropped(self) -> None:
+    def test_the_providers_copy_of_the_calls_takes_the_new_arguments(self) -> None:
         raw = [{"id": "c0", "function": {"arguments": '{"to": "jane@x.com"}'}}]
         answer = AIMessage(
-            "",
+            "Mailing her.",
             tool_calls=_calls({"to": "jane@x.com"}),
             additional_kwargs={"tool_calls": raw, "refusal": None},
             usage_metadata={"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
@@ -348,7 +354,64 @@ class TestWithToolCalls:
 
         rebuilt = with_tool_calls(answer, [{**answer.tool_calls[0], "args": {}}])
 
-        assert rebuilt.additional_kwargs == {"refusal": None}
+        assert rebuilt.additional_kwargs == {
+            "tool_calls": [{"id": "c0", "function": {"arguments": "{}"}}],
+            "refusal": None,
+        }
         assert rebuilt.tool_calls[0]["args"] == {}
+        assert rebuilt.content == "Mailing her."
         assert (rebuilt.id, rebuilt.name) == ("a1", "agent")
         assert rebuilt.usage_metadata == answer.usage_metadata
+
+    def test_tool_call_blocks_take_the_new_arguments(self) -> None:
+        thinking = {"type": "thinking", "thinking": "hmm", "signature": "s"}
+        answer = AIMessage(
+            [
+                thinking,
+                {"type": "tool_use", "id": "c0", "name": "lookup", "input": {"q": "a"}},
+                {"type": "tool_call", "id": "c1", "name": "lookup", "args": {"q": "b"}},
+            ],
+            tool_calls=_calls({"q": "a"}, {"q": "b"}),
+        )
+        calls: list[ToolCall] = [
+            {**call, "args": {"q": "x"}} for call in answer.tool_calls
+        ]
+
+        rebuilt = with_tool_calls(answer, calls)
+
+        blocks = cast(list[dict[str, Any]], rebuilt.content)
+        assert blocks[0] == thinking
+        assert blocks[1]["input"] == {"q": "x"}
+        assert blocks[2]["args"] == {"q": "x"}
+
+    def test_a_copy_that_matches_no_call_is_dropped_when_arguments_change(
+        self,
+    ) -> None:
+        answer = AIMessage(
+            [
+                {"type": "text", "text": "Mailing her."},
+                {"type": "tool_use", "id": "other", "name": "mail", "input": {}},
+            ],
+            tool_calls=_calls({"to": "jane@x.com"}),
+            additional_kwargs={
+                "tool_calls": [{"id": "other", "function": {"arguments": "{}"}}],
+                "function_call": {"arguments": '{"to": "jane@x.com"}'},
+            },
+        )
+
+        rebuilt = with_tool_calls(answer, [{**answer.tool_calls[0], "args": {}}])
+
+        assert rebuilt.content == [{"type": "text", "text": "Mailing her."}]
+        assert rebuilt.additional_kwargs == {"tool_calls": []}
+
+    def test_nothing_is_dropped_when_no_argument_changes(self) -> None:
+        answer = AIMessage(
+            [{"type": "tool_use", "id": "other", "name": "mail", "input": {}}],
+            tool_calls=_calls({"to": "a"}),
+            additional_kwargs={"function_call": {"arguments": "{}"}},
+        )
+
+        rebuilt = with_tool_calls(answer, list(answer.tool_calls))
+
+        assert rebuilt.content == answer.content
+        assert rebuilt.additional_kwargs == answer.additional_kwargs

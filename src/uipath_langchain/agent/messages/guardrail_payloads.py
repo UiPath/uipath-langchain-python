@@ -11,15 +11,14 @@ from typing import Any, NamedTuple, TypeVar
 
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolCall
 
-from .message_utils import replace_tool_calls
-
 logger = logging.getLogger(__name__)
 
 MessageT = TypeVar("MessageT", bound=BaseMessage)
 
 # Files and media go to the guardrail as attachments; tool calls and reasoning
 # are not the message's content.
-_NOT_TEXT = frozenset(
+# Files and media go to the guardrail as attachments.
+_MEDIA = frozenset(
     {
         "image",
         "image_url",
@@ -30,6 +29,12 @@ _NOT_TEXT = frozenset(
         "file",
         "document",
         "media",
+    }
+)
+
+# In the model's answer, tool calls and reasoning are not its content.
+_NOT_ANSWER_TEXT = frozenset(
+    {
         "tool_use",
         "tool_call",
         "tool_call_chunk",
@@ -54,12 +59,14 @@ class _Part(NamedTuple):
 def _parts(message: BaseMessage) -> list[_Part]:
     """The parts of the message a check reads, in order.
 
-    A text part is read and can take an edit; another part that isn't media, a
-    tool call or reasoning is read as its JSON and can't.
+    A text part is read and can take an edit. Media is skipped, and so are an
+    answer's tool calls and reasoning; any other part is read as its JSON and
+    can't take an edit.
     """
     content = message.content
     if isinstance(content, str):
         return [_Part(message, None, content, True)]
+    skipped = _MEDIA | _NOT_ANSWER_TEXT if isinstance(message, AIMessage) else _MEDIA
     parts: list[_Part] = []
     for index, part in enumerate(content):
         if isinstance(part, str):
@@ -69,7 +76,7 @@ def _parts(message: BaseMessage) -> list[_Part]:
             wrapped = part.get("value")
             if kind == "non_standard" and isinstance(wrapped, dict):
                 kind = wrapped.get("type")
-            if kind in _NOT_TEXT:
+            if kind in skipped:
                 continue
             text = part.get("text")
             if isinstance(text, str):
@@ -232,25 +239,77 @@ def apply_text_edit(message: MessageT, edited: str) -> MessageT | None:
     return reviewed
 
 
-def with_tool_calls(message: AIMessage, tool_calls: list[ToolCall]) -> AIMessage:
-    """The message with its tool calls replaced, and nothing else of it lost.
+_CALL_ARGS_KEY = {
+    "tool_use": "input",
+    "tool_call": "args",
+    "function_call": "arguments",
+}
 
-    The provider's own copy of the calls is dropped, so the replaced arguments
-    don't stay in the message.
+
+def _block_with_args(block: Any, args: dict[str, dict[str, Any]]) -> Any:
+    """A content block with the new arguments of its tool call; None if it's a
+    call that matches none of them."""
+    if not isinstance(block, dict):
+        return block
+    wrapped = block.get("value")
+    if block.get("type") == "non_standard" and isinstance(wrapped, dict):
+        inner = _block_with_args(wrapped, args)
+        return None if inner is None else {**block, "value": inner}
+    key = _CALL_ARGS_KEY.get(str(block.get("type")))
+    if key is None:
+        return block
+    call_id = str(block.get("call_id") or block.get("id"))
+    if call_id not in args:
+        return None
+    value = args[call_id]
+    return {**block, key: json.dumps(value) if key == "arguments" else value}
+
+
+def _raw_call_with_args(raw: Any, args: dict[str, dict[str, Any]]) -> Any:
+    """An OpenAI chat tool call with its new arguments; None if it matches none."""
+    if not isinstance(raw, dict) or str(raw.get("id")) not in args:
+        return None
+    function = raw.get("function")
+    if not isinstance(function, dict):
+        return None
+    arguments = json.dumps(args[str(raw.get("id"))])
+    return {**raw, "function": {**function, "arguments": arguments}}
+
+
+def with_tool_calls(message: AIMessage, tool_calls: Sequence[ToolCall]) -> AIMessage:
+    """The message with these tool calls, under the same id.
+
+    When arguments changed, they are also written into the provider forms the
+    next model call may be sent: Anthropic ``tool_use``, standard ``tool_call``
+    and OpenAI Responses ``function_call`` content blocks, and OpenAI chat
+    ``tool_calls`` in ``additional_kwargs``. A provider form that matches none
+    of the calls is dropped, so no copy keeps the original arguments. The rest
+    of the message is kept as it was.
     """
-    kept = {
-        key: value
-        for key, value in message.additional_kwargs.items()
-        if key not in ("tool_calls", "function_call")
+    if [call["args"] for call in tool_calls] == [
+        call["args"] for call in message.tool_calls
+    ]:
+        return message.model_copy(update={"tool_calls": list(tool_calls)})
+    args = {
+        str(call["id"]): call["args"]
+        for call in tool_calls
+        if call.get("id") is not None
     }
-    rebuilt = replace_tool_calls(
-        message.model_copy(update={"additional_kwargs": kept}), tool_calls
-    )
-    return rebuilt.model_copy(
+    content: Any = message.content
+    if isinstance(content, list):
+        blocks = (_block_with_args(block, args) for block in content)
+        content = [block for block in blocks if block is not None]
+    kwargs = dict(message.additional_kwargs)
+    kwargs.pop("function_call", None)
+    raw_calls = kwargs.get("tool_calls")
+    if isinstance(raw_calls, list):
+        raws = (_raw_call_with_args(raw, args) for raw in raw_calls)
+        kwargs["tool_calls"] = [raw for raw in raws if raw is not None]
+    return message.model_copy(
         update={
-            "name": message.name,
-            "usage_metadata": message.usage_metadata,
-            "invalid_tool_calls": message.invalid_tool_calls,
+            "tool_calls": list(tool_calls),
+            "content": content,
+            "additional_kwargs": kwargs,
         }
     )
 

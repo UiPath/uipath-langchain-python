@@ -41,21 +41,22 @@ agent = create_agent(
 | LLM input, before each model call | Everything new since the model's last answer, in one request: the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
 | LLM output, after each model call | The answer's text, then the JSON list of its tool calls' arguments on a line of its own. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
 
-Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files, and reasoning is skipped. Any other part is read as its JSON.
+Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files. In the model's answer, tool calls and reasoning are skipped. Any other part is read as its JSON.
 
 Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail.
 
 A reviewer's edit (an approved escalation, or what a custom action returns) goes back onto what was checked:
 
 - **Input:** a single message takes the whole edit. Of several, each takes back as many lines as it had.
-- **Output:** the lines before the last go back to the answer's text, and the last line, the JSON list of arguments, goes back to the tool calls in order. An edit of a structured-output call (such as `end_execution`) becomes the agent's structured response.
+- **Output:** the lines before the last go back to the answer's text, and the last line, the JSON list of arguments, goes back to the tool calls in order. An edit of a structured-output call (such as `end_execution`), or of an answer that is the provider's native structured output, becomes the agent's structured response.
 
 An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when:
 
 - it adds or removes lines across several messages;
 - it changes a part read as JSON;
 - its last line isn't a JSON list with one object per tool call;
-- an edited structured response doesn't fit its schema.
+- an edited structured response doesn't fit its schema, or changes its fields or the type of a value;
+- it edits a structured-output call that the model's turn rejected, since the error the model gets back repeats the original arguments.
 
 The run ends with `TERMINATION_ESCALATION_ERROR` after an escalation, and `TERMINATION_GUARDRAIL_ERROR` after a custom action.
 

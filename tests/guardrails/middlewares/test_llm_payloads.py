@@ -7,11 +7,12 @@ from unittest.mock import patch
 
 import pytest
 from langchain.agents import create_agent
-from langchain.agents.structured_output import ToolStrategy
+from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from pydantic import BaseModel
+from typing_extensions import TypedDict
 from uipath.core.guardrails import (
     GuardrailScope,
     GuardrailValidationResult,
@@ -87,6 +88,12 @@ class end_execution(BaseModel):
     """The agent's final answer."""
 
     contact: str
+
+
+class Holder(TypedDict):
+    """A typed dict around the final answer."""
+
+    item: end_execution
 
 
 def _ended_run(error: AgentRuntimeError) -> bool:
@@ -308,6 +315,17 @@ class TestSavedVerdicts:
         assert _ended_run(raised.value)
         assert messages[0].content == f"mail {_EMAIL}"
 
+    def test_an_edit_on_a_verdict_saved_without_its_payload_applies_to_the_same_text(
+        self,
+    ) -> None:
+        middleware = _middleware(_PRE, _Redact())
+        messages: list[BaseMessage] = [HumanMessage(f"mail {_EMAIL}")]
+
+        with _acting_on({"result": _FAILED}):
+            middleware._check_messages(messages, scope=GuardrailScope.LLM, stage=_PRE)
+
+        assert messages[0].content == "mail [email]"
+
     def test_an_edit_on_the_verdict_for_this_text_is_applied(self) -> None:
         middleware = _middleware(_PRE, _Redact())
         messages: list[BaseMessage] = [HumanMessage(f"mail {_EMAIL}")]
@@ -355,9 +373,10 @@ class TestEditsThatCannotBeWrittenBack:
 
         assert _ended_run(raised.value)
 
-    def test_a_text_verdict_saved_before_tool_calls_were_checked_still_applies(
+    def test_an_edit_on_a_text_verdict_saved_before_tool_calls_were_checked_ends_the_run(
         self,
     ) -> None:
+        """The calls' arguments were never reviewed, so the edit can't go on."""
         middleware = _middleware(_POST, _PausingReturns("Mailing [email]"))
         answer = AIMessage(f"Mailing {_EMAIL}", tool_calls=[_call(_EMAIL)], id="a1")
         saved = {
@@ -371,12 +390,10 @@ class TestEditsThatCannotBeWrittenBack:
             _OUTPUT_ACTIONS_KEY: {"hook": saved},
         }
 
-        update = middleware._run_output_action(state, "hook")
+        with pytest.raises(AgentRuntimeError) as raised:
+            middleware._run_output_action(state, "hook")
 
-        assert update is not None
-        reviewed = update["messages"][0]
-        assert reviewed.text == "Mailing [email]"
-        assert reviewed.tool_calls[0]["args"] == {"query": _EMAIL}
+        assert "doesn't map back" in str(raised.value.error_info.detail)
 
 
 class TestStructuredOutput:
@@ -430,6 +447,112 @@ class TestStructuredOutput:
             await self._run_structured(
                 _Returns(json.dumps([{"contact": 5}])), end_execution
             )
+
+        assert _ended_run(raised.value)
+
+    async def test_an_edit_that_changes_a_values_type_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        schema = {
+            "title": "end_execution",
+            "type": "object",
+            "properties": {"contact": {"type": "string"}, "count": {"type": "integer"}},
+        }
+        answer = AIMessage(
+            "",
+            tool_calls=[
+                {
+                    "name": "end_execution",
+                    "args": {"contact": _EMAIL, "count": 2},
+                    "id": "o1",
+                }
+            ],
+        )
+        edit = json.dumps([{"contact": "[email]", "count": "two"}])
+        agent = create_agent(
+            _model(answer),
+            tools=[lookup],
+            middleware=_pii(_POST, _Returns(edit)),
+            response_format=ToolStrategy(schema),
+        )
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
+
+        assert _ended_run(raised.value)
+
+    async def test_a_typed_dict_keeps_its_models(self, checked: list[str]) -> None:
+        answer = AIMessage(
+            "",
+            tool_calls=[
+                {"name": "Holder", "args": {"item": {"contact": _EMAIL}}, "id": "o1"}
+            ],
+        )
+        agent = create_agent(
+            _model(answer),
+            tools=[lookup],
+            middleware=_pii(_POST, _Redact()),
+            response_format=ToolStrategy(Holder),
+        )
+
+        result = await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
+
+        assert result["structured_response"] == {
+            "item": end_execution(contact="[email]")
+        }
+
+    async def test_a_custom_returning_message_is_rewritten_too(
+        self, checked: list[str]
+    ) -> None:
+        answer = AIMessage(
+            "",
+            tool_calls=[
+                {"name": "end_execution", "args": {"contact": _EMAIL}, "id": "o1"}
+            ],
+        )
+        agent = create_agent(
+            _model(answer),
+            tools=[lookup],
+            middleware=_pii(_POST, _Redact()),
+            response_format=ToolStrategy(
+                end_execution, tool_message_content=f"Saved {_EMAIL}"
+            ),
+        )
+
+        result = await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
+
+        returned = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert [m.content for m in returned] == [
+            "Returning structured response: contact='[email]'"
+        ]
+
+    async def test_an_edit_of_a_native_structured_answer_is_the_response(
+        self, checked: list[str]
+    ) -> None:
+        answer = AIMessage(json.dumps({"contact": _EMAIL}))
+        agent = create_agent(
+            _model(answer),
+            tools=[lookup],
+            middleware=_pii(_POST, _Redact()),
+            response_format=ProviderStrategy(end_execution),
+        )
+
+        result = await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
+
+        assert result["structured_response"] == end_execution(contact="[email]")
+
+    async def test_a_native_structured_edit_that_is_not_json_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        agent = create_agent(
+            _model(AIMessage(json.dumps({"contact": _EMAIL}))),
+            tools=[lookup],
+            middleware=_pii(_POST, _Returns("no contact")),
+            response_format=ProviderStrategy(end_execution),
+        )
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
 
         assert _ended_run(raised.value)
 

@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import dataclasses
 import json
 import logging
 from collections.abc import Callable, Generator, Mapping
@@ -31,7 +32,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from opentelemetry import context as otel_context
 from opentelemetry import trace
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
@@ -67,7 +68,6 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
-    apply_text_edit,
     input_payload,
     message_text,
     tool_call_args,
@@ -250,51 +250,120 @@ def _model_input_text(messages: Sequence[BaseMessage]) -> str | None:
 _STRUCTURED_PREFIX = "Returning structured response: "
 
 
-def _answered_calls_update(
+def _reshaped(original: Any, edited: Any) -> Any:
+    """``edited`` in the shape of the structured response ``original``.
+
+    A model or dataclass is validated as its type; an object keeps its keys, a
+    list's items each fit one of the original items, and a value keeps its type.
+    Raises ``ValueError`` (or a validation error) when ``edited`` doesn't fit.
+    """
+    if isinstance(original, BaseModel) or (
+        dataclasses.is_dataclass(original) and not isinstance(original, type)
+    ):
+        return TypeAdapter(type(original)).validate_python(edited)
+    if isinstance(original, dict):
+        if not isinstance(edited, dict) or edited.keys() != original.keys():
+            raise ValueError("the edit changed the response's fields")
+        return {key: _reshaped(original[key], edited[key]) for key in original}
+    if isinstance(original, list):
+        if not isinstance(edited, list):
+            raise ValueError("the edit changed a list")
+        if not original:
+            return edited
+        return [_reshaped_item(original, item) for item in edited]
+    if original is None:
+        return edited
+    numbers = (int, float)
+    if isinstance(original, numbers) and not isinstance(original, bool):
+        if isinstance(edited, numbers) and not isinstance(edited, bool):
+            return edited
+    elif type(edited) is type(original):
+        return edited
+    raise ValueError("the edit changed a value's type")
+
+
+def _reshaped_item(originals: list[Any], edited: Any) -> Any:
+    for original in originals:
+        try:
+            return _reshaped(original, edited)
+        except Exception:
+            continue
+    raise ValueError("the edit changed a list's items")
+
+
+_UNFIT = object()
+
+
+def _rebuilt(structured: Any, edited: Any) -> Any:
+    """The structured response for ``edited``, or ``_UNFIT``."""
+    try:
+        return _reshaped(structured, edited)
+    except Exception:
+        logger.warning("The edited structured response doesn't fit its schema.")
+        return _UNFIT
+
+
+def _parses_to(text: str, structured: Any) -> bool:
+    """Whether the structured response was parsed from ``text``."""
+    try:
+        return bool(_reshaped(structured, json.loads(text)) == structured)
+    except Exception:
+        return False
+
+
+def _structured_update(
     state: Mapping[str, Any], answer: AIMessage, reviewed: AIMessage
 ) -> dict[str, Any] | None:
-    """The state update for edited calls the model's turn already answered.
+    """The state update for an edit of an answer the model's turn already used.
 
-    A structured-output call is answered in the model's turn: its parsed value is
-    the ``structured_response``, and a tool message returns it. Both are rebuilt
-    from the edited arguments. None when an answered call's edit can't be applied.
+    A structured-output call is answered in the model's turn: its parsed value
+    is the ``structured_response``, and a tool message returns it. With a
+    provider's native structured output, the response is the answer's text,
+    parsed. Either is rebuilt from the edit, in the response's shape. None when
+    that can't be done.
     """
+    structured = state.get("structured_response")
+    messages = list(state.get("messages", []))
+    position = next(
+        (
+            i
+            for i, m in enumerate(messages)
+            if m is answer or (answer.id is not None and m.id == answer.id)
+        ),
+        len(messages),
+    )
     original = {call["id"]: call["args"] for call in answer.tool_calls}
     edited = {
         call["id"]: call["args"]
         for call in reviewed.tool_calls
         if original.get(call["id"]) != call["args"]
     }
-    messages = list(state.get("messages", []))
-    position = next(
-        (i for i, m in enumerate(messages) if m is answer or m.id == answer.id), None
-    )
     answered = [
         m
-        for m in messages[(position or 0) + 1 :]
+        for m in messages[position + 1 :]
         if isinstance(m, ToolMessage) and m.tool_call_id in edited
     ]
-    if not answered:
-        return {}
-    structured = state.get("structured_response")
-    if structured is None or len(answered) != 1:
-        return None
-    args = edited[answered[0].tool_call_id]
-    try:
-        rebuilt = (
-            args
-            if isinstance(structured, dict)
-            else TypeAdapter(type(structured)).validate_python(args)
+    if answered:
+        if structured is None or len(answered) != 1:
+            return None
+        rebuilt = _rebuilt(structured, edited[answered[0].tool_call_id])
+        if rebuilt is _UNFIT:
+            return None
+        returned = answered[0].model_copy(
+            update={"content": f"{_STRUCTURED_PREFIX}{rebuilt}"}
         )
-    except Exception:
-        logger.warning("The edited structured response doesn't fit its schema.")
+        return {"structured_response": rebuilt, "messages": [returned]}
+    text = message_text(answer)
+    if structured is None or answer.tool_calls or not _parses_to(text, structured):
+        return {}
+    edited_text = message_text(reviewed)
+    if edited_text == text:
+        return {}
+    try:
+        rebuilt = _rebuilt(structured, json.loads(edited_text))
+    except ValueError:
         return None
-    update: dict[str, Any] = {"structured_response": rebuilt}
-    if answered[0].content == f"{_STRUCTURED_PREFIX}{structured}":
-        update["messages"] = [
-            answered[0].model_copy(update={"content": f"{_STRUCTURED_PREFIX}{rebuilt}"})
-        ]
-    return update
+    return None if rebuilt is _UNFIT else {"structured_response": rebuilt}
 
 
 class BuiltInGuardrailMiddlewareMixin:
@@ -1893,22 +1962,19 @@ class BuiltInGuardrailMiddlewareMixin:
         if modified_text is None or modified_text == payload:
             return done
         reviewed = None
-        if not isinstance(modified_text, str):
-            pass
-        elif payload == (answer_payload(answer) or NO_TEXT_PLACEHOLDER):
+        if isinstance(modified_text, str) and payload == (
+            answer_payload(answer) or NO_TEXT_PLACEHOLDER
+        ):
             reviewed = apply_answer_edit(answer, modified_text)
-        elif violation.get("has_text") and payload == message_text(answer):
-            # Saved by a version whose check read the answer's text alone.
-            reviewed = apply_text_edit(answer, modified_text)
         if reviewed is None:
             raise self._unapplied_edit("model's answer")
         if reviewed is answer:
             return done
-        answered = _answered_calls_update(state, answer, reviewed)
-        if answered is None:
+        update = _structured_update(state, answer, reviewed)
+        if update is None:
             raise self._unapplied_edit("model's answer")
-        messages = [reviewed, *answered.pop("messages", [])]
-        return {**answered, "messages": messages, **done}
+        messages = [reviewed, *update.pop("messages", [])]
+        return {**update, "messages": messages, **done}
 
     def _violation_now(
         self,
@@ -2042,22 +2108,24 @@ class BuiltInGuardrailMiddlewareMixin:
             if (
                 not text
                 or not isinstance(modified_text, str)
-                or self._reviewed_other_text(payload)
+                or self._reviewed_other_text(payload, messages)
                 or not apply_input_edit(messages, modified_text)
             ):
                 raise self._unapplied_edit("model's input")
 
-    def _reviewed_other_text(self, payload: str) -> bool:
+    def _reviewed_other_text(self, payload: str, messages: list[BaseMessage]) -> bool:
         """Whether the verdict an action acts on was saved for other text.
 
-        A verdict saved by a version that checked a different payload has none.
+        A verdict without its payload was saved by a version that checked the
+        user's and the model's text in the messages.
         """
         review = _review.get()
-        return (
-            review is not None
-            and review.verdict is not None
-            and review.verdict.get("payload") != payload
-        )
+        if review is None or review.verdict is None:
+            return False
+        saved = review.verdict.get("payload")
+        if saved is None:
+            saved = extract_text_from_messages(messages)
+        return bool(saved != payload)
 
     def _unapplied_edit(self, what: str) -> AgentRuntimeError:
         """The run's end when an edit can't be written back to what was checked."""
