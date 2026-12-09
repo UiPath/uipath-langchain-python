@@ -22,10 +22,8 @@ a faulty stop reason fails with that error instead of being retried.
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from langchain.agents.factory import (
-    STRUCTURED_OUTPUT_ERROR_TEMPLATE,
-    _supports_provider_strategy,
-)
+from langchain.agents import factory as langchain_factory
+from langchain.agents.factory import STRUCTURED_OUTPUT_ERROR_TEMPLATE
 from langchain.agents.middleware import (
     AgentMiddleware,
     AgentState,
@@ -47,6 +45,24 @@ from uipath_langchain.agent.react.no_forced_tool_choice import (
 )
 from uipath_langchain.chat.handlers import get_payload_handler
 from uipath_langchain.chat.thinking import thinking_rejects_forced_tool_choice
+
+
+def _auto_strategy_uses_a_tool(request: ModelRequest[Any]) -> bool:
+    """Whether create_agent turns this request's AutoStrategy into a ToolStrategy.
+
+    Asks langchain's private ``_supports_provider_strategy``. If a langchain
+    release removes it or changes its signature, the AutoStrategy is left as it
+    is, as before ToolChoiceMiddleware handled it.
+    """
+    supports_provider_strategy = getattr(
+        langchain_factory, "_supports_provider_strategy", None
+    )
+    if supports_provider_strategy is None:
+        return False
+    try:
+        return not supports_provider_strategy(request.model, tools=request.tools)
+    except TypeError:
+        return False
 
 
 def _tool_messages(calls: list[ToolCall], content: str) -> list[ToolMessage]:
@@ -87,9 +103,7 @@ class ToolChoiceMiddleware(AgentMiddleware[AgentState[Any], Any]):
         self, request: ModelRequest[Any]
     ) -> tuple[ToolStrategy[Any], dict[str, OutputToolBinding[Any]], bool] | None:
         strategy = request.response_format
-        if isinstance(strategy, AutoStrategy) and not _supports_provider_strategy(
-            request.model, tools=request.tools
-        ):
+        if isinstance(strategy, AutoStrategy) and _auto_strategy_uses_a_tool(request):
             strategy = ToolStrategy(schema=strategy.schema)
         if not isinstance(strategy, ToolStrategy):
             return None

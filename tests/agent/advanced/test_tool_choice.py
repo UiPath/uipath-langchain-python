@@ -5,9 +5,11 @@ runs, so only a real graph shows what the model is bound with.
 """
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from langchain.agents.factory import _supports_provider_strategy
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain.agents.structured_output import AutoStrategy, ToolStrategy
 from langchain_anthropic import ChatAnthropic
@@ -17,6 +19,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
+from uipath_langchain.agent.advanced import tool_choice
 from uipath_langchain.agent.advanced.agent import create_advanced_agent
 from uipath_langchain.agent.advanced.tool_choice import ToolChoiceMiddleware
 from uipath_langchain.agent.exceptions import (
@@ -736,6 +739,51 @@ def test_a_subagent_with_a_response_schema_follows_the_thinking_flag(
     )
 
     assert _subagent_choices(model)[0] == subagent_choice
+    assert result["structured_response"] == {"answer": "42"}
+
+
+@pytest.mark.parametrize(
+    ("model_name", "provider_strategy"),
+    [("anthropic.claude-sonnet-5", False), ("anthropic.claude-opus-4-8", True)],
+)
+def test_langchains_provider_strategy_check_still_answers_as_we_rely_on(
+    model_name: str, provider_strategy: bool
+) -> None:
+    """ToolChoiceMiddleware reads an AutoStrategy through this private langchain
+    helper. A langchain upgrade that renames it or changes its answers fails here."""
+    model = _model([], skip_forced=False, model_name=model_name)
+
+    assert _supports_provider_strategy(model, tools=[lookup]) is provider_strategy
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(_supports_provider_strategy=lambda model: False),
+    ],
+    ids=["helper_removed", "helper_signature_changed"],
+)
+def test_an_auto_strategy_subagent_stays_forced_without_langchains_helper(
+    factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the helper, an AutoStrategy call is left as create_agent builds it."""
+    monkeypatch.setattr(tool_choice, "langchain_factory", factory)
+    model = _model(
+        [_delegate_structured(), _subagent_answer(), _end("42")],
+        skip_forced=False,
+        thinking=ADAPTIVE,
+        model_name="anthropic.claude-sonnet-5",
+    )
+    graph = _structured_subagent_graph(
+        model, AutoStrategy(SUBAGENT_SCHEMA), thinking_tool_choice=True
+    )
+
+    result = asyncio.run(
+        graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+    )
+
+    assert _subagent_choices(model) == ["any"]
     assert result["structured_response"] == {"answer": "42"}
 
 
