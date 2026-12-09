@@ -122,17 +122,23 @@ def create_process_tool(
                 else None
             )
             # Never let job input redirect the call to a process other than the configured one.
-            if (
-                local_request is not None
-                and local_request["local_execution"]["processName"] != process_name
-            ):
-                logger.warning(
-                    "[local-robot] %s: processName mismatch (job_input=%r, configured=%r); falling back to server",
-                    tool_name,
-                    local_request["local_execution"]["processName"],
-                    process_name,
-                )
-                local_request = None
+            # Check both processName and folderPath — processName alone is a display label that
+            # a tampered input could match while pointing releaseKey at a different folder.
+            if local_request is not None:
+                local_exec = local_request["local_execution"]
+                if (
+                    local_exec["processName"] != process_name
+                    or local_exec.get("folderPath") not in (None, folder_path)
+                ):
+                    logger.warning(
+                        "[local-robot] %s: process/folder mismatch (job_input=%r/%r, configured=%r/%r); falling back to server",
+                        tool_name,
+                        local_exec["processName"],
+                        local_exec.get("folderPath"),
+                        process_name,
+                        folder_path,
+                    )
+                    local_request = None
             if local_request is not None:
 
                 @durable_interrupt
