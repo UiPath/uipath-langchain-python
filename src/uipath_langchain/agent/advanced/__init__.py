@@ -31,6 +31,7 @@ from .utils import (
     MEMORY_INDEX_VIRTUAL_PATH,
     create_state_with_input,
 )
+from .workspace_backend import UiPathWorkspaceBackend
 
 __all__ = [
     "DEFAULT_BUILT_IN_TOOLS",
@@ -50,6 +51,7 @@ __all__ = [
     "ResolvedBuiltInTools",
     "StaticArgsMiddleware",
     "SubAgent",
+    "UiPathWorkspaceBackend",
     "build_advanced_agent_guardrails",
     "build_code_interpreter_middleware",
     "build_static_args_middleware",
