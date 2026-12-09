@@ -47,7 +47,7 @@ _EVALUATE_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory]] 
 }
 
 
-def _decision_failures(decisions: list[BusinessRuleDecision]) -> list[str]:
+def _failed_decision_messages(decisions: list[BusinessRuleDecision]) -> list[str]:
     return [
         f"{decision.decision_name or 'decision'}: {decision.error.message or decision.error.code}"
         for decision in decisions
@@ -55,12 +55,11 @@ def _decision_failures(decisions: list[BusinessRuleDecision]) -> list[str]:
     ]
 
 
-def _nothing_evaluated_detail(result: BusinessRuleRunResult, rule: str) -> str:
-    """Describe a run that produced no decision at all."""
+def _explain_why_nothing_evaluated(result: BusinessRuleRunResult, rule: str) -> str:
     # `errors` fail the input as a whole, so they explain the run better than any decision does.
     reasons = [
         error.message or error.code for error in result.errors
-    ] or _decision_failures(result.decisions)
+    ] or _failed_decision_messages(result.decisions)
     if result.top_level_error:
         reasons.insert(0, result.top_level_error)
     joined = "; ".join(reason for reason in reasons if reason)
@@ -69,8 +68,8 @@ def _nothing_evaluated_detail(result: BusinessRuleRunResult, rule: str) -> str:
     )
 
 
-def _to_tool_output(result: BusinessRuleRunResult) -> dict[str, Any]:
-    """Shape the run as the decision-keyed object the stored output schema declares.
+def _decisions_keyed_by_name(result: BusinessRuleRunResult) -> dict[str, Any]:
+    """Matches the decision-keyed object the stored output schema declares.
 
     A decision that errored keeps its slot and carries the error instead of outputs, so a partial
     run stays readable without a reserved top-level key that a decision name could collide with.
@@ -114,7 +113,7 @@ def create_business_rule_tool(
         output_schema=output_model.model_json_schema(),
         example_calls=resource.properties.example_calls,
     )
-    async def business_rule_tool_fn(**kwargs: Any) -> dict[str, Any]:
+    async def evaluate_business_rule(**kwargs: Any) -> dict[str, Any]:
         input_arguments = input_model.model_validate(kwargs).model_dump(mode="json")
 
         try:
@@ -145,19 +144,19 @@ def create_business_rule_tool(
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT,
                 title=f"Failed to execute tool '{resource.name}'",
-                detail=_nothing_evaluated_detail(result, rule_name),
+                detail=_explain_why_nothing_evaluated(result, rule_name),
                 category=UiPathErrorCategory.USER,
             )
 
         # PartialSuccess reaches here: the decisions that did evaluate are returned, and the ones
         # that failed carry their error, so the model can use what it has or ask for a correction.
-        return _to_tool_output(result)
+        return _decisions_keyed_by_name(result)
 
     return StructuredToolWithArgumentProperties(
         name=tool_name,
         description=resource.description,
         args_schema=input_model,
-        coroutine=business_rule_tool_fn,
+        coroutine=evaluate_business_rule,
         output_type=output_model,
         metadata={
             "tool_type": "business_rule",
