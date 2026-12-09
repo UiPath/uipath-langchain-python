@@ -117,7 +117,10 @@ def parse_local_robot_inputs(
         try:
             _uuid.UUID(release_key)
         except ValueError:
-            logger.warning("[local-robot] Skipping entry with invalid releaseKey (not a GUID): %r", entry)
+            logger.warning(
+                "[local-robot] Skipping entry with invalid releaseKey (not a GUID): %r",
+                entry,
+            )
             continue
         result[sanitize_tool_name(tool_name)] = LocalRobotProcess(
             toolName=tool_name,
