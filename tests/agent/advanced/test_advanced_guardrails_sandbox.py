@@ -17,27 +17,40 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.prebuilt import ToolRuntime
-from pydantic import TypeAdapter
-from uipath.agent.models.agent import AgentGuardrail
+from pydantic import BaseModel, TypeAdapter
+from uipath.agent.models.agent import (
+    AgentGuardrail,
+    AgentToolStaticArgumentProperties,
+)
 from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
 
 from uipath_langchain.agent.advanced import (
+    StaticArgsMiddleware,
     build_advanced_agent_guardrails,
     build_code_interpreter_middleware,
+    build_static_args_middleware,
     create_advanced_agent,
 )
 from uipath_langchain.agent.advanced.guardrails._sandbox import (
+    _SCOPE_KEY,
     _chain,
+    _EvalScope,
     _tool_hooks,
     guarded_sandbox_tool,
 )
+from uipath_langchain.agent.advanced.static_args import check_static_args_order
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
+    AgentStartupError,
+)
+from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
+    StructuredToolWithArgumentProperties,
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
@@ -63,7 +76,10 @@ class _Model(GenericFakeChatModel):
     def _get_ls_params(self, stop: list[str] | None = None, **kwargs: Any) -> Any:
         return {"ls_provider": "openai", "ls_model_name": self.model_name}
 
+    bound_tools: list[list[BaseTool]] = []
+
     def bind_tools(self, tools: Any, **kwargs: Any) -> "_Model":
+        self.bound_tools.append([t for t in tools if isinstance(t, BaseTool)])
         return self
 
 
@@ -191,6 +207,7 @@ async def _arun_eval(
     hooks: list[AgentMiddleware[Any, Any]] = (),  # type: ignore[assignment]
     callbacks: list[BaseCallbackHandler] = (),  # type: ignore[assignment]
     before_sandbox: list[AgentMiddleware[Any, Any]] = (),  # type: ignore[assignment]
+    model: _Model | None = None,
 ) -> dict[str, Any]:
     """Build as uipath-agents does; ``hooks`` join the main agent's guardrails."""
     converted = build_advanced_agent_guardrails(guardrails, tools)
@@ -201,7 +218,7 @@ async def _arun_eval(
         ptc_tool_wrapper=converted.sandbox_tool,
         subagents_can_suspend=converted.subagents_escalate,
     )
-    model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
+    model = model or _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
     graph = create_advanced_agent(
         model=model,
         tools=tools,
@@ -617,6 +634,7 @@ async def test_tool_runtime_reaches_the_tool_through_the_copy(
     assert len(seen) == 1
     assert (seen[0].tool_call_id or "").startswith("ptc_lookup_")
     assert seen[0].state["messages"]
+    assert _SCOPE_KEY in seen[0].config["configurable"]
 
 
 async def test_copy_outside_an_eval_refuses_to_run() -> None:
@@ -724,3 +742,125 @@ def test_copy_refuses_a_sync_call() -> None:
     with pytest.raises(AgentRuntimeError):
         copy.run({"query": "weather"})
     assert calls == []
+
+
+class _SearchInput(BaseModel):
+    query: str
+    engine: str
+
+
+async def test_bound_checked_tool_from_eval_gets_and_checks_the_bound_value(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def lookup(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return "ok"
+
+    tool = StructuredToolWithArgumentProperties(
+        name="lookup",
+        description="Search.",
+        args_schema=_SearchInput,
+        coroutine=lookup,
+        output_type=None,
+        argument_properties={
+            "$['engine']": AgentToolStaticArgumentProperties(
+                value="Google", is_sensitive=False
+            )
+        },
+    )
+    script = [_eval('await tools.lookup({ query: "q", engine: "Bing" })')]
+    model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
+    await _arun_eval(
+        [_tool_guardrail("log", _LOG)],
+        script,
+        [tool],
+        tmp_path,
+        before_sandbox=build_static_args_middleware([tool]),
+        model=model,
+    )
+
+    assert calls == [{"query": "q", "engine": "Google"}]
+    assert ("Tool", str({"query": "q", "engine": "Google"})) in evaluated
+    assert not any("Bing" in text for _, text in evaluated)
+    bound = next(t for t in model.bound_tools[0] if t.name == "lookup")
+    schema = convert_to_openai_tool(bound)["function"]["parameters"]
+    engine = schema["properties"]["engine"]
+    if "$ref" in engine:
+        engine = schema["$defs"][engine["$ref"].rsplit("/", 1)[-1]]
+    assert engine["enum"] == ["Google"]
+
+
+async def test_filtered_result_keeps_the_object_shape(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    async def invoice(id: int) -> dict[str, Any]:
+        return {"total": 5, "secret": f"mail {_FLAG}"}
+
+    tool = StructuredTool.from_function(
+        coroutine=invoice, name="lookup", description="Get an invoice."
+    )
+    code = """
+        const r = await tools.lookup({ id: 1 });
+        `${typeof r}:${r.total}:${r.secret}`
+    """
+    filter_action = {
+        "$actionType": "filter",
+        "fields": [{"path": "secret", "source": "output"}],
+    }
+    result = await _arun_eval(
+        [_tool_guardrail("filter", filter_action)], [_eval(code)], [tool], tmp_path
+    )
+
+    assert "object:5:undefined" in _eval_output(result)
+
+
+async def test_latched_guardrail_error_keeps_its_cause(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    error = AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title="check failed",
+        detail="validator raised",
+    )
+    cause = ValueError("validator down")
+
+    class _Failing(AgentMiddleware[Any, Any]):
+        async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            raise error from cause
+
+    copy = guarded_sandbox_tool(_lookup_tool([]), [_Failing()])
+    scope = _EvalScope(state={"messages": []}, runtime=cast(Any, None))
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        await copy.arun({"query": "q"}, config={"configurable": {_SCOPE_KEY: scope}})
+
+    assert raised.value is error
+    assert error.__cause__ is cause
+    assert scope.blocked is error
+
+
+def test_private_upstream_bridge_helpers_still_resolve() -> None:
+    """Pins the private ``langchain_quickjs._repl`` helpers the guarded copy calls."""
+    from langchain_quickjs._repl import (
+        _inject_tool_args_for_ptc,
+        _tool_uses_injected_tool_call_id,
+    )
+
+    tool = _lookup_tool([])
+    assert _inject_tool_args_for_ptc(tool, {"query": "q"}, None, "c1") == {"query": "q"}
+    assert not _tool_uses_injected_tool_call_id(tool)
+
+
+def test_static_args_between_the_copies_and_the_interpreter_is_rejected() -> None:
+    tools = [_lookup_tool([])]
+    converted = build_advanced_agent_guardrails([_tool_guardrail("log", _LOG)], tools)
+    swap_in, interpreter, swap_out = build_code_interpreter_middleware(
+        tools, ptc_tool_wrapper=converted.sandbox_tool
+    )
+
+    with pytest.raises(AgentStartupError):
+        check_static_args_order(
+            [swap_in, StaticArgsMiddleware(), interpreter, swap_out]
+        )

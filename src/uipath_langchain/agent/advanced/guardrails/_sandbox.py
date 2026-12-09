@@ -154,6 +154,25 @@ def _as_tool_message(
     return ToolMessage(content=content, tool_call_id=call_id, name=name)
 
 
+def _in_output_shape(result: ToolMessage, output: Any) -> Any:
+    """A changed result as the object the tool returned, when it returned one."""
+    if isinstance(output, (str, list, ToolMessage, Command)) or not isinstance(
+        result.content, str
+    ):
+        return result
+    try:
+        return json.loads(result.content)
+    except ValueError:
+        return result
+
+
+def _raise_latched(scope: _EvalScope, block: AgentRuntimeError, exc: Exception) -> None:
+    latched = scope.latch(block)
+    if latched is exc:
+        raise exc
+    raise latched from exc
+
+
 def _stringify(output: Any) -> str:
     try:
         return json.dumps(output, ensure_ascii=False)
@@ -228,7 +247,7 @@ class _GuardedSandboxTool(BaseTool):
             ) from exc
         except Exception as exc:
             if (block := _as_block(exc)) is not None:
-                raise scope.latch(block) from exc
+                _raise_latched(scope, block, exc)
             raise
         if isinstance(result, Command):
             raise scope.latch(
@@ -238,6 +257,8 @@ class _GuardedSandboxTool(BaseTool):
             )
         if result is unchanged.get("message"):
             return unchanged["output"]
+        if "output" in unchanged:
+            return _in_output_shape(result, unchanged["output"])
         return result
 
     def _run(self, *args: Any, **kwargs: Any) -> Any:
@@ -256,7 +277,7 @@ class _SandboxTask(BaseTool):
             return await self.inner.arun(tool_input, *args, **kwargs)
         except Exception as exc:
             if (block := _as_block(exc)) is not None:
-                raise self.scope.latch(block) from exc
+                _raise_latched(self.scope, block, exc)
             raise
 
     def _run(self, *args: Any, **kwargs: Any) -> Any:
@@ -346,7 +367,8 @@ class SandboxGuardrailLatch(AgentMiddleware[Any, Any]):
         if request.tool_call.get("name") != EVAL_TOOL_NAME:
             return await handler(request)
         scope = _EvalScope(state=request.state, runtime=request.runtime)
-        sandboxed = replace(request, runtime=_sandbox_runtime(request.runtime, scope))
+        scope.runtime = _sandbox_runtime(request.runtime, scope)
+        sandboxed = replace(request, runtime=scope.runtime)
         try:
             result = await handler(sandboxed)
         except Exception as exc:

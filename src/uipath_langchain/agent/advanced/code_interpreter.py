@@ -20,6 +20,7 @@ import atexit
 import functools
 import logging
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from typing import Any, Literal, get_args
 
 from deepagents import CompiledSubAgent, FsToolName, SubAgent
@@ -27,6 +28,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.tools import BaseTool
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
+from uipath_langchain.agent.tools.static_args import ToolWithBoundArguments
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 logger = logging.getLogger(__name__)
@@ -269,53 +271,120 @@ def build_code_interpreter_middleware(
     _close_at_exit(middleware)
     if not copies:
         return [middleware]
-    originals = {name: by_name[name] for name in copies}
-    return [
-        _SwapTools(copies, "uipath_ptc_copies_in"),
-        middleware,
-        _SwapTools(originals, "uipath_ptc_copies_out"),
-    ]
+    swap = _PtcCopies(copies)
+    return [_SwapIn(swap), middleware, _SwapOut(swap)]
 
 
-class _SwapTools(AgentMiddleware[Any, Any]):
-    """Swaps tools in the model request by name, on the turns they are offered.
+class _PtcCopies:
+    """The copies the REPL calls in place of the offered tools, and what they replaced.
 
-    Around the code interpreter, it hands the REPL the copies of the tools still
-    offered after upstream filtering, and gives the model back the originals.
+    A tool with argument bindings is offered as a wrapper that applies them; the
+    copy goes inside it, so the copy sees the bound values the tool receives.
     """
 
-    def __init__(self, tools: Mapping[str, BaseTool], name: str) -> None:
-        self._tools = dict(tools)
-        self._name = name
+    def __init__(self, copies: Mapping[str, BaseTool]) -> None:
+        self._copies = dict(copies)
+        self._replaced: ContextVar[dict[int, tuple[BaseTool, Any]] | None] = ContextVar(
+            f"uipath_ptc_replaced_{id(self)}", default=None
+        )
+
+    def _copy_of(self, tool: Any) -> Any:
+        copy = self._copies.get(getattr(tool, "name", ""))
+        if copy is None:
+            return tool
+        if isinstance(tool, ToolWithBoundArguments):
+            return tool.with_original(copy)
+        return copy
+
+    def swap_in(
+        self, request: ModelRequest[Any]
+    ) -> tuple[ModelRequest[Any], Token[Any]]:
+        replaced: dict[int, tuple[BaseTool, Any]] = {}
+        tools = []
+        for tool in request.tools:
+            copy = self._copy_of(tool)
+            if copy is not tool:
+                replaced[id(copy)] = (copy, tool)
+            tools.append(copy)
+        return request.override(tools=tools), self._replaced.set(replaced)
+
+    def reset(self, token: Token[Any]) -> None:
+        self._replaced.reset(token)
+
+    def swap_out(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        replaced = self._replaced.get() or {}
+        return request.override(
+            tools=[
+                entry[1]
+                if (entry := replaced.get(id(tool))) and entry[0] is tool
+                else tool
+                for tool in request.tools
+            ]
+        )
+
+
+class _SwapIn(AgentMiddleware[Any, Any]):
+    """Hands the code interpreter the copies of the tools offered on this turn."""
+
+    def __init__(self, swap: _PtcCopies) -> None:
+        self._swap = swap
 
     @property
     def name(self) -> str:
         """The middleware's name."""
-        return self._name
-
-    def _swapped(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
-        return request.override(
-            tools=[
-                self._tools.get(getattr(tool, "name", ""), tool)
-                for tool in request.tools
-            ]
-        )
+        return "uipath_ptc_copies_in"
 
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
-        """Call the model with the tools swapped."""
-        return handler(self._swapped(request))
+        """Call the model with the copies swapped in."""
+        swapped, token = self._swap.swap_in(request)
+        try:
+            return handler(swapped)
+        finally:
+            self._swap.reset(token)
 
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
-        """Call the model with the tools swapped."""
-        return await handler(self._swapped(request))
+        """Call the model with the copies swapped in."""
+        swapped, token = self._swap.swap_in(request)
+        try:
+            return await handler(swapped)
+        finally:
+            self._swap.reset(token)
+
+
+class _SwapOut(AgentMiddleware[Any, Any]):
+    """Gives the model back exactly the tools the copies replaced."""
+
+    def __init__(self, swap: _PtcCopies) -> None:
+        self._swap = swap
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return "uipath_ptc_copies_out"
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the replaced tools restored."""
+        return handler(self._swap.swap_out(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the replaced tools restored."""
+        return await handler(self._swap.swap_out(request))
 
 
 @functools.cache
@@ -410,7 +479,9 @@ def _without_camel_collisions(
 
 
 def is_code_interpreter_middleware(middleware: AgentMiddleware[Any, Any]) -> bool:
-    """Whether ``middleware`` is the code interpreter's."""
+    """Whether ``middleware`` is the code interpreter's, or hands it its tools."""
+    if isinstance(middleware, _SwapIn):
+        return True
     try:
         middleware_cls = _code_interpreter_middleware_cls()
     except ImportError:
