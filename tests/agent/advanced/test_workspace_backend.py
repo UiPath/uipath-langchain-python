@@ -317,6 +317,25 @@ async def test_a_backend_reused_after_its_scope_is_released_gets_a_new_folder(
     assert (second / "notes.md").read_text() == "draft"
 
 
+async def test_factories_sharing_a_backend_keep_their_own_folders(
+    temp_folders: Path,
+) -> None:
+    graph = _recording_graph(UiPathWorkspaceBackend())
+    first_scope = _fallback_workspace.FallbackScope()
+    second_scope = _fallback_workspace.FallbackScope()
+    _, first = await _unmanaged_run(_scoped(graph, first_scope), "default")
+    _, second = await _unmanaged_run(_scoped(graph, second_scope), "default")
+
+    first_scope.release()
+    _wait_for_cleanup()
+    _, resumed = await _unmanaged_run(_scoped(graph, second_scope), "default")
+
+    assert second != first
+    assert not first.exists()
+    assert resumed == second
+    assert (second / "notes.md").read_text() == "draft"
+
+
 async def test_independent_graphs_on_the_same_thread_get_separate_folders(
     temp_folders: Path,
 ) -> None:
