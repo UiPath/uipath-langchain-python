@@ -4,7 +4,7 @@ import ast
 import asyncio
 import json
 import logging
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, Literal, Sequence, cast
@@ -121,11 +121,12 @@ from ._nodes import (
     _WithInputCheckAndOutputAction,
     _WithOutputAction,
 )
-from ._review_spans import review_task_spans
+from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
     current_span_context,
     guardrail_action_span,
     guardrail_evaluation_span,
+    record_action_span,
     set_validation_result,
 )
 from ._tool_args import (
@@ -677,7 +678,17 @@ class BuiltInGuardrailMiddlewareMixin:
         context = checked_container_context() or current_span_context()
         review = self._review_of(result, scope, stage, context, verdict)
         tracker = review_tracker() or review_task_spans
-        return self._act_tracked(tracker, review, result, input_data)
+        unreviewed = partial(
+            record_action_span,
+            self._name,
+            self.action,
+            result,
+            self._enforcement(scope, stage),
+            context=context,
+            start_time=review.checked_at,
+            span_id=action_span_id(review),
+        )
+        return self._act_tracked(tracker, review, result, input_data, unreviewed)
 
     def _act_tracked(
         self,
@@ -685,11 +696,12 @@ class BuiltInGuardrailMiddlewareMixin:
         review: GuardrailReview,
         result: GuardrailValidationResult,
         input_data: str | dict[str, Any],
+        unreviewed: Callable[[BaseException | None], None],
     ) -> str | dict[str, Any] | None:
         """Run the action, telling ``tracker`` when its review waits and ends.
 
-        A decision a later pass replays, or one made without reading an answer,
-        is told as not ``fresh``.
+        A decision a later pass replays is told as not ``fresh``. One made
+        without asking anyone is no review: ``unreviewed`` records it.
         """
         with noting_review_outcomes() as outcomes, reading_answers() as answers:
             try:
@@ -700,10 +712,17 @@ class BuiltInGuardrailMiddlewareMixin:
                 tracker.paused(review)
                 raise
             except Exception as error:
-                outcome = review_outcome(outcomes, error, fresh=answers.fresh())
-                tracker.decided(review, outcome)
+                if answers.read:
+                    outcome = review_outcome(outcomes, error, fresh=answers.fresh())
+                    tracker.decided(review, outcome)
+                else:
+                    unreviewed(error)
                 raise
-        tracker.decided(review, review_outcome(outcomes, None, fresh=answers.fresh()))
+        if answers.read:
+            outcome = review_outcome(outcomes, None, fresh=answers.fresh())
+            tracker.decided(review, outcome)
+        else:
+            unreviewed(None)
         return modified
 
     def _review_of(

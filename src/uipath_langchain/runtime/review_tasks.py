@@ -1,5 +1,6 @@
 """Links a guardrail review the run waits for to the task created for it."""
 
+import logging
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -18,6 +19,8 @@ from uipath_langchain.guardrails.middlewares._review_spans import (
     link_review_tasks,
     watching_reviews,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class UiPathReviewTaskRuntime:
@@ -67,5 +70,10 @@ class UiPathReviewTaskRuntime:
 
 
 async def _link_tasks(waiting: list[Any], result: UiPathRuntimeResult) -> None:
-    if waiting and result.status == UiPathRuntimeStatus.SUSPENDED:
+    """Link the waiting review to its task; tracing only, so it never raises."""
+    if not waiting or result.status != UiPathRuntimeStatus.SUSPENDED:
+        return
+    try:
         await link_review_tasks(waiting, result.triggers or [])
+    except Exception:
+        logger.warning("Could not link the waiting review to its task", exc_info=True)

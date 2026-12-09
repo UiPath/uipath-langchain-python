@@ -226,6 +226,75 @@ async def test_a_run_that_fails_instead_of_waiting_ends_its_review_task_in_error
     assert failed.attributes["error"] == "could not create the task"
 
 
+def _pause_then_break_span_writes(
+    monkeypatch: pytest.MonkeyPatch, error: Exception | None = None
+) -> Callable[[], None]:
+    def during() -> None:
+        _pause()
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("the span could not be written")
+
+        monkeypatch.setattr(_review_spans, "_review_span", broken)
+        if error is not None:
+            raise error
+
+    return during
+
+
+async def _run(runtime: UiPathReviewTaskRuntime, streamed: bool) -> Any:
+    if not streamed:
+        return await runtime.execute()
+    results = [event async for event in runtime.stream()]
+    return results[-1]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["execute", "stream"])
+async def test_a_task_without_an_id_leaves_the_run_suspended(
+    spans: _Spans, tasks: AsyncMock, streamed: bool
+) -> None:
+    tasks.return_value = SimpleNamespace()
+    runtime = UiPathReviewTaskRuntime(_Graph(_pause, _suspended(_task())))
+
+    result = await _run(runtime, streamed)
+
+    assert result.status == UiPathRuntimeStatus.SUSPENDED
+    assert len(spans.opened()) == 1
+    assert spans.ended() == []
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["execute", "stream"])
+async def test_a_link_that_cannot_be_written_leaves_the_run_suspended(
+    spans: _Spans,
+    tasks: AsyncMock,
+    streamed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _Graph(_pause_then_break_span_writes(monkeypatch), _suspended(_task()))
+    runtime = UiPathReviewTaskRuntime(graph)
+
+    result = await _run(runtime, streamed)
+
+    assert result.status == UiPathRuntimeStatus.SUSPENDED
+    assert spans.ended() == []
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["execute", "stream"])
+async def test_a_tracing_error_while_failing_the_run_keeps_the_runs_own_error(
+    spans: _Spans,
+    tasks: AsyncMock,
+    streamed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = RuntimeError("could not create the task")
+    runtime = UiPathReviewTaskRuntime(
+        _Graph(_pause_then_break_span_writes(monkeypatch, error))
+    )
+
+    with pytest.raises(RuntimeError, match="could not create the task"):
+        await _run(runtime, streamed)
+
+
 def test_a_review_outside_the_runtime_is_written_but_not_kept(spans: _Spans) -> None:
     _pause()
 

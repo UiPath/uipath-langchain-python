@@ -105,14 +105,21 @@ async def link_review_tasks(
 
 
 def fail_waiting_reviews(waiting: list[GuardrailReview], error: BaseException) -> None:
-    """End, as failed, the reviews of a run that failed instead of waiting."""
+    """End, as failed, the reviews of a run that failed instead of waiting.
+
+    Tracing only: an error here is logged, so the run's own error is the one
+    raised.
+    """
     for review in waiting:
-        with held_until_end():
-            span = _review_span(
-                review, {"reviewStatus": _WAITING, "error": error_text(error)}
-            )
-        span.set_status(StatusCode.ERROR, error_text(error))
-        span.end()
+        try:
+            with held_until_end():
+                span = _review_span(
+                    review, {"reviewStatus": _WAITING, "error": error_text(error)}
+                )
+            span.set_status(StatusCode.ERROR, error_text(error))
+            span.end()
+        except Exception:
+            logger.warning("Could not end the waiting review", exc_info=True)
     waiting.clear()
 
 
@@ -146,13 +153,21 @@ def _review_span(review: GuardrailReview, attributes: dict[str, Any]) -> Span:
     )
 
 
-def _span_id(review: GuardrailReview) -> int | None:
+def _span_id(review: GuardrailReview, kind: str = "") -> int | None:
     """The review's span id, the same in every process that writes it."""
     if review.checked_at is None:
         return None
     key = f"{review.guardrail_name}\0{review.evaluation_span_id}\0{review.checked_at}"
-    digest = hashlib.blake2b(key.encode(), digest_size=8).digest()
+    digest = hashlib.blake2b((key + kind).encode(), digest_size=8).digest()
     return int.from_bytes(digest, "big") or None
+
+
+def action_span_id(review: GuardrailReview) -> int | None:
+    """The span id of an action that decided without asking anyone.
+
+    A later pass of the node decides again: the same id writes the same span.
+    """
+    return _span_id(review, "\0action")
 
 
 def _ended_at(review: GuardrailReview, outcome: GuardrailReviewOutcome) -> int | None:

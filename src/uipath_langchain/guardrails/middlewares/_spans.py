@@ -125,6 +125,10 @@ def _action_span(
     result: GuardrailValidationResult,
     evaluation_span_id: str | None = None,
     enforcement: EnforcementContext | None = None,
+    *,
+    context: otel_context.Context | None = None,
+    start_time: int | None = None,
+    span_id: int | None = None,
 ) -> Span:
     severity = getattr(action, "severity_level", None)
     enforcement_attributes = enforcement.attributes(result) if enforcement else {}
@@ -143,6 +147,9 @@ def _action_span(
             ),
             **enforcement_attributes,
         },
+        context=context,
+        start_time=start_time,
+        span_id=span_id,
     )
 
 
@@ -163,6 +170,34 @@ def guardrail_action_span(
 def current_span_context() -> otel_context.Context:
     """The context a span started now would get its parent from."""
     return UiPathSpanUtils.get_parent_context()
+
+
+def record_action_span(
+    guardrail_name: str,
+    action: Any,
+    result: GuardrailValidationResult,
+    enforcement: EnforcementContext | None,
+    error: BaseException | None,
+    *,
+    context: otel_context.Context | None,
+    start_time: int | None,
+    span_id: int | None,
+) -> None:
+    """Record an action that decided in its own node without asking anyone."""
+    span = _action_span(
+        guardrail_name,
+        action,
+        result,
+        enforcement=enforcement,
+        context=context,
+        start_time=start_time,
+        span_id=span_id,
+    )
+    if error is None:
+        span.set_status(StatusCode.OK)
+    else:
+        span.set_status(StatusCode.ERROR, error_text(error))
+    span.end()
 
 
 @contextmanager

@@ -41,6 +41,7 @@ from uipath.core.guardrails import (
 from uipath.platform.action_center.tasks import Task
 from uipath.platform.common import CreateTask
 from uipath.platform.guardrails import DetectionScope
+from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
 from uipath_langchain._utils.durable_interrupt import durable_interrupt
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
@@ -1057,7 +1058,7 @@ class _DecideAlone(GuardrailAction):
         return None
 
 
-def test_an_action_that_decides_without_a_review_writes_no_review_task(
+def test_an_action_that_decides_without_a_review_records_its_own_span(
     service: _Service, spans: InMemorySpanExporter, opened: list[Any]
 ) -> None:
     run = _two_calls(service, _DecideAlone())
@@ -1066,6 +1067,56 @@ def test_an_action_that_decides_without_a_review_writes_no_review_task(
 
     assert "__interrupt__" not in done
     assert _review_tasks(opened) == []
+    decided = _named(spans.get_finished_spans(), "_DecideAlone")
+    assert [s.status.status_code for s in decided] == [StatusCode.OK] * 2
+    assert len({s.context.span_id for s in decided}) == 2
+
+
+class _BlockAlone(GuardrailAction):
+    """May pause the run, but blocks this time without asking anyone."""
+
+    pauses_run: ClassVar[bool] = True
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        raise GuardrailBlockException(title="blocked", detail="no reviewer needed")
+
+
+def test_an_action_that_blocks_without_a_review_records_its_span_in_error(
+    service: _Service, spans: InMemorySpanExporter, opened: list[Any]
+) -> None:
+    run = _two_calls(service, _BlockAlone())
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        run.start()
+
+    assert exc_info.value.error_info.code == _VIOLATION
+    assert _review_tasks(opened) == []
+    (blocked,) = _named(spans.get_finished_spans(), "_BlockAlone")
+    assert blocked.status.status_code == StatusCode.ERROR
+    assert blocked.status.description == "Guardrail violation: no reviewer needed"
+
+
+def test_an_escalation_that_fails_before_asking_anyone_records_its_span_in_error(
+    service: _Service,
+    spans: InMemorySpanExporter,
+    opened: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_inputs(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the action app's inputs could not be built")
+
+    monkeypatch.setattr(EscalateAction, "_build_app_inputs", no_inputs)
+    run, _ = _two_turns(service, _AGENT, _PRE)
+
+    with pytest.raises(RuntimeError, match="inputs could not be built"):
+        run.start()
+
+    assert _review_tasks(opened) == []
+    (failed,) = _named(spans.get_finished_spans(), "Escalate")
+    assert failed.status.status_code == StatusCode.ERROR
+    assert _attributes(failed)["guardrailName"] == "pii"
 
 
 def test_an_answer_is_reviewed_before_its_tool_calls(service: _Service) -> None:
