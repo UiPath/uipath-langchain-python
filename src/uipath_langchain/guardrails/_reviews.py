@@ -1,8 +1,8 @@
 """The reviews an escalation pauses the run for, for a runtime that traces them.
 
 A runtime that shows a review while the run waits registers a tracker: it is told
-when the review starts waiting and when it is decided. Without one, the action's
-span records the review once it is decided.
+when the review starts waiting and when it is decided. Without one, the review is
+written as a "Review task" span by ``middlewares._review_spans``.
 """
 
 from collections.abc import Generator, Mapping
@@ -11,6 +11,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
+from langchain_core.runnables.config import var_child_runnable_config
+from langgraph._internal._constants import (
+    CONFIG_KEY_SCRATCHPAD,
+    CONFIG_KEY_SEND,
+    RESUME,
+)
 from opentelemetry.trace import SpanContext
 from uipath.core.guardrails import GuardrailScope
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
@@ -41,6 +47,10 @@ class GuardrailReviewOutcome:
     reviewed_outputs: Any = None
     task_id: Any = None
     error: BaseException | None = None
+    completed_at: int | None = None
+    """When the reviewer completed the task, in ns."""
+    fresh: bool = True
+    """The answer is new to this pass, not one an earlier pass read and replayed."""
 
 
 class GuardrailReviewTracker(Protocol):
@@ -91,15 +101,77 @@ def noting_review_outcomes() -> Generator[list[GuardrailReviewOutcome]]:
 
 
 def review_outcome(
-    outcomes: list[GuardrailReviewOutcome], error: BaseException | None
+    outcomes: list[GuardrailReviewOutcome],
+    error: BaseException | None,
+    *,
+    fresh: bool = True,
 ) -> GuardrailReviewOutcome:
     """The outcome the action noted, or one read from how it ended."""
-    if outcomes:
-        outcome = outcomes[-1]
-        return (
-            outcome if error is None else replace(outcome, approved=False, error=error)
-        )
-    return GuardrailReviewOutcome(approved=error is None, error=error)
+    if not outcomes:
+        return GuardrailReviewOutcome(approved=error is None, error=error, fresh=fresh)
+    if error is None:
+        return replace(outcomes[-1], fresh=fresh)
+    return replace(outcomes[-1], approved=False, error=error, fresh=fresh)
+
+
+class _Answers:
+    """The answers the running node's interrupts read, by their place in its list."""
+
+    def __init__(self, scratchpad: Any) -> None:
+        self._scratchpad = scratchpad
+        self._before = len(self._answers())
+        self.read: list[int] = []
+
+    def _answers(self) -> list[Any]:
+        return getattr(self._scratchpad, "resume", None) or []
+
+    def fresh(self) -> bool:
+        """Whether one of them is the answer this resume sent.
+
+        An answer sent without an interrupt id joins the list when it is read;
+        one sent by id is in the list before the node runs, as its last.
+        """
+        if self._scratchpad is None:
+            return False
+        answers = self._answers()
+        if len(answers) > self._before:
+            return True
+        if self._scratchpad.get_null_resume(False) is not None:
+            return False
+        return bool(self.read) and max(self.read) == len(answers) - 1
+
+
+@contextmanager
+def reading_answers() -> Generator[_Answers]:
+    """The answers an ``interrupt()`` inside reads.
+
+    A node runs again from its first line on resume: LangGraph replays the
+    answers its earlier passes read, in order, before the new one.
+    ``interrupt()`` sends the list up to the answer it reads; the send is
+    watched for the duration of the call.
+    """
+    config = var_child_runnable_config.get()
+    configurable = (config or {}).get("configurable") or {}
+    send = configurable.get(CONFIG_KEY_SEND)
+    scratchpad = configurable.get(CONFIG_KEY_SCRATCHPAD)
+    answers = _Answers(scratchpad)
+    if config is None or send is None or scratchpad is None:
+        yield answers
+        return
+
+    def watched(writes: Any) -> Any:
+        for channel, value in writes:
+            if channel == RESUME and isinstance(value, list):
+                answers.read.append(len(value) - 1)
+        return send(writes)
+
+    token = var_child_runnable_config.set(
+        {**config, "configurable": {**configurable, CONFIG_KEY_SEND: watched}}
+    )
+    try:
+        yield answers
+    finally:
+        var_child_runnable_config.reset(token)
 
 
 def action_assignee(action: Any) -> str | None:

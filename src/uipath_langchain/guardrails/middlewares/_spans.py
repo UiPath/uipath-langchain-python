@@ -1,6 +1,7 @@
 """Spans for one guardrail check: the rule evaluation and the action taken on a
 violation. ``_grouping`` puts them in their stage's container."""
 
+import copy
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -8,6 +9,8 @@ from typing import Any
 from langgraph.errors import GraphBubbleUp
 from opentelemetry import context as otel_context
 from opentelemetry import trace
+from opentelemetry.sdk.trace import Tracer
+from opentelemetry.sdk.trace.id_generator import IdGenerator
 from opentelemetry.trace import Span, StatusCode
 from uipath.core.guardrails import GuardrailValidationResult
 from uipath.core.tracing.span_utils import UiPathSpanUtils
@@ -36,8 +39,12 @@ def _start_span(
     attributes: dict[str, Any],
     context: otel_context.Context | None = None,
     start_time: int | None = None,
+    span_id: int | None = None,
 ) -> Span:
-    return trace.get_tracer(__name__).start_span(
+    tracer = trace.get_tracer(__name__)
+    if span_id is not None:
+        tracer = _giving_span_id(tracer, span_id)
+    return tracer.start_span(
         name,
         context=context or UiPathSpanUtils.get_parent_context(),
         start_time=start_time,
@@ -48,6 +55,33 @@ def _start_span(
             **{key: value for key, value in attributes.items() if value is not None},
         },
     )
+
+
+class _SpanId(IdGenerator):
+    """Gives every span ``span_id``; trace ids come from ``ids``."""
+
+    def __init__(self, span_id: int, ids: IdGenerator) -> None:
+        self._span_id = span_id
+        self._ids = ids
+
+    def generate_span_id(self) -> int:
+        return self._span_id
+
+    def generate_trace_id(self) -> int:
+        return self._ids.generate_trace_id()
+
+
+def _giving_span_id(tracer: trace.Tracer, span_id: int) -> trace.Tracer:
+    """``tracer``, starting its spans with ``span_id``: SDK tracers only.
+
+    Spans and processors go on as usual, so a span written by two processes,
+    one when the run pauses and one when it resumes, is one span.
+    """
+    if not isinstance(tracer, Tracer):
+        return tracer
+    fixed = copy.copy(tracer)
+    fixed.id_generator = _SpanId(span_id, tracer.id_generator)
+    return fixed
 
 
 @contextmanager
@@ -91,8 +125,6 @@ def _action_span(
     result: GuardrailValidationResult,
     evaluation_span_id: str | None = None,
     enforcement: EnforcementContext | None = None,
-    start_time: int | None = None,
-    context: otel_context.Context | None = None,
 ) -> Span:
     severity = getattr(action, "severity_level", None)
     enforcement_attributes = enforcement.attributes(result) if enforcement else {}
@@ -111,8 +143,6 @@ def _action_span(
             ),
             **enforcement_attributes,
         },
-        context=context,
-        start_time=start_time,
     )
 
 
@@ -133,38 +163,6 @@ def guardrail_action_span(
 def current_span_context() -> otel_context.Context:
     """The context a span started now would get its parent from."""
     return UiPathSpanUtils.get_parent_context()
-
-
-def record_guardrail_action_span(
-    guardrail_name: str,
-    action: Any,
-    result: GuardrailValidationResult,
-    enforcement: EnforcementContext | None,
-    start_time: int | None,
-    error: BaseException | None = None,
-    *,
-    context: otel_context.Context | None = None,
-    end_time: int | None = None,
-) -> None:
-    """Record an action that ran in its own node, once it has decided.
-
-    ``context`` is where the span goes: the container its check ran in, when the
-    check saved it. ``end_time`` is when the deciding node's pass ended, for a
-    node that reviews several items.
-    """
-    span = _action_span(
-        guardrail_name,
-        action,
-        result,
-        enforcement=enforcement,
-        start_time=start_time,
-        context=context,
-    )
-    if error is None:
-        span.set_status(StatusCode.OK)
-    else:
-        span.set_status(StatusCode.ERROR, error_text(error))
-    span.end(end_time=end_time)
 
 
 @contextmanager

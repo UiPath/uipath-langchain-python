@@ -11,10 +11,10 @@ resume would let the run through.
 import asyncio
 import json
 import operator
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Annotated, Any, NotRequired
+from typing import Annotated, Any, ClassVar, NotRequired
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -25,9 +25,9 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, InjectedToolCallId, StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
@@ -56,6 +56,7 @@ from uipath_langchain.guardrails.middlewares import (
     UiPathPIIDetectionMiddleware,
     _grouping,
     _held_results,
+    _review_spans,
     _tool_args,
     _verdicts,
 )
@@ -534,40 +535,172 @@ def test_a_block_listed_first_checks_the_answer_an_escalation_approved(
     assert service.texts("outer") == [reviewed]
 
 
+class _Opened(SpanProcessor):
+    def __init__(self) -> None:
+        self.spans: list[Any] = []
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        self.spans.append(span)
+
+
 @pytest.fixture
-def spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+def provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[TracerProvider]:
     monkeypatch.setattr(_grouping, "_state", _grouping._GroupingState())
     provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
-    yield exporter
+    yield provider
     provider.shutdown()
 
 
-def _escalate_spans(exporter: InMemorySpanExporter) -> list[Any]:
-    return [s for s in exporter.get_finished_spans() if s.name == "Escalate"]
+@pytest.fixture
+def spans(provider: TracerProvider) -> InMemorySpanExporter:
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return exporter
+
+
+@pytest.fixture
+def opened(provider: TracerProvider) -> list[Any]:
+    processor = _Opened()
+    provider.add_span_processor(processor)
+    return processor.spans
+
+
+def _named(spans: Any, name: str) -> list[ReadableSpan]:
+    return [s for s in spans if s.name == name]
+
+
+def _review_tasks(spans: Any) -> list[ReadableSpan]:
+    found = (
+        spans.get_finished_spans() if hasattr(spans, "get_finished_spans") else spans
+    )
+    return _named(found, _review_spans.REVIEW_TASK)
+
+
+def _attributes(span: ReadableSpan) -> dict[str, Any]:
+    assert span.attributes is not None
+    return dict(span.attributes)
 
 
 @pytest.mark.parametrize(("scope", "stage"), list(_STAGES), ids=_STAGE_IDS)
-def test_an_escalation_records_one_action_span_once_it_is_decided(
+def test_an_escalation_is_one_review_task_open_while_it_waits(
     service: _Service,
     spans: InMemorySpanExporter,
+    opened: list[Any],
     scope: GuardrailScope,
     stage: GuardrailExecutionStage,
 ) -> None:
     run, _ = _two_turns(service, scope, stage)
     run.start()
-    assert _escalate_spans(spans) == []
+
+    (waiting,) = _review_tasks(opened)
+    assert _review_tasks(spans) == []
+    assert {
+        key: _attributes(waiting)[key]
+        for key in ("type", "guardrailName", "reviewStatus")
+    } == {
+        "type": "guardrailEscalation",
+        "guardrailName": "pii",
+        "reviewStatus": "waiting",
+    }
 
     run.answer(_APPROVE)
 
-    (span,) = _escalate_spans(spans)
-    assert span.attributes is not None
-    assert span.attributes["guardrailName"] == "pii"
-    assert span.start_time is not None
-    assert span.end_time is not None
-    assert span.start_time <= span.end_time
+    (done,) = _review_tasks(spans)
+    assert done.context.span_id == waiting.context.span_id
+    assert done.start_time == waiting.start_time
+    assert done.parent == waiting.parent
+    assert done.end_time is not None and done.start_time is not None
+    assert done.start_time <= done.end_time
+    assert done.status.status_code == StatusCode.OK
+    assert _attributes(done)["reviewStatus"] == "Completed"
+    assert _attributes(done)["reviewOutcome"] == "Approved"
+    assert _named(spans.get_finished_spans(), "Escalate") == []
+
+
+def test_a_review_task_shows_the_reviewer_the_task_and_when_it_was_completed(
+    service: _Service, spans: InMemorySpanExporter
+) -> None:
+    run, _ = _two_turns(service, _TOOL, _PRE)
+    run.start()
+    platform = SimpleNamespace(base_url="https://cloud.test/org/tenant/")
+
+    with patch.object(_review_spans, "UiPathConfig", platform):
+        run.answer(
+            Task.model_validate(
+                {
+                    "action": "Approve",
+                    "data": {"Reason": "fine", "ReviewedInputs": '{"query": "x"}'},
+                    "id": 7,
+                    "completedByUser": {"displayName": "Jane Doe"},
+                    "completionTime": "2030-01-01T00:00:00Z",
+                }
+            )
+        )
+
+    (done,) = _review_tasks(spans)
+    assert done.end_time == 1_893_456_000 * 10**9
+    attributes = _attributes(done)
+    assert attributes["reviewedBy"] == "Jane Doe"
+    assert attributes["reason"] == "fine"
+    assert attributes["reviewedInputs"] == '{"query": "x"}'
+    assert attributes["taskUrl"] == "https://cloud.test/org/tenant/actions_/tasks/7"
+
+
+def test_a_rejected_review_task_ends_in_error(
+    service: _Service, spans: InMemorySpanExporter
+) -> None:
+    run, _ = _two_turns(service, _TOOL, _PRE)
+    run.start()
+
+    with pytest.raises(AgentRuntimeError):
+        run.answer(_REJECT)
+
+    (done,) = _review_tasks(spans)
+    assert done.status.status_code == StatusCode.ERROR
+    attributes = _attributes(done)
+    assert attributes["reviewOutcome"] == "Rejected"
+    assert attributes["reason"] == "reviewer said no"
+    assert "reviewer said no" in attributes["error"]
+
+
+def test_a_waiting_review_task_names_the_actions_assignee(
+    service: _Service, opened: list[Any]
+) -> None:
+    service.failing = {"pii"}
+    run = _Run(
+        _model(AIMessage("done")),
+        [],
+        list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[_AGENT],
+                action=EscalateAction(app_name="app", assignee="jane@example.com"),
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+                stage=_PRE,
+            )
+        ),
+    )
+    run.start()
+
+    (waiting,) = _review_tasks(opened)
+    assert _attributes(waiting)["assignedTo"] == "jane@example.com"
+
+
+def test_a_review_task_is_completed_by_the_process_that_reads_the_decision(
+    service: _Service, spans: InMemorySpanExporter, opened: list[Any]
+) -> None:
+    run, runs = _two_turns(service, _TOOL, _POST)
+    run.start()
+    (waiting,) = _review_tasks(opened)
+    resumed = _Run(run.model, [_lookup(runs)], _escalating("pii", _TOOL, _POST))
+    resumed.graph.checkpointer = run.graph.checkpointer
+    resumed.config = run.config
+
+    resumed.answer(_APPROVE)
+
+    (done,) = _review_tasks(spans)
+    assert done.context.span_id == waiting.context.span_id
 
 
 @pytest.fixture
@@ -580,6 +713,7 @@ def reviews() -> Iterator[ReviewTracker]:
 def test_a_runtime_tracing_reviews_hears_of_the_wait_and_the_decision_instead(
     service: _Service,
     spans: InMemorySpanExporter,
+    opened: list[Any],
     reviews: ReviewTracker,
     scope: GuardrailScope,
     stage: GuardrailExecutionStage,
@@ -587,6 +721,7 @@ def test_a_runtime_tracing_reviews_hears_of_the_wait_and_the_decision_instead(
     run, _ = _two_turns(service, scope, stage)
     run.start()
 
+    assert _review_tasks(opened) == []
     (review,) = reviews.pauses
     assert (review.guardrail_name, review.scope, review.stage) == ("pii", scope, stage)
     assert review.checked_at is not None
@@ -611,7 +746,8 @@ def test_a_runtime_tracing_reviews_hears_of_the_wait_and_the_decision_instead(
         "fine",
     )
     assert outcome.task_id == 7
-    assert _escalate_spans(spans) == []
+    assert _named(spans.get_finished_spans(), "Escalate") == []
+    assert _review_tasks(spans) == []
 
 
 def test_a_runtime_tracing_reviews_hears_of_a_reject(
@@ -651,9 +787,8 @@ def test_a_runtime_tracing_reviews_tells_the_reviews_of_one_node_apart(
     first, second = (review.checked_at for review in reviews.pauses)
     assert first != second
     # The last pass replays the first decision before deciding the second.
-    decided = [review.checked_at for review, _ in reviews.decisions]
-    assert set(decided) == {first, second}
-    assert decided[-1] == second
+    decided = [(review.checked_at, o.fresh) for review, o in reviews.decisions]
+    assert decided == [(first, True), (first, False), (second, True)]
 
 
 def test_the_reviews_of_one_node_are_told_apart_when_the_clock_reads_the_same(
@@ -765,8 +900,11 @@ def test_an_escalation_checks_the_result_an_earlier_reviewer_edited(
 
 
 @pytest.mark.parametrize("stage", [_PRE, _POST], ids=["input", "output"])
-def test_one_node_reviewing_two_tool_calls_records_two_action_spans(
-    service: _Service, spans: InMemorySpanExporter, stage: GuardrailExecutionStage
+def test_one_node_reviewing_two_tool_calls_completes_each_review_task_once(
+    service: _Service,
+    spans: InMemorySpanExporter,
+    opened: list[Any],
+    stage: GuardrailExecutionStage,
 ) -> None:
     service.failing_each = {"pii"}
     run = _Run(
@@ -780,11 +918,114 @@ def test_one_node_reviewing_two_tool_calls_records_two_action_spans(
         _escalating("pii", _TOOL, stage),
     )
     run.start()
+    (first,) = _review_tasks(opened)
 
     run.answer(_APPROVE)
+
+    # The first is completed while the second waits.
+    assert [s.context.span_id for s in _review_tasks(spans)] == [first.context.span_id]
+    (second,) = [
+        s for s in _review_tasks(opened) if s.context.span_id != first.context.span_id
+    ]
+
     run.answer(_APPROVE)
 
-    assert len(_escalate_spans(spans)) == 2
+    assert [s.context.span_id for s in _review_tasks(spans)] == [
+        first.context.span_id,
+        second.context.span_id,
+    ]
+
+
+class _AskFirst(GuardrailAction):
+    """A custom action that pauses the run and notes no outcome of its own."""
+
+    pauses_run: ClassVar[bool] = True
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        interrupt({"review": guardrail_name, "data": data})
+        return None
+
+
+def _two_calls(service: _Service, action: Any) -> _Run:
+    service.failing_each = {"pii"}
+    return _Run(
+        _model(
+            AIMessage(
+                "looking",
+                tool_calls=[_call("a@b.com", "c1"), _call("c@d.com", "c2")],
+            )
+        ),
+        [_lookup([])],
+        list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[_TOOL],
+                action=action,
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+                tools=["lookup"],
+                stage=_PRE,
+            )
+        ),
+    )
+
+
+def _answer_without_an_id(run: _Run, value: Any) -> None:
+    assert len(run.pending()) == 1
+    asyncio.run(run.graph.ainvoke(Command(resume=value), run.config))
+
+
+@pytest.mark.parametrize(
+    ("action", "answer"),
+    [
+        (_AskFirst(), _Run.answer),
+        (EscalateAction(app_name="app"), _answer_without_an_id),
+    ],
+    ids=["custom-action", "escalate-answered-without-an-id"],
+)
+def test_each_review_task_of_one_node_is_completed_once_whatever_the_action(
+    service: _Service,
+    spans: InMemorySpanExporter,
+    opened: list[Any],
+    action: Any,
+    answer: Callable[[_Run, Any], Any],
+) -> None:
+    run = _two_calls(service, action)
+    run.start()
+    (first,) = _review_tasks(opened)
+
+    answer(run, _APPROVE)
+
+    assert [s.context.span_id for s in _review_tasks(spans)] == [first.context.span_id]
+    answer(run, _APPROVE)
+
+    ended = _review_tasks(spans)
+    assert len(ended) == 2
+    assert ended[0].context.span_id == first.context.span_id
+    assert ended[1].context.span_id != first.context.span_id
+
+
+class _DecideAlone(GuardrailAction):
+    """May pause the run, but decides this time without asking anyone."""
+
+    pauses_run: ClassVar[bool] = True
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        return None
+
+
+def test_an_action_that_decides_without_a_review_writes_no_review_task(
+    service: _Service, spans: InMemorySpanExporter, opened: list[Any]
+) -> None:
+    run = _two_calls(service, _DecideAlone())
+
+    done = run.start()
+
+    assert "__interrupt__" not in done
+    assert _review_tasks(opened) == []
 
 
 def test_an_answer_is_reviewed_before_its_tool_calls(service: _Service) -> None:
@@ -1014,19 +1255,6 @@ def test_reviewed_arguments_reach_every_form_the_model_is_sent() -> None:
     assert blocks[1]["input"] == {"query": "x"}
     raw = reviewed.additional_kwargs["tool_calls"][0]["function"]["arguments"]
     assert json.loads(raw) == {"query": "x"}
-
-
-def test_a_rejected_escalation_records_an_error_span(
-    service: _Service, spans: InMemorySpanExporter
-) -> None:
-    run, _ = _two_turns(service, _TOOL, _PRE)
-    run.start()
-
-    with pytest.raises(AgentRuntimeError):
-        run.answer(_REJECT)
-
-    (span,) = _escalate_spans(spans)
-    assert span.status.status_code == StatusCode.ERROR
 
 
 class _Redact(GuardrailAction):
