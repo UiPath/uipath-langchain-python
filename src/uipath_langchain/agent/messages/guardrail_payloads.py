@@ -37,6 +37,7 @@ _NOT_TEXT = frozenset(
         "server_tool_result",
         "function_call",
         "reasoning",
+        "reasoning_content",
         "thinking",
         "redacted_thinking",
     }
@@ -65,6 +66,9 @@ def _parts(message: BaseMessage) -> list[_Part]:
             parts.append(_Part(message, index, part, True))
         elif isinstance(part, dict):
             kind = part.get("type")
+            wrapped = part.get("value")
+            if kind == "non_standard" and isinstance(wrapped, dict):
+                kind = wrapped.get("type")
             if kind in _NOT_TEXT:
                 continue
             text = part.get("text")
@@ -158,9 +162,14 @@ def input_payload(messages: Sequence[BaseMessage]) -> str:
 def _edited_parts(parts: Sequence[_Part], edited: str) -> list[str] | None:
     """``edited``, the edit of the parts' joined text, split back into one text per part.
 
-    Each part takes back as many lines as it had. None when the number of lines
-    changed, or when a part that can't take an edit was changed.
+    A single part takes the whole edit; of several, each takes back as many lines
+    as it had. None when the number of lines changed, or when a part that can't
+    take an edit was changed.
     """
+    if len(parts) == 1:
+        if edited != parts[0].text and not parts[0].editable:
+            return None
+        return [edited]
     lines = edited.split("\n")
     sizes = [part.text.count("\n") + 1 for part in parts]
     if len(lines) != sum(sizes):
@@ -206,6 +215,46 @@ def apply_input_edit(messages: Sequence[BaseMessage], edited: str) -> bool:
     return True
 
 
+def apply_text_edit(message: MessageT, edited: str) -> MessageT | None:
+    """A copy of the message with an edit of its text written back.
+
+    The message itself when the edit changes nothing; None when it can't be
+    mapped back (see ``_edited_parts``).
+    """
+    if edited == message_text(message):
+        return message
+    reviewed = message.model_copy(deep=True)
+    parts = _read([reviewed])
+    texts = _edited_parts(parts, edited)
+    if texts is None:
+        return None
+    _write(parts, texts)
+    return reviewed
+
+
+def with_tool_calls(message: AIMessage, tool_calls: list[ToolCall]) -> AIMessage:
+    """The message with its tool calls replaced, and nothing else of it lost.
+
+    The provider's own copy of the calls is dropped, so the replaced arguments
+    don't stay in the message.
+    """
+    kept = {
+        key: value
+        for key, value in message.additional_kwargs.items()
+        if key not in ("tool_calls", "function_call")
+    }
+    rebuilt = replace_tool_calls(
+        message.model_copy(update={"additional_kwargs": kept}), tool_calls
+    )
+    return rebuilt.model_copy(
+        update={
+            "name": message.name,
+            "usage_metadata": message.usage_metadata,
+            "invalid_tool_calls": message.invalid_tool_calls,
+        }
+    )
+
+
 def apply_answer_edit(answer: AIMessage, edited: str) -> AIMessage | None:
     """The answer with an edit of ``answer_payload(answer)`` written back.
 
@@ -216,14 +265,8 @@ def apply_answer_edit(answer: AIMessage, edited: str) -> AIMessage | None:
     if edited == answer_payload(answer):
         return answer
     calls = _args_by_call(answer)
-    reviewed = answer.model_copy(deep=True)
-    parts = _read([reviewed])
     if not calls:
-        texts = _edited_parts(parts, edited)
-        if texts is None:
-            return None
-        _write(parts, texts)
-        return reviewed
+        return apply_text_edit(answer, edited)
     *text_lines, args_line = edited.split("\n")
     try:
         args = json.loads(args_line)
@@ -235,15 +278,13 @@ def apply_answer_edit(answer: AIMessage, edited: str) -> AIMessage | None:
         or not all(isinstance(a, dict) for a in args)
     ):
         return None
-    if parts or text_lines:
-        texts = _edited_parts(parts, "\n".join(text_lines))
-        if texts is None:
-            return None
-        _write(parts, texts)
+    reviewed = apply_text_edit(answer, "\n".join(text_lines))
+    if reviewed is None:
+        return None
     tool_calls: list[ToolCall] = list(reviewed.tool_calls)
     for (position, original), new in zip(calls, args, strict=True):
         if new != original:
             tool_calls[position] = {**tool_calls[position], "args": new}
     if tool_calls == reviewed.tool_calls:
         return reviewed
-    return replace_tool_calls(reviewed, tool_calls)
+    return with_tool_calls(reviewed, tool_calls)

@@ -31,6 +31,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from opentelemetry import context as otel_context
 from opentelemetry import trace
+from pydantic import TypeAdapter
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
@@ -66,7 +67,9 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
+    apply_text_edit,
     input_payload,
+    message_text,
     tool_call_args,
 )
 
@@ -242,6 +245,56 @@ def _apply_text_modification(
 def _model_input_text(messages: Sequence[BaseMessage]) -> str | None:
     """The input the model answered, from the messages before its answer."""
     return input_payload(messages) or None
+
+
+_STRUCTURED_PREFIX = "Returning structured response: "
+
+
+def _answered_calls_update(
+    state: Mapping[str, Any], answer: AIMessage, reviewed: AIMessage
+) -> dict[str, Any] | None:
+    """The state update for edited calls the model's turn already answered.
+
+    A structured-output call is answered in the model's turn: its parsed value is
+    the ``structured_response``, and a tool message returns it. Both are rebuilt
+    from the edited arguments. None when an answered call's edit can't be applied.
+    """
+    original = {call["id"]: call["args"] for call in answer.tool_calls}
+    edited = {
+        call["id"]: call["args"]
+        for call in reviewed.tool_calls
+        if original.get(call["id"]) != call["args"]
+    }
+    messages = list(state.get("messages", []))
+    position = next(
+        (i for i, m in enumerate(messages) if m is answer or m.id == answer.id), None
+    )
+    answered = [
+        m
+        for m in messages[(position or 0) + 1 :]
+        if isinstance(m, ToolMessage) and m.tool_call_id in edited
+    ]
+    if not answered:
+        return {}
+    structured = state.get("structured_response")
+    if structured is None or len(answered) != 1:
+        return None
+    args = edited[answered[0].tool_call_id]
+    try:
+        rebuilt = (
+            args
+            if isinstance(structured, dict)
+            else TypeAdapter(type(structured)).validate_python(args)
+        )
+    except Exception:
+        logger.warning("The edited structured response doesn't fit its schema.")
+        return None
+    update: dict[str, Any] = {"structured_response": rebuilt}
+    if answered[0].content == f"{_STRUCTURED_PREFIX}{structured}":
+        update["messages"] = [
+            answered[0].model_copy(update={"content": f"{_STRUCTURED_PREFIX}{rebuilt}"})
+        ]
+    return update
 
 
 class BuiltInGuardrailMiddlewareMixin:
@@ -1837,16 +1890,25 @@ class BuiltInGuardrailMiddlewareMixin:
                     component=component_label(scope),
                     input_payload=json.dumps(input_text) if input_text else None,
                 )
-        if not isinstance(modified_text, str) or modified_text == payload:
+        if modified_text is None or modified_text == payload:
             return done
         reviewed = None
-        if payload == (answer_payload(answer) or NO_TEXT_PLACEHOLDER):
+        if not isinstance(modified_text, str):
+            pass
+        elif payload == (answer_payload(answer) or NO_TEXT_PLACEHOLDER):
             reviewed = apply_answer_edit(answer, modified_text)
+        elif violation.get("has_text") and payload == message_text(answer):
+            # Saved by a version whose check read the answer's text alone.
+            reviewed = apply_text_edit(answer, modified_text)
         if reviewed is None:
             raise self._unapplied_edit("model's answer")
         if reviewed is answer:
             return done
-        return {"messages": [reviewed], **done}
+        answered = _answered_calls_update(state, answer, reviewed)
+        if answered is None:
+            raise self._unapplied_edit("model's answer")
+        messages = [reviewed, *answered.pop("messages", [])]
+        return {**answered, "messages": messages, **done}
 
     def _violation_now(
         self,
@@ -1973,12 +2035,15 @@ class BuiltInGuardrailMiddlewareMixin:
                 if text:
                     _apply_text_modification(messages, text, modified_text)
                 return
-            if not text or not isinstance(modified_text, str) or modified_text == text:
+            if modified_text is None or modified_text == payload:
                 return
             if llm_output:
                 raise self._unapplied_edit("model's answer")
-            if self._reviewed_other_text(payload) or not apply_input_edit(
-                messages, modified_text
+            if (
+                not text
+                or not isinstance(modified_text, str)
+                or self._reviewed_other_text(payload)
+                or not apply_input_edit(messages, modified_text)
             ):
                 raise self._unapplied_edit("model's input")
 

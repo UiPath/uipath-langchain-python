@@ -15,9 +15,11 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
+    apply_text_edit,
     input_payload,
     message_text,
     new_input,
+    with_tool_calls,
 )
 
 
@@ -158,6 +160,35 @@ class TestMessageText:
         )
 
 
+class TestReasoning:
+    def test_bedrock_reasoning_is_skipped(self) -> None:
+        answer = AIMessage(
+            [
+                {
+                    "type": "reasoning_content",
+                    "reasoning_content": {"text": "jane@x.com", "signature": "s"},
+                },
+                {"type": "text", "text": "Done."},
+            ]
+        )
+
+        assert answer_payload(answer) == "Done."
+
+    def test_reasoning_wrapped_as_non_standard_is_skipped(self) -> None:
+        wrapped = {
+            "type": "non_standard",
+            "value": {"type": "thinking", "thinking": "jane@x.com", "signature": "s"},
+        }
+        answer = AIMessage([wrapped, {"type": "text", "text": "Done."}])
+
+        assert answer_payload(answer) == "Done."
+
+    def test_another_non_standard_part_is_read_as_its_json(self) -> None:
+        part = {"type": "non_standard", "value": {"type": "citation", "title": "x"}}
+
+        assert message_text(HumanMessage([part])) == json.dumps(part)
+
+
 class TestApplyInputEdit:
     def test_each_new_message_takes_back_its_own_lines(self) -> None:
         messages = _turn("Jane is jane@x.com", "John is john@x.com")
@@ -207,6 +238,13 @@ class TestApplyInputEdit:
 
         assert apply_input_edit(messages, "Jane\nJohn")
 
+    def test_a_single_message_takes_any_number_of_lines(self) -> None:
+        messages: list[BaseMessage] = [HumanMessage("Hello\nmail jane@x.com")]
+
+        assert apply_input_edit(messages, "Hello, mail [email]")
+
+        assert messages[0].content == "Hello, mail [email]"
+
 
 class TestApplyAnswerEdit:
     def test_an_answer_without_tool_calls_takes_the_edit_as_its_text(self) -> None:
@@ -217,6 +255,14 @@ class TestApplyAnswerEdit:
         assert reviewed is not None
         assert (reviewed.content, reviewed.id) == ("Write to [email]", "a1")
         assert answer.content == "Write to jane@x.com"
+
+    def test_a_single_text_part_takes_any_number_of_lines(self) -> None:
+        answer = AIMessage("Sure.\nMail jane@x.com", tool_calls=_calls({"to": "a"}))
+
+        reviewed = apply_answer_edit(answer, 'I can\'t share that.\n[{"to": "a"}]')
+
+        assert reviewed is not None
+        assert reviewed.text == "I can't share that."
 
     def test_the_last_line_goes_back_to_the_calls_in_order(self) -> None:
         answer = AIMessage(
@@ -270,3 +316,39 @@ class TestApplyAnswerEdit:
         answer = AIMessage("Hi", tool_calls=_calls({"query": "José"}))
 
         assert apply_answer_edit(answer, answer_payload(answer)) is answer
+
+
+class TestApplyTextEdit:
+    def test_the_edit_goes_to_a_copy(self) -> None:
+        message = AIMessage("Mail jane@x.com", id="a1")
+
+        reviewed = apply_text_edit(message, "Mail [email]")
+
+        assert reviewed is not None and reviewed is not message
+        assert (reviewed.content, reviewed.id) == ("Mail [email]", "a1")
+        assert message.content == "Mail jane@x.com"
+
+    def test_an_edit_of_parts_read_as_json_is_not_applied(self) -> None:
+        message = HumanMessage([{"type": "citation", "title": "jane@x.com"}])
+
+        assert apply_text_edit(message, '{"type": "citation"}') is None
+
+
+class TestWithToolCalls:
+    def test_the_providers_copy_of_the_calls_is_dropped(self) -> None:
+        raw = [{"id": "c0", "function": {"arguments": '{"to": "jane@x.com"}'}}]
+        answer = AIMessage(
+            "",
+            tool_calls=_calls({"to": "jane@x.com"}),
+            additional_kwargs={"tool_calls": raw, "refusal": None},
+            usage_metadata={"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+            name="agent",
+            id="a1",
+        )
+
+        rebuilt = with_tool_calls(answer, [{**answer.tool_calls[0], "args": {}}])
+
+        assert rebuilt.additional_kwargs == {"refusal": None}
+        assert rebuilt.tool_calls[0]["args"] == {}
+        assert (rebuilt.id, rebuilt.name) == ("a1", "agent")
+        assert rebuilt.usage_metadata == answer.usage_metadata

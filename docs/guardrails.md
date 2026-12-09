@@ -47,10 +47,17 @@ Because the input check reads only what is new, a chat history passed in as the 
 
 A reviewer's edit (an approved escalation, or what a custom action returns) goes back onto what was checked:
 
-- **Input:** each message takes back as many lines as it had.
-- **Output:** the lines before the last go back to the answer's text, and the last line, the JSON list of arguments, goes back to the tool calls in order.
+- **Input:** a single message takes the whole edit. Of several, each takes back as many lines as it had.
+- **Output:** the lines before the last go back to the answer's text, and the last line, the JSON list of arguments, goes back to the tool calls in order. An edit of a structured-output call (such as `end_execution`) becomes the agent's structured response.
 
-An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when it adds or removes lines, changes a part read as JSON, or its last line isn't a JSON list with one object per tool call. The run ends with `TERMINATION_ESCALATION_ERROR` after an escalation, and `TERMINATION_GUARDRAIL_ERROR` after a custom action.
+An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when:
+
+- it adds or removes lines across several messages;
+- it changes a part read as JSON;
+- its last line isn't a JSON list with one object per tool call;
+- an edited structured response doesn't fit its schema.
+
+The run ends with `TERMINATION_ESCALATION_ERROR` after an escalation, and `TERMINATION_GUARDRAIL_ERROR` after a custom action.
 
 ### When a check cannot run
 

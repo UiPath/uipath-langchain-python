@@ -7,9 +7,11 @@ from unittest.mock import patch
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from pydantic import BaseModel
 from uipath.core.guardrails import (
     GuardrailScope,
     GuardrailValidationResult,
@@ -21,7 +23,10 @@ from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErr
 from uipath_langchain.guardrails import GuardrailExecutionStage
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
 from uipath_langchain.guardrails.middlewares import UiPathPIIDetectionMiddleware, _base
-from uipath_langchain.guardrails.middlewares._verdicts import _acting_on
+from uipath_langchain.guardrails.middlewares._verdicts import (
+    _OUTPUT_ACTIONS_KEY,
+    _acting_on,
+)
 from uipath_langchain.guardrails.models import GuardrailAction, PIIDetectionEntity
 
 _EMAIL = "jane.doe@example.com"
@@ -58,6 +63,30 @@ class _Rewrite(GuardrailAction):
         self, result: Any, data: Any, guardrail_name: str
     ) -> Any:
         return "[redacted]"
+
+
+class _Returns(GuardrailAction):
+    """Returns the given edit, whatever was checked."""
+
+    def __init__(self, edit: Any) -> None:
+        self.edit = edit
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        return self.edit
+
+
+class _PausingReturns(_Returns):
+    """Acts on the saved verdict, as an escalation does."""
+
+    pauses_run = True
+
+
+class end_execution(BaseModel):
+    """The agent's final answer."""
+
+    contact: str
 
 
 def _ended_run(error: AgentRuntimeError) -> bool:
@@ -287,3 +316,133 @@ class TestSavedVerdicts:
             middleware._check_messages(messages, scope=GuardrailScope.LLM, stage=_PRE)
 
         assert messages[0].content == "mail [email]"
+
+
+class TestEditsThatCannotBeWrittenBack:
+    async def test_an_input_edit_that_is_not_text_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call("Jane")]))
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await _run(model, _pii(_PRE, _Returns({"query": "[email]"})))
+
+        assert _ended_run(raised.value)
+        assert model.seen == ["find Jane"]
+
+    async def test_an_output_edit_that_is_not_text_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call(_EMAIL)]))
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await _run(model, _pii(_POST, _Returns([{"query": "[email]"}])))
+
+        assert _ended_run(raised.value)
+
+    def test_an_edit_of_the_no_text_placeholder_ends_the_run(self) -> None:
+        middleware = _middleware(_PRE, _Returns("[email]"))
+        messages: list[BaseMessage] = [HumanMessage("")]
+
+        with patch.object(middleware, "_evaluated", return_value=_failed_result()):
+            with pytest.raises(AgentRuntimeError) as raised:
+                middleware._check_messages(
+                    messages,
+                    scope=GuardrailScope.LLM,
+                    stage=_PRE,
+                    attachments=[_attachment()],
+                )
+
+        assert _ended_run(raised.value)
+
+    def test_a_text_verdict_saved_before_tool_calls_were_checked_still_applies(
+        self,
+    ) -> None:
+        middleware = _middleware(_POST, _PausingReturns("Mailing [email]"))
+        answer = AIMessage(f"Mailing {_EMAIL}", tool_calls=[_call(_EMAIL)], id="a1")
+        saved = {
+            "result": _FAILED,
+            "payload": f"Mailing {_EMAIL}",
+            "has_text": True,
+            "message_id": "a1",
+        }
+        state = {
+            "messages": [HumanMessage("mail Jane"), answer],
+            _OUTPUT_ACTIONS_KEY: {"hook": saved},
+        }
+
+        update = middleware._run_output_action(state, "hook")
+
+        assert update is not None
+        reviewed = update["messages"][0]
+        assert reviewed.text == "Mailing [email]"
+        assert reviewed.tool_calls[0]["args"] == {"query": _EMAIL}
+
+
+class TestStructuredOutput:
+    async def _run_structured(
+        self, action: GuardrailAction, response_format: Any
+    ) -> dict[str, Any]:
+        answer = AIMessage(
+            "",
+            tool_calls=[
+                {"name": "end_execution", "args": {"contact": _EMAIL}, "id": "o1"}
+            ],
+        )
+        agent = create_agent(
+            _model(answer),
+            tools=[lookup],
+            middleware=_pii(_POST, action),
+            response_format=ToolStrategy(response_format),
+        )
+        return await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
+
+    @pytest.mark.parametrize(
+        ("response_format", "expected"),
+        [
+            (end_execution, end_execution(contact="[email]")),
+            (
+                {
+                    "title": "end_execution",
+                    "type": "object",
+                    "properties": {"contact": {"type": "string"}},
+                },
+                {"contact": "[email]"},
+            ),
+        ],
+        ids=["model", "json-schema"],
+    )
+    async def test_an_edit_of_the_structured_answer_is_the_response(
+        self, checked: list[str], response_format: Any, expected: Any
+    ) -> None:
+        result = await self._run_structured(_Redact(), response_format)
+
+        assert result["structured_response"] == expected
+        returned = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert [m.content for m in returned] == [
+            f"Returning structured response: {expected}"
+        ]
+
+    async def test_an_edit_that_does_not_fit_the_schema_ends_the_run(
+        self, checked: list[str]
+    ) -> None:
+        with pytest.raises(AgentRuntimeError) as raised:
+            await self._run_structured(
+                _Returns(json.dumps([{"contact": 5}])), end_execution
+            )
+
+        assert _ended_run(raised.value)
+
+
+def _failed_result() -> GuardrailValidationResult:
+    return GuardrailValidationResult.model_validate(_FAILED)
+
+
+def _attachment() -> Any:
+    from uipath.platform.guardrails import GuardrailAttachment
+
+    return GuardrailAttachment(
+        id="0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60",
+        file_name="a.pdf",
+        mime_type="application/pdf",
+    )
