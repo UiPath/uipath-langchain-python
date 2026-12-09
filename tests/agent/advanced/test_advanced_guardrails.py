@@ -683,6 +683,41 @@ def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) ->
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}))
 
 
+def test_llm_checks_read_a_delegation_a_tool_call_and_their_results(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        [_task("brief for the subagent"), _lookup("weather")],
+        _lookup_tool(calls),
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    assert (
+        json.dumps(
+            [
+                {
+                    "description": "brief for the subagent",
+                    "subagent_type": "general-purpose",
+                }
+            ]
+        )
+        in llm
+    )
+    assert json.dumps([{"query": "weather"}]) in llm
+    assert "result for weather" in llm  # the subagent's next input
+    assert llm.count("hi") == 1  # the user's message isn't read again
+
+
+def test_llm_output_checks_the_structured_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    _run_structured([_guardrail("llm", ["Llm"], _LOG)], {"reply": f"mail {_FLAG}"})
+
+    assert ("Llm", json.dumps([{"reply": f"mail {_FLAG}"}])) in evaluated
+
+
 def test_agent_post_checks_a_structured_answer(
     evaluated: list[tuple[str, str]],
 ) -> None:
@@ -882,7 +917,7 @@ def _no_verdict_at(
         (GuardrailScope.LLM, _PRE, 0),
         (GuardrailScope.TOOL, _PRE, 0),
         (GuardrailScope.TOOL, _POST, 1),
-        (GuardrailScope.LLM, _POST, 1),
+        (GuardrailScope.LLM, _POST, 0),
         (GuardrailScope.AGENT, _POST, 1),
     ],
     ids=lambda value: getattr(value, "value", value),

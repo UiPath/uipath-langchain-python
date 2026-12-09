@@ -1661,8 +1661,9 @@ def test_an_llm_input_edit_of_what_a_held_result_adds_goes_into_the_held_result(
         stage=_PRE,
     )
     key = _held_results._held_key("c1")
+    # The added message is the only new text, so the edit maps back to it.
     held: dict[str, Any] = {
-        "content": "result for x",
+        "content": "",
         "version": 0,
         "seen": {"pii_tool_output_action": 0},
         "visited": [],

@@ -853,7 +853,9 @@ class TestMessageHooks:
         await call_model_hook(middleware, state, reply)
 
         (call,) = evaluate.call_args_list
-        assert call.args[0] == "Analyzing the second file."
+        assert call.args[0] == (
+            f'Analyzing the second file.\n[{{"attachments": [{{"ID": "{_OTHER_ID}"}}]}}]'
+        )
         assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
 
     async def test_llm_post_finds_files_held_outside_the_model_request(
@@ -1454,7 +1456,7 @@ class TestAgentRun:
             {"messages": [HumanMessage(content="Is this a CV?")]}
         )
 
-        assert len(evaluate.call_args_list) == 7
+        assert len(evaluate.call_args_list) == 8
         for call in evaluate.call_args_list:
             assert len(call.args) == 2
             assert call.args[1] is middleware._guardrail

@@ -1015,7 +1015,7 @@ class TestRealAgent:
 
         self._assert_well_formed(spans)
         assert len(_named(spans, "LLM input guardrail check")) == 2
-        assert len(_named(spans, "LLM output guardrail check")) == 1
+        assert len(_named(spans, "LLM output guardrail check")) == 2
         assert len(_named(spans, "Tool input guardrail check")) == 2
         assert len(_named(spans, "Tool output guardrail check")) == 2
         for container in _named(spans, "LLM input guardrail check"):
@@ -1074,7 +1074,7 @@ class TestRealAgent:
             *_named(spans, "LLM input guardrail check"),
             *_named(spans, "LLM output guardrail check"),
         ]
-        assert len(containers) == 3
+        assert len(containers) == 4
         for container in containers:
             assert container.parent is not None
             assert by_id[container.parent.span_id].name == "model"

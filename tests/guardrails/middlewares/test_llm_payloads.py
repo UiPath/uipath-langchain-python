@@ -1,0 +1,188 @@
+"""LLM checks read the model's new input and its answer, tool calls included."""
+
+import json
+from collections.abc import Iterator, Sequence
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from uipath.core.guardrails import (
+    GuardrailScope,
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
+from uipath.platform.guardrails.decorators import BlockAction, LogAction
+
+from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.guardrails import GuardrailExecutionStage
+from uipath_langchain.guardrails.enums import PIIDetectionEntityType
+from uipath_langchain.guardrails.middlewares import UiPathPIIDetectionMiddleware, _base
+from uipath_langchain.guardrails.models import GuardrailAction, PIIDetectionEntity
+
+_EMAIL = "jane.doe@example.com"
+_PRE = GuardrailExecutionStage.PRE
+_POST = GuardrailExecutionStage.POST
+
+
+class _Model(GenericFakeChatModel):
+    """Answers from a script and records what each call receives."""
+
+    seen: list[str] = []
+    inputs: list[list[str]] = []
+
+    def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> "_Model":
+        return self
+
+    def _generate(self, messages: list[Any], *args: Any, **kwargs: Any) -> Any:
+        self.seen.append(str(messages[-1].content))
+        self.inputs.append([str(m.content) for m in messages])
+        return super()._generate(messages, *args, **kwargs)
+
+
+class _Redact(GuardrailAction):
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        return str(data).replace(_EMAIL, "[email]")
+
+
+@tool
+def lookup(query: str) -> str:
+    """Look someone up."""
+    return f"{query} is {_EMAIL}" if query != "John" else "john.roe@example.com"
+
+
+def _call(query: str, call_id: str = "c1") -> dict[str, Any]:
+    return {"name": "lookup", "args": {"query": query}, "id": call_id}
+
+
+def _model(*answers: AIMessage) -> _Model:
+    return _Model(messages=iter([*answers, AIMessage("done")]), seen=[], inputs=[])
+
+
+def _pii(stage: GuardrailExecutionStage, action: GuardrailAction) -> list[Any]:
+    return list(
+        UiPathPIIDetectionMiddleware(
+            scopes=[GuardrailScope.LLM],
+            action=action,
+            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            stage=stage,
+        )
+    )
+
+
+@pytest.fixture
+def checked() -> Iterator[list[str]]:
+    """The payload of every evaluation; an email in it fails the check."""
+    payloads: list[str] = []
+
+    def evaluate(self: Any, data: Any, *args: Any, **kwargs: Any) -> Any:
+        payloads.append(data)
+        failed = _EMAIL in str(data)
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="email" if failed else "",
+        )
+
+    with patch.object(
+        _base.BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    ):
+        yield payloads
+
+
+async def _run(model: _Model, middleware: list[Any]) -> dict[str, Any]:
+    agent = create_agent(model, tools=[lookup], middleware=middleware)
+    return await agent.ainvoke({"messages": [HumanMessage("find Jane")]})
+
+
+class TestOutput:
+    async def test_an_answer_that_only_calls_tools_is_checked_as_their_arguments(
+        self, checked: list[str]
+    ) -> None:
+        await _run(
+            _model(AIMessage("", tool_calls=[_call(_EMAIL)])), _pii(_POST, LogAction())
+        )
+
+        assert checked == [json.dumps([{"query": _EMAIL}]), "done"]
+
+    async def test_the_answers_text_is_checked_first(self, checked: list[str]) -> None:
+        await _run(
+            _model(AIMessage("Looking her up.", tool_calls=[_call("Jane")])),
+            _pii(_POST, LogAction()),
+        )
+
+        assert checked[0] == 'Looking her up.\n[{"query": "Jane"}]'
+
+    async def test_a_block_on_the_arguments_stops_the_tool(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call(_EMAIL)]))
+
+        with pytest.raises(AgentRuntimeError):
+            await _run(model, _pii(_POST, BlockAction()))
+
+        assert model.seen == ["find Jane"]  # the model was never called again
+
+    async def test_an_edit_of_a_tool_call_answer_is_not_applied(
+        self, checked: list[str]
+    ) -> None:
+        result = await _run(
+            _model(AIMessage("", tool_calls=[_call(_EMAIL)])), _pii(_POST, _Redact())
+        )
+
+        call = next(m for m in result["messages"] if getattr(m, "tool_calls", None))
+        assert call.tool_calls[0]["args"] == {"query": _EMAIL}
+
+
+class TestInput:
+    async def test_after_a_tool_call_only_its_result_is_read(
+        self, checked: list[str]
+    ) -> None:
+        await _run(
+            _model(AIMessage("", tool_calls=[_call("Jane")])), _pii(_PRE, LogAction())
+        )
+
+        assert checked == ["find Jane", f"Jane is {_EMAIL}"]
+
+    async def test_parallel_results_are_read_together(self, checked: list[str]) -> None:
+        await _run(
+            _model(AIMessage("", tool_calls=[_call("Jane"), _call("John", "c2")])),
+            _pii(_PRE, LogAction()),
+        )
+
+        assert checked == ["find Jane", f"Jane is {_EMAIL}\njohn.roe@example.com"]
+
+    async def test_a_block_on_a_tool_result_stops_the_next_model_call(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call("Jane")]))
+
+        with pytest.raises(AgentRuntimeError):
+            await _run(model, _pii(_PRE, BlockAction()))
+
+        assert model.seen == ["find Jane"]
+
+    async def test_an_edit_of_the_one_new_result_is_what_the_model_reads(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call("Jane")]))
+
+        await _run(model, _pii(_PRE, _Redact()))
+
+        assert model.seen == ["find Jane", "Jane is [email]"]
+
+    async def test_an_edit_across_several_new_results_is_not_applied(
+        self, checked: list[str]
+    ) -> None:
+        model = _model(AIMessage("", tool_calls=[_call("Jane"), _call("John", "c2")]))
+
+        await _run(model, _pii(_PRE, _Redact()))
+
+        assert f"Jane is {_EMAIL}" in model.inputs[1]
+        assert checked[1] == f"Jane is {_EMAIL}\njohn.roe@example.com"

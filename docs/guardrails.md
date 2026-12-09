@@ -34,6 +34,15 @@ agent = create_agent(
 )
 ```
 
+### What an LLM check reads
+
+| Check | What it reads |
+|---|---|
+| LLM input, before each model call | Everything new since the model's last answer, in one request: the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
+| LLM output, after each model call | The answer's text, then the JSON list of its tool calls' arguments on a line of its own. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
+
+A reviewer's edit (an approved escalation, or what a custom action returns) is applied when the check read one message's text: a single new input message, or an answer without tool calls. Otherwise the content goes on as it was.
+
 ### When a check cannot run
 
 A middleware guardrail that cannot give a verdict ends the run. It never lets the content through unchecked, as on low-code agents.

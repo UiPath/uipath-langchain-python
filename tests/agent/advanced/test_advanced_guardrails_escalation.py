@@ -732,13 +732,13 @@ def _edit(text: str) -> dict[str, Any]:
     }
 
 
-def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
+def _llm_and_tool_run(scopes: list[list[str]]) -> _LeakRun:
     run = _LeakRun([_ai(_call("lookup", "x", "c1"))])
     run.graph = create_advanced_agent(
         model=run.model,
         tools=_leak_tools(run.calls),
         middleware=build_advanced_agent_guardrails(
-            [_pii(["Llm"]), _pii(["Tool"])],  # LLM first in agent.json
+            [_pii(scope) for scope in scopes],
             [
                 StructuredTool.from_function(
                     func=lambda query: "", name="lookup", description="x"
@@ -747,6 +747,22 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
         ).main,
     )
     run.graph.checkpointer = InMemorySaver()
+    return run
+
+
+def test_an_llm_input_check_listed_first_reviews_a_held_tool_output() -> None:
+    run = _llm_and_tool_run([["Llm"], ["Tool"]])
+    result = run.start()
+    first = result["__interrupt__"][0].value.data
+
+    assert first["ExecutionStage"] == "PreExecution"  # the model's input, first
+    result = run.resume(_edit("redacted"))
+    assert "__interrupt__" not in result  # the Tool guardrail checked the edit again
+    assert run.model.seen[-1] == "redacted"
+
+
+def test_a_tool_output_listed_first_is_reviewed_before_the_model_input_check() -> None:
+    run = _llm_and_tool_run([["Tool"], ["Llm"]])
     result = run.start()
     first = result["__interrupt__"][0].value.data
 
@@ -754,6 +770,7 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
     assert first["Component"] == "lookup"
     result = run.resume(_edit("redacted"))
     assert "__interrupt__" not in result  # the model input check read the edit
+    assert run.model.seen[-1] == "redacted"
 
 
 def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
@@ -971,7 +988,9 @@ def test_a_reject_is_read_though_the_check_would_pass_on_resume(
 
     assert exc.value.error_info.code.endswith("TERMINATION_GUARDRAIL_VIOLATION")
     assert len(seen) == checks
-    assert run.calls.get("lookup", []) == (["a"] if stage == "post" else [])
+    # The LLM output check reviews the tool call itself, so a Reject stops the tool.
+    ran = scope == "Tool" and stage == "post"
+    assert run.calls.get("lookup", []) == (["a"] if ran else [])
 
 
 def test_a_log_listed_after_an_escalation_leaves_its_review_alone(
