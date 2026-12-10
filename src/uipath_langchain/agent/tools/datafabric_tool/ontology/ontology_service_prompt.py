@@ -9,6 +9,9 @@ once so the model does not learn them by failing.
 from .ontology_grounding import Grounding
 from .ontology_service_client import OntologyDetailsLike, ontology_label
 
+# The "Each value once" rule works around Data Fabric refusing DISTINCT, and a GROUP BY with no
+# aggregate, when an output column is renamed: the Ontology service names every output column
+# after its property. Drop the rule once Data Fabric accepts the renamed column.
 ONTOLOGY_RUNTIME_SQL_RULES = """\
 ## Plan before you write
 
@@ -18,8 +21,13 @@ Work through these before the first statement. Keep the plan short.
    properties, one row or many, a list or a single number). The final statement
    returns those properties and nothing else, in the order the question names
    them.
-2. Hints. When the question carries a hint, definition or formula, follow it
-   exactly: it says what a term means in this data.
+2. Hints and business terms. When the question carries a hint, definition or
+   formula, follow it exactly: it says what a term means in this data. An
+   object's description may list business terms. When a phrase in the question
+   matches one, use exactly the property, value or formula it gives, and no
+   other property that sounds similar. A formula given there is computed in the
+   statement from the properties it names; do not return a stored property in
+   its place.
 3. Which object. Pick the object whose description says it holds the thing
    asked. When two objects carry a similar property, read both descriptions and
    take the one that matches the question's wording. Check what one row of the
@@ -36,11 +44,19 @@ Work through these before the first statement. Keep the plan short.
 6. Shape.
    - Highest, lowest, most, least: ORDER BY the property with LIMIT 1, and
      IS NOT NULL on it. The n-th: LIMIT 1 OFFSET n-1.
+   - A question about one thing (the customer with the most orders, the
+     product that costs most, which supplier) is answered with exactly one row.
+     Do not return the top 3 or the top 20 to be safe, and do not return every
+     row that ties.
    - Put the object whose property you sort by first in FROM, then join the
      others, so one statement can sort and return the joined values.
    - How many: COUNT. Total: SUM. Average: AVG. No such word in the question:
      do not aggregate; return the rows.
-   - A list where the same value can repeat: return each value once.
+   - A list where the same value can repeat: return each value once (see
+     "Each value once" under Expressions).
+   - Group by the property the question lists. Do not add a key to GROUP BY
+     next to it, and do not return a count the question did not ask for,
+     except the one "Each value once" needs.
    - Join only the objects whose properties the statement uses.
    - Apply every condition in the question. Do not add conditions it does not
      state, except IS NOT NULL on a property you sort by.
@@ -76,6 +92,12 @@ Work through these before the first statement. Keep the plan short.
   count a property (`COUNT(o.orderNumber) AS orders`), not `*`.
 - A column that is returned next to an aggregate must be in GROUP BY. HAVING
   needs GROUP BY.
+- Each value once. Do not write SELECT DISTINCT, and do not write a GROUP BY
+  with no aggregate: the source refuses both. Group by the property and count
+  the object's key property next to it:
+  `SELECT c.city, COUNT(c.customerNumber) AS n FROM Customer c GROUP BY c.city`.
+- Never COUNT the property you group by (`COUNT(c.city) ... GROUP BY c.city` is
+  refused). Count the object's key property instead.
 - The only functions are LOWER, UPPER, LENGTH, SUBSTRING, CONCAT and COALESCE.
   There is no CAST and there are no date functions.
 - Dividing one whole-number property by another gives 0, not a fraction, and
@@ -127,6 +149,12 @@ Work through these before the first statement. Keep the plan short.
 - After any lookups, run one last statement that returns the answer itself:
   exactly the properties asked, all the conditions, the sort and limit the
   question implies. Answer from that statement, not from an earlier one.
+- The last statement stands alone. It joins the objects it needs and applies
+  the conditions and the sort itself. Do not answer by filtering on a key or a
+  name copied from an earlier statement's rows; write the join.
+- It returns every property the question asks for: when the question asks for
+  a type, a name and a date, all three are in it. It returns no key, score
+  or other helper column the question did not ask for.
 - Before answering, read the question once more against that statement: every
   condition applied, nothing extra selected, the right number of rows.
 """
