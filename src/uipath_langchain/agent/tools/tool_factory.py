@@ -27,6 +27,7 @@ from .integration_tool import create_integration_tool
 from .internal_tools import create_internal_tool
 from .ixp_escalation_tool import create_ixp_escalation_tool
 from .process_tool import create_process_tool
+from .utils import stamp_resource_id
 
 logger = getLogger(__name__)
 
@@ -78,6 +79,7 @@ async def create_tools_from_resources(
             resource, llm, agent=agent, run_as_me=run_as_me
         )
         if tool is not None:
+            stamp_resource_id(tool if isinstance(tool, list) else [tool], resource)
             if isinstance(tool, list):
                 tools.extend(tool)
             else:

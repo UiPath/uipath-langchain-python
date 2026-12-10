@@ -22,6 +22,7 @@ from uipath.platform.guardrails.decorators import (
 )
 
 from uipath_langchain.agent.guardrails.types import ExecutionStage
+from uipath_langchain.agent.messages.guardrail_payloads import Payload
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     _VALIDATOR_ALLOWED_STAGES,
 )
@@ -112,7 +113,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         messages: list[BaseMessage],
         scope: GuardrailScope | None = None,
         stage: GuardrailExecutionStage | None = None,
-        input_text: str | None = None,
+        input_text: Payload | None = None,
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,

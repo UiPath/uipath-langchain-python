@@ -36,11 +36,13 @@ from uipath_langchain.agent.attachments.job_attachments import (
     parse_tool_content,
     self_typed,
 )
+from uipath_langchain.agent.messages.guardrail_payloads import (
+    NO_TEXT_PLACEHOLDER as NO_TEXT_PLACEHOLDER,
+)
 
 logger = logging.getLogger(__name__)
 
 JOB_ATTACHMENTS_STATE_KEY = "uipath__job_attachments"
-NO_TEXT_PLACEHOLDER = "[no text content]"
 
 _FILE_BLOCK_TYPES = frozenset({"file", "image"})
 

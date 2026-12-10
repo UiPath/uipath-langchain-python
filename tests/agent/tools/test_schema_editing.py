@@ -1,5 +1,6 @@
 """Tests for the JSON schema editing utilities."""
 
+from copy import deepcopy
 from typing import Any, Optional
 
 import pytest
@@ -502,6 +503,42 @@ class TestObjectStaticValueValidation:
 
 class TestApplyStaticValueToSchemaWithAnyOfUnion:
     """Test cases for applying static values to schemas with anyOf union."""
+
+    @pytest.mark.parametrize(
+        "branches, value",
+        [
+            pytest.param(
+                [{"const": "auto"}, {"const": "manual"}, {"type": "integer"}],
+                "auto",
+                id="nonliteral-branch",
+            ),
+            pytest.param(
+                [{"const": 1}, {"const": 1.5}], True, id="boolean-is-not-a-number"
+            ),
+            pytest.param(
+                [{"const": 1}, {"const": True}, {"type": "null"}],
+                None,
+                id="nullable-mixed-types",
+            ),
+        ],
+    )
+    def test_literal_choice_pinning_leaves_incompatible_union_intact(
+        self, branches: list[dict[str, Any]], value: Any
+    ) -> None:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"mode": {"anyOf": deepcopy(branches)}},
+        }
+
+        apply_static_value_to_schema(
+            schema,
+            json_path="$['mode']",
+            value=value,
+            is_sensitive=False,
+            pin_literal_choices=True,
+        )
+
+        assert schema["properties"]["mode"] == {"anyOf": branches}
 
     def test_apply_static_value_to_schema_with_root_optional_field(self):
         class TestModel(BaseModel):

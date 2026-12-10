@@ -24,7 +24,7 @@ class _State(TypedDict):
 def _governance_handlers(runtime: Any) -> list[GovernanceCallbackHandler]:
     return [
         cb
-        for cb in runtime.delegate.callbacks
+        for cb in runtime.delegate.delegate.callbacks
         if isinstance(cb, GovernanceCallbackHandler)
     ]
 
@@ -69,8 +69,9 @@ class TestEvaluatorWiring:
             runtime_id="rt-1",
             entrypoint="ep",
         )
-        # The resumable runtime wraps the langgraph runtime as ``delegate``.
-        callbacks = runtime.delegate.callbacks  # type: ignore[attr-defined]
+        # The review task runtime wraps the resumable one, which wraps the langgraph
+        # runtime: each as ``delegate``.
+        callbacks = runtime.delegate.delegate.callbacks  # type: ignore[attr-defined]
         assert len(callbacks) == 1
         assert isinstance(callbacks[0], _TraceContextHeadersCallback)
         await factory.dispose()
@@ -87,7 +88,7 @@ class TestEvaluatorWiring:
             entrypoint="ep",
             evaluator=evaluator,
         )
-        callbacks = runtime.delegate.callbacks  # type: ignore[attr-defined]
+        callbacks = runtime.delegate.delegate.callbacks  # type: ignore[attr-defined]
         assert any(isinstance(cb, _TraceContextHeadersCallback) for cb in callbacks)
         handlers = _governance_handlers(runtime)
         assert len(handlers) == 1

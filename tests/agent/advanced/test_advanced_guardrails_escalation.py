@@ -1,10 +1,12 @@
 """Escalate on an advanced agent, main agent and subagent."""
 
 import asyncio
+import json
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -726,19 +728,32 @@ def test_unresolvable_recipient_ends_a_deferred_tool_output_escalation(
 
 
 def _edit(text: str) -> dict[str, Any]:
+    """An approval with an edit, JSON-encoded as the app sends it back."""
+    edited = json.dumps(text)
     return {
         "action": "Approve",
-        "data": {"ReviewedOutputs": text, "ReviewedInputs": text},
+        "data": {"ReviewedOutputs": edited, "ReviewedInputs": edited},
     }
 
 
-def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
+def _edit_object(edited: dict[str, Any]) -> dict[str, Any]:
+    """An approval with an edit of an object, JSON-encoded as the app sends it back."""
+    return {
+        "action": "Approve",
+        "data": {
+            "ReviewedOutputs": json.dumps(edited),
+            "ReviewedInputs": json.dumps(edited),
+        },
+    }
+
+
+def _llm_and_tool_run(scopes: list[list[str]]) -> _LeakRun:
     run = _LeakRun([_ai(_call("lookup", "x", "c1"))])
     run.graph = create_advanced_agent(
         model=run.model,
         tools=_leak_tools(run.calls),
         middleware=build_advanced_agent_guardrails(
-            [_pii(["Llm"]), _pii(["Tool"])],  # LLM first in agent.json
+            [_pii(scope) for scope in scopes],
             [
                 StructuredTool.from_function(
                     func=lambda query: "", name="lookup", description="x"
@@ -747,6 +762,23 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
         ).main,
     )
     run.graph.checkpointer = InMemorySaver()
+    return run
+
+
+def test_an_llm_input_check_listed_first_reviews_a_held_tool_output() -> None:
+    run = _llm_and_tool_run([["Llm"], ["Tool"]])
+    result = run.start()
+    first = result["__interrupt__"][0].value.data
+
+    assert first["ExecutionStage"] == "PreExecution"  # the model's input, first
+    assert json.loads(first["Inputs"]) == {"lookup": f"lookup saw the {_FLAG} value"}
+    result = run.resume(_edit_object({"lookup": "redacted"}))
+    assert "__interrupt__" not in result  # the Tool guardrail checked the edit again
+    assert run.model.seen[-1] == "redacted"
+
+
+def test_a_tool_output_listed_first_is_reviewed_before_the_model_input_check() -> None:
+    run = _llm_and_tool_run([["Tool"], ["Llm"]])
     result = run.start()
     first = result["__interrupt__"][0].value.data
 
@@ -754,6 +786,7 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
     assert first["Component"] == "lookup"
     result = run.resume(_edit("redacted"))
     assert "__interrupt__" not in result  # the model input check read the edit
+    assert run.model.seen[-1] == "redacted"
 
 
 def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
@@ -763,6 +796,75 @@ def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
     run.resume(_edit("mail redacted"))
 
     assert run.model.seen[0] == "mail redacted"
+
+
+def test_an_edit_of_parallel_tool_results_goes_to_each() -> None:
+    run = _llm_and_tool_run([["Llm"]])
+    run.model.messages = iter(
+        [
+            _ai(_call("lookup", "x", "c1"), _call("other", "y", "c2")),
+            *[AIMessage(content="done")] * 5,
+        ]
+    )
+    result = run.start()
+    shown = json.loads(result["__interrupt__"][0].value.data["Inputs"])
+
+    assert shown == {
+        "lookup": f"lookup saw the {_FLAG} value",
+        "other": f"other saw the {_FLAG} value",
+    }
+    result = run.resume(
+        _edit_object({"lookup": "lookup saw a value", "other": "other saw a value"})
+    )
+
+    assert "__interrupt__" not in result
+    assert run.model.seen[-1] == "other saw a value"
+    assert not any(_FLAG in str(m.content) for m in result["messages"])
+
+
+def _structured_run() -> _Run:
+    final = AIMessage(
+        content="",
+        tool_calls=[{"name": "answer", "args": {"reply": f"mail {_FLAG}"}, "id": "a1"}],
+    )
+    run = _Run([final], _escalate(["Llm"], subagents=False))
+    run.graph = create_advanced_agent(
+        model=run.model,
+        middleware=_escalate(["Llm"], subagents=False)[0],
+        response_format=ToolStrategy(
+            {
+                "title": "answer",
+                "type": "object",
+                "properties": {"reply": {"type": "string"}},
+            }
+        ),
+    )
+    run.graph.checkpointer = InMemorySaver()
+    return run
+
+
+def test_an_edit_of_the_structured_answer_is_the_agents_output() -> None:
+    run = _structured_run()
+    result = run.start()
+    shown = result["__interrupt__"][0].value.data["Outputs"]
+
+    assert json.loads(shown) == {"answer": {"reply": f"mail {_FLAG}"}}
+    result = run.resume(_edit_object({"answer": {"reply": "mail redacted"}}))
+
+    assert "__interrupt__" not in result
+    assert result["structured_response"] == {"reply": "mail redacted"}
+    assert not any(_FLAG in str(m.content) for m in result["messages"])
+
+
+def test_an_edit_of_the_structured_answer_that_breaks_it_ends_the_run() -> None:
+    run = _structured_run()
+    run.start()
+    edit = _edit("mail redacted")
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        run.resume(edit)
+
+    assert "doesn't map back" in str(raised.value.error_info.detail)
 
 
 def test_a_blocked_message_stays_blocked_when_another_follows() -> None:
@@ -971,7 +1073,9 @@ def test_a_reject_is_read_though_the_check_would_pass_on_resume(
 
     assert exc.value.error_info.code.endswith("TERMINATION_GUARDRAIL_VIOLATION")
     assert len(seen) == checks
-    assert run.calls.get("lookup", []) == (["a"] if stage == "post" else [])
+    # The LLM output check reviews the tool call itself, so a Reject stops the tool.
+    ran = scope == "Tool" and stage == "post"
+    assert run.calls.get("lookup", []) == (["a"] if ran else [])
 
 
 def test_a_log_listed_after_an_escalation_leaves_its_review_alone(

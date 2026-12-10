@@ -16,17 +16,29 @@ Requires the ``code-interpreter`` extra::
     uv add "uipath-langchain[code-interpreter]"
 """
 
-import atexit
+import asyncio
 import functools
 import logging
-from collections.abc import Iterable, Sequence
+import threading
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from contextvars import ContextVar, Token
 from typing import Any, Literal, get_args
 
 from deepagents import CompiledSubAgent, FsToolName, SubAgent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
+from langgraph.types import Command
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
+from uipath_langchain.agent.tools.static_args import ToolWithBoundArguments
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +60,9 @@ _RESERVED_TOOL_NAMES = frozenset({"task"})
 # Upstream's default ``tool_name``; the factory does not override it.
 EVAL_TOOL_NAME = "eval"
 
+_WARM_UP_LOCK = threading.Lock()
+_WARMED_UP = threading.Event()
+
 # Subagent spec keys that make deepagents interrupt without a stamped tool.
 _SUBAGENT_INTERRUPT_KEYS = ("interrupt_on", "permissions", "middleware")
 
@@ -56,9 +71,9 @@ PersistenceMode = Literal["thread", "turn", "call"]
 rather than importing ``langchain_quickjs.middleware.PersistenceMode``, so this
 module imports without the optional extra.
 
-``"thread"`` writes a snapshot of the interpreter's memory into the checkpoint on
-every run, measured at ~1.25 MB even when the agent never calls ``eval``. The
-other two write nothing.
+``"thread"`` writes a snapshot of the interpreter's memory into the checkpoint at
+the end of every run that called ``eval``, measured at ~1.25 MB. The other two
+write nothing.
 """
 
 # Per-eval wall clock. The REPL is for orchestration and arithmetic, not long
@@ -106,6 +121,11 @@ def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
 
     An excluded tool stays fully available as an ordinary tool call, so exclusion
     costs a model round trip, never a capability.
+
+    A tool with configured argument bindings is not excluded: the REPL runs the
+    tools of the model request it receives, and
+    :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`
+    listed ahead of the code interpreter swaps in tools that apply the bindings.
     """
     is_valid, to_camel = _name_validators()
 
@@ -134,7 +154,7 @@ def ptc_tool_names(tools: Sequence[BaseTool]) -> list[str]:
 
 
 def subagent_dispatch_is_replay_safe(
-    subagents: Sequence[SubAgent | CompiledSubAgent],
+    subagents: Sequence[SubAgent | CompiledSubAgent] | None,
     shared_tools: Sequence[BaseTool],
 ) -> bool:
     """Whether ``task()`` can be offered inside the REPL.
@@ -148,9 +168,13 @@ def subagent_dispatch_is_replay_safe(
     Withholding ``task()`` costs single-turn orchestration, not subagent dispatch:
     ``task`` stays an ordinary tool, where the interrupt checkpoints correctly.
 
+    ``None`` means no subagents were configured, so the implicit
+    ``general-purpose`` one is dispatched to. An empty list means the agent has
+    no subagents and no ``task`` tool, so there is nothing to dispatch to.
+
     A subagent inherits ``shared_tools`` unless its spec declares ``tools``, and
-    deepagents adds a general-purpose subagent that inherits them too, so a
-    suspending tool on the main agent withholds dispatch on its own. A
+    the implicit general-purpose subagent inherits them too, so a suspending tool
+    on the main agent withholds dispatch on its own. A
     ``CompiledSubAgent`` brings a graph whose tools cannot be read, so it counts
     against dispatch rather than being assumed safe.
 
@@ -160,9 +184,12 @@ def subagent_dispatch_is_replay_safe(
     ``middleware`` can carry one directly. Each of those interrupts with no
     stamped tool involved, so declaring any of them withholds dispatch too.
     """
+    if subagents is not None and not subagents:
+        logger.info("task() withheld from the REPL: no subagents are configured")
+        return False
     if any(suspends_run(tool) for tool in shared_tools):
         return False
-    for spec in subagents:
+    for spec in subagents or ():
         name = spec.get("name", "<unnamed>")
         if "runnable" in spec:
             logger.info(
@@ -191,14 +218,18 @@ def subagent_dispatch_is_replay_safe(
 def build_code_interpreter_middleware(
     tools: Sequence[BaseTool],
     *,
-    subagents: Sequence[SubAgent | CompiledSubAgent] = (),
+    subagents: Sequence[SubAgent | CompiledSubAgent] | None = None,
     mode: PersistenceMode = "thread",
     timeout: float = DEFAULT_EVAL_TIMEOUT_SECONDS,
+    exclude_from_ptc: Collection[str] = (),
+    ptc_tool_wrapper: Callable[[BaseTool], BaseTool] | None = None,
+    subagents_can_suspend: bool = False,
 ) -> list[AgentMiddleware[Any, Any]]:
     """The code-interpreter middleware for ``tools``, ready to pass as ``middleware``.
 
     Returned as a list so a caller can splice it into a middleware sequence
-    without branching.
+    without branching. It ends with :class:`EvalWarmUpMiddleware`, which compiles
+    the sandbox on the first ``eval`` call rather than here.
 
     Args:
         tools: The agent's tools. Eligible ones become callable from the REPL.
@@ -206,18 +237,43 @@ def build_code_interpreter_middleware(
             caller whose runs do not share a checkpoint thread should pass
             ``"turn"``, since ``"thread"`` would pay the snapshot cost per run
             and never read it back.
-        subagents: The agent's subagent specs. Whether ``task()`` is offered
-            inside the REPL is derived from them; see
+        subagents: The agent's subagent specs, or ``None`` for the implicit
+            ``general-purpose`` one. Whether ``task()`` is offered inside the
+            REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
+        exclude_from_ptc: Tool names not to expose in the REPL, though the agent
+            has them.
+        ptc_tool_wrapper: Maps each exposed tool to the object the REPL calls,
+            on each turn the tool is offered; a tool returned unchanged is
+            called as it is.
+        subagents_can_suspend: Whether something other than a tool, such as
+            subagent middleware, can suspend a subagent; withholds ``task()``.
+
+    A :class:`~uipath_langchain.agent.advanced.static_args.StaticArgsMiddleware`
+    must come before the returned middleware, so that bound tools called from the
+    REPL get their bound values; the graph builders reject the reverse order.
 
     Raises:
         ImportError: If the ``code-interpreter`` extra is not installed.
     """
     middleware_cls = _code_interpreter_middleware_cls()
-    warm_code_interpreter()
-    exposed = ptc_tool_names(tools)
-    dispatch = subagent_dispatch_is_replay_safe(subagents, tools)
+    excluded = {sanitize_tool_name(name) for name in exclude_from_ptc}
+    exposed = [
+        name
+        for name in ptc_tool_names(tools)
+        if sanitize_tool_name(name) not in excluded
+    ]
+    copies: dict[str, BaseTool] = {}
+    if ptc_tool_wrapper is not None:
+        by_name = {tool.name: tool for tool in tools}
+        for name in exposed:
+            wrapped = ptc_tool_wrapper(by_name[name])
+            if wrapped is not by_name[name]:
+                copies[name] = wrapped
+    dispatch = not subagents_can_suspend and subagent_dispatch_is_replay_safe(
+        subagents, tools
+    )
     logger.info(
         "Code interpreter enabled: %d of %d agent tools exposed for PTC, "
         "task() %s in the REPL",
@@ -232,21 +288,174 @@ def build_code_interpreter_middleware(
         timeout=timeout,
     )
     _append_single_in_flight_note(middleware)
-    _close_at_exit(middleware)
-    return [middleware]
+    if not copies:
+        return [middleware, EvalWarmUpMiddleware()]
+    swap = _PtcCopies(copies)
+    return [_SwapIn(swap), middleware, _SwapOut(swap), EvalWarmUpMiddleware()]
+
+
+class _PtcCopies:
+    """The copies the REPL calls in place of the offered tools, and what they replaced.
+
+    A tool with argument bindings is offered as a wrapper that applies them; the
+    copy goes inside it, so the copy sees the bound values the tool receives.
+    """
+
+    def __init__(self, copies: Mapping[str, BaseTool]) -> None:
+        self._copies = dict(copies)
+        self._replaced: ContextVar[dict[int, tuple[BaseTool, Any]] | None] = ContextVar(
+            f"uipath_ptc_replaced_{id(self)}", default=None
+        )
+
+    def _copy_of(self, tool: Any) -> Any:
+        copy = self._copies.get(getattr(tool, "name", ""))
+        if copy is None:
+            return tool
+        if isinstance(tool, ToolWithBoundArguments):
+            return tool.with_original(copy)
+        return copy
+
+    def swap_in(
+        self, request: ModelRequest[Any]
+    ) -> tuple[ModelRequest[Any], Token[Any]]:
+        replaced: dict[int, tuple[BaseTool, Any]] = {}
+        tools = []
+        for tool in request.tools:
+            copy = self._copy_of(tool)
+            if copy is not tool:
+                replaced[id(copy)] = (copy, tool)
+            tools.append(copy)
+        return request.override(tools=tools), self._replaced.set(replaced)
+
+    def reset(self, token: Token[Any]) -> None:
+        self._replaced.reset(token)
+
+    def swap_out(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        replaced = self._replaced.get() or {}
+        return request.override(
+            tools=[_restored(tool, replaced) for tool in request.tools]
+        )
+
+
+def _restored(tool: Any, replaced: Mapping[int, tuple[BaseTool, Any]]) -> Any:
+    """The tool ``tool`` replaced, or ``tool`` when it replaced none."""
+    entry = replaced.get(id(tool))
+    return entry[1] if entry is not None and entry[0] is tool else tool
+
+
+class _SwapIn(AgentMiddleware[Any, Any]):
+    """Hands the code interpreter the copies of the tools offered on this turn."""
+
+    def __init__(self, swap: _PtcCopies) -> None:
+        self._swap = swap
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return "uipath_ptc_copies_in"
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the copies swapped in."""
+        swapped, token = self._swap.swap_in(request)
+        try:
+            return handler(swapped)
+        finally:
+            self._swap.reset(token)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the copies swapped in."""
+        swapped, token = self._swap.swap_in(request)
+        try:
+            return await handler(swapped)
+        finally:
+            self._swap.reset(token)
+
+
+class _SwapOut(AgentMiddleware[Any, Any]):
+    """Gives the model back exactly the tools the copies replaced."""
+
+    def __init__(self, swap: _PtcCopies) -> None:
+        self._swap = swap
+
+    @property
+    def name(self) -> str:
+        """The middleware's name."""
+        return "uipath_ptc_copies_out"
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the replaced tools restored."""
+        return handler(self._swap.swap_out(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        """Call the model with the replaced tools restored."""
+        return await handler(self._swap.swap_out(request))
+
+
+class EvalWarmUpMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Compile the sandbox right before an ``eval`` call, outside its deadline.
+
+    Every JavaScript evaluation of the interpreter runs inside the ``eval`` tool,
+    so an agent that never calls it never pays the compile. Overlapping first
+    calls share one compile, and later calls skip the warm-up. Other tools pass
+    straight through.
+    """
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        if _needs_warm_up(request):
+            _warm_up_once()
+        return handler(request)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        if _needs_warm_up(request):
+            await asyncio.to_thread(_warm_up_once)
+        return await handler(request)
+
+
+def _needs_warm_up(request: ToolCallRequest) -> bool:
+    return request.tool_call["name"] == EVAL_TOOL_NAME and not _WARMED_UP.is_set()
+
+
+def _warm_up_once() -> None:
+    with _WARM_UP_LOCK:
+        warm_code_interpreter()
+    _WARMED_UP.set()
 
 
 @functools.cache
 def warm_code_interpreter() -> None:
     """Compile the interpreter's WebAssembly modules before any eval deadline is armed.
 
-    quickjs_rs compiles its source-transform module lazily, inside the first eval of
-    the process, and that eval runs under the same per-call deadline as user code.
-    On a CPU-starved instance the compile alone can outlast the deadline, which
-    fails the run at its first model call, before the model ever asks for ``eval``.
-    The compiled modules are cached for the life of the process, so one call here
-    serves every REPL built afterwards. A host that preloads modules at process
-    start can call it then. Without the ``code-interpreter`` extra it does nothing.
+    quickjs_rs compiles its source-transform module lazily, inside the first JS
+    evaluation of the process, and that evaluation runs under the same per-call
+    deadline as user code. On a CPU-starved instance the compile alone can outlast
+    the deadline and fail the ``eval``. The compiled modules are cached for the life
+    of the process, so one call serves every REPL built afterwards.
+    :class:`EvalWarmUpMiddleware` calls it before ``eval`` calls until one warm-up
+    succeeds. Without the ``code-interpreter`` extra it does nothing.
     """
     try:
         from quickjs_rs import Runtime, SourceTransform, transform_source
@@ -260,24 +469,6 @@ def warm_code_interpreter() -> None:
         runtime.new_context().close()
     finally:
         runtime.close()
-
-
-def _close_at_exit(middleware: Any) -> None:
-    """Close the REPL registry from ``atexit`` instead of leaving it to ``__del__``.
-
-    langchain-quickjs 0.3.7 closes its QuickJS contexts from ``__del__`` by posting
-    to the daemon worker thread and waiting on the result with no timeout. During
-    interpreter finalization that thread no longer runs, so the wait never returns
-    and the process cannot exit. ``atexit`` handlers run before finalization, while
-    the worker still serves requests.
-    """
-    registry = getattr(middleware, "_registry", None)
-    if registry is None or not callable(getattr(registry, "close", None)):
-        logger.warning(
-            "Code interpreter: middleware exposes no REPL registry to close at exit"
-        )
-        return
-    atexit.register(registry.close)
 
 
 def _append_single_in_flight_note(middleware: Any) -> None:
@@ -325,6 +516,17 @@ def _without_camel_collisions(
             continue
         kept.append(group[0])
     return kept
+
+
+def is_code_interpreter_middleware(middleware: AgentMiddleware[Any, Any]) -> bool:
+    """Whether ``middleware`` is the code interpreter's, or hands it its tools."""
+    if isinstance(middleware, _SwapIn):
+        return True
+    try:
+        middleware_cls = _code_interpreter_middleware_cls()
+    except ImportError:
+        return False
+    return isinstance(middleware, middleware_cls)
 
 
 def _code_interpreter_middleware_cls() -> Any:

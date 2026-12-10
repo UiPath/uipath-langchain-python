@@ -8,7 +8,13 @@ from unittest.mock import MagicMock
 
 import pytest
 from _pytest.monkeypatch import MonkeyPatch
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from uipath.core.guardrails import (
     GuardrailValidationErrorType,
     GuardrailValidationResult,
@@ -26,6 +32,7 @@ from uipath_langchain.agent.guardrails.guardrail_nodes import (
 from uipath_langchain.agent.guardrails.types import (
     ExecutionStage,
 )
+from uipath_langchain.agent.messages.guardrail_payloads import NO_TEXT_PLACEHOLDER
 from uipath_langchain.agent.react.types import (
     AgentGuardrailsGraphState,
     InnerAgentGuardrailsGraphState,
@@ -122,7 +129,7 @@ class TestLlmGuardrailNodes:
             failure_node="nope",
         )
         assert node_name == expected_name
-        state = AgentGuardrailsGraphState(messages=[HumanMessage("payload")])
+        state = AgentGuardrailsGraphState(messages=self._turn(execution_stage))
         cmd = await node(state)
         assert cmd.goto == "ok"
         assert cmd.update == {
@@ -164,7 +171,7 @@ class TestLlmGuardrailNodes:
             failure_node="nope",
         )
         assert node_name == expected_name
-        state = AgentGuardrailsGraphState(messages=[SystemMessage("payload")])
+        state = AgentGuardrailsGraphState(messages=self._turn(execution_stage))
         cmd = await node(state)
         assert cmd.goto == "nope"
         assert cmd.update == {
@@ -176,6 +183,154 @@ class TestLlmGuardrailNodes:
                 "guardrail_attachments": None,
             }
         }
+
+    @staticmethod
+    def _turn(execution_stage: ExecutionStage) -> list[AnyMessage]:
+        """A turn with text to check: the user's input, then the model's answer."""
+        if execution_stage == ExecutionStage.PRE_EXECUTION:
+            return [SystemMessage("system prompt"), HumanMessage("payload")]
+        return [HumanMessage("question"), AIMessage("payload")]
+
+    @staticmethod
+    async def _checked_text(
+        monkeypatch: MonkeyPatch,
+        execution_stage: ExecutionStage,
+        messages: list[AnyMessage],
+    ) -> str:
+        fake = _patch_uipath(monkeypatch)
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "Example"
+        _, node = create_llm_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=execution_stage,
+            success_node="ok",
+            failure_node="nope",
+        )
+        cmd = await node(AgentGuardrailsGraphState(messages=messages))
+        assert cmd.goto == "ok"
+        assert fake.guardrails.call_count == 1
+        return fake.guardrails.last_text
+
+    @staticmethod
+    def _parallel_turn() -> list[AnyMessage]:
+        return [
+            SystemMessage("You are a helpful agent."),
+            HumanMessage("Look up both customers."),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "lookup", "args": {"id": 1}, "id": "c1"},
+                    {"name": "lookup", "args": {"id": 2}, "id": "c2"},
+                ],
+            ),
+            ToolMessage("jane.doe@example.com", tool_call_id="c1"),
+            ToolMessage("No email on file", tool_call_id="c2"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pre_reads_the_user_input_on_the_first_call(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        text = await self._checked_text(
+            monkeypatch,
+            ExecutionStage.PRE_EXECUTION,
+            [SystemMessage("You are a helpful agent."), HumanMessage("Hello")],
+        )
+
+        assert json.loads(text) == {"User prompt": "Hello"}
+
+    @pytest.mark.asyncio
+    async def test_pre_reads_every_parallel_result_and_not_the_user_input_again(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        text = await self._checked_text(
+            monkeypatch, ExecutionStage.PRE_EXECUTION, self._parallel_turn()
+        )
+
+        assert json.loads(text) == {
+            "lookup": "jane.doe@example.com",
+            "lookup (2)": "No email on file",
+        }
+
+    @pytest.mark.asyncio
+    async def test_post_reads_the_text_first_then_the_tool_call_arguments(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        answer = AIMessage(
+            content="Saving both files.",
+            tool_calls=[
+                {"name": "create_file", "args": {"name": "a.txt"}, "id": "c1"},
+                {"name": "end_execution", "args": {"done": True}, "id": "c2"},
+            ],
+        )
+
+        text = await self._checked_text(
+            monkeypatch,
+            ExecutionStage.POST_EXECUTION,
+            [HumanMessage("Hello"), answer],
+        )
+
+        assert json.loads(text) == {
+            "Answer": "Saving both files.",
+            "create_file": {"name": "a.txt"},
+            "end_execution": {"done": True},
+        }
+
+    @pytest.mark.asyncio
+    async def test_post_reads_an_answer_without_tool_calls_as_its_text(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        text = await self._checked_text(
+            monkeypatch,
+            ExecutionStage.POST_EXECUTION,
+            [HumanMessage("Hello"), AIMessage(content="Thinking it over.")],
+        )
+
+        assert text == "Thinking it over."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "execution_stage,messages",
+        [
+            (
+                ExecutionStage.PRE_EXECUTION,
+                [HumanMessage("Hello"), AIMessage(content="Let me think.")],
+            ),
+            (ExecutionStage.PRE_EXECUTION, []),
+            (
+                ExecutionStage.POST_EXECUTION,
+                [HumanMessage("Hello"), AIMessage(content="")],
+            ),
+            (ExecutionStage.POST_EXECUTION, [HumanMessage("Hello")]),
+        ],
+        ids=[
+            "pre-nothing-new",
+            "pre-no-messages",
+            "post-empty-answer",
+            "post-no-answer",
+        ],
+    )
+    async def test_with_neither_text_nor_files_the_check_passes_unevaluated(
+        self,
+        monkeypatch: MonkeyPatch,
+        execution_stage: ExecutionStage,
+        messages: list[AnyMessage],
+    ) -> None:
+        fake = _patch_uipath(monkeypatch, reason="evaluated")
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "Example"
+        _, node = create_llm_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=execution_stage,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        cmd = await node(AgentGuardrailsGraphState(messages=messages))
+
+        assert cmd.goto == "ok"
+        assert fake.guardrails.call_count == 0
+        assert cmd.update["inner_state"]["guardrail_validation_details"] == ""
 
 
 class TestAgentInitGuardrailNodes:
@@ -990,7 +1145,7 @@ class TestGuardrailNodeMetadata:
 
         metadata = getattr(node, "__metadata__", None)
         assert metadata is not None
-        assert metadata["payload"]["input"] == "test input"
+        assert metadata["payload"]["input"] == json.dumps({"User prompt": "test input"})
         assert metadata["payload"]["output"] is None
 
     @pytest.mark.asyncio
@@ -1025,7 +1180,7 @@ class TestGuardrailNodeMetadata:
 
         metadata = getattr(node, "__metadata__", None)
         assert metadata is not None
-        assert metadata["payload"]["output"] is not None
+        assert json.loads(metadata["payload"]["output"]) == {"tool": {"x": 1}}
         assert metadata["payload"]["input"] is None
 
     @pytest.mark.asyncio
@@ -1677,7 +1832,7 @@ class TestGuardrailNodeAttachments:
             self._llm_post_state([{"name": "end_execution", "args": args, "id": "c1"}])
         )
 
-        assert json.loads(fake.guardrails.last_text) == [args]
+        assert json.loads(fake.guardrails.last_text) == {"end_execution": args}
         assert [a.file_name for a in fake.guardrails.last_attachments] == ["out.py"]
 
     @pytest.mark.asyncio
@@ -1727,6 +1882,7 @@ class TestGuardrailNodeAttachments:
         no ``attachments`` at all."""
         fake = _patch_uipath(monkeypatch, reason="ok")
         reference = self._reference(self._OUT, "out.py")
+        # Before the next model call, the LLM input check reads the tool's result.
         state = AgentGuardrailsGraphState(
             messages=[
                 AIMessage(
@@ -1738,6 +1894,7 @@ class TestGuardrailNodeAttachments:
                 ToolMessage(content=json.dumps({"f": reference}), tool_call_id="c1"),
             ]
             if stage == ExecutionStage.POST_EXECUTION
+            or factory is create_llm_guardrail_node
             else [
                 AIMessage(
                     content="",
@@ -1762,6 +1919,89 @@ class TestGuardrailNodeAttachments:
 
         assert fake.guardrails.call_count == 1
         assert fake.guardrails.last_attachments is None
+
+    @pytest.mark.asyncio
+    async def test_an_llm_check_with_files_but_no_text_sends_the_placeholder(
+        self, monkeypatch
+    ):
+        fake = _patch_uipath(monkeypatch, reason="ok")
+        state = AgentGuardrailsGraphState(
+            messages=[
+                HumanMessage("go"),
+                AIMessage("", tool_calls=[{"name": "read", "args": {}, "id": "r1"}]),
+                ToolMessage("", tool_call_id="r1"),
+            ],
+            inner_state=InnerAgentGuardrailsGraphState(
+                job_attachments=self._registry_with_input_and_output()
+            ),
+        )
+        _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail("Files"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        await node(state)
+
+        assert fake.guardrails.last_text == NO_TEXT_PLACEHOLDER
+        assert fake.guardrails.last_attachments
+
+    @pytest.mark.asyncio
+    async def test_rejected_files_with_no_text_end_the_run(self, monkeypatch):
+        """Without the files, a check of the no-text placeholder would read nothing."""
+        import httpx
+        from uipath.platform.errors import EnrichedException
+
+        from uipath_langchain.agent.exceptions import (
+            AgentRuntimeError,
+            AgentRuntimeErrorCode,
+        )
+
+        calls: list[Any] = []
+        response = httpx.Response(
+            400, request=httpx.Request("POST", "https://x/validate"), text="bad"
+        )
+        rejection = EnrichedException(
+            httpx.HTTPStatusError("400", request=response.request, response=response)
+        )
+
+        class RejectingGuardrails:
+            def evaluate_guardrail(self, text, guardrail, *, attachments=None, **_):
+                calls.append(attachments)
+                raise rejection
+
+        class RejectingUiPath:
+            guardrails = RejectingGuardrails()
+
+        monkeypatch.setattr(
+            "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath",
+            lambda: RejectingUiPath(),
+        )
+        state = AgentGuardrailsGraphState(
+            messages=[
+                HumanMessage("go"),
+                AIMessage("", tool_calls=[{"name": "read", "args": {}, "id": "r1"}]),
+                ToolMessage("", tool_call_id="r1"),
+            ],
+            inner_state=InnerAgentGuardrailsGraphState(
+                job_attachments=self._registry_with_input_and_output()
+            ),
+        )
+        _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail("Files"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await node(state)
+
+        assert raised.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert len(calls) == 1
 
     @pytest.mark.asyncio
     async def test_a_400_on_an_empty_list_propagates(self, monkeypatch):

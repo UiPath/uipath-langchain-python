@@ -45,5 +45,6 @@ def replace_tool_calls(message: AIMessage, tool_calls: list[ToolCall]) -> AIMess
         tool_calls=tool_calls,
         additional_kwargs=dict(message.additional_kwargs),
         response_metadata=response_metadata,
+        usage_metadata=message.usage_metadata,
         id=message.id,
     )

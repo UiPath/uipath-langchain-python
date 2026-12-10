@@ -2,6 +2,7 @@
 
 import copy
 import json
+import logging
 import re
 from typing import Any
 
@@ -19,6 +20,10 @@ STATIC_ARGUMENT_DESCRIPTION = (
 )
 
 _TEMPLATE_VALUE_PATTERN = re.compile(r"^\{\{.+\}\}$")
+_UNBOUND = object()
+_LITERAL_TYPES = {str: "string", bool: "boolean", int: "number", float: "number"}
+
+logger = logging.getLogger(__name__)
 
 
 class SchemaNavigationError(ValueError):
@@ -68,6 +73,8 @@ def apply_static_value_to_schema(
     json_path: str,
     value: Any,
     is_sensitive: bool,
+    *,
+    pin_literal_choices: bool = False,
 ) -> dict[str, Any]:
     """Apply the static argument value to a specific field in the schema."""
     path_parts = parse_jsonpath_segments(json_path)
@@ -78,7 +85,9 @@ def apply_static_value_to_schema(
         if is_sensitive:
             _apply_sensitive_schema_modification(schema, path_parts)
         else:
-            _apply_const_schema_modification(schema, path_parts, value)
+            _apply_const_schema_modification(
+                schema, path_parts, value, pin_literal_choices=pin_literal_choices
+            )
 
         return schema
     except KeyError as e:
@@ -90,6 +99,8 @@ def apply_static_value_to_schema(
 def _navigate_schema_inlining_refs(
     schema: dict[str, Any],
     json_path: list[str],
+    *,
+    preserve_ref_description: bool = False,
 ) -> dict[str, Any]:
     """Navigate to a location in schema using JSON path, inlining $refs as needed."""
     if not json_path:
@@ -97,22 +108,33 @@ def _navigate_schema_inlining_refs(
 
     current = schema
     for key in json_path:
-        current = _skip_anyof_inlining_ref(schema, current)
+        current = _skip_anyof_inlining_ref(
+            schema, current, preserve_description=preserve_ref_description
+        )
 
         schema_type = current.get("type")
 
         if schema_type == "object":
-            _inline_ref_if_present(schema, current["properties"], key)
+            _inline_ref_if_present(
+                schema,
+                current["properties"],
+                key,
+                preserve_description=preserve_ref_description,
+            )
             current = current["properties"][key]
         elif schema_type == "array" and key == "*":
-            _inline_ref_if_present(schema, current, "items")
+            _inline_ref_if_present(
+                schema, current, "items", preserve_description=preserve_ref_description
+            )
             current = current["items"]
         else:
             raise SchemaNavigationError(
                 f"Invalid schema type {schema_type} for key {key} in schema {schema}"
             )
 
-        current = _skip_anyof_inlining_ref(schema, current)
+        current = _skip_anyof_inlining_ref(
+            schema, current, preserve_description=preserve_ref_description
+        )
 
     return current
 
@@ -120,6 +142,8 @@ def _navigate_schema_inlining_refs(
 def handle_enum(
     schema: dict[str, Any],
     path_segments: list[str],
+    *,
+    fixed_value: Any = _UNBOUND,
 ) -> None:
     """Navigate to a field in schema and fold its allowed value(s) into the description.
 
@@ -132,23 +156,45 @@ def handle_enum(
     Args:
         schema: The root JSON schema (modified in place).
         path_segments: Path segments to navigate to the field.
+        fixed_value: The configured static value, if this field is fixed.
     """
     try:
-        field_schema = _navigate_schema_inlining_refs(schema, path_segments)
+        field_schema = _navigate_schema_inlining_refs(
+            schema, path_segments, preserve_ref_description=True
+        )
     except SchemaNavigationError:
         return
 
     values = field_schema.get("enum")
-    if not values and isinstance(field_schema.get("oneOf"), list):
+    complete_choices = True
+    alternatives = field_schema.get("oneOf")
+    if not values and isinstance(alternatives, list):
         values = [
             branch["const"]
-            for branch in field_schema["oneOf"]
+            for branch in alternatives
             if isinstance(branch, dict) and "const" in branch
         ]
+        complete_choices = all(
+            isinstance(branch, dict)
+            and ("const" in branch or branch.get("type") == "null")
+            for branch in alternatives
+        )
 
     # Skip templated placeholders ({{arg}}), those aren't real allowed values.
-    if values and not any(
-        isinstance(v, str) and _TEMPLATE_VALUE_PATTERN.match(v) for v in values
+    if (
+        values
+        and (
+            fixed_value is _UNBOUND
+            or not complete_choices
+            or (
+                values == [fixed_value]
+                and _LITERAL_TYPES.get(type(values[0]))
+                == _LITERAL_TYPES.get(type(fixed_value))
+            )
+        )
+        and not any(
+            isinstance(v, str) and _TEMPLATE_VALUE_PATTERN.match(v) for v in values
+        )
     ):
         hint = f"Allowed value(s): {', '.join(str(v) for v in values)}"
         description = field_schema.get("description")
@@ -187,6 +233,8 @@ def _apply_const_schema_modification(
     schema: dict[str, Any],
     path_parts: list[str],
     static_value: Any,
+    *,
+    pin_literal_choices: bool,
 ) -> None:
     """Apply constant enum modifications for non-sensitive static arguments.
 
@@ -200,9 +248,16 @@ def _apply_const_schema_modification(
         field_name: str,
         value: Any,
     ) -> None:
-        _inline_ref_if_present(schema, properties_object, field_name)
-        field_schema = properties_object[field_name]
-        field_schema = _skip_anyof_inlining_ref(schema, field_schema)
+        _inline_ref_if_present(
+            schema,
+            properties_object,
+            field_name,
+            preserve_description=pin_literal_choices,
+        )
+        field = properties_object[field_name]
+        field_schema = _skip_anyof_inlining_ref(schema, field)
+        if pin_literal_choices and _pin_literal_union(field, field_name, value):
+            return
         schema_type = field_schema.get("type")
 
         match schema_type:
@@ -229,12 +284,13 @@ def _apply_const_schema_modification(
                     _apply_recursive(field_schema["properties"], prop_name, prop_value)
 
     parent_path = path_parts[:-1]
-    parent_object_schema = _navigate_schema_inlining_refs(schema, parent_path)
+    parent_object_schema = _navigate_schema_inlining_refs(
+        schema, parent_path, preserve_ref_description=pin_literal_choices
+    )
     field_name = path_parts[-1]
 
     parent_type = parent_object_schema.get("type")
     if parent_type == "array" and field_name == "*":
-        _inline_ref_if_present(schema, parent_object_schema, "items")
         _apply_recursive(parent_object_schema, "items", static_value)
     elif parent_type == "object":
         _apply_recursive(parent_object_schema["properties"], field_name, static_value)
@@ -242,6 +298,55 @@ def _apply_const_schema_modification(
         raise SchemaNavigationError(
             f"{parent_object_schema} at path {path_parts} must be a container"
         )
+
+
+def _pin_literal_union(
+    field_schema: dict[str, Any], field_name: str, value: Any
+) -> bool:
+    branches = field_schema.get("anyOf")
+    if not isinstance(branches, list):
+        return False
+
+    null_branch = {"type": "null"}
+    literals = [
+        branch for branch in branches if branch not in (null_branch, {"const": None})
+    ]
+    nullable = len(literals) < len(branches)
+    if not literals or any(
+        not isinstance(branch, dict) or branch.keys() != {"const"}
+        for branch in literals
+    ):
+        return False
+
+    choices = [branch["const"] for branch in literals]
+    choice_type = _LITERAL_TYPES.get(type(choices[0]))
+    if choice_type is None or any(
+        _LITERAL_TYPES.get(type(choice)) != choice_type for choice in choices
+    ):
+        return False
+
+    if value is None and nullable:
+        del field_schema["anyOf"]
+        field_schema.update(null_branch)
+    elif _LITERAL_TYPES.get(type(value)) != choice_type or value not in choices:
+        logger.warning(
+            "Fixed dropdown '%s' was not pinned because its configured value is "
+            "outside the allowed choices.",
+            field_name,
+        )
+        return False
+    elif nullable:
+        pinned = {"type": choice_type, "enum": [value]}
+        field_schema["anyOf"] = [pinned, null_branch]
+    else:
+        del field_schema["anyOf"]
+        field_schema.update(type=choice_type, enum=[value])
+
+    if "default" in field_schema and (
+        field_schema["default"] is not None or not nullable
+    ):
+        field_schema["default"] = value
+    return True
 
 
 def _resolve_definition(schema: dict[str, Any], ref_path: str) -> dict[str, Any]:
@@ -275,12 +380,16 @@ def _inline_ref_if_present(
     schema: dict[str, Any],
     container: dict[Any, Any] | list[Any],
     key: Any,
+    *,
+    preserve_description: bool = False,
 ) -> None:
     """Inlines a $ref if present in container[key]."""
     try:
         candidate = container[key]
         if isinstance(candidate, dict) and "$ref" in candidate:
             resolved = _resolve_definition(schema, candidate["$ref"])
+            if preserve_description and "description" in candidate:
+                resolved["description"] = candidate["description"]
             container[key] = resolved
     except (KeyError, IndexError, TypeError) as e:
         raise SchemaNavigationError(
@@ -289,13 +398,17 @@ def _inline_ref_if_present(
 
 
 def _skip_anyof_inlining_ref(
-    schema: dict[str, Any], container: dict[str, Any]
+    schema: dict[str, Any],
+    container: dict[str, Any],
+    *,
+    preserve_description: bool = False,
 ) -> dict[str, Any]:
     """Enters an anyOf union and inlines the ref if present.
 
     Args:
         schema: The root schema containing $defs
         container: The container of the anyOf, modified in place
+        preserve_description: Keep the description authored at a reference site.
 
     Returns:
         The non-null schema of the anyOf, inlined if needed. If there is no anyOf, returns the container.
@@ -325,5 +438,10 @@ def _skip_anyof_inlining_ref(
     if target_index is None:
         return container
 
-    _inline_ref_if_present(schema, container["anyOf"], target_index)
+    _inline_ref_if_present(
+        schema,
+        container["anyOf"],
+        target_index,
+        preserve_description=preserve_description,
+    )
     return container["anyOf"][target_index]

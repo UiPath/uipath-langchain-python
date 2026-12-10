@@ -34,6 +34,53 @@ agent = create_agent(
 )
 ```
 
+### What an LLM check reads
+
+| Check | What it reads |
+|---|---|
+| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `User prompt`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
+| LLM output, after each model call | An answer with tool calls is an object: its text under `Answer`, when it has any, then each call's arguments under its tool's name. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
+
+A tool that is called twice gets a numbered node (`lookup`, `lookup (2)`), and so does a tool named `Answer`. The guardrail evaluates the object as its JSON, and an escalation shows it as nodes the reviewer edits. For example, before the model's second call, after two parallel calls:
+
+```json
+{
+  "Create_File": "{\"file\": {\"FullName\": \"contact-jane.doe@example.com.txt\"}}",
+  "Create_File (2)": "{\"file\": {\"FullName\": \"contact-john-roe.txt\"}}"
+}
+```
+
+And the answer that made them:
+
+```json
+{
+  "Answer": "Filing both notes.",
+  "Create_File": {"fileName": "contact-jane.doe@example.com.txt", "content": "Jane Doe"},
+  "Create_File (2)": {"fileName": "contact-john-roe.txt", "content": "John Roe"}
+}
+```
+
+Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files. In the model's answer only text and refusals are read; tool calls, reasoning and a provider's own parts, such as web search results, are skipped. In any other message, a part that is neither text nor media is read as its JSON.
+
+Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail.
+
+A reviewer's edit (an approved escalation, or what a custom action returns, an object like the one checked) goes back onto what was checked, node by node. A null node leaves its message, the answer's text or its call as it was:
+
+- **Input:** a changed node goes back to its message. In a message with several text blocks, each block keeps its lines when the edit keeps the line count; otherwise the first block takes the whole edit.
+- **Output:** `Answer` goes back to the answer's text, and each call's node to that call's arguments. An edit of a structured-output call (such as `end_execution`), or of an answer that is the provider's native structured output, becomes the agent's structured response.
+
+An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when:
+
+- it removes, adds or renames a node, or isn't an object where one was checked;
+- it changes a part read as JSON;
+- a call's node isn't an object;
+- an edited structured response doesn't fit its schema, or changes its fields or the type of a value;
+- it edits a structured-output call that the model's turn rejected, since the error the model gets back repeats the original arguments.
+
+The run ends with `TERMINATION_ESCALATION_ERROR` after an escalation, and `TERMINATION_GUARDRAIL_ERROR` after a custom action.
+
+Agents built with the standard harness (low-code agents) read the same objects in their LLM checks and write an approved escalation's edit back the same way. An edit that leaves the model's answer empty also ends the run there.
+
 ### When a check cannot run
 
 A middleware guardrail that cannot give a verdict ends the run. It never lets the content through unchecked, as on low-code agents.
@@ -44,6 +91,7 @@ A middleware guardrail that cannot give a verdict ends the run. It never lets th
 | The service answers `ENTITLEMENTS_MISSING` or `FEATURE_DISABLED` | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_VIOLATION` and the service's reason as the detail. |
 | The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
 | The action raises | The action's error ends the run as it is. |
+| The service rejects the files of a check that has no text (HTTP 400) | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. With text, the check is evaluated again on the text alone. |
 
 Where the error is raised matters when the agent also lists retry or fallback middleware before the guardrail:
 
@@ -473,7 +521,7 @@ Parameters:
 
 #### How an escalation resumes
 
-On resume, LangGraph runs the paused node again from its first line. So an escalating guardrail checks in one node and escalates in the next one. The verdict is saved in the run's state, so the check is never evaluated again: the reviewer's decision is always the one that counts, and an escalation shows one evaluation span and one `Escalate` span. The `Escalate` span is recorded once the reviewer decides, though in the container the check ran in, next to its evaluation: a resumed run doesn't open a container of its own for it. When one node reviews several tool calls or results in turn, their `Escalate` spans are recorded once the last of them is decided. A runtime that shows the review while the run waits registers a tracker with `uipath_langchain.guardrails.tracing.register_guardrail_review_tracker`: it is told when each review waits and when it is decided, and no `Escalate` span is recorded. The UiPath agents runtime does this and shows the review as a `Review task` span, as it does for agents built with the standard harness.
+On resume, LangGraph runs the paused node again from its first line. So an escalating guardrail checks in one node and escalates in the next one. The verdict is saved in the run's state, so the check is never evaluated again: the reviewer's decision is always the one that counts, and an escalation shows one evaluation span and one `Review task` span. The `Review task` span opens when the run pauses, in the container the check ran in, next to its evaluation, and stays open while the task waits. It shows who the task is assigned to and, once the runtime has created the task, the task's link. The run that reads the decision completes the same span: OK on an approval, an error on a rejection, with the reviewer, their reason and what they reviewed. When one node reviews several tool calls or results in turn, each span is completed when its review is decided. A runtime that traces reviews itself registers a tracker with `uipath_langchain.guardrails.tracing.register_guardrail_review_tracker`: it is told when each review waits and when it is decided, and these spans aren't written. The UiPath agents runtime does this for agents built with the advanced harness.
 
 | Check | Checked in | Escalated in |
 |---|---|---|
@@ -520,10 +568,17 @@ class RedactAction(GuardrailAction):
     ) -> str | dict[str, Any] | None:
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
             return None
-        if isinstance(data, str):
-            return re.sub(self.pattern, self.replacement, data, flags=re.IGNORECASE)
-        return None
+        return self._redact(data)
+
+    def _redact(self, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: self._redact(item) for key, item in value.items()}
+        if isinstance(value, str):
+            return re.sub(self.pattern, self.replacement, value, flags=re.IGNORECASE)
+        return value
 ```
+
+At LLM scope the action gets an object for the model's input and for an answer with tool calls (see [What an LLM check reads](#what-an-llm-check-reads)), so redact inside it as above.
 
 ---
 
