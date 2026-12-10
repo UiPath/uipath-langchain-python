@@ -268,6 +268,7 @@ def _checked_text(
 
 
 _MODEL_ANSWER = "model's answer"
+_MODEL_INPUT = "model's input"
 _UNSAVED = object()
 _STRUCTURED_PREFIX = "Returning structured response: "
 
@@ -2182,12 +2183,12 @@ class BuiltInGuardrailMiddlewareMixin:
                 and saved != NO_TEXT_PLACEHOLDER
                 and isinstance(payload, dict)
             ):
-                raise self._unapplied_edit("model's input")
+                raise self._unapplied_edit(_MODEL_INPUT)
             if modified_text == saved:
                 return
-            raise self._unapplied_edit("model's input")
+            raise self._unapplied_edit(_MODEL_INPUT)
         if not text or not apply_input_edit(messages, modified_text):
-            raise self._unapplied_edit("model's input")
+            raise self._unapplied_edit(_MODEL_INPUT)
 
     def _unapplied_edit(self, what: str) -> AgentRuntimeError:
         """The run's end when an edit can't be written back to what was checked."""

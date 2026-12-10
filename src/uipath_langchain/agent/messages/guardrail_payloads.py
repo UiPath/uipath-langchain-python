@@ -460,6 +460,34 @@ def with_tool_calls(message: AIMessage, tool_calls: Sequence[ToolCall]) -> AIMes
     )
 
 
+def _with_answer_text_edit(
+    answer: AIMessage, current: dict[str, Any], edited: dict[str, Any]
+) -> AIMessage | None:
+    """The answer with the edit of its ``Answer`` node; None if it can't be applied."""
+    text = edited.get(ANSWER_TEXT_NODE)
+    if ANSWER_TEXT_NODE not in current or text is None:
+        return answer
+    if not isinstance(text, str):
+        return None
+    return apply_text_edit(answer, text)
+
+
+def _edited_tool_calls(
+    answer: AIMessage, nodes: Sequence[_CallNode], edited: dict[str, Any]
+) -> list[ToolCall] | None:
+    """The answer's tool calls with the edits of their nodes; None if one can't be
+    applied."""
+    tool_calls: list[ToolCall] = list(answer.tool_calls)
+    for node in nodes:
+        new = edited[node.key]
+        if new is None or new == node.args:
+            continue
+        if not node.editable or not isinstance(new, dict):
+            return None
+        tool_calls[node.position] = {**tool_calls[node.position], "args": new}
+    return tool_calls
+
+
 def apply_answer_edit(answer: AIMessage, edited: Payload) -> AIMessage | None:
     """The answer with an edit of ``answer_payload(answer)`` written back.
 
@@ -478,22 +506,12 @@ def apply_answer_edit(answer: AIMessage, edited: Payload) -> AIMessage | None:
         return None
     if edited.keys() != current.keys():
         return None
-    reviewed: AIMessage | None = answer
-    text = edited.get(ANSWER_TEXT_NODE)
-    if ANSWER_TEXT_NODE in current and text is not None:
-        if not isinstance(text, str):
-            return None
-        reviewed = apply_text_edit(answer, text)
+    reviewed = _with_answer_text_edit(answer, current, edited)
     if reviewed is None:
         return None
-    tool_calls: list[ToolCall] = list(reviewed.tool_calls)
-    for node in nodes:
-        new = edited[node.key]
-        if new is None or new == node.args:
-            continue
-        if not node.editable or not isinstance(new, dict):
-            return None
-        tool_calls[node.position] = {**tool_calls[node.position], "args": new}
+    tool_calls = _edited_tool_calls(reviewed, nodes, edited)
+    if tool_calls is None:
+        return None
     if tool_calls == reviewed.tool_calls:
         return reviewed
     return with_tool_calls(reviewed, tool_calls)

@@ -862,13 +862,14 @@ class TestRejectedFiles:
             )
         )
         middleware.detection_scope = DetectionScope.BOTH
+        attachments = [_attachment()]
 
         with (
             patch.object(middleware, "_get_uipath", return_value=uipath),
             patch.object(_base, "detection_scope_includes_files", return_value=True),
             pytest.raises(AgentRuntimeError) as raised,
         ):
-            middleware._evaluate_guardrail(NO_TEXT_PLACEHOLDER, [_attachment()])
+            middleware._evaluate_guardrail(NO_TEXT_PLACEHOLDER, attachments)
 
         assert raised.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
