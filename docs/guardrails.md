@@ -488,6 +488,8 @@ agent = create_agent(
 - **Approve** — if the reviewer edited the content, the edited value is substituted back into the flagged message / tool args / output; otherwise the original is kept. The edit is read from `ReviewedInputs` for a PRE (input) escalation and `ReviewedOutputs` for a POST (output) one.
 - **Reject** — raises `GuardrailBlockException`, terminating the run.
 
+When the check was sent files (see [Files (attachments)](#files-attachments)), the task lists them as low-code agents do: the flagged field becomes `{"Files": {file name: download link}, "Input": ...}` (`"Output"` for a POST escalation), so the reviewer can open each file. The reviewed field comes back in that shape and only its `Input` / `Output` is applied; an edit of `Files` is ignored.
+
 ```python
 from uipath_langchain.guardrails import EscalateAction
 from uipath.platform.action_center.tasks import TaskRecipient, TaskRecipientType

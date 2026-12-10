@@ -40,6 +40,7 @@ from uipath_langchain._utils._attachments import (
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.multimodal.invoke import build_file_content_blocks_for
 from uipath_langchain.agent.multimodal.types import FileInfo
+from uipath_langchain.guardrails._action_context import current_action_context
 from uipath_langchain.guardrails.enums import (
     GuardrailExecutionStage,
     PIIDetectionEntityType,
@@ -1438,6 +1439,91 @@ class TestAttachmentRejection:
             AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
         )
         assert isinstance(exc_info.value.__cause__, EnrichedException)
+
+
+class _ContextRecorder(GuardrailAction):
+    """Records the files the middleware publishes to the action."""
+
+    def __init__(self) -> None:
+        self.files: list[list[tuple[str, str]]] = []
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        context = current_action_context()
+        assert context is not None
+        self.files.append([(a.id, a.file_name) for a in context.attachments])
+        return None
+
+
+class TestFilesPublishedToTheAction:
+    """The action is told the files sent with the evaluation whose verdict it handles."""
+
+    @pytest.mark.parametrize(("scope", "run_input_check"), _MESSAGE_HOOKS)
+    async def test_a_message_check_publishes_the_files_it_sent(
+        self, evaluate: MagicMock, scope: GuardrailScope, run_input_check: Any
+    ) -> None:
+        evaluate.return_value = _FAILED
+        recorder = _ContextRecorder()
+        middleware = _pii([scope], stage=_PRE, action=recorder)
+        text = f"mail me at a@b.com {_block(_wire())}"
+
+        await run_input_check(middleware, {"messages": [HumanMessage(content=text)]})
+
+        assert recorder.files == [[(_HELD_ID, "cv.pdf")]]
+
+    @pytest.mark.parametrize("stage", [_PRE, _POST])
+    async def test_a_tool_check_publishes_the_files_it_sent(
+        self, evaluate: MagicMock, stage: GuardrailExecutionStage
+    ) -> None:
+        evaluate.return_value = _FAILED
+        recorder = _ContextRecorder()
+        middleware = _pii(
+            [GuardrailScope.TOOL], stage=stage, tools=["analyze"], action=recorder
+        )
+        wire = json.dumps(_wire())
+        request = TestToolHook._request(
+            {"document": _wire()}, TestToolHook._held_state()
+        )
+
+        await _hook(middleware, "wrap_tool_call").awrap_tool_call(
+            request, TestToolHook._returning(wire)
+        )
+
+        assert recorder.files == [[(_HELD_ID, "cv.pdf")]]
+
+    @pytest.mark.parametrize(("scope", "run_input_check"), _MESSAGE_HOOKS)
+    async def test_a_text_only_retry_publishes_no_files(
+        self, evaluate: MagicMock, scope: GuardrailScope, run_input_check: Any
+    ) -> None:
+        evaluate.side_effect = _reject_files_then(_FAILED)
+        recorder = _ContextRecorder()
+        middleware = _pii([scope], stage=_PRE, action=recorder)
+        text = f"mail me at a@b.com {_block(_wire())}"
+
+        await run_input_check(middleware, {"messages": [HumanMessage(content=text)]})
+
+        assert recorder.files == [[]]
+
+    async def test_a_text_scoped_check_publishes_no_files(
+        self, evaluate: MagicMock
+    ) -> None:
+        evaluate.return_value = _FAILED
+        recorder = _ContextRecorder()
+        middleware = _pii(
+            [GuardrailScope.AGENT],
+            stage=_PRE,
+            action=recorder,
+            detection_scope=DetectionScope.TEXT,
+        )
+        state = cast(
+            AgentState[Any],
+            {"messages": [HumanMessage(content=f"a@b.com {_block(_wire())}")]},
+        )
+
+        await _hook(middleware, "before_agent").abefore_agent(state, MagicMock())
+
+        assert recorder.files == [[]]
 
 
 _FACTORIES: dict[str, Callable[..., Any]] = {

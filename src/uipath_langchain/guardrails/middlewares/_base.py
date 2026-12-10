@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from enum import Enum
 from functools import partial
 from typing import Any, Literal, Sequence, cast
@@ -178,6 +179,33 @@ from ._verdicts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class _FilesSent:
+    attachments: list[GuardrailAttachment] | None
+
+
+_files_sent: ContextVar[_FilesSent | None] = ContextVar(
+    "uipath_guardrail_files_sent", default=None
+)
+
+
+def _files_not_sent() -> None:
+    """Record that the evaluation in flight read the text only."""
+    record = _files_sent.get()
+    if record is not None:
+        record.attachments = None
+
+
+def _saved_attachments(
+    verdict: Mapping[str, Any],
+) -> list[GuardrailAttachment] | None:
+    """The files a saved verdict was given with; none for one saved without them."""
+    saved = verdict.get("attachments")
+    if not saved:
+        return None
+    return [GuardrailAttachment.model_validate(item) for item in saved]
 
 
 #: ``$guardrailType`` discriminator for built-in validator guardrails. Typed as
@@ -565,6 +593,26 @@ class BuiltInGuardrailMiddlewareMixin:
             payload, attachments, enforcement=self._enforcement(scope, stage)
         )
 
+    def _evaluated_with_files(
+        self,
+        payload: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None,
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        tool_args: dict[str, Any] | None = None,
+    ) -> tuple[GuardrailValidationResult, list[GuardrailAttachment] | None]:
+        """The verdict on ``payload``, and the files sent with it.
+
+        No files after a retry with the text alone.
+        """
+        record = _FilesSent(attachments)
+        token = _files_sent.set(record)
+        try:
+            result = self._evaluated(payload, attachments, scope, stage, tool_args)
+        finally:
+            _files_sent.reset(token)
+        return result, record.attachments
+
     def _evaluate_guardrail(
         self,
         input_data: str | dict[str, Any],
@@ -615,6 +663,8 @@ class BuiltInGuardrailMiddlewareMixin:
             self.detection_scope in (DetectionScope.FILES, DetectionScope.BOTH)
             or _declares_detection_scope(guardrail)
         )
+        if not files_apply:
+            _files_not_sent()
         if not files_apply or attachments is None:
             return evaluate()
         if not attachments:
@@ -630,6 +680,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 "re-evaluating without attachments.",
                 self._name,
             )
+            _files_not_sent()
             return evaluate()
 
     def _send_for_evaluation(
@@ -793,17 +844,20 @@ class BuiltInGuardrailMiddlewareMixin:
         stage: GuardrailExecutionStage | None = None,
         component: str | None = None,
         input_payload: str | None = None,
+        attachments: list[GuardrailAttachment] | None = None,
     ) -> str | dict[str, Any] | None:
         """Delegate to the action when a violation is detected.
 
         Publishes the guardrail context (scope / stage / component / the
         guardrail's description, plus the original ``input_payload`` on a POST
-        output check) for the duration of the action call so context-aware
-        actions (e.g. ``EscalateAction``) can read it instead of requiring it to
-        be hardcoded. A result without a verdict ends the run.
+        output check, and the ``attachments`` the evaluation was sent) for the
+        duration of the action call so context-aware actions (e.g.
+        ``EscalateAction``) can read it instead of requiring it to be hardcoded.
+        A result without a verdict ends the run.
 
         In a check node for an action that may pause the run, the failed verdict
-        is saved for the action's node instead.
+        is saved for the action's node instead, with its files; the action's
+        node publishes the files saved with the verdict.
         """
         _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
@@ -815,8 +869,12 @@ class BuiltInGuardrailMiddlewareMixin:
                 "checked_at": _checked_at(),
             }
             saved["payload"] = input_data
+            if attachments:
+                saved["attachments"] = [a.model_dump(mode="json") for a in attachments]
             review.saved.append(_with_container(saved))
             return None
+        if review is not None and review.verdict is not None:
+            attachments = _saved_attachments(review.verdict)
         token = _action_context.set(
             GuardrailActionContext(
                 scope=scope,
@@ -824,6 +882,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 component=component,
                 description=getattr(self._guardrail, "description", None),
                 input_payload=input_payload,
+                attachments=tuple(attachments or ()),
             )
         )
         # A copy, so an action that edits an object in place still returns an edit.
@@ -973,8 +1032,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 call_id=tool_call.get("id"),
             ),
         ):
-            result = await asyncio.to_thread(
-                self._evaluated,
+            result, sent = await asyncio.to_thread(
+                self._evaluated_with_files,
                 input_data,
                 attachments,
                 GuardrailScope.TOOL,
@@ -986,6 +1045,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 scope=GuardrailScope.TOOL,
                 stage=GuardrailExecutionStage.PRE,
                 component=tool_name,
+                attachments=sent,
             )
 
     async def _check_tool_output(
@@ -1019,8 +1079,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 call_id=call_id,
             ),
         ):
-            result = await asyncio.to_thread(
-                self._evaluated,
+            result, sent = await asyncio.to_thread(
+                self._evaluated_with_files,
                 output_data,
                 attachments,
                 GuardrailScope.TOOL,
@@ -1034,6 +1094,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 stage=GuardrailExecutionStage.POST,
                 component=tool_name,
                 input_payload=input_payload,
+                attachments=sent,
             )
 
     def _checks_tool(self, tool_name: str) -> bool:
@@ -1951,7 +2012,7 @@ class BuiltInGuardrailMiddlewareMixin:
         scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(
+                result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
                 )
                 failed = _with_container(
@@ -1961,6 +2022,8 @@ class BuiltInGuardrailMiddlewareMixin:
                         "has_text": isinstance(checked, str) and bool(checked),
                     }
                 )
+                if sent:
+                    failed["attachments"] = [a.model_dump(mode="json") for a in sent]
             _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
                 return failed
@@ -2010,6 +2073,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 stage=stage,
                 component=component_label(scope),
                 input_payload=json.dumps(input_text) if input_text else None,
+                attachments=_saved_attachments(violation),
             )
         return self._answer_edit_update(state, answer, payload, modified_text, done)
 
@@ -2059,7 +2123,10 @@ class BuiltInGuardrailMiddlewareMixin:
             ),
             beside_node=True,
         )
-        return None if rechecked is None else {**violation, **rechecked}
+        if rechecked is None:
+            return None
+        earlier = {k: v for k, v in violation.items() if k != "attachments"}
+        return {**earlier, **rechecked}
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
         """Check the agent's output at Agent POST; return any state update."""
@@ -2141,7 +2208,7 @@ class BuiltInGuardrailMiddlewareMixin:
 
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(
+                result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
                 )
                 modified_text = self._handle_validation_result(
@@ -2151,6 +2218,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     stage=stage,
                     component=component_label(scope),
                     input_payload=json.dumps(input_text) if input_text else None,
+                    attachments=sent,
                 )
             if not (llm_input or llm_output):
                 if isinstance(text, str) and text:
