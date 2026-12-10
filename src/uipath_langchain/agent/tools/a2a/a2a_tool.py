@@ -36,9 +36,11 @@ from pydantic import BaseModel, Field
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.agent.models.agent import AgentA2aResourceConfig
 from uipath.core.tracing.span_utils import UiPathSpanUtils
+from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain._utils import get_execution_folder_path
 from uipath_langchain._utils.durable_interrupt import SUSPENDS_RUN
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.tools.base_uipath_structured_tool import (
     BaseUiPathStructuredTool,
@@ -67,6 +69,9 @@ _TERMINAL_TASK_STATES = frozenset(
     }
 )
 
+_JSONRPC = "JSONRPC"
+_HTTP_JSON = "HTTP+JSON"
+
 
 class A2aToolInput(BaseModel):
     """Input schema for A2A agent tool."""
@@ -86,15 +91,9 @@ class A2aClient:
     pool when done.
     """
 
-    def __init__(
-        self,
-        agent_card: AgentCard,
-        resource_name: str,
-        protocol_version: str | None = "1.0",
-    ) -> None:
+    def __init__(self, agent_card: AgentCard, resource_name: str) -> None:
         self._agent_card = agent_card
         self._resource_name = resource_name
-        self._protocol_version = protocol_version
         self._lock = asyncio.Lock()
         self._client: Client | None = None
         self._http_client: httpx.AsyncClient | None = None
@@ -107,12 +106,6 @@ class A2aClient:
                     from a2a.client import ClientConfig, ClientFactory
                     from uipath.platform import UiPath
 
-                    if self._protocol_version is None:
-                        raise ValueError(
-                            f"Remote A2A agent '{self._resource_name}' has no compatible "
-                            "JSON-RPC endpoint for A2A 1.0 or 0.3"
-                        )
-
                     sdk = UiPath()
                     folder_path = get_execution_folder_path()
                     agent = await sdk.remote_a2a.retrieve_async(
@@ -123,26 +116,30 @@ class A2aClient:
                         raise ValueError(
                             f"Remote A2A agent '{self._resource_name}' has no a2a_url configured"
                         )
-                    runtime_card = AgentCard()
-                    runtime_card.CopyFrom(self._agent_card)
-                    runtime_card.ClearField("supported_interfaces")
-                    runtime_card.supported_interfaces.append(
-                        AgentInterface(
-                            url=agent.a2a_url,
-                            protocol_binding="JSONRPC",
-                            protocol_version=self._protocol_version,
-                        )
-                    )
-
                     client_kwargs = get_httpx_client_kwargs(
                         headers={"Authorization": f"Bearer {sdk._config.secret}"},
                     )
                     client_kwargs["timeout"] = httpx.Timeout(300.0, connect=10.0)
-                    self._http_client = httpx.AsyncClient(**client_kwargs)
+                    http_client = httpx.AsyncClient(**client_kwargs)
+                    try:
+                        interface = await _resolve_interface(
+                            http_client, agent.a2a_url, self._resource_name
+                        )
+                    except BaseException:
+                        await http_client.aclose()
+                        raise
+
+                    runtime_card = AgentCard()
+                    runtime_card.CopyFrom(self._agent_card)
+                    runtime_card.ClearField("supported_interfaces")
+                    runtime_card.supported_interfaces.append(interface)
+
+                    self._http_client = http_client
                     self._client = ClientFactory(
                         ClientConfig(
-                            httpx_client=self._http_client,
+                            httpx_client=http_client,
                             streaming=False,
+                            supported_protocol_bindings=[interface.protocol_binding],
                             accepted_output_modes=list(
                                 runtime_card.default_output_modes
                             ),
@@ -244,19 +241,139 @@ def _select_protocol_version(cached_card: dict[str, Any] | None) -> str | None:
             if (
                 isinstance(interface, dict)
                 and _is_http_endpoint(interface.get("url"))
-                and _is_jsonrpc(interface.get("protocolBinding"))
+                and _is_binding(interface.get("protocolBinding"), _JSONRPC)
                 and _is_protocol_version(interface.get("protocolVersion"), 1, 0)
             ):
                 return "1.0"
 
     if (
         _is_http_endpoint(cached_card.get("url"))
-        and _is_jsonrpc(cached_card.get("preferredTransport", "JSONRPC"))
+        and _is_binding(cached_card.get("preferredTransport", _JSONRPC), _JSONRPC)
         and _is_protocol_version(cached_card.get("protocolVersion", "0.3.0"), 0, 3)
     ):
         return "0.3"
 
     return None
+
+
+async def _resolve_interface(
+    http_client: httpx.AsyncClient, a2a_url: str, resource_name: str
+) -> AgentInterface:
+    """Pick the interface to call from the agent card AgentHub serves.
+
+    AgentHub answers the card from its cache, with every interface pointing at
+    AgentHub, but only for an A2A version the agent has an interface for: any
+    other version gets a 400. An agent without a 1.0 interface therefore takes
+    a second request, for 0.3.
+    """
+    card_url = f"{a2a_url.rstrip('/')}/.well-known/agent-card.json"
+    for version in ("1.0", "0.3"):
+        try:
+            response = await http_client.get(card_url, headers={"A2A-Version": version})
+        except httpx.HTTPError as e:
+            raise _card_error(resource_name, f"GET {card_url} failed: {e}", None) from e
+        if response.status_code != 400:
+            break
+    if not response.is_success:
+        raise _card_error(
+            resource_name,
+            f"GET {card_url} returned {response.status_code}: {response.text[:500]}",
+            response.status_code,
+        )
+
+    try:
+        card = response.json()
+    except ValueError:
+        card = None
+    interface = _select_interface(card, a2a_url)
+    if interface is None:
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.A2A_NO_COMPATIBLE_INTERFACE,
+            title=f"Remote A2A agent '{resource_name}' cannot be called",
+            detail=(
+                f"The agent card AgentHub serves at {card_url} advertises no "
+                "JSON-RPC or HTTP+JSON interface for A2A 1.0 or 0.3."
+            ),
+            category=UiPathErrorCategory.DEPLOYMENT,
+        )
+    return interface
+
+
+def _card_error(
+    resource_name: str, detail: str, status: int | None
+) -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.HTTP_ERROR,
+        title=f"Could not read the agent card of remote A2A agent '{resource_name}'",
+        detail=detail,
+        category=(
+            UiPathErrorCategory.SYSTEM
+            if status is None or status >= 500
+            else UiPathErrorCategory.DEPLOYMENT
+        ),
+        status=status,
+    )
+
+
+def _select_interface(card: Any, a2a_url: str) -> AgentInterface | None:
+    """Select the interface to call from AgentHub's served agent card.
+
+    JSON-RPC wins, and is called at AgentHub's JSON-RPC route as it was before
+    HTTP+JSON. Otherwise HTTP+JSON is called at the URL the card gives
+    (``{a2a_url}/rest``). The bearer token is sent there, so that URL must be on
+    AgentHub's origin.
+    """
+    if not isinstance(card, dict):
+        return None
+    jsonrpc = _find_interface(card, _JSONRPC)
+    if jsonrpc is not None:
+        return AgentInterface(
+            url=a2a_url, protocol_binding=_JSONRPC, protocol_version=jsonrpc[1]
+        )
+    http_json = _find_interface(card, _HTTP_JSON)
+    if http_json is not None and _same_origin(http_json[0], a2a_url):
+        return AgentInterface(
+            url=http_json[0], protocol_binding=_HTTP_JSON, protocol_version=http_json[1]
+        )
+    return None
+
+
+def _find_interface(card: dict[str, Any], binding: str) -> tuple[str, str] | None:
+    """Return the (url, protocol version) a card advertises for a binding, 1.0 first."""
+    interfaces = card.get("supportedInterfaces")
+    if isinstance(interfaces, list):
+        for interface in interfaces:
+            if (
+                isinstance(interface, dict)
+                and _is_http_endpoint(interface.get("url"))
+                and _is_binding(interface.get("protocolBinding"), binding)
+                and _is_protocol_version(interface.get("protocolVersion"), 1, 0)
+            ):
+                return interface["url"], "1.0"
+
+    if not _is_protocol_version(card.get("protocolVersion", "0.3.0"), 0, 3):
+        return None
+    # A 0.3 card's main interface (an absent preferredTransport means JSON-RPC),
+    # then its additionalInterfaces.
+    legacy: list[Any] = [
+        {"url": card.get("url"), "transport": card.get("preferredTransport", _JSONRPC)}
+    ]
+    additional = card.get("additionalInterfaces")
+    if isinstance(additional, list):
+        legacy.extend(additional)
+    for interface in legacy:
+        if (
+            isinstance(interface, dict)
+            and _is_http_endpoint(interface.get("url"))
+            and _is_binding(interface.get("transport"), binding)
+        ):
+            return interface["url"], "0.3"
+    return None
+
+
+def _same_origin(url: str, other: str) -> bool:
+    a, b = urlparse(url), urlparse(other)
+    return (a.scheme.lower(), a.netloc.lower()) == (b.scheme.lower(), b.netloc.lower())
 
 
 def _is_http_endpoint(value: Any) -> bool:
@@ -266,8 +383,8 @@ def _is_http_endpoint(value: Any) -> bool:
     return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
 
 
-def _is_jsonrpc(value: Any) -> bool:
-    return isinstance(value, str) and value.strip().upper() == "JSONRPC"
+def _is_binding(value: Any, binding: str) -> bool:
+    return isinstance(value, str) and value.strip().upper() == binding
 
 
 def _is_protocol_version(value: Any, major: int, minor: int) -> bool:
@@ -526,11 +643,7 @@ def create_a2a_tools_and_clients(
 
         agent_card = _build_metadata_card(resource)
 
-        a2a_client = A2aClient(
-            agent_card,
-            resource.name,
-            protocol_version=_select_protocol_version(resource.cached_agent_card),
-        )
+        a2a_client = A2aClient(agent_card, resource.name)
         tool = _create_a2a_tool(resource, a2a_client, agent_card)
         stamp_resource_id([tool], resource)
         tools.append(tool)

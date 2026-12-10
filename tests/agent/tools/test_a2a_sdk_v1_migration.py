@@ -25,6 +25,7 @@ from a2a.types import (
 from uipath.agent.models.agent import AgentA2aResourceConfig
 
 import uipath_langchain.agent.tools.a2a.a2a_tool as a2a_tool
+from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.tools.a2a.a2a_tool import (
     A2aClient,
     _send_a2a_message,
@@ -68,6 +69,7 @@ async def test_client_uses_strict_v1_jsonrpc_interface_at_proxy_url(
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
+    _serve_card(monkeypatch, {"1.0": {"supportedInterfaces": [_V1_JSONRPC]}})
 
     captured: dict[str, Any] = {}
     connected = SimpleNamespace()
@@ -93,7 +95,7 @@ async def test_client_uses_strict_v1_jsonrpc_interface_at_proxy_url(
     await client.dispose()
 
 
-async def test_client_uses_v03_compat_for_legacy_only_cached_card(
+async def test_client_uses_v03_compat_for_legacy_only_agent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A legacy-only binding must use the SDK's v0.3 compatibility client."""
@@ -108,8 +110,22 @@ async def test_client_uses_v03_compat_for_legacy_only_cached_card(
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     captured: dict[str, Any] = {}
+    legacy_card = {
+        "url": PROXY_URL,
+        "name": "Legacy Agent",
+        "preferredTransport": "JSONRPC",
+        "protocolVersion": "0.3.0",
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+    }
 
     async def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # AgentHub serves a 0.3-only agent's card for 0.3 requests only.
+            if request.headers["A2A-Version"] != "0.3":
+                return httpx.Response(400, text="no endpoint for A2A version 1.0")
+            return httpx.Response(200, json=legacy_card)
         payload = json.loads(request.content)
         captured["headers"] = request.headers
         captured["payload"] = payload
@@ -144,15 +160,7 @@ async def test_client_uses_v03_compat_for_legacy_only_cached_card(
         is_enabled=True,
         slug="remote-agent",
         folder_path="Shared",
-        cached_agent_card={
-            "url": "https://legacy.example/a2a",
-            "name": "Legacy Agent",
-            "preferredTransport": "JSONRPC",
-            "protocolVersion": "0.3.0",
-            "capabilities": {},
-            "defaultInputModes": ["text/plain"],
-            "defaultOutputModes": ["text/plain"],
-        },
+        cached_agent_card={**legacy_card, "url": "https://legacy.example/a2a"},
     )
     _, clients = create_a2a_tools_and_clients([resource])
 
@@ -176,7 +184,7 @@ async def test_client_uses_v03_compat_for_legacy_only_cached_card(
     await clients[0].dispose()
 
 
-async def test_client_prefers_v1_when_cached_card_advertises_both_versions(
+async def test_client_prefers_v1_when_agent_advertises_both_versions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A blended card must negotiate v1 without probing the legacy endpoint."""
@@ -191,6 +199,17 @@ async def test_client_prefers_v1_when_cached_card_advertises_both_versions(
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
+    blended_card = {
+        "url": PROXY_URL,
+        "name": "Blended Agent",
+        "preferredTransport": "JSONRPC",
+        "protocolVersion": "0.3.0",
+        "supportedInterfaces": [_V1_JSONRPC],
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+    }
+    _serve_card(monkeypatch, {"1.0": blended_card})
 
     captured: dict[str, Any] = {}
     connected = SimpleNamespace()
@@ -208,22 +227,7 @@ async def test_client_prefers_v1_when_cached_card_advertises_both_versions(
         is_enabled=True,
         slug="remote-agent",
         folder_path="Shared",
-        cached_agent_card={
-            "url": "https://legacy.example/a2a",
-            "name": "Blended Agent",
-            "preferredTransport": "JSONRPC",
-            "protocolVersion": "0.3.0",
-            "supportedInterfaces": [
-                {
-                    "url": "https://v1.example/a2a",
-                    "protocolBinding": "JSONRPC",
-                    "protocolVersion": "1.0",
-                }
-            ],
-            "capabilities": {},
-            "defaultInputModes": ["text/plain"],
-            "defaultOutputModes": ["text/plain"],
-        },
+        cached_agent_card=blended_card,
     )
     _, clients = create_a2a_tools_and_clients([resource])
 
@@ -235,7 +239,7 @@ async def test_client_prefers_v1_when_cached_card_advertises_both_versions(
     await clients[0].dispose()
 
 
-async def test_client_rejects_cached_card_without_compatible_jsonrpc_endpoint(
+async def test_client_rejects_card_without_compatible_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An unsupported card must fail before an A2A request can be dispatched."""
@@ -250,6 +254,14 @@ async def test_client_rejects_cached_card_without_compatible_jsonrpc_endpoint(
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
+    unsupported_card = {
+        "name": "Unsupported Agent",
+        "supportedInterfaces": [{**_V1_JSONRPC, "protocolVersion": "1.0.invalid"}],
+        "capabilities": {},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+    }
+    _serve_card(monkeypatch, {"1.0": unsupported_card})
     create_calls = 0
 
     def _fake_create(self: ClientFactory, card: AgentCard):
@@ -266,25 +278,37 @@ async def test_client_rejects_cached_card_without_compatible_jsonrpc_endpoint(
         is_enabled=True,
         slug="remote-agent",
         folder_path="Shared",
-        cached_agent_card={
-            "name": "Unsupported Agent",
-            "supportedInterfaces": [
-                {
-                    "url": "https://malformed.example/a2a",
-                    "protocolBinding": "JSONRPC",
-                    "protocolVersion": "1.0.invalid",
-                }
-            ],
-            "capabilities": {},
-            "defaultInputModes": ["text/plain"],
-            "defaultOutputModes": ["text/plain"],
-        },
+        cached_agent_card=unsupported_card,
     )
     _, clients = create_a2a_tools_and_clients([resource])
 
-    with pytest.raises(ValueError, match="no compatible JSON-RPC endpoint"):
+    with pytest.raises(AgentRuntimeError, match="no JSON-RPC or HTTP\+JSON"):
         await clients[0].get()
     assert create_calls == 0
+
+
+_V1_JSONRPC = {"url": PROXY_URL, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+
+
+def _serve_card(
+    monkeypatch: pytest.MonkeyPatch, by_version: dict[str, dict[str, Any]]
+) -> None:
+    """Serve AgentHub's agent card per A2A-Version, and 400 for other versions."""
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        card = by_version.get(request.headers.get("A2A-Version", ""))
+        if card is None:
+            return httpx.Response(400, text="no endpoint for this A2A version")
+        return httpx.Response(200, json=card)
+
+    monkeypatch.setattr(
+        a2a_tool,
+        "get_httpx_client_kwargs",
+        lambda **kwargs: {
+            "headers": kwargs["headers"],
+            "transport": httpx.MockTransport(_handle),
+        },
+    )
 
 
 async def _async_value(value: Any) -> Any:
