@@ -68,6 +68,8 @@ def apply_static_value_to_schema(
     json_path: str,
     value: Any,
     is_sensitive: bool,
+    *,
+    pin_literal_choices: bool = False,
 ) -> dict[str, Any]:
     """Apply the static argument value to a specific field in the schema."""
     path_parts = parse_jsonpath_segments(json_path)
@@ -78,7 +80,9 @@ def apply_static_value_to_schema(
         if is_sensitive:
             _apply_sensitive_schema_modification(schema, path_parts)
         else:
-            _apply_const_schema_modification(schema, path_parts, value)
+            _apply_const_schema_modification(
+                schema, path_parts, value, pin_literal_choices=pin_literal_choices
+            )
 
         return schema
     except KeyError as e:
@@ -120,6 +124,8 @@ def _navigate_schema_inlining_refs(
 def handle_enum(
     schema: dict[str, Any],
     path_segments: list[str],
+    *,
+    show_dropdown_choices: bool = True,
 ) -> None:
     """Navigate to a field in schema and fold its allowed value(s) into the description.
 
@@ -132,6 +138,7 @@ def handle_enum(
     Args:
         schema: The root JSON schema (modified in place).
         path_segments: Path segments to navigate to the field.
+        show_dropdown_choices: Include a hint for multi-choice dropdowns.
     """
     try:
         field_schema = _navigate_schema_inlining_refs(schema, path_segments)
@@ -139,16 +146,27 @@ def handle_enum(
         return
 
     values = field_schema.get("enum")
-    if not values and isinstance(field_schema.get("oneOf"), list):
+    complete_choices = True
+    alternatives = field_schema.get("oneOf")
+    if not values and isinstance(alternatives, list):
         values = [
             branch["const"]
-            for branch in field_schema["oneOf"]
+            for branch in alternatives
             if isinstance(branch, dict) and "const" in branch
         ]
+        complete_choices = all(
+            isinstance(branch, dict)
+            and ("const" in branch or branch.get("type") == "null")
+            for branch in alternatives
+        )
 
     # Skip templated placeholders ({{arg}}), those aren't real allowed values.
-    if values and not any(
-        isinstance(v, str) and _TEMPLATE_VALUE_PATTERN.match(v) for v in values
+    if (
+        values
+        and (show_dropdown_choices or not complete_choices or len(values) == 1)
+        and not any(
+            isinstance(v, str) and _TEMPLATE_VALUE_PATTERN.match(v) for v in values
+        )
     ):
         hint = f"Allowed value(s): {', '.join(str(v) for v in values)}"
         description = field_schema.get("description")
@@ -187,6 +205,8 @@ def _apply_const_schema_modification(
     schema: dict[str, Any],
     path_parts: list[str],
     static_value: Any,
+    *,
+    pin_literal_choices: bool,
 ) -> None:
     """Apply constant enum modifications for non-sensitive static arguments.
 
@@ -227,6 +247,8 @@ def _apply_const_schema_modification(
                     )
                 for prop_name, prop_value in value.items():
                     _apply_recursive(field_schema["properties"], prop_name, prop_value)
+            case _ if pin_literal_choices:
+                _pin_literal_union(field_schema, value)
 
     parent_path = path_parts[:-1]
     parent_object_schema = _navigate_schema_inlining_refs(schema, parent_path)
@@ -242,6 +264,34 @@ def _apply_const_schema_modification(
         raise SchemaNavigationError(
             f"{parent_object_schema} at path {path_parts} must be a container"
         )
+
+
+def _pin_literal_union(field_schema: dict[str, Any], value: Any) -> None:
+    schema_type = {str: "string", bool: "boolean", int: "integer", float: "number"}.get(
+        type(value)
+    )
+    branches = field_schema.get("anyOf")
+    if schema_type is None or not isinstance(branches, list):
+        return
+
+    null_branch = {"type": "null"}
+    choices = [branch for branch in branches if branch != null_branch]
+    if len(choices) < 2 or any(
+        not isinstance(branch, dict)
+        or branch.keys() != {"const"}
+        or type(branch["const"]) is not type(value)
+        for branch in choices
+    ):
+        return
+    if not any(branch["const"] == value for branch in choices):
+        return
+
+    pinned = {"type": schema_type, "enum": [value]}
+    if null_branch in branches:
+        field_schema["anyOf"] = [pinned, null_branch]
+    else:
+        del field_schema["anyOf"]
+        field_schema.update(pinned)
 
 
 def _resolve_definition(schema: dict[str, Any], ref_path: str) -> dict[str, Any]:
@@ -281,6 +331,8 @@ def _inline_ref_if_present(
         candidate = container[key]
         if isinstance(candidate, dict) and "$ref" in candidate:
             resolved = _resolve_definition(schema, candidate["$ref"])
+            if "description" in candidate:
+                resolved["description"] = candidate["description"]
             container[key] = resolved
     except (KeyError, IndexError, TypeError) as e:
         raise SchemaNavigationError(

@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
@@ -32,6 +34,7 @@ from uipath_langchain.agent.tools.integration_tool import (
     remove_asterisk_from_properties,
     strip_enums_from_schema,
 )
+from uipath_langchain.agent.tools.static_args import StaticArgsResolution
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
@@ -879,6 +882,106 @@ class TestCreateIntegrationToolWithArgumentProperties:
             )
 
         return _create_resource
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize(
+        "required, referenced, fixed",
+        [
+            (True, False, True),
+            (False, False, True),
+            (True, True, True),
+            (False, True, True),
+            (False, False, False),
+        ],
+    )
+    async def test_dropdown_declaration_and_activity_input(
+        self, mock_uipath_cls, resource_factory, required, referenced, fixed
+    ) -> None:
+        choices = ["FAIL", "REPLACE", "SEPARATE"]
+        description = "How to handle files with the same name"
+        dropdown = {
+            "type": "string",
+            "oneOf": [{"const": choice, "title": choice} for choice in choices],
+        }
+        schema = {
+            "type": "object",
+            "properties": {
+                "mode": (
+                    {"$ref": "#/$defs/Mode", "description": description}
+                    if referenced
+                    else {**dropdown, "description": description}
+                ),
+                "filename": {"type": "string", "description": "Name of the file"},
+            },
+            "required": ["filename", "mode"] if required else ["filename"],
+            "$defs": {"Mode": dropdown} if referenced else {},
+        }
+        parameters = [
+            AgentIntegrationToolParameter(
+                name="mode",
+                type="string",
+                value="SEPARATE" if fixed else "{{prompt}}",
+                field_location="body",
+                field_variant="static" if fixed else "prompt",
+            )
+        ]
+        tool = create_integration_tool(
+            resource_factory(input_schema=schema, parameters=parameters)
+        )
+        invoke_activity = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+        assert isinstance(tool.args_schema, type) and issubclass(
+            tool.args_schema, BaseModel
+        )
+
+        original_model = tool.args_schema
+        original_schema = original_model.model_json_schema()
+        response_args = {"mode": "FAIL", "filename": "test.txt"}
+        original_model.model_validate(response_args)
+
+        resolution = StaticArgsResolution({})
+        [offered_tool] = resolution.pin([tool])
+        declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
+        mode = declaration["properties"]["mode"]
+        branches = mode.get("anyOf", [mode])
+        offered_choices = [
+            choice
+            for branch in branches
+            for choice in (
+                [branch["const"]] if "const" in branch else branch.get("enum", [])
+            )
+        ]
+        assert offered_choices == (["SEPARATE"] if fixed else choices)
+        assert mode["description"] == (
+            description
+            if fixed
+            else f"{description} (Allowed value(s): {', '.join(choices)})"
+        )
+        assert ("mode" in declaration["required"]) == required
+        assert any(branch.get("type") == "null" for branch in branches) == (
+            not required
+        )
+        assert declaration["properties"]["filename"] == {
+            "description": "Name of the file",
+            "type": "string",
+        }
+        assert tool.args_schema is original_model
+        assert original_model.model_json_schema() == original_schema
+
+        call: ToolCall = {
+            "name": tool.name,
+            "args": response_args,
+            "id": "call",
+            "type": "tool_call",
+        }
+        resolution.apply_to_response([call])
+        await tool.ainvoke(call)
+        expected_mode = "SEPARATE" if fixed else "FAIL"
+        assert invoke_activity.await_args is not None
+        assert invoke_activity.await_args.kwargs["activity_input"] == {
+            "mode": expected_mode,
+            "filename": "test.txt",
+        }
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     def test_tool_has_argument_properties_for_static_param(

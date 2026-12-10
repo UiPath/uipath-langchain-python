@@ -503,6 +503,25 @@ class TestObjectStaticValueValidation:
 class TestApplyStaticValueToSchemaWithAnyOfUnion:
     """Test cases for applying static values to schemas with anyOf union."""
 
+    def test_literal_choice_pinning_leaves_mixed_union_intact(self) -> None:
+        branches = [{"const": "auto"}, {"const": "manual"}, {"type": "integer"}]
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"mode": {"anyOf": branches}},
+        }
+
+        apply_static_value_to_schema(
+            schema,
+            json_path="$['mode']",
+            value="auto",
+            is_sensitive=False,
+            pin_literal_choices=True,
+        )
+
+        assert schema["properties"]["mode"] == {
+            "anyOf": [{"const": "auto"}, {"const": "manual"}, {"type": "integer"}]
+        }
+
     def test_apply_static_value_to_schema_with_root_optional_field(self):
         class TestModel(BaseModel):
             name: Optional[str]
