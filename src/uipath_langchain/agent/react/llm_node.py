@@ -46,7 +46,7 @@ from .types import FLOW_CONTROL_TOOLS, AgentGraphState
 from .utils import count_consecutive_tool_less_turns
 
 
-def _filter_control_flow_tool_calls(
+def filter_control_flow_tool_calls(
     tool_calls: list[ToolCall],
     tool_names: Container[str],
 ) -> list[ToolCall]:
@@ -185,7 +185,7 @@ class LLMNode(ABC, Generic[StateT]):
 
         # filter out flow control tools when multiple tool calls exist
         if response.tool_calls:
-            filtered_tool_calls = _filter_control_flow_tool_calls(
+            filtered_tool_calls = filter_control_flow_tool_calls(
                 response.tool_calls, {tool.name for tool in self.tools}
             )
             if len(filtered_tool_calls) != len(response.tool_calls):

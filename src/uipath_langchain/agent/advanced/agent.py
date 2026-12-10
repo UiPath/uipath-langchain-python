@@ -36,7 +36,7 @@ from langchain.agents.structured_output import ResponseFormat, ToolStrategy
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.config import get_config
 from langgraph.constants import CONFIG_KEY_CHECKPOINTER
@@ -46,6 +46,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from typing_extensions import TypeIs
+from uipath.agent.react import RAISE_ERROR_TOOL
 from uipath.core.chat import UiPathConversationMessageData
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -64,12 +65,15 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
     AgentStartupErrorCode,
+    llm_raised_error,
     max_iterations_error,
 )
 from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
+from uipath_langchain.agent.messages.message_utils import replace_tool_calls
 from uipath_langchain.agent.react.conversational_output_node import (
     create_conversational_output_extractor,
 )
+from uipath_langchain.agent.react.llm_node import filter_control_flow_tool_calls
 from uipath_langchain.agent.react.memory_node import recall_memory_injection
 from uipath_langchain.agent.react.types import MemoryConfig
 from uipath_langchain.agent.react.utils import (
@@ -662,6 +666,44 @@ class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
             raise
 
 
+def _raise_error_tool() -> StructuredTool:
+    def raise_error(message: str, details: str | None = None) -> None:
+        raise llm_raised_error(message, details or "")
+
+    return StructuredTool(
+        name=RAISE_ERROR_TOOL.name,
+        description=RAISE_ERROR_TOOL.description,
+        args_schema=RAISE_ERROR_TOOL.args_schema,
+        func=raise_error,
+    )
+
+
+class _RaiseErrorFilterMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Drop the raise_error calls the standard agent's llm node drops.
+
+    A reply with a regular tool call keeps none, so the tools run and the model
+    takes another turn. A reply with only control flow calls keeps the first.
+    """
+
+    def after_model(
+        self, state: AgentState[Any], runtime: Runtime[Any]
+    ) -> dict[str, Any] | None:
+        reply = next(
+            (m for m in reversed(state["messages"]) if isinstance(m, AIMessage)), None
+        )
+        if reply is None:
+            return None
+        kept = filter_control_flow_tool_calls(reply.tool_calls, {RAISE_ERROR_TOOL.name})
+        tool_calls = [
+            call
+            for call in reply.tool_calls
+            if call["name"] != RAISE_ERROR_TOOL.name or call in kept
+        ]
+        if len(tool_calls) == len(reply.tool_calls):
+            return None
+        return {"messages": [replace_tool_calls(reply, tool_calls)]}
+
+
 _OUTPUT_TOOL_NUDGE = (
     "Call a tool to continue. Terminal tool calls must contain the final output."
 )
@@ -991,6 +1033,7 @@ def create_advanced_agent(
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     thinking_tool_choice: bool = False,
     map_provider_errors: bool = False,
+    main_agent_tools: Sequence[BaseTool] = (),
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Create a deepagents agent with planning, filesystem, and sub-agent tools.
 
@@ -1047,6 +1090,8 @@ def create_advanced_agent(
 
     ``UnknownToolMiddleware`` is the outermost user middleware of the main agent
     and of each declarative subagent.
+
+    ``main_agent_tools`` go to the main agent only, after ``tools``.
     """
     check_static_args_order(middleware)
     tools = [
@@ -1095,7 +1140,7 @@ def create_advanced_agent(
     return _create_deep_agent(
         model=model,
         system_prompt=system_prompt,
-        tools=list(tools),
+        tools=[*tools, *main_agent_tools],
         subagents=resolved_subagents,
         backend=backend,
         response_format=response_format,
@@ -1192,6 +1237,9 @@ def create_advanced_agent_graph(
     agent starts, the raw input is searched the way the standard agent's recall
     node searches it, and the examples are appended to the system prompt of every
     model call of the run, as the standard agent appends them.
+
+    The main agent can end the run with an error by calling ``raise_error``, in a
+    reply with no regular tool call, as the standard agent can.
     """
     middleware = _declaring_agent_input(middleware, tools)
     subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
@@ -1216,7 +1264,12 @@ def create_advanced_agent_graph(
         backend=backend,
         response_format=response_format,
         memory=memory_sources,
-        middleware=[*runtime_prompt.middleware, *recalled.middleware, *middleware],
+        middleware=[
+            *runtime_prompt.middleware,
+            *recalled.middleware,
+            *middleware,
+            _RaiseErrorFilterMiddleware(),
+        ],
         skills=skills,
         max_iterations=max_iterations,
         unforced_tool_choice=unforced_tool_choice,
@@ -1225,6 +1278,7 @@ def create_advanced_agent_graph(
         isolated_subagent_middleware=isolated_subagent_middleware,
         thinking_tool_choice=thinking_tool_choice,
         map_provider_errors=map_provider_errors,
+        main_agent_tools=[_raise_error_tool()],
     )
 
     output_file_retries_key = get_unique_model_field_name(
