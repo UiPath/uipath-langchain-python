@@ -100,12 +100,12 @@ def _approve(reviewed: str, field: str) -> Command[Any]:
 
 def _approve_input(reviewed: str) -> Command[Any]:
     """An approval of the user's input as the app returns it: the edited object."""
-    return _approve(json.dumps({"input": reviewed}), "ReviewedInputs")
+    return _approve(json.dumps({"User prompt": reviewed}), "ReviewedInputs")
 
 
 def _input(text: str) -> str:
     """The text an LLM input check of the user's message evaluates."""
-    return json.dumps({"input": text})
+    return json.dumps({"User prompt": text})
 
 
 def _texts(messages: list[BaseMessage]) -> list[str]:

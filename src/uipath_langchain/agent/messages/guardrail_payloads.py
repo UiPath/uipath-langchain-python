@@ -29,8 +29,8 @@ MessageT = TypeVar("MessageT", bound=BaseMessage)
 Payload = str | dict[str, Any]
 """An answer's text, or an object with one node per message or tool call."""
 
-ANSWER_TEXT_NODE = "text"
-USER_INPUT_NODE = "input"
+ANSWER_TEXT_NODE = "Answer"
+USER_INPUT_NODE = "User prompt"
 
 # Files and media go to the guardrail as attachments.
 _MEDIA = frozenset(
@@ -213,7 +213,7 @@ def _call_nodes(answer: AIMessage) -> list[_CallNode]:
 def answer_payload(answer: AIMessage) -> Payload:
     """What the LLM output check reads in the model's answer.
 
-    With tool calls, an object: the answer's text under ``text`` when it has any,
+    With tool calls, an object: the answer's text under ``Answer`` when it has any,
     then each call's arguments under the tool's name, as they are when they aren't
     an object. Without, the answer's text.
     """
@@ -269,7 +269,7 @@ def _input_nodes(messages: Sequence[BaseMessage]) -> list[_InputNode]:
 def input_payload(messages: Sequence[BaseMessage]) -> dict[str, str]:
     """What the LLM input check reads: each new message's text under its source.
 
-    A tool result is under the tool's name, the user's message under ``input``.
+    A tool result is under the tool's name, the user's message under ``User prompt``.
     Empty when nothing new holds text.
     """
     return {node.key: _joined(node.parts) for node in _input_nodes(messages)}
@@ -464,7 +464,7 @@ def apply_answer_edit(answer: AIMessage, edited: Payload) -> AIMessage | None:
     """The answer with an edit of ``answer_payload(answer)`` written back.
 
     Without tool calls the edit is the answer's text. With them it is an object
-    with the same nodes: ``text`` goes back to the answer's text, and each call's
+    with the same nodes: ``Answer`` goes back to the answer's text, and each call's
     node, an object, to that call's arguments; a null node leaves the text or the
     call as it was. None when the edit can't be mapped back.
     """

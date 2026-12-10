@@ -38,10 +38,10 @@ agent = create_agent(
 
 | Check | What it reads |
 |---|---|
-| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `input`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
-| LLM output, after each model call | An answer with tool calls is an object: its text under `text`, when it has any, then each call's arguments under its tool's name. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
+| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `User prompt`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
+| LLM output, after each model call | An answer with tool calls is an object: its text under `Answer`, when it has any, then each call's arguments under its tool's name. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
 
-A tool that is called twice gets a numbered node (`lookup`, `lookup (2)`). The guardrail evaluates the object as its JSON, and an escalation shows it as nodes the reviewer edits. For example, before the model's second call, after two parallel calls:
+A tool that is called twice gets a numbered node (`lookup`, `lookup (2)`), and so does a tool named `Answer`. The guardrail evaluates the object as its JSON, and an escalation shows it as nodes the reviewer edits. For example, before the model's second call, after two parallel calls:
 
 ```json
 {
@@ -54,7 +54,7 @@ And the answer that made them:
 
 ```json
 {
-  "text": "Filing both notes.",
+  "Answer": "Filing both notes.",
   "Create_File": {"fileName": "contact-jane.doe@example.com.txt", "content": "Jane Doe"},
   "Create_File (2)": {"fileName": "contact-john-roe.txt", "content": "John Roe"}
 }
@@ -67,7 +67,7 @@ Because the input check reads only what is new, a chat history passed in as the 
 A reviewer's edit (an approved escalation, or what a custom action returns, an object like the one checked) goes back onto what was checked, node by node. A null node leaves its message, the answer's text or its call as it was:
 
 - **Input:** a changed node goes back to its message. In a message with several text blocks, each block keeps its lines when the edit keeps the line count; otherwise the first block takes the whole edit.
-- **Output:** `text` goes back to the answer's text, and each call's node to that call's arguments. An edit of a structured-output call (such as `end_execution`), or of an answer that is the provider's native structured output, becomes the agent's structured response.
+- **Output:** `Answer` goes back to the answer's text, and each call's node to that call's arguments. An edit of a structured-output call (such as `end_execution`), or of an answer that is the provider's native structured output, becomes the agent's structured response.
 
 An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when:
 

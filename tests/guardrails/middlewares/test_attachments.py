@@ -735,7 +735,7 @@ class TestMessageHooks:
         await call_model_hook(middleware, {"messages": [HumanMessage(content=text)]})
 
         (call,) = evaluate.call_args_list
-        assert call.args[0] == json.dumps({"input": text}, ensure_ascii=False)
+        assert call.args[0] == json.dumps({"User prompt": text}, ensure_ascii=False)
         assert _forwarded(call) == [
             (_HELD_ID, "cv.pdf", "application/pdf"),
             (_OTHER_ID, "b.csv", "text/csv"),
@@ -854,7 +854,7 @@ class TestMessageHooks:
 
         (call,) = evaluate.call_args_list
         assert json.loads(call.args[0]) == {
-            "text": "Analyzing the second file.",
+            "Answer": "Analyzing the second file.",
             "analyze": {"attachments": [{"ID": _OTHER_ID}]},
         }
         assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
@@ -1190,7 +1190,9 @@ class TestAttachmentRejection:
         )
         with_files, text_only = evaluate.call_args_list
         assert _forwarded(with_files) == [(_HELD_ID, "cv.pdf", "application/pdf")]
-        checked = text if scope == GuardrailScope.AGENT else json.dumps({"input": text})
+        checked = (
+            text if scope == GuardrailScope.AGENT else json.dumps({"User prompt": text})
+        )
         assert text_only.args == (checked, middleware._guardrail)
         assert _file_options(text_only) == {}
         assert "rejected the attachment references" in caplog.text

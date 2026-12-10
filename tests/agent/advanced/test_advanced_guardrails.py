@@ -567,7 +567,7 @@ def test_prompt_injection_checks_the_user_message_once(
 ) -> None:
     _run([_pi()], [_lookup("a"), _lookup("b")], _lookup_tool([]), user="hello")
 
-    assert [t for _, t in evaluated].count(json.dumps({"input": "hello"})) == 1
+    assert [t for _, t in evaluated].count(json.dumps({"User prompt": "hello"})) == 1
 
 
 def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
@@ -699,10 +699,12 @@ def test_llm_checks_read_a_delegation_a_tool_call_and_their_results(
         "subagent_type": "general-purpose",
     }
     assert json.dumps({"task": delegation}) in llm
-    assert json.dumps({"input": "brief for the subagent"}) in llm  # the subagent's
+    assert (
+        json.dumps({"User prompt": "brief for the subagent"}) in llm
+    )  # the subagent's
     assert json.dumps({"lookup": {"query": "weather"}}) in llm
     assert json.dumps({"lookup": "result for weather"}) in llm
-    assert llm.count(json.dumps({"input": "hi"})) == 1  # not read again
+    assert llm.count(json.dumps({"User prompt": "hi"})) == 1  # not read again
 
 
 def test_llm_output_checks_the_structured_answer(
@@ -958,7 +960,7 @@ def test_a_guardrail_service_error_inside_a_subagent_ends_the_run(
         _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
-    assert hit == [json.dumps({"input": "brief for the subagent"})]
+    assert hit == [json.dumps({"User prompt": "brief for the subagent"})]
     assert calls == []
 
 

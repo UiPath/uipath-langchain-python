@@ -67,14 +67,14 @@ class TestAnswerPayload:
         )
 
         assert answer_payload(answer) == {
-            "text": "I'll look up both contacts.",
+            "Answer": "I'll look up both contacts.",
             "lookup": {"name": "Jane Doe"},
         }
 
-    def test_a_tool_named_text_is_numbered(self) -> None:
-        answer = AIMessage("Hi", tool_calls=_calls({"q": "a"}, name="text"))
+    def test_a_tool_named_answer_is_numbered(self) -> None:
+        answer = AIMessage("Hi", tool_calls=_calls({"q": "a"}, name="Answer"))
 
-        assert answer_payload(answer) == {"text": "Hi", "text (2)": {"q": "a"}}
+        assert answer_payload(answer) == {"Answer": "Hi", "Answer (2)": {"q": "a"}}
 
     def test_the_structured_output_and_a_delegation_are_tool_calls(self) -> None:
         output = AIMessage(
@@ -173,7 +173,7 @@ class TestNewInput:
         messages = [SystemMessage("system prompt"), HumanMessage("hi")]
 
         assert new_input(messages) == [messages[1]]
-        assert input_payload(messages) == {"input": "hi"}
+        assert input_payload(messages) == {"User prompt": "hi"}
 
     def test_after_a_tool_call_it_is_the_tool_result_under_its_tool(self) -> None:
         messages = _turn("jane.doe@example.com")
@@ -211,7 +211,9 @@ class TestNewInput:
             HumanMessage("What's the weather tomorrow?"),
         ]
 
-        assert input_payload(messages) == {"input": "What's the weather tomorrow?"}
+        assert input_payload(messages) == {
+            "User prompt": "What's the weather tomorrow?"
+        }
 
     def test_an_empty_result_is_no_node(self) -> None:
         assert input_payload(_turn("", "john.roe@example.com")) == {
@@ -299,7 +301,7 @@ class TestApplyInputEdit:
         image = {"type": "image_url", "image_url": {"url": "data:,"}}
         messages: list[BaseMessage] = [HumanMessage([block, image])]
 
-        assert apply_input_edit(messages, {"input": "mail [email]"})
+        assert apply_input_edit(messages, {"User prompt": "mail [email]"})
 
         assert messages[0].content == [{**block, "text": "mail [email]"}, image]
 
@@ -313,7 +315,7 @@ class TestApplyInputEdit:
             )
         ]
 
-        assert apply_input_edit(messages, {"input": "Hello, my mail is [email]"})
+        assert apply_input_edit(messages, {"User prompt": "Hello, my mail is [email]"})
 
         assert messages[0].content == [
             {"type": "text", "text": "Hello, my mail is [email]"}
@@ -342,7 +344,7 @@ class TestApplyInputEdit:
         messages: list[BaseMessage] = [HumanMessage([part])]
 
         assert not apply_input_edit(
-            messages, {"input": '{"type": "citation", "title": "[email]"}'}
+            messages, {"User prompt": '{"type": "citation", "title": "[email]"}'}
         )
 
         assert messages[0].content == [part]
@@ -353,7 +355,7 @@ class TestApplyInputEdit:
         messages: list[BaseMessage] = [HumanMessage([text, part])]
 
         assert not apply_input_edit(
-            messages, {"input": 'see\n{"type": "citation", "title": "[email]"}'}
+            messages, {"User prompt": 'see\n{"type": "citation", "title": "[email]"}'}
         )
 
         assert messages[0].content == [text, part]
@@ -401,7 +403,7 @@ class TestApplyAnswerEdit:
         reviewed = apply_answer_edit(
             answer,
             {
-                "text": "Looking them up.",
+                "Answer": "Looking them up.",
                 "lookup": {"query": "[email]"},
                 "lookup (2)": {"query": "John"},
             },
@@ -421,7 +423,7 @@ class TestApplyAnswerEdit:
         )
 
         reviewed = apply_answer_edit(
-            answer, {"text": "I'll mail her.", "lookup": {"to": "[email]"}}
+            answer, {"Answer": "I'll mail her.", "lookup": {"to": "[email]"}}
         )
 
         assert reviewed is not None
@@ -433,9 +435,9 @@ class TestApplyAnswerEdit:
         [
             "[redacted]",
             {"lookup": {"query": "a"}},
-            {"text": "Hi", "lookup": "a"},
-            {"text": 5, "lookup": {"query": "a"}},
-            {"text": "Hi", "lookup": {"query": "a"}, "other": {}},
+            {"Answer": "Hi", "lookup": "a"},
+            {"Answer": 5, "lookup": {"query": "a"}},
+            {"Answer": "Hi", "lookup": {"query": "a"}, "other": {}},
         ],
         ids=[
             "not-object",
@@ -453,7 +455,7 @@ class TestApplyAnswerEdit:
     def test_a_null_text_node_keeps_the_text(self) -> None:
         answer = AIMessage("Mail jane@x.com", tool_calls=_calls({"to": "jane@x.com"}))
 
-        reviewed = apply_answer_edit(answer, {"text": None, "lookup": {"to": "[x]"}})
+        reviewed = apply_answer_edit(answer, {"Answer": None, "lookup": {"to": "[x]"}})
 
         assert reviewed is not None
         assert reviewed.text == "Mail jane@x.com"

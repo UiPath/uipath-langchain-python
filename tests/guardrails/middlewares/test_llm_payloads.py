@@ -221,7 +221,7 @@ class TestOutput:
         )
 
         assert json.loads(checked[0]) == {
-            "text": "Looking her up.",
+            "Answer": "Looking her up.",
             "lookup": {"query": "Jane"},
         }
 
@@ -281,7 +281,7 @@ class TestInput:
         )
 
         assert checked == [
-            json.dumps({"input": "find Jane"}),
+            json.dumps({"User prompt": "find Jane"}),
             json.dumps({"lookup": f"Jane is {_EMAIL}"}),
         ]
 
@@ -399,7 +399,9 @@ class TestSavedVerdicts:
         middleware = _middleware(_PRE, _Redact())
         messages: list[BaseMessage] = [HumanMessage(f"mail {_EMAIL}")]
 
-        with _acting_on({"result": _FAILED, "payload": {"input": f"mail {_EMAIL}"}}):
+        with _acting_on(
+            {"result": _FAILED, "payload": {"User prompt": f"mail {_EMAIL}"}}
+        ):
             middleware._check_messages(messages, scope=GuardrailScope.LLM, stage=_PRE)
 
         assert messages[0].content == "mail [email]"
@@ -761,11 +763,13 @@ class TestOtherVersionsVerdicts:
         self,
     ) -> None:
         """Another guardrail changed the input after this one checked it."""
-        middleware = _middleware(_PRE, _Returns({"input": "an earlier input"}))
+        middleware = _middleware(_PRE, _Returns({"User prompt": "an earlier input"}))
         messages: list[BaseMessage] = [HumanMessage(f"mail {_EMAIL}")]
 
         with (
-            _acting_on({"result": _FAILED, "payload": {"input": "an earlier input"}}),
+            _acting_on(
+                {"result": _FAILED, "payload": {"User prompt": "an earlier input"}}
+            ),
             pytest.raises(AgentRuntimeError) as raised,
         ):
             middleware._check_messages(messages, scope=GuardrailScope.LLM, stage=_PRE)
