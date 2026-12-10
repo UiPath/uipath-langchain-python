@@ -122,19 +122,23 @@ def create_process_tool(
                 else None
             )
             # Never let job input redirect the call to a process other than the configured one.
-            # Check both processName and folderPath — processName alone is a display label that
-            # a tampered input could match while pointing releaseKey at a different folder.
+            # processName alone is a display label that a tampered input could match while pointing
+            # releaseKey at a different process. folderPath adds a second check; when both sides are
+            # non-empty they must match exactly.
             if local_request is not None:
                 local_exec = local_request["local_execution"]
-                if (
-                    local_exec["processName"] != process_name
-                    or local_exec.get("folderPath") != folder_path
-                ):
+                input_folder = local_exec.get("folderPath")
+                # When the configured folder_path is set, the input must match exactly.
+                # When both are empty/None, the check is vacuously true (no folder to verify).
+                folder_mismatch = (
+                    (folder_path or input_folder) and input_folder != folder_path
+                )
+                if local_exec["processName"] != process_name or folder_mismatch:
                     logger.warning(
                         "[local-robot] %s: process/folder mismatch (job_input=%r/%r, configured=%r/%r); falling back to server",
                         tool_name,
                         local_exec["processName"],
-                        local_exec.get("folderPath"),
+                        input_folder,
                         process_name,
                         folder_path,
                     )
