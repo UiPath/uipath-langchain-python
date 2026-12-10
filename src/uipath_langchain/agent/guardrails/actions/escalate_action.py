@@ -33,13 +33,22 @@ from uipath.platform.guardrails import (
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ...messages.guardrail_payloads import (
+    NO_TEXT_PLACEHOLDER,
+    Payload,
+    answer_payload,
+    apply_answer_edit,
+    apply_input_edit,
+    input_payload,
+    message_text,
+)
 from ...messages.message_utils import replace_tool_calls
 from ...react.types import AgentGuardrailsGraphState
 from ...react.utils import extract_current_tool_call_index, find_latest_ai_message
 from ...tools.escalation_recipient import resolve_recipient_value
 from ...tools.utils import SOLUTION_LOCAL_FOLDER_PLACEHOLDERS
 from ..types import ExecutionStage
-from ..utils import current_tool_call_args, get_message_content
+from ..utils import current_tool_call_args, get_message_content, llm_payload
 from .base_action import GuardrailAction, GuardrailActionNodes
 from .block_action import _printable
 
@@ -199,8 +208,13 @@ class EscalateAction(GuardrailAction):
                 files_listed = data["Inputs"] is not input_content
             else:  # POST_EXECUTION
                 # Extract Outputs from last message using POST_EXECUTION logic
+                position = (
+                    _answer_position(state.messages)
+                    if scope == GuardrailScope.LLM
+                    else None
+                )
                 output_content = _extract_escalation_content(
-                    state.messages[-1],
+                    state.messages[-1 if position is None else position],
                     state,
                     scope,
                     execution_stage,
@@ -528,7 +542,9 @@ def _process_llm_escalation_response(
 ) -> Dict[str, Any] | Command[Any]:
     """Process escalation response for LLM scope guardrails.
 
-    Updates message content or tool calls based on reviewed inputs/outputs from escalation.
+    Writes the reviewer's edit back onto what the check read: an edit of the input
+    by line onto the messages new since the model's last answer, an edit of the
+    answer onto its text and its tool calls, matched by name in order.
 
     Args:
         state: The current agent graph state.
@@ -539,88 +555,50 @@ def _process_llm_escalation_response(
         Command to update messages with reviewed inputs/outputs, or empty dict if no updates needed.
 
     Raises:
-        AgentRuntimeError: If escalation response processing fails.
+        AgentRuntimeError: If the edit can't be written back, or the response
+            can't be processed.
     """
     try:
         reviewed_field = get_reviewed_field_name(execution_stage)
 
         msgs = state.messages.copy()
-        if not msgs or reviewed_field not in escalation_result:
+        reviewed_json = escalation_result.get(reviewed_field)
+        if not msgs or not reviewed_json:
             return {}
-
-        last_message = msgs[-1]
+        try:
+            reviewed = json.loads(reviewed_json)
+        except (TypeError, json.JSONDecodeError):
+            reviewed = None
+        if reviewed is not None and reviewed == _shown(
+            escalation_result, execution_stage
+        ):
+            return {}  # approved as the task showed it
 
         if execution_stage == ExecutionStage.PRE_EXECUTION:
-            reviewed_content = escalation_result[reviewed_field]
-            if reviewed_content:
-                last_message.content = json.loads(reviewed_content)
-        else:
-            reviewed_outputs_json = escalation_result[reviewed_field]
-            if not reviewed_outputs_json:
-                return {}
+            if not _apply_reviewed_input(msgs, reviewed):
+                raise _unapplied_edit("model's input")
+            return Command(update={"messages": msgs})
 
-            reviewed_tool_calls_obj = json.loads(reviewed_outputs_json)
-            if not reviewed_tool_calls_obj:
-                return {}
-
-            reviewed_tool_calls_list = (
-                reviewed_tool_calls_obj.get("tool_calls")
-                if "tool_calls" in reviewed_tool_calls_obj
-                else None
+        position = _answer_position(msgs)
+        reviewed_answer = (
+            None
+            if position is None
+            else apply_answer_edit(cast(AIMessage, msgs[position]), reviewed)
+        )
+        if reviewed_answer is None or position is None:
+            raise _unapplied_edit("model's answer")
+        if not reviewed_answer.tool_calls and not message_text(reviewed_answer):
+            raise AgentRuntimeError(
+                code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
+                title="The guardrail's edit could not be applied",
+                detail="The reviewer's edit leaves the model's answer empty, so "
+                "the run stops.",
+                category=UiPathErrorCategory.USER,
             )
-
-            # Track if tool calls were successfully processed
-            tool_calls_processed = False
-
-            # For AI messages, process tool calls if present
-            if isinstance(last_message, AIMessage):
-                ai_message: AIMessage = last_message
-
-                if ai_message.tool_calls and isinstance(reviewed_tool_calls_list, list):
-                    tool_calls = list(ai_message.tool_calls)
-
-                    # Create a name-to-args mapping from reviewed tool call data
-                    reviewed_tool_calls_map = {}
-                    for reviewed_data in reviewed_tool_calls_list:
-                        if not (
-                            isinstance(reviewed_data, dict) and "name" in reviewed_data
-                        ):
-                            continue
-                        # The review is about tool calls, so it is handled here even
-                        # when it carries no usable edit: it must not fall through and
-                        # replace the message text with the raw review JSON.
-                        tool_calls_processed = True
-                        # A reviewer reply without arguments ("args": null) must
-                        # not overwrite the call: AIMessage rejects non-dict args.
-                        if isinstance(reviewed_data.get("args"), dict):
-                            reviewed_tool_calls_map[reviewed_data["name"]] = (
-                                reviewed_data["args"]
-                            )
-
-                    # Update tool calls with reviewed args by matching name
-                    if reviewed_tool_calls_map:
-                        for tool_call in tool_calls:
-                            tool_name = (
-                                tool_call.get("name")
-                                if isinstance(tool_call, dict)
-                                else getattr(tool_call, "name", None)
-                            )
-                            if tool_name and tool_name in reviewed_tool_calls_map:
-                                if isinstance(tool_call, dict):
-                                    tool_call["args"] = reviewed_tool_calls_map[
-                                        tool_name
-                                    ]
-                                else:
-                                    tool_call.args = reviewed_tool_calls_map[tool_name]
-
-                        ai_message = replace_tool_calls(ai_message, tool_calls)
-                        msgs[-1] = ai_message
-
-            # Fallback: update message content if tool_calls weren't processed
-            if not tool_calls_processed:
-                last_message.content = reviewed_outputs_json
-
+        msgs[position] = reviewed_answer
         return Command(update={"messages": msgs})
+    except AgentRuntimeError:
+        raise
     except Exception as e:
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_REJECTED,
@@ -628,6 +606,63 @@ def _process_llm_escalation_response(
             detail=str(e),
             category=UiPathErrorCategory.SYSTEM,
         ) from e
+
+
+def _shown(escalation_result: Dict[str, Any], execution_stage: ExecutionStage) -> Any:
+    """What the task showed the reviewer for the stage, decoded; None if it can't be."""
+    shown_field = (
+        "Inputs" if execution_stage == ExecutionStage.PRE_EXECUTION else "Outputs"
+    )
+    payload_key = (
+        _INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else _OUTPUT_KEY
+    )
+    try:
+        shown = json.loads(escalation_result[shown_field])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return None
+    if (
+        isinstance(shown, dict)
+        and payload_key in shown
+        and shown.keys() <= {_FILES_KEY, payload_key}
+    ):
+        return shown[payload_key]
+    return shown
+
+
+def _unapplied_edit(what: str) -> AgentRuntimeError:
+    """The run's end when a reviewer's edit can't be written back to what was checked."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
+        title="The guardrail's edit could not be applied",
+        detail=f"The reviewer's edit of the {what} doesn't map back onto what "
+        "was checked, so the run stops rather than go on with the unedited content.",
+        category=UiPathErrorCategory.USER,
+    )
+
+
+def _answer_position(messages: list[AnyMessage]) -> int | None:
+    """The index of the model's latest answer."""
+    return next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[index], AIMessage)
+        ),
+        None,
+    )
+
+
+def _apply_reviewed_input(messages: list[AnyMessage], reviewed: Any) -> bool:
+    """Write an edit of the checked LLM input back into copies of the new messages.
+
+    False when it can't be mapped back (see ``apply_input_edit``).
+    """
+    if reviewed == llm_payload(messages, ExecutionStage.PRE_EXECUTION):
+        return True
+    position = _answer_position(messages)
+    start = 0 if position is None else position + 1
+    messages[start:] = [message.model_copy(deep=True) for message in messages[start:]]
+    return apply_input_edit(messages, reviewed)
 
 
 def _process_tool_escalation_response(
@@ -742,7 +777,9 @@ def _extract_escalation_inputs(
     """Extract the guarded component's input for the escalation task.
 
     At TOOL scope this is the call the guardrail evaluated, which is not always
-    in the last messages: one AI message can carry several tool calls.
+    in the last messages: one AI message can carry several tool calls. At LLM scope
+    it is the text the input check read: everything new since the model's last
+    answer, which with an output review is the input before that answer.
     """
     if scope == GuardrailScope.TOOL:
         args = current_tool_call_args(
@@ -750,12 +787,17 @@ def _extract_escalation_inputs(
         )
         return json.dumps(args) if args else ""
 
+    if scope == GuardrailScope.LLM:
+        if execution_stage == ExecutionStage.PRE_EXECUTION:
+            checked = llm_payload(state.messages, execution_stage)
+            return json.dumps(_as_checked(checked, state))
+        position = _answer_position(state.messages)
+        return json.dumps(input_payload(state.messages[:position]))
+
     if execution_stage == ExecutionStage.PRE_EXECUTION:
         input_message = state.messages[-1]
-    elif scope == GuardrailScope.AGENT:
-        input_message = state.messages[1]
     else:
-        input_message = state.messages[-2]
+        input_message = state.messages[1]
     return _extract_escalation_content(
         input_message,
         state,
@@ -786,7 +828,7 @@ def _extract_escalation_content(
     """
     match scope:
         case GuardrailScope.LLM:
-            return _extract_llm_escalation_content(message, execution_stage)
+            return _extract_llm_escalation_content(message, state)
         case GuardrailScope.AGENT:
             return _extract_agent_escalation_content(message, state, execution_stage)
         case GuardrailScope.TOOL:
@@ -816,43 +858,33 @@ def _extract_agent_escalation_content(
     return json.dumps(output_content)
 
 
+def _as_checked(payload: Payload, state: AgentGuardrailsGraphState) -> Payload:
+    """The payload as the check evaluated it: with files and no text, the placeholder."""
+    if payload or not state.inner_state.guardrail_attachments:
+        return payload
+    return NO_TEXT_PLACEHOLDER
+
+
 def _extract_llm_escalation_content(
-    message: BaseMessage, execution_stage: ExecutionStage
-) -> str | list[str | Dict[str, Any]]:
-    """Extract escalation content for LLM scope guardrails.
+    message: BaseMessage, state: AgentGuardrailsGraphState
+) -> str:
+    """Extract the answer an LLM output check reviews, as the check read it.
+
+    The input is extracted by `_extract_escalation_inputs`.
 
     Args:
-        message: The message to extract content from.
-        execution_stage: The execution stage (PRE_EXECUTION or POST_EXECUTION).
+        message: The model's answer.
+        state: The graph state, which says whether the check had files.
 
     Returns:
-        str or list[str | Dict[str, Any]]: For PreExecution, returns JSON string with message content or empty string.
-        For PostExecution, returns JSON string (array) with tool call content and message content.
-        Returns empty string if no content found.
+        The JSON of the answer's payload: an object of its text and its calls'
+        arguments, or the answer's text.
     """
-    if execution_stage == ExecutionStage.PRE_EXECUTION:
-        if isinstance(message, ToolMessage):
-            return message.content
-
-        return json.dumps(get_message_content(cast(AnyMessage, message)))
-
-    # For AI messages, process tool calls if present
     if isinstance(message, AIMessage):
-        ai_message: AIMessage = message
-
-        if ai_message.tool_calls:
-            content_list: list[Dict[str, Any]] = []
-            for tool_call in ai_message.tool_calls:
-                tool_call_data = {
-                    "name": tool_call.get("name"),
-                    "args": tool_call.get("args"),
-                }
-                content_list.append(tool_call_data)
-            tool_calls_obj = {"tool_calls": content_list}
-            return json.dumps(tool_calls_obj)
-
-    # Fallback for other message types
-    return json.dumps(get_message_content(cast(AnyMessage, message)))
+        payload = answer_payload(message)
+    else:
+        payload = message_text(message)
+    return json.dumps(_as_checked(payload, state))
 
 
 def _extract_tool_escalation_content(

@@ -79,6 +79,8 @@ An edit that can't be mapped back ends the run instead of letting the unedited c
 
 The run ends with `TERMINATION_ESCALATION_ERROR` after an escalation, and `TERMINATION_GUARDRAIL_ERROR` after a custom action.
 
+Agents built with the standard harness (low-code agents) read the same objects in their LLM checks and write an approved escalation's edit back the same way. An edit that leaves the model's answer empty also ends the run there.
+
 ### When a check cannot run
 
 A middleware guardrail that cannot give a verdict ends the run. It never lets the content through unchecked, as on low-code agents.
