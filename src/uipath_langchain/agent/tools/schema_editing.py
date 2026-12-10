@@ -2,6 +2,7 @@
 
 import copy
 import json
+import logging
 import re
 from typing import Any
 
@@ -21,6 +22,8 @@ STATIC_ARGUMENT_DESCRIPTION = (
 _TEMPLATE_VALUE_PATTERN = re.compile(r"^\{\{.+\}\}$")
 _UNBOUND = object()
 _LITERAL_TYPES = {str: "string", bool: "boolean", int: "number", float: "number"}
+
+logger = logging.getLogger(__name__)
 
 
 class SchemaNavigationError(ValueError):
@@ -253,7 +256,7 @@ def _apply_const_schema_modification(
         )
         field = properties_object[field_name]
         field_schema = _skip_anyof_inlining_ref(schema, field)
-        if pin_literal_choices and _pin_literal_union(field, value):
+        if pin_literal_choices and _pin_literal_union(field, field_name, value):
             return
         schema_type = field_schema.get("type")
 
@@ -297,7 +300,9 @@ def _apply_const_schema_modification(
         )
 
 
-def _pin_literal_union(field_schema: dict[str, Any], value: Any) -> bool:
+def _pin_literal_union(
+    field_schema: dict[str, Any], field_name: str, value: Any
+) -> bool:
     branches = field_schema.get("anyOf")
     if not isinstance(branches, list):
         return False
@@ -324,6 +329,11 @@ def _pin_literal_union(field_schema: dict[str, Any], value: Any) -> bool:
         del field_schema["anyOf"]
         field_schema.update(null_branch)
     elif _LITERAL_TYPES.get(type(value)) != choice_type or value not in choices:
+        logger.warning(
+            "Fixed dropdown '%s' was not pinned because its configured value is "
+            "outside the allowed choices.",
+            field_name,
+        )
         return False
     elif nullable:
         pinned = {"type": choice_type, "enum": [value]}
@@ -332,7 +342,9 @@ def _pin_literal_union(field_schema: dict[str, Any], value: Any) -> bool:
         del field_schema["anyOf"]
         field_schema.update(type=choice_type, enum=[value])
 
-    if field_schema.get("default") is not None:
+    if "default" in field_schema and (
+        field_schema["default"] is not None or not nullable
+    ):
         field_schema["default"] = value
     return True
 

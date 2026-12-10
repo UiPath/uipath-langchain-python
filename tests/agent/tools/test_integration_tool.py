@@ -984,6 +984,8 @@ class TestCreateIntegrationToolWithArgumentProperties:
         assert any(branch.get("type") == "null" for branch in branches) == (
             not required
         )
+        if fixed and not required:
+            assert mode["default"] is None
         assert declaration["properties"]["filename"] == {
             "description": "Name of the file",
             "type": "string",
@@ -1121,6 +1123,15 @@ class TestCreateIntegrationToolWithArgumentProperties:
                 False,
                 id="conflicting-default",
             ),
+            pytest.param(
+                "string",
+                ["REPLACE", "SEPARATE"],
+                "SEPARATE",
+                {"default": None},
+                False,
+                id="null-default-without-null-branch",
+            ),
+            pytest.param("integer", [1, 2, 3], 2, {}, True, id="integer"),
             pytest.param("number", [1, 1.5], 1.5, {}, True, id="mixed-numbers"),
             pytest.param("string", ["A", "B"], None, {}, False, id="null"),
             pytest.param(
@@ -1178,7 +1189,10 @@ class TestCreateIntegrationToolWithArgumentProperties:
         original_model = tool.args_schema
         if authored_default:
             original_schema = original_model.model_json_schema()
-            assert original_schema["properties"]["mode"]["default"] == "REPLACE"
+            assert (
+                original_schema["properties"]["mode"]["default"]
+                == authored_default["default"]
+            )
 
         resolution = StaticArgsResolution({})
         [offered_tool] = resolution.pin([tool])
@@ -1189,6 +1203,7 @@ class TestCreateIntegrationToolWithArgumentProperties:
             assert "anyOf" not in mode
         else:
             assert mode["enum"] == [fixed_value]
+            assert mode["type"] == dropdown_type
         if authored_default:
             assert mode["default"] == fixed_value
             assert original_model.model_json_schema() == original_schema
@@ -1208,6 +1223,71 @@ class TestCreateIntegrationToolWithArgumentProperties:
             "mode": fixed_value,
             "filename": "test.txt",
         }
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize(
+        "dropdown_type, choices, fixed_value",
+        [
+            pytest.param("string", ["A", "B"], "Z", id="stale-choice"),
+            pytest.param("integer", [1, 2], "2", id="numeric-string"),
+        ],
+    )
+    async def test_invalid_fixed_dropdown_warns_and_keeps_execution_validation(
+        self,
+        mock_uipath_cls,
+        resource_factory,
+        caplog,
+        dropdown_type,
+        choices,
+        fixed_value,
+    ) -> None:
+        tool = create_integration_tool(
+            resource_factory(
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": dropdown_type,
+                            "oneOf": [{"const": choice} for choice in choices],
+                        }
+                    },
+                    "required": ["mode"],
+                },
+                parameters=[
+                    AgentIntegrationToolParameter(
+                        name="mode",
+                        type=dropdown_type,
+                        value=fixed_value,
+                        field_location="body",
+                        field_variant="static",
+                    )
+                ],
+            )
+        )
+        invoke_activity = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+        resolution = StaticArgsResolution({})
+        [offered_tool] = resolution.pin([tool])
+        declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
+        assert declaration["properties"]["mode"]["anyOf"] == [
+            {"const": choice} for choice in choices
+        ]
+        assert "Fixed dropdown 'mode' was not pinned" in caplog.text
+
+        call: ToolCall = {
+            "name": tool.name,
+            "args": {"mode": choices[0]},
+            "id": "call",
+            "type": "tool_call",
+        }
+        resolution.apply_to_response([call])
+        assert call["args"]["mode"] == fixed_value
+        with pytest.raises(AgentRuntimeError) as error:
+            await tool.ainvoke(call)
+        assert error.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT
+        )
+        invoke_activity.assert_not_awaited()
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     def test_tool_has_argument_properties_for_static_param(
