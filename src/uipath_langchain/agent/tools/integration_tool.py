@@ -172,9 +172,10 @@ def strip_enums_from_schema(
 
     for param in parameters:
         segments = _param_name_to_segments(param.name)
-        handle_enum(
-            schema, segments, show_dropdown_choices=param.field_variant != "static"
-        )
+        if param.field_variant == "static":
+            handle_enum(schema, segments, fixed_value=param.value)
+        else:
+            handle_enum(schema, segments)
 
     return schema
 

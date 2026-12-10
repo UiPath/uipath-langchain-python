@@ -19,6 +19,8 @@ STATIC_ARGUMENT_DESCRIPTION = (
 )
 
 _TEMPLATE_VALUE_PATTERN = re.compile(r"^\{\{.+\}\}$")
+_UNBOUND = object()
+_LITERAL_TYPES = {str: "string", bool: "boolean", int: "number", float: "number"}
 
 
 class SchemaNavigationError(ValueError):
@@ -125,7 +127,7 @@ def handle_enum(
     schema: dict[str, Any],
     path_segments: list[str],
     *,
-    show_dropdown_choices: bool = True,
+    fixed_value: Any = _UNBOUND,
 ) -> None:
     """Navigate to a field in schema and fold its allowed value(s) into the description.
 
@@ -138,7 +140,7 @@ def handle_enum(
     Args:
         schema: The root JSON schema (modified in place).
         path_segments: Path segments to navigate to the field.
-        show_dropdown_choices: Include a hint for multi-choice dropdowns.
+        fixed_value: The configured static value, if this field is fixed.
     """
     try:
         field_schema = _navigate_schema_inlining_refs(schema, path_segments)
@@ -163,7 +165,15 @@ def handle_enum(
     # Skip templated placeholders ({{arg}}), those aren't real allowed values.
     if (
         values
-        and (show_dropdown_choices or not complete_choices or len(values) == 1)
+        and (
+            fixed_value is _UNBOUND
+            or not complete_choices
+            or (
+                values == [fixed_value]
+                and _LITERAL_TYPES.get(type(values[0]))
+                == _LITERAL_TYPES.get(type(fixed_value))
+            )
+        )
         and not any(
             isinstance(v, str) and _TEMPLATE_VALUE_PATTERN.match(v) for v in values
         )
@@ -221,8 +231,13 @@ def _apply_const_schema_modification(
         value: Any,
     ) -> None:
         _inline_ref_if_present(schema, properties_object, field_name)
-        field_schema = properties_object[field_name]
-        field_schema = _skip_anyof_inlining_ref(schema, field_schema)
+        field = properties_object[field_name]
+        field_schema = _skip_anyof_inlining_ref(schema, field)
+        if pin_literal_choices and (
+            _pin_literal_union(field, value)
+            or (field_schema is not field and _pin_literal_union(field_schema, value))
+        ):
+            return
         schema_type = field_schema.get("type")
 
         match schema_type:
@@ -247,8 +262,6 @@ def _apply_const_schema_modification(
                     )
                 for prop_name, prop_value in value.items():
                     _apply_recursive(field_schema["properties"], prop_name, prop_value)
-            case _ if pin_literal_choices:
-                _pin_literal_union(field_schema, value)
 
     parent_path = path_parts[:-1]
     parent_object_schema = _navigate_schema_inlining_refs(schema, parent_path)
@@ -266,32 +279,44 @@ def _apply_const_schema_modification(
         )
 
 
-def _pin_literal_union(field_schema: dict[str, Any], value: Any) -> None:
-    schema_type = {str: "string", bool: "boolean", int: "integer", float: "number"}.get(
-        type(value)
-    )
+def _pin_literal_union(field_schema: dict[str, Any], value: Any) -> bool:
     branches = field_schema.get("anyOf")
-    if schema_type is None or not isinstance(branches, list):
-        return
+    if not isinstance(branches, list):
+        return False
 
     null_branch = {"type": "null"}
-    choices = [branch for branch in branches if branch != null_branch]
-    if len(choices) < 2 or any(
-        not isinstance(branch, dict)
-        or branch.keys() != {"const"}
-        or type(branch["const"]) is not type(value)
-        for branch in choices
+    literals = [
+        branch for branch in branches if branch not in (null_branch, {"const": None})
+    ]
+    nullable = len(literals) < len(branches)
+    if not literals or any(
+        not isinstance(branch, dict) or branch.keys() != {"const"}
+        for branch in literals
     ):
-        return
-    if not any(branch["const"] == value for branch in choices):
-        return
+        return False
 
-    pinned = {"type": schema_type, "enum": [value]}
-    if null_branch in branches:
+    choices = [branch["const"] for branch in literals]
+    choice_type = _LITERAL_TYPES.get(type(choices[0]))
+    if choice_type is None or any(
+        _LITERAL_TYPES.get(type(choice)) != choice_type for choice in choices
+    ):
+        return False
+
+    if value is None and nullable:
+        del field_schema["anyOf"]
+        field_schema.update(null_branch)
+    elif _LITERAL_TYPES.get(type(value)) != choice_type or value not in choices:
+        return False
+    elif nullable:
+        pinned = {"type": choice_type, "enum": [value]}
         field_schema["anyOf"] = [pinned, null_branch]
     else:
         del field_schema["anyOf"]
-        field_schema.update(pinned)
+        field_schema.update(type=choice_type, enum=[value])
+
+    if field_schema.get("default") is not None:
+        field_schema["default"] = value
+    return True
 
 
 def _resolve_definition(schema: dict[str, Any], ref_path: str) -> dict[str, Any]:
