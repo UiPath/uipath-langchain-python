@@ -1,10 +1,14 @@
 """Tests for BaseUiPathStructuredTool to ensure it stays in sync with StructuredTool."""
 
+import ast
+from hashlib import sha256
+from inspect import getsource
+from textwrap import dedent
 from types import CodeType
 from typing import Annotated
 
 import pytest
-from langchain_core.tools import InjectedToolArg, StructuredTool
+from langchain_core.tools import BaseTool, InjectedToolArg, StructuredTool
 from pydantic import BaseModel, Field
 from pydantic import create_model as create_pydantic_model
 from uipath.runtime.errors import UiPathErrorCategory
@@ -116,6 +120,30 @@ def test_arun_implementation_matches_structured_tool():
             "  3. Keep ONLY the 'self' -> '__obj_internal_self__' parameter rename\n\n"
         )
         raise AssertionError(msg + str(e)) from e
+
+
+def test_upstream_tool_call_schema_has_not_drifted() -> None:
+    """Pin the getter's implementation across the supported Python versions."""
+    drift_message = (
+        "LangChain's BaseTool.tool_call_schema changed. Compare the upstream getter "
+        "with BaseUiPathStructuredTool.tool_call_schema and review the field filtering "
+        "and cache behavior before updating this fingerprint."
+    )
+    schema_property = vars(BaseTool).get("tool_call_schema")
+    assert isinstance(schema_property, property) and schema_property.fget is not None, (
+        drift_message
+    )
+    definition = ast.parse(dedent(getsource(schema_property.fget))).body[0]
+    assert isinstance(definition, ast.FunctionDef), drift_message
+    body = (
+        definition.body[1:]
+        if ast.get_docstring(definition) is not None
+        else definition.body
+    )
+    fingerprint = sha256(ast.unparse(ast.Module(body, [])).encode()).hexdigest()
+
+    expected = "4e9409ce21a061dd074faa9960d05d2d58165d320b2865ba4a430e386ebba4b4"
+    assert fingerprint == expected, drift_message
 
 
 def test_function_with_self_parameter():
