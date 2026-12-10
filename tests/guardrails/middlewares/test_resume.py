@@ -1348,11 +1348,17 @@ def test_reviewed_arguments_reach_every_form_the_model_is_sent() -> None:
     assert json.loads(raw) == {"query": "x"}
 
 
+def _redacted(data: Any) -> Any:
+    if isinstance(data, dict):
+        return {key: _redacted(value) for key, value in data.items()}
+    return str(data).replace("a@b.com", "[email]")
+
+
 class _Redact(GuardrailAction):
     def handle_validation_result(
         self, result: Any, data: Any, guardrail_name: str
     ) -> Any:
-        return str(data).replace("a@b.com", "[email]")
+        return _redacted(data)
 
 
 def test_an_input_redaction_survives_a_later_escalation(service: _Service) -> None:
@@ -1661,8 +1667,9 @@ def test_an_llm_input_edit_of_what_a_held_result_adds_goes_into_the_held_result(
         stage=_PRE,
     )
     key = _held_results._held_key("c1")
+    # The added message is the only new text, so the edit maps back to it.
     held: dict[str, Any] = {
-        "content": "result for x",
+        "content": "",
         "version": 0,
         "seen": {"pii_tool_output_action": 0},
         "visited": [],
