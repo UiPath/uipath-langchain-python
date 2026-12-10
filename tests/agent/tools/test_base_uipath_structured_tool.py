@@ -183,6 +183,7 @@ def test_tool_call_schema_restores_omitted_fields_and_caches_the_result() -> Non
             serialization_alias="destination-output",
             examples=["example"],
         )
+        reply_to: str = Field(default_factory=lambda data: data["destination"])
         injected: Annotated[str, InjectedToolArg]
 
     input_schema = create_pydantic_model(  # type: ignore[call-overload]
@@ -199,16 +200,20 @@ def test_tool_call_schema_restores_omitted_fields_and_caches_the_result() -> Non
 
     schema = tool.tool_call_schema
     assert isinstance(schema, type) and issubclass(schema, BaseModel)
+    instance = schema.model_validate({"destination_address": "example"})
+    assert instance.model_dump()["reply_to"] == "example"
     assert schema.model_json_schema()["properties"] == {
         "destination_address": {
             "examples": ["example"],
             "title": "Destination Address",
             "type": "string",
-        }
+        },
+        "reply_to": {"title": "Reply To", "type": "string"},
     }
     assert schema.model_json_schema()["required"] == ["destination_address"]
     assert set(schema.model_json_schema(mode="serialization")["properties"]) == {
-        "destination-output"
+        "destination-output",
+        "reply_to",
     }
     assert tool.tool_call_schema is schema
     assert schema.model_json_schema() is schema.model_json_schema()

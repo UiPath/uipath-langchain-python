@@ -193,6 +193,11 @@ class BaseUiPathStructuredTool(StructuredTool):
         if not omitted and not aliased:
             return super().tool_call_schema
 
+        if omitted:
+            # Default factories can read fields that precede them in the source model.
+            selected = set(fields)
+            fields = [name for name in source.model_fields if name in selected]
+
         subset = _create_subset_model_v2(
             self.name, source, fields, fn_description=self.description
         )
