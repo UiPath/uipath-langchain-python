@@ -9,26 +9,38 @@ Requires the ``code-interpreter`` extra, which CI installs via
 ``uv sync --all-extras``.
 """
 
+import ast
 import asyncio
+import inspect
+import os
+import re
+import subprocess
 import sys
+import textwrap
+import threading
+from collections.abc import Iterator
+from itertools import groupby
 from pathlib import Path
-from typing import Any, Sequence, cast, get_args
+from typing import Any, Sequence, TypedDict, cast, get_args
 
 import pytest
 from deepagents import CompiledSubAgent, SubAgent
 from deepagents.backends import FilesystemBackend
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool, tool
+from pytest_mock import MockerFixture
 from uipath.agent.models.agent import AgentToolStaticArgumentProperties
 
 from uipath_langchain._utils.durable_interrupt import SUSPENDS_RUN
+from uipath_langchain.agent import advanced
 from uipath_langchain.agent.advanced import (
     PTC_FILESYSTEM_TOOLS,
     PersistenceMode,
     build_code_interpreter_middleware,
     build_static_args_middleware,
+    code_interpreter,
     create_advanced_agent,
     ptc_tool_names,
     subagent_dispatch_is_replay_safe,
@@ -310,7 +322,7 @@ def test_dispatch_withheld_for_a_precompiled_subagent() -> None:
     )
 
 
-def test_eval_description_tells_the_model_only_one_may_be_in_flight() -> None:
+def test_c3_eval_description_tells_the_model_only_one_may_be_in_flight() -> None:
     """The REPL takes one call at a time, and nothing else tells the model.
 
     Upstream renders the description and offers no override, and per-tool
@@ -321,55 +333,154 @@ def test_eval_description_tells_the_model_only_one_may_be_in_flight() -> None:
     middleware = build_code_interpreter_middleware([_tool("read_invoice")])[0]
     description = {t.name: t for t in middleware.tools}[EVAL_TOOL_NAME].description
 
-    assert SINGLE_IN_FLIGHT_NOTE.strip() in description
+    assert description.endswith(SINGLE_IN_FLIGHT_NOTE.strip())
     # The rendered description survives ahead of the note rather than being replaced.
     assert description.startswith("Execute JavaScript")
 
 
-def test_factory_returns_one_middleware() -> None:
-    """The factory hands back exactly one entry, spliceable into a sequence."""
-    assert len(build_code_interpreter_middleware([_tool("read_invoice")])) == 1
-
-
-def test_factory_closes_the_repl_registry_at_exit(
+def test_c1_factory_returns_the_interpreter_and_lazy_warm_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The REPL registry is closed from ``atexit``, not left to ``__del__``.
+    from langchain_quickjs import CodeInterpreterMiddleware
 
-    Upstream closes QuickJS contexts from ``__del__`` by blocking on its daemon
-    worker thread. At interpreter finalization that thread is gone and the wait
-    never returns, so a process that built this middleware cannot exit. Asserted
-    on the ``atexit`` registration because the hang itself only shows at exit.
-    """
+    calls: list[str] = []
+    monkeypatch.setattr(
+        code_interpreter, "warm_code_interpreter", lambda: calls.append("warm")
+    )
+
+    middleware = build_code_interpreter_middleware([_tool("read_invoice")])
+
+    assert calls == []
+    assert isinstance(middleware, list)
+    interpreter, warm_up = middleware
+    assert isinstance(interpreter, CodeInterpreterMiddleware)
+    assert isinstance(warm_up, code_interpreter.EvalWarmUpMiddleware)
+
+
+def test_c18_factory_registers_no_exit_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upstream shuts its REPL registry down cleanly, so no exit cleanup is ours."""
     registered: list[Any] = []
     monkeypatch.setattr("atexit.register", registered.append)
 
-    middleware = build_code_interpreter_middleware([_tool("read_invoice")])[0]
+    middleware = build_code_interpreter_middleware([_tool("read_invoice")])
 
-    assert registered == [cast(Any, middleware)._registry.close]
+    assert len(middleware) == 2
+    assert registered == []
 
 
-def test_factory_warms_the_interpreter_before_building_the_repl(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The WebAssembly compile happens at graph build, outside any eval deadline.
+def test_c18_module_carries_no_exit_workaround() -> None:
+    assert not hasattr(code_interpreter, "_close_at_exit")
+    assert "atexit" not in inspect.getsource(code_interpreter)
 
-    Upstream compiles its source-transform module inside the first eval, under
-    the per-call deadline. On a slow instance that compile alone exceeds the
-    deadline and the first model call fails, so the factory must pay it first.
-    """
-    calls: list[str] = []
-    monkeypatch.setattr(
-        "uipath_langchain.agent.advanced.code_interpreter.warm_code_interpreter",
-        lambda: calls.append("warm"),
+
+# A whole process: build the graph, run one ``eval``, then let the interpreter
+# finalize on its own. A REPL left to ``__del__`` at finalization hangs the exit.
+_ONE_EVAL_THEN_EXIT = """
+import asyncio, sys
+from typing import Any, Sequence
+from deepagents.backends import FilesystemBackend
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from uipath_langchain.agent.advanced import (
+    build_code_interpreter_middleware,
+    create_advanced_agent,
+    warm_code_interpreter,
+)
+
+
+class _Model(GenericFakeChatModel):
+    model_name: str = "test-model-code-interpreter-exit"
+
+    def _get_ls_params(self, stop=None, **kwargs: Any) -> Any:
+        return {"ls_provider": "openai", "ls_model_name": self.model_name}
+
+    def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> "_Model":
+        return self
+
+
+graph = create_advanced_agent(
+    model=_Model(messages=iter([
+        AIMessage(content="", tool_calls=[
+            {"name": "eval", "args": {"code": "10 * 32"}, "id": "c1"}
+        ]),
+        AIMessage(content="done"),
+    ])),
+    backend=FilesystemBackend(root_dir=sys.argv[1], virtual_mode=True),
+    middleware=build_code_interpreter_middleware([]),
+)
+print("BUILT:", warm_code_interpreter.cache_info().currsize)
+result = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
+tool_messages = [m.content for m in result["messages"] if m.type == "tool"]
+print("RESULT:" + str(tool_messages[0] if tool_messages else "none"))
+print("EVALUATED:", warm_code_interpreter.cache_info().currsize)
+"""
+
+
+def _isolated_env(root: Path) -> dict[str, str]:
+    home, cache = root / "home", root / "cache"
+    home.mkdir()
+    cache.mkdir()
+    return {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(cache),
+        "PYTHONWARNINGS": "ignore",
+    }
+
+
+def test_c10_a_process_warms_on_eval_and_exits_on_its_own(tmp_path: Path) -> None:
+    script = tmp_path / "one_eval.py"
+    script.write_text(textwrap.dedent(_ONE_EVAL_THEN_EXIT), encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    proc = subprocess.run(
+        [sys.executable, str(script), str(workspace)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=_isolated_env(tmp_path),
     )
 
-    build_code_interpreter_middleware([_tool("read_invoice")])
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "BUILT: 0" in proc.stdout.splitlines()
+    assert "<result>320</result>" in proc.stdout.split("RESULT:", 1)[1]
+    assert "EVALUATED: 1" in proc.stdout.splitlines()
 
-    assert calls == ["warm"]
+
+def test_c2_a_process_that_only_built_the_middleware_exits_cold(
+    tmp_path: Path,
+) -> None:
+    script = """
+        import atexit
+        from unittest.mock import patch
+        from uipath_langchain.agent.advanced import (
+            build_code_interpreter_middleware, warm_code_interpreter,
+        )
+
+        with patch.object(atexit, "register", wraps=atexit.register) as register:
+            build_code_interpreter_middleware([])
+        print("EXIT HOOKS:", register.call_count)
+        print("BUILT:", warm_code_interpreter.cache_info().currsize)
+    """
+    proc = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=_isolated_env(tmp_path),
+    )
+
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "EXIT HOOKS: 0" in proc.stdout.splitlines()
+    assert "BUILT: 0" in proc.stdout.splitlines()
 
 
-def test_warm_up_compiles_the_transform_module_upstream_uses_once(
+def test_c11_warm_up_compiles_the_transform_module_upstream_uses_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import quickjs_rs
@@ -383,11 +494,40 @@ def test_warm_up_compiles_the_transform_module_upstream_uses_once(
     monkeypatch.setattr(quickjs_rs, "transform_source", fake_transform_source)
     warm_code_interpreter.cache_clear()
 
-    warm_code_interpreter()
-    warm_code_interpreter()
+    try:
+        warm_code_interpreter()
+        warm_code_interpreter()
 
-    assert seen == [quickjs_rs.SourceTransform.TOP_LEVEL_CONST_TO_VAR]
-    warm_code_interpreter.cache_clear()
+        assert seen == [quickjs_rs.SourceTransform.TOP_LEVEL_CONST_TO_VAR]
+        assert "warm_code_interpreter" in advanced.__all__
+        assert "EvalWarmUpMiddleware" not in advanced.__all__
+    finally:
+        warm_code_interpreter.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "obsolete_claim",
+    [
+        r"fails the run at its first model call",
+        r"preloads modules at process start can call it then",
+        r"writes a snapshot .*?on every run.*?even when the agent never calls eval",
+        r"(?:compile|compilation|warm-up) (?:happens|runs|occurs) at graph build",
+    ],
+    ids=["first-model-call", "preload", "snapshot-without-eval", "graph-build"],
+)
+def test_c13_docstrings_drop_obsolete_warm_up_and_snapshot_claims(
+    obsolete_claim: str,
+) -> None:
+    # Attribute docstrings such as PersistenceMode's are only available in source.
+    module = ast.parse(inspect.getsource(code_interpreter))
+    docs = [
+        " ".join(node.value.value.lower().replace("`", "").split())
+        for node in ast.walk(module)
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    ]
+    assert not any(re.search(obsolete_claim, doc) for doc in docs)
 
 
 def test_warm_up_without_the_extra_is_a_no_op(
@@ -454,9 +594,145 @@ def test_mode_is_forwarded_to_the_middleware() -> None:
     assert "within a single turn" in _eval_description(mode="turn")
 
 
+class _PromptRecordingModel(_ScriptedModel):
+    """Records the system prompt of every model call."""
+
+    prompts: list[str] = []
+
+    def _generate(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        self.prompts.append(str(messages[0].content))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def test_c10_timeout_is_forwarded_to_the_middleware() -> None:
+    """Asserted on the interpreter prompt the model reads, like the mode above."""
+    model = _PromptRecordingModel(
+        messages=iter([AIMessage(content="done")]), prompts=[]
+    )
+    graph = create_advanced_agent(
+        model=model,
+        middleware=build_code_interpreter_middleware(
+            [_tool("read_invoice")], timeout=7.5
+        ),
+    )
+
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "go"}]}))
+
+    assert "Timeout: 7.5s per call" in model.prompts[0]
+
+
 # --------------------------------------------------------------------------
 # Sandbox behaviour, end to end through a real agent
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c8_no_eval_run_leaves_quickjs_unused(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    import quickjs_rs
+
+    observations = [
+        mocker.spy(code_interpreter, "warm_code_interpreter"),
+        mocker.spy(quickjs_rs.Runtime, "__init__"),
+        mocker.spy(quickjs_rs.Runtime, "new_context"),
+        mocker.spy(quickjs_rs.Context, "eval"),
+        mocker.spy(quickjs_rs.Context, "eval_handle_async"),
+        mocker.spy(quickjs_rs.Context, "create_snapshot"),
+    ]
+    graph = create_advanced_agent(
+        model=_ScriptedModel(messages=iter([AIMessage(content="done")])),
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        middleware=build_code_interpreter_middleware([]),
+    )
+
+    result = await graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+
+    assert result["messages"][-1].content == "done"
+    for observation in observations:
+        observation.assert_not_called()
+
+
+class _TimeoutOptions(TypedDict, total=False):
+    timeout: float
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "expected_timeout"),
+    [({}, 5.0), ({"timeout": 7.5}, 7.5)],
+    ids=["default", "custom-timeout"],
+)
+async def test_c9_sequential_evals_warm_once_before_js_and_keep_the_user_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    options: _TimeoutOptions,
+    expected_timeout: float,
+) -> None:
+    import quickjs_rs
+
+    events: list[str] = []
+    user_timeouts: list[float | None] = []
+    user_code = "10 * 32"
+    sync_eval = quickjs_rs.Context.eval
+    async_eval = quickjs_rs.Context.eval_handle_async
+    transform = mocker.spy(quickjs_rs, "transform_source")
+
+    def script() -> Iterator[AIMessage]:
+        for call_id in ("first", "second"):
+            events.append("model requested eval")
+            yield AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "eval", "args": {"code": user_code}, "id": call_id}
+                ],
+            )
+        yield AIMessage(content="done")
+
+    def record_warm_up() -> None:
+        warm_code_interpreter()
+        events.append("warm complete")
+
+    def record_eval(context: Any, code: str, **kwargs: Any) -> Any:
+        events.append("js")
+        return sync_eval(context, code, **kwargs)
+
+    async def record_async_eval(context: Any, code: str, **kwargs: Any) -> Any:
+        events.append("js")
+        if user_code in code:
+            user_timeouts.append(kwargs.get("timeout"))
+        return await async_eval(context, code, **kwargs)
+
+    monkeypatch.setattr(code_interpreter, "warm_code_interpreter", record_warm_up)
+    monkeypatch.setattr(code_interpreter, "_WARMED_UP", threading.Event())
+    monkeypatch.setattr(quickjs_rs.Context, "eval", record_eval)
+    monkeypatch.setattr(quickjs_rs.Context, "eval_handle_async", record_async_eval)
+    warm_code_interpreter.cache_clear()
+    try:
+        graph = create_advanced_agent(
+            model=_ScriptedModel(messages=script()),
+            backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+            middleware=build_code_interpreter_middleware([], **options),
+        )
+        result = await graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+
+        outputs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert [m.tool_call_id for m in outputs] == ["first", "second"]
+        assert all("<result>320</result>" in str(m.content) for m in outputs)
+        assert user_timeouts == [expected_timeout, expected_timeout]
+        assert [call.args[0] for call in transform.call_args_list].count(
+            "warmup.js"
+        ) == 1
+        assert [event for event, _ in groupby(events)] == [
+            "model requested eval",
+            "warm complete",
+            "js",
+            "model requested eval",
+            "js",
+        ]
+    finally:
+        warm_code_interpreter.cache_clear()
 
 
 def test_computation_runs_in_the_sandbox(tmp_path: Path) -> None:

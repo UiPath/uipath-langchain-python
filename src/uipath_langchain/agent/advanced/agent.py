@@ -32,7 +32,12 @@ from langchain.agents.middleware import (
     ToolErrorMiddleware,
 )
 from langchain.agents.middleware.types import ExtendedModelResponse, PrivateStateAttr
-from langchain.agents.structured_output import ResponseFormat, ToolStrategy
+from langchain.agents.structured_output import (
+    ResponseFormat,
+    StructuredOutputValidationError,
+    ToolStrategy,
+)
+from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -893,6 +898,48 @@ def _reject_unfiltered_subagents(
     )
 
 
+class _RefusalResponseMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Return a refused main-agent turn as a response instead of ``ModelRefusalError``.
+
+    Sits outside the caller's middleware, so a ``ModelFallbackMiddleware`` there
+    still sees the refusal, and applies the provider's stop-reason check itself.
+    A structured-output turn has no answer to return, so its refusal propagates.
+    """
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        try:
+            return handler(request)
+        except ModelRefusalError as error:
+            return _refused_response(request, error)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        try:
+            return await handler(request)
+        except ModelRefusalError as error:
+            return _refused_response(request, error)
+
+
+def _refused_response(
+    request: ModelRequest[Any], error: ModelRefusalError
+) -> ModelResponse[Any]:
+    if isinstance(error.__context__, StructuredOutputValidationError):
+        raise error.__context__
+    if not isinstance(error.raw_message, AIMessage):
+        raise error
+    get_payload_handler(request.model).check_stop_reason(error.raw_message)
+    if request.response_format is not None:
+        raise error
+    return ModelResponse(result=[error.raw_message])
+
+
 def _harness_profile_key(model: BaseChatModel) -> str | None:
     """Return the key deepagents resolves a pre-built model's profile under.
 
@@ -1147,6 +1194,7 @@ def create_advanced_agent(
         memory=list(memory) or None,
         middleware=[
             UnknownToolMiddleware(),
+            _RefusalResponseMiddleware(),
             *main_budget,
             *tool_filter,
             *middleware,
