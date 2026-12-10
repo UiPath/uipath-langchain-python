@@ -237,7 +237,7 @@ class TestLlmGuardrailNodes:
             [SystemMessage("You are a helpful agent."), HumanMessage("Hello")],
         )
 
-        assert json.loads(text) == {"input": "Hello"}
+        assert json.loads(text) == {"User prompt": "Hello"}
 
     @pytest.mark.asyncio
     async def test_pre_reads_every_parallel_result_and_not_the_user_input_again(
@@ -271,7 +271,7 @@ class TestLlmGuardrailNodes:
         )
 
         assert json.loads(text) == {
-            "text": "Saving both files.",
+            "Answer": "Saving both files.",
             "create_file": {"name": "a.txt"},
             "end_execution": {"done": True},
         }
@@ -1145,7 +1145,7 @@ class TestGuardrailNodeMetadata:
 
         metadata = getattr(node, "__metadata__", None)
         assert metadata is not None
-        assert metadata["payload"]["input"] == json.dumps({"input": "test input"})
+        assert metadata["payload"]["input"] == json.dumps({"User prompt": "test input"})
         assert metadata["payload"]["output"] is None
 
     @pytest.mark.asyncio

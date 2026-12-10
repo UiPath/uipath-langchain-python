@@ -330,7 +330,7 @@ class TestEscalateAction:
         assert data["TenantName"] == "TestTenant"
 
         expected_inputs = (
-            json.dumps({"input": "Test message"})
+            json.dumps({"User prompt": "Test message"})
             if scope == GuardrailScope.LLM
             else '"Test message"'
         )
@@ -638,9 +638,9 @@ class TestEscalateAction:
         call_kwargs = mock_client.tasks.create_async.call_args[1]
         data = call_kwargs["data"]
 
-        assert data["Inputs"] == json.dumps({"input": "Input message"})
+        assert data["Inputs"] == json.dumps({"User prompt": "Input message"})
         assert json.loads(data["Outputs"]) == {
-            "text": "AI response",
+            "Answer": "AI response",
             "test_tool": {"content": {"input": "test"}},
         }
 
@@ -847,7 +847,7 @@ class TestEscalateAction:
             (
                 GuardrailScope.LLM,
                 ExecutionStage.PRE_EXECUTION,
-                {"input": "Updated content"},
+                {"User prompt": "Updated content"},
             ),
             (
                 GuardrailScope.AGENT,
@@ -887,7 +887,7 @@ class TestEscalateAction:
         assert isinstance(result, Command)
         assert result.update is not None
         expected = (
-            reviewed_content["input"]
+            reviewed_content["User prompt"]
             if scope == GuardrailScope.LLM
             else reviewed_content
         )
@@ -935,7 +935,10 @@ class TestEscalateAction:
         guardrail = _make_default_guardrail()
 
         reviewed_tool_args = {"updated": "tool_content"}
-        reviewed_outputs = {"text": "Original content", "test_tool": reviewed_tool_args}
+        reviewed_outputs = {
+            "Answer": "Original content",
+            "test_tool": reviewed_tool_args,
+        }
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_outputs)}
@@ -980,7 +983,7 @@ class TestEscalateAction:
         action = _make_default_action()
         guardrail = _make_default_guardrail()
 
-        reviewed_outputs = {"text": "Original content", "test_tool": None}
+        reviewed_outputs = {"Answer": "Original content", "test_tool": None}
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_outputs)}
@@ -1544,7 +1547,7 @@ class TestEscalateAction:
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {
-            "ReviewedInputs": json.dumps({"input": "Edited"})
+            "ReviewedInputs": json.dumps({"User prompt": "Edited"})
         }
         mock_interrupt.return_value = mock_escalation_result
 
@@ -1576,7 +1579,7 @@ class TestEscalateAction:
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {
-            "ReviewedInputs": json.dumps({"input": "Tested"}),
+            "ReviewedInputs": json.dumps({"User prompt": "Tested"}),
             "ReviewedOutputs": json.dumps({"updated": "output"}),
             "Reason": "Looks good",
         }
@@ -1601,7 +1604,7 @@ class TestEscalateAction:
         update = result.update if isinstance(result, Command) else result
         assert update is not None
         review_data = update["inner_state"]["escalation_review_data"]
-        assert review_data["reviewed_inputs"] == {"input": "Tested"}
+        assert review_data["reviewed_inputs"] == {"User prompt": "Tested"}
         assert review_data["reviewed_outputs"] == {"updated": "output"}
         assert review_data["reason"] == "Looks good"
         assert review_data["reviewed_by"] == "Jane Doe"
@@ -1712,7 +1715,7 @@ class TestEscalateAction:
         )
 
         assert json.loads(result) == {
-            "text": "Response",
+            "Answer": "Response",
             "tool_without_content": {"param": "value"},
         }
 
@@ -2455,7 +2458,7 @@ class TestEscalationTaskFiles:
         ("scope", "expected_input"),
         [
             (GuardrailScope.AGENT, "Test message"),
-            (GuardrailScope.LLM, {"input": "Test message"}),
+            (GuardrailScope.LLM, {"User prompt": "Test message"}),
             (GuardrailScope.TOOL, {"input": "test"}),
         ],
     )
@@ -2543,11 +2546,11 @@ class TestEscalationTaskFiles:
             GuardrailScope.LLM, ExecutionStage.POST_EXECUTION, state
         )
 
-        assert data["Inputs"] == json.dumps({"input": "Input message"})
+        assert data["Inputs"] == json.dumps({"User prompt": "Input message"})
         assert data["ToolInputs"] == data["Inputs"]
         outputs = json.loads(data["Outputs"])
         assert list(outputs) == ["Files", "Output"]
-        assert outputs["Output"] == {"text": "AI response", "test_tool": {"a": 1}}
+        assert outputs["Output"] == {"Answer": "AI response", "test_tool": {"a": 1}}
         assert data["ToolOutputs"] == data["Outputs"]
 
     @pytest.mark.asyncio
@@ -2908,7 +2911,7 @@ class TestEscalationFilesResume:
         ("scope", "edited", "expected"),
         [
             (GuardrailScope.AGENT, {"updated": "content"}, {"updated": "content"}),
-            (GuardrailScope.LLM, {"input": "Updated content"}, "Updated content"),
+            (GuardrailScope.LLM, {"User prompt": "Updated content"}, "Updated content"),
         ],
     )
     @patch(f"{_ESCALATE_MODULE}.interrupt")
@@ -3600,7 +3603,7 @@ class TestLlmEscalationPayloads:
 
         assert json.loads(data["Inputs"]) == _parallel_nodes()
         assert json.loads(data["Outputs"]) == {
-            "text": "Saving.",
+            "Answer": "Saving.",
             "create_file": {"a": 1},
         }
 
@@ -3647,7 +3650,7 @@ class TestLlmEscalationPayloads:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "reviewed",
-        ["[redacted]", {"lookup": "[redacted]"}, {"text": "[redacted]"}],
+        ["[redacted]", {"lookup": "[redacted]"}, {"Answer": "[redacted]"}],
         ids=["not-an-object", "a-node-removed", "other-nodes"],
     )
     async def test_pre_execution_edit_that_cannot_be_written_back_ends_the_run(
@@ -3696,7 +3699,7 @@ class TestLlmEscalationPayloads:
             ],
         )
         reviewed = {
-            "text": "Saving.",
+            "Answer": "Saving.",
             "create_file": {"name": "b.txt"},
             "end_execution": {"done": True},
         }
@@ -3819,7 +3822,7 @@ class TestLlmEscalationPayloads:
         )
 
         expected = {
-            "text": "Saving jane.doe@example.com",
+            "Answer": "Saving jane.doe@example.com",
             "create_file": {"name": "a.txt"},
         }
         assert json.loads(validated) == expected
@@ -3895,7 +3898,7 @@ class TestLlmEscalationPayloads:
             content=content,
             tool_calls=[{"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"}],
         )
-        reviewed = {"text": "Saving [redacted]", "create_file": {"name": "b.txt"}}
+        reviewed = {"Answer": "Saving [redacted]", "create_file": {"name": "b.txt"}}
 
         result = await self._approve(
             monkeypatch,
@@ -3977,7 +3980,7 @@ class TestLlmEscalationPayloads:
                 monkeypatch,
                 [HumanMessage("save it"), answer],
                 ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps({"text": "Saving."})},
+                {"ReviewedOutputs": json.dumps({"Answer": "Saving."})},
             )
 
         assert _ended_unedited(excinfo.value)
