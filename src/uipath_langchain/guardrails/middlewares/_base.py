@@ -2,11 +2,13 @@
 
 import ast
 import asyncio
+import copy
 import dataclasses
 import json
 import logging
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
+from enum import Enum
 from functools import partial
 from typing import Any, Literal, Sequence, cast
 from uuid import uuid4
@@ -19,6 +21,7 @@ from langchain.agents.middleware import (
     before_agent,
     wrap_tool_call,
 )
+from langchain.agents.structured_output import ProviderStrategyBinding
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -65,12 +68,12 @@ from uipath_langchain.agent.exceptions import (
     centralized_guardrail_error,
 )
 from uipath_langchain.agent.messages.guardrail_payloads import (
+    Payload,
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
     input_payload,
-    message_text,
-    tool_call_args,
+    payload_text,
 )
 
 from .._action_context import (
@@ -242,15 +245,20 @@ def _apply_text_modification(
             return
 
 
-def _model_input_text(messages: Sequence[BaseMessage]) -> str | None:
+def _model_input_text(messages: Sequence[BaseMessage]) -> dict[str, str] | None:
     """The input the model answered, from the messages before its answer."""
     return input_payload(messages) or None
 
 
+def _structured_text(answer: AIMessage) -> str:
+    """The answer's text as langchain reads a native structured response from it."""
+    return ProviderStrategyBinding._extract_text_content_from_message(answer)
+
+
 def _checked_text(
     messages: list[BaseMessage], *, llm_input: bool, llm_output: bool
-) -> str:
-    """The text a check reads: at LLM scope its payload, else the messages' text."""
+) -> Payload:
+    """What a check reads: at LLM scope its payload, else the messages' text."""
     if llm_input:
         return input_payload(messages)
     if llm_output:
@@ -260,6 +268,7 @@ def _checked_text(
 
 
 _MODEL_ANSWER = "model's answer"
+_UNSAVED = object()
 _STRUCTURED_PREFIX = "Returning structured response: "
 
 
@@ -295,14 +304,21 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+_JSON_VALUES = (str, int, float, bool)
+
+
 def _reshaped_value(original: Any, edited: Any) -> Any:
     if original is None:
-        return edited
+        if edited is None:
+            return edited
+        raise ValueError("the edit gave a value to an empty field")
     if _is_number(original):
         if _is_number(edited):
             return edited
     elif type(edited) is type(original):
         return edited
+    elif not isinstance(original, _JSON_VALUES) or isinstance(original, Enum):
+        return TypeAdapter(type(original)).validate_python(edited)
     raise ValueError("the edit changed a value's type")
 
 
@@ -377,10 +393,10 @@ def _structured_update(
             update={"content": f"{_STRUCTURED_PREFIX}{rebuilt}"}
         )
         return {"structured_response": rebuilt, "messages": [returned]}
-    text = message_text(answer)
+    text = _structured_text(answer)
     if structured is None or answer.tool_calls or not _parses_to(text, structured):
         return {}
-    edited_text = message_text(reviewed)
+    edited_text = _structured_text(reviewed)
     if edited_text == text:
         return {}
     try:
@@ -604,7 +620,8 @@ class BuiltInGuardrailMiddlewareMixin:
         try:
             return evaluate(attachments=attachments)
         except EnrichedException as exc:
-            if exc.status_code != 400:
+            # Without the files, a check of the no-text placeholder reads nothing.
+            if exc.status_code != 400 or input_data == NO_TEXT_PLACEHOLDER:
                 raise
             logger.warning(
                 "Guardrail '%s' rejected the attachment references (HTTP 400); "
@@ -791,8 +808,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 "result": result.model_dump(mode="json"),
                 "checked_at": _checked_at(),
             }
-            if isinstance(input_data, str):
-                saved["payload"] = input_data
+            saved["payload"] = input_data
             review.saved.append(_with_container(saved))
             return None
         token = _action_context.set(
@@ -804,18 +820,18 @@ class BuiltInGuardrailMiddlewareMixin:
                 input_payload=input_payload,
             )
         )
+        # A copy, so an action that edits an object in place still returns an edit.
+        data = copy.deepcopy(input_data)
         try:
             if review is not None and review.verdict is not None:
-                return self._act_once(result, input_data, scope, stage, review.verdict)
+                return self._act_once(result, data, scope, stage, review.verdict)
             with guardrail_action_span(
                 self._name,
                 self.action,
                 result,
                 enforcement=self._enforcement(scope, stage),
             ):
-                return self.action.handle_validation_result(
-                    result, input_data, self._name
-                )
+                return self.action.handle_validation_result(result, data, self._name)
         finally:
             _action_context.reset(token)
 
@@ -1917,9 +1933,10 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> dict[str, Any] | None:
         """Check the model's answer; if it fails, what its action's node needs.
 
-        The payload is the answer's text, then its tool calls' arguments.
-        ``has_text`` is for an earlier version resuming the verdict: it writes an
-        edit back only when the payload is the answer's text alone.
+        The payload is the answer's text, or with tool calls an object of its
+        text and its calls' arguments. ``has_text`` is for an earlier version
+        resuming the verdict: it writes an edit back only when the payload is the
+        answer's text alone.
         """
         checked = answer_payload(answer)
         if not checked and not attachments:
@@ -1928,12 +1945,14 @@ class BuiltInGuardrailMiddlewareMixin:
         scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(payload, attachments, scope, stage)
+                result = self._evaluated(
+                    payload_text(payload), attachments, scope, stage
+                )
                 failed = _with_container(
                     {
                         "result": result.model_dump(mode="json"),
                         "payload": payload,
-                        "has_text": bool(checked) and not tool_call_args(answer),
+                        "has_text": isinstance(checked, str) and bool(checked),
                     }
                 )
             _require_verdict(result)
@@ -1992,7 +2011,7 @@ class BuiltInGuardrailMiddlewareMixin:
         self,
         state: Mapping[str, Any],
         answer: AIMessage,
-        payload: str,
+        payload: Payload,
         modified_text: str | dict[str, Any] | None,
         done: dict[str, Any],
     ) -> dict[str, Any]:
@@ -2000,9 +2019,7 @@ class BuiltInGuardrailMiddlewareMixin:
         if modified_text is None or modified_text == payload:
             return done
         reviewed = None
-        if isinstance(modified_text, str) and payload == (
-            answer_payload(answer) or NO_TEXT_PLACEHOLDER
-        ):
+        if payload == (answer_payload(answer) or NO_TEXT_PLACEHOLDER):
             reviewed = apply_answer_edit(answer, modified_text)
         if reviewed is None:
             raise self._unapplied_edit(_MODEL_ANSWER)
@@ -2089,7 +2106,7 @@ class BuiltInGuardrailMiddlewareMixin:
         messages: list[BaseMessage],
         scope: GuardrailScope | None = None,
         stage: GuardrailExecutionStage | None = None,
-        input_text: str | None = None,
+        input_text: Payload | None = None,
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
@@ -2118,7 +2135,9 @@ class BuiltInGuardrailMiddlewareMixin:
 
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(payload, attachments, scope, stage)
+                result = self._evaluated(
+                    payload_text(payload), attachments, scope, stage
+                )
                 modified_text = self._handle_validation_result(
                     result,
                     payload,
@@ -2128,7 +2147,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     input_payload=json.dumps(input_text) if input_text else None,
                 )
             if not (llm_input or llm_output):
-                if text:
+                if isinstance(text, str) and text:
                     _apply_text_modification(messages, text, modified_text)
                 return
             self._write_llm_edit(
@@ -2138,8 +2157,8 @@ class BuiltInGuardrailMiddlewareMixin:
     def _write_llm_edit(
         self,
         messages: list[BaseMessage],
-        text: str,
-        payload: str,
+        text: Payload,
+        payload: Payload,
         modified_text: str | dict[str, Any] | None,
         *,
         llm_output: bool,
@@ -2149,27 +2168,26 @@ class BuiltInGuardrailMiddlewareMixin:
             return
         if llm_output:
             raise self._unapplied_edit(_MODEL_ANSWER)
-        if (
-            not text
-            or not isinstance(modified_text, str)
-            or self._reviewed_other_text(payload, messages)
-            or not apply_input_edit(messages, modified_text)
-        ):
-            raise self._unapplied_edit("model's input")
-
-    def _reviewed_other_text(self, payload: str, messages: list[BaseMessage]) -> bool:
-        """Whether the verdict an action acts on was saved for other text.
-
-        A verdict without its payload was saved by a version that checked the
-        user's and the model's text in the messages.
-        """
         review = _review.get()
-        if review is None or review.verdict is None:
-            return False
-        saved = review.verdict.get("payload")
-        if saved is None:
-            saved = extract_text_from_messages(messages)
-        return bool(saved != payload)
+        verdict = review.verdict if review is not None else None
+        saved = verdict.get("payload", _UNSAVED) if verdict is not None else payload
+        if saved != payload:
+            # Only a verdict saved by an earlier version, in its own format, may be
+            # approved as it was shown; one that saved no payload showed the
+            # messages' text. A verdict for other content always ends the run.
+            if saved is _UNSAVED:
+                saved = extract_text_from_messages(messages)
+            elif not (
+                isinstance(saved, str)
+                and saved != NO_TEXT_PLACEHOLDER
+                and isinstance(payload, dict)
+            ):
+                raise self._unapplied_edit("model's input")
+            if modified_text == saved:
+                return
+            raise self._unapplied_edit("model's input")
+        if not text or not apply_input_edit(messages, modified_text):
+            raise self._unapplied_edit("model's input")
 
     def _unapplied_edit(self, what: str) -> AgentRuntimeError:
         """The run's end when an edit can't be written back to what was checked."""

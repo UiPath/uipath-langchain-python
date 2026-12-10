@@ -38,23 +38,42 @@ agent = create_agent(
 
 | Check | What it reads |
 |---|---|
-| LLM input, before each model call | Everything new since the model's last answer, in one request: the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
-| LLM output, after each model call | The answer's text, then the JSON list of its tool calls' arguments on a line of its own. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
+| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `input`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. |
+| LLM output, after each model call | An answer with tool calls is an object: its text under `text`, when it has any, then each call's arguments under its tool's name. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
 
-Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files. In the model's answer, tool calls and reasoning are skipped. Any other part is read as its JSON.
+A tool that is called twice gets a numbered node (`lookup`, `lookup (2)`). The guardrail evaluates the object as its JSON, and an escalation shows it as nodes the reviewer edits. For example, before the model's second call, after two parallel calls:
+
+```json
+{
+  "Create_File": "{\"file\": {\"FullName\": \"contact-jane.doe@example.com.txt\"}}",
+  "Create_File (2)": "{\"file\": {\"FullName\": \"contact-john-roe.txt\"}}"
+}
+```
+
+And the answer that made them:
+
+```json
+{
+  "text": "Filing both notes.",
+  "Create_File": {"fileName": "contact-jane.doe@example.com.txt", "content": "Jane Doe"},
+  "Create_File (2)": {"fileName": "contact-john-roe.txt", "content": "John Roe"}
+}
+```
+
+Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files. In the model's answer only text and refusals are read; tool calls, reasoning and a provider's own parts, such as web search results, are skipped. In any other message, a part that is neither text nor media is read as its JSON.
 
 Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail.
 
-A reviewer's edit (an approved escalation, or what a custom action returns) goes back onto what was checked:
+A reviewer's edit (an approved escalation, or what a custom action returns, an object like the one checked) goes back onto what was checked, node by node. A null node leaves its message, the answer's text or its call as it was:
 
-- **Input:** a single message takes the whole edit. Of several, each takes back as many lines as it had.
-- **Output:** the lines before the last go back to the answer's text, and the last line, the JSON list of arguments, goes back to the tool calls in order. An edit of a structured-output call (such as `end_execution`), or of an answer that is the provider's native structured output, becomes the agent's structured response.
+- **Input:** a changed node goes back to its message. In a message with several text blocks, each block keeps its lines when the edit keeps the line count; otherwise the first block takes the whole edit.
+- **Output:** `text` goes back to the answer's text, and each call's node to that call's arguments. An edit of a structured-output call (such as `end_execution`), or of an answer that is the provider's native structured output, becomes the agent's structured response.
 
 An edit that can't be mapped back ends the run instead of letting the unedited content through. That happens when:
 
-- it adds or removes lines across several messages;
+- it removes, adds or renames a node, or isn't an object where one was checked;
 - it changes a part read as JSON;
-- its last line isn't a JSON list with one object per tool call;
+- a call's node isn't an object;
 - an edited structured response doesn't fit its schema, or changes its fields or the type of a value;
 - it edits a structured-output call that the model's turn rejected, since the error the model gets back repeats the original arguments.
 
@@ -70,6 +89,7 @@ A middleware guardrail that cannot give a verdict ends the run. It never lets th
 | The service answers `ENTITLEMENTS_MISSING` or `FEATURE_DISABLED` | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_VIOLATION` and the service's reason as the detail. |
 | The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
 | The action raises | The action's error ends the run as it is. |
+| The service rejects the files of a check that has no text (HTTP 400) | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. With text, the check is evaluated again on the text alone. |
 
 Where the error is raised matters when the agent also lists retry or fallback middleware before the guardrail:
 
@@ -546,10 +566,17 @@ class RedactAction(GuardrailAction):
     ) -> str | dict[str, Any] | None:
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
             return None
-        if isinstance(data, str):
-            return re.sub(self.pattern, self.replacement, data, flags=re.IGNORECASE)
-        return None
+        return self._redact(data)
+
+    def _redact(self, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: self._redact(item) for key, item in value.items()}
+        if isinstance(value, str):
+            return re.sub(self.pattern, self.replacement, value, flags=re.IGNORECASE)
+        return value
 ```
+
+At LLM scope the action gets an object for the model's input and for an answer with tool calls (see [What an LLM check reads](#what-an-llm-check-reads)), so redact inside it as above.
 
 ---
 

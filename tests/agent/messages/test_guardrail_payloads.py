@@ -3,6 +3,7 @@
 import json
 from typing import Any, cast
 
+import pytest
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -20,6 +21,7 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     input_payload,
     message_text,
     new_input,
+    payload_text,
     with_tool_calls,
 )
 
@@ -49,24 +51,30 @@ class TestAnswerPayload:
             "The review moved to Friday."
         )
 
-    def test_an_answer_with_only_tool_calls_is_their_arguments(self) -> None:
+    def test_each_tool_call_is_a_node_named_after_its_tool(self) -> None:
         answer = AIMessage(
             "", tool_calls=_calls({"name": "Jane Doe"}, {"name": "John Roe"})
         )
 
-        assert answer_payload(answer) == json.dumps(
-            [{"name": "Jane Doe"}, {"name": "John Roe"}]
-        )
+        assert answer_payload(answer) == {
+            "lookup": {"name": "Jane Doe"},
+            "lookup (2)": {"name": "John Roe"},
+        }
 
-    def test_the_text_comes_first_on_its_own_line(self) -> None:
+    def test_the_text_is_a_node_of_its_own(self) -> None:
         answer = AIMessage(
-            "I'll look up both contacts.",
-            tool_calls=_calls({"name": "Jane Doe"}, {"name": "John Roe"}),
+            "I'll look up both contacts.", tool_calls=_calls({"name": "Jane Doe"})
         )
 
-        assert answer_payload(answer) == (
-            'I\'ll look up both contacts.\n[{"name": "Jane Doe"}, {"name": "John Roe"}]'
-        )
+        assert answer_payload(answer) == {
+            "text": "I'll look up both contacts.",
+            "lookup": {"name": "Jane Doe"},
+        }
+
+    def test_a_tool_named_text_is_numbered(self) -> None:
+        answer = AIMessage("Hi", tool_calls=_calls({"q": "a"}, name="text"))
+
+        assert answer_payload(answer) == {"text": "Hi", "text (2)": {"q": "a"}}
 
     def test_the_structured_output_and_a_delegation_are_tool_calls(self) -> None:
         output = AIMessage(
@@ -84,20 +92,25 @@ class TestAnswerPayload:
             ),
         )
 
-        assert answer_payload(output) == (
-            '[{"reply": "Moved to Friday.", "contact": "jane.doe@example.com"}]'
-        )
-        assert answer_payload(delegation) == (
-            '[{"description": "Remind Jane", "subagent_type": "general-purpose"}]'
-        )
+        assert answer_payload(output) == {
+            "end_execution": {
+                "reply": "Moved to Friday.",
+                "contact": "jane.doe@example.com",
+            }
+        }
+        assert answer_payload(delegation) == {
+            "task": {"description": "Remind Jane", "subagent_type": "general-purpose"}
+        }
 
     def test_an_empty_answer_has_nothing_to_check(self) -> None:
         assert answer_payload(AIMessage("")) == ""
 
-    def test_arguments_keep_their_characters(self) -> None:
+    def test_the_evaluated_text_keeps_its_characters(self) -> None:
         answer = AIMessage("", tool_calls=_calls({"name": "José Müller"}))
 
-        assert answer_payload(answer) == '[{"name": "José Müller"}]'
+        assert payload_text(answer_payload(answer)) == (
+            '{"lookup": {"name": "José Müller"}}'
+        )
 
     def test_json_string_arguments_are_read_as_their_object(self) -> None:
         answer = AIMessage("")
@@ -110,7 +123,49 @@ class TestAnswerPayload:
             ],
         )
 
-        assert answer_payload(answer) == '[{"query": "jane@x.com"}]'
+        assert answer_payload(answer) == {
+            "lookup": {"query": "jane@x.com"},
+            "lookup (2)": "not json",
+            "lookup (3)": '["jane@x.com"]',
+        }
+
+    def test_a_call_whose_arguments_are_not_an_object_takes_no_edit(self) -> None:
+        answer = AIMessage("")
+        answer.tool_calls = cast(
+            list[ToolCall], [{"name": "lookup", "args": "jane@x.com", "id": "c0"}]
+        )
+
+        assert answer_payload(answer) == {"lookup": "jane@x.com"}
+        assert apply_answer_edit(answer, {"lookup": "[email]"}) is None
+        assert apply_answer_edit(answer, {"lookup": {"q": "[email]"}}) is None
+
+
+class TestAnswerParts:
+    def test_only_text_and_refusals_are_read(self) -> None:
+        answer = AIMessage(
+            [
+                {"type": "server_tool_use", "id": "s1", "name": "web_search"},
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "s1",
+                    "content": [{"title": "Press contact: jane@acme.com"}],
+                },
+                {"type": "image_generation_call", "result": "iVBORw0KGgo" * 100},
+                {"type": "executable_code", "executable_code": "print(1)"},
+                {"type": "text", "text": "Here it is."},
+                {"type": "refusal", "refusal": "I can't share the address."},
+            ]
+        )
+
+        assert answer_payload(answer) == ("Here it is.\nI can't share the address.")
+
+    def test_a_refusal_takes_an_edit(self) -> None:
+        answer = AIMessage([{"type": "refusal", "refusal": "Not for jane@x.com."}])
+
+        reviewed = apply_text_edit(answer, "Not for [email].")
+
+        assert reviewed is not None
+        assert reviewed.content == [{"type": "refusal", "refusal": "Not for [email]."}]
 
 
 class TestNewInput:
@@ -118,25 +173,36 @@ class TestNewInput:
         messages = [SystemMessage("system prompt"), HumanMessage("hi")]
 
         assert new_input(messages) == [messages[1]]
-        assert input_payload(messages) == "hi"
+        assert input_payload(messages) == {"input": "hi"}
 
-    def test_after_a_tool_call_it_is_the_tool_result(self) -> None:
+    def test_after_a_tool_call_it_is_the_tool_result_under_its_tool(self) -> None:
         messages = _turn("jane.doe@example.com")
 
         assert new_input(messages) == [messages[-1]]
-        assert input_payload(messages) == "jane.doe@example.com"
+        assert input_payload(messages) == {"lookup": "jane.doe@example.com"}
 
-    def test_parallel_results_are_joined(self) -> None:
+    def test_parallel_results_are_one_node_each(self) -> None:
         messages = _turn("jane.doe@example.com", "john.roe@example.com")
 
         assert new_input(messages) == messages[-2:]
-        assert input_payload(messages) == "jane.doe@example.com\njohn.roe@example.com"
+        assert input_payload(messages) == {
+            "lookup": "jane.doe@example.com",
+            "lookup (2)": "john.roe@example.com",
+        }
+
+    def test_a_tool_message_names_its_own_tool(self) -> None:
+        messages: list[BaseMessage] = [
+            AIMessage("", tool_calls=_calls({"q": "a"})),
+            ToolMessage("done", tool_call_id="c0", name="Create_File"),
+        ]
+
+        assert input_payload(messages) == {"Create_File": "done"}
 
     def test_nothing_is_new_right_after_an_answer(self) -> None:
         messages = [HumanMessage("hi"), AIMessage("hello")]
 
         assert new_input(messages) == []
-        assert input_payload(messages) == ""
+        assert input_payload(messages) == {}
 
     def test_an_earlier_turns_input_is_not_read_again(self) -> None:
         messages = [
@@ -145,12 +211,12 @@ class TestNewInput:
             HumanMessage("What's the weather tomorrow?"),
         ]
 
-        assert input_payload(messages) == "What's the weather tomorrow?"
+        assert input_payload(messages) == {"input": "What's the weather tomorrow?"}
 
-    def test_empty_results_add_no_line(self) -> None:
-        assert input_payload(_turn("", "john.roe@example.com")) == (
-            "john.roe@example.com"
-        )
+    def test_an_empty_result_is_no_node(self) -> None:
+        assert input_payload(_turn("", "john.roe@example.com")) == {
+            "lookup": "john.roe@example.com"
+        }
 
 
 class TestMessageText:
@@ -209,36 +275,65 @@ class TestReasoning:
 
 
 class TestApplyInputEdit:
-    def test_each_new_message_takes_back_its_own_lines(self) -> None:
+    def test_each_node_goes_back_to_its_message(self) -> None:
         messages = _turn("Jane is jane@x.com", "John is john@x.com")
 
-        assert apply_input_edit(messages, "Jane is [email]\nJohn is [email]")
+        assert apply_input_edit(
+            messages, {"lookup": "Jane is [email]", "lookup (2)": "John is [email]"}
+        )
 
         assert [m.content for m in messages[-2:]] == [
             "Jane is [email]",
             "John is [email]",
         ]
 
-    def test_a_multi_line_result_takes_back_as_many_lines(self) -> None:
-        messages = _turn("Jane\njane@x.com", "John")
+    def test_a_line_can_be_deleted_from_one_result(self) -> None:
+        messages = _turn("name: Jane\nemail: jane@acme.com", "ok")
 
-        assert apply_input_edit(messages, "Jane\n[email]\nJohn")
+        assert apply_input_edit(messages, {"lookup": "name: Jane", "lookup (2)": "ok"})
 
-        assert [m.content for m in messages[-2:]] == ["Jane\n[email]", "John"]
+        assert [m.content for m in messages[-2:]] == ["name: Jane", "ok"]
 
     def test_a_text_block_keeps_its_other_keys(self) -> None:
         block = {"type": "text", "text": "mail jane@x.com", "id": "b1"}
         image = {"type": "image_url", "image_url": {"url": "data:,"}}
         messages: list[BaseMessage] = [HumanMessage([block, image])]
 
-        assert apply_input_edit(messages, "mail [email]")
+        assert apply_input_edit(messages, {"input": "mail [email]"})
 
         assert messages[0].content == [{**block, "text": "mail [email]"}, image]
 
-    def test_an_edit_that_changes_the_line_count_is_not_applied(self) -> None:
+    def test_one_message_with_several_text_blocks_takes_a_whole_edit(self) -> None:
+        messages: list[BaseMessage] = [
+            HumanMessage(
+                [
+                    {"type": "text", "text": "Hello"},
+                    {"type": "text", "text": "my mail is jane@x.com"},
+                ]
+            )
+        ]
+
+        assert apply_input_edit(messages, {"input": "Hello, my mail is [email]"})
+
+        assert messages[0].content == [
+            {"type": "text", "text": "Hello, my mail is [email]"}
+        ]
+
+    @pytest.mark.parametrize(
+        "edited",
+        [
+            {"lookup": "[redacted]"},
+            {"lookup": "a", "lookup (2)": "b", "note": "c"},
+            {"lookup": "a", "other": "b"},
+            {"lookup": "a", "lookup (2)": {"x": 1}},
+            "Jane\nJohn",
+        ],
+        ids=["node-removed", "node-added", "node-renamed", "not-text", "not-object"],
+    )
+    def test_an_edit_that_changes_the_nodes_is_not_applied(self, edited: Any) -> None:
         messages = _turn("Jane is jane@x.com", "John")
 
-        assert not apply_input_edit(messages, "[redacted]")
+        assert not apply_input_edit(messages, edited)
 
         assert [m.content for m in messages[-2:]] == ["Jane is jane@x.com", "John"]
 
@@ -247,7 +342,7 @@ class TestApplyInputEdit:
         messages: list[BaseMessage] = [HumanMessage([part])]
 
         assert not apply_input_edit(
-            messages, '{"type": "citation", "title": "[email]"}'
+            messages, {"input": '{"type": "citation", "title": "[email]"}'}
         )
 
         assert messages[0].content == [part]
@@ -258,22 +353,32 @@ class TestApplyInputEdit:
         messages: list[BaseMessage] = [HumanMessage([text, part])]
 
         assert not apply_input_edit(
-            messages, 'see\n{"type": "citation", "title": "[email]"}'
+            messages, {"input": 'see\n{"type": "citation", "title": "[email]"}'}
         )
 
         assert messages[0].content == [text, part]
 
+    def test_a_null_node_keeps_its_message(self) -> None:
+        messages = _turn("Jane", "john@x.com")
+
+        assert apply_input_edit(messages, {"lookup": None, "lookup (2)": "[x]"})
+
+        assert [m.content for m in messages[-2:]] == ["Jane", "[x]"]
+
+    def test_a_cleared_single_block_leaves_an_empty_text(self) -> None:
+        messages: list[BaseMessage] = [
+            AIMessage("", tool_calls=_calls({"q": "a"})),
+            ToolMessage([{"type": "text", "text": "jane@x.com"}], tool_call_id="c0"),
+        ]
+
+        assert apply_input_edit(messages, {"lookup": ""})
+
+        assert messages[1].content == ""
+
     def test_an_unchanged_edit_changes_nothing(self) -> None:
         messages = _turn("Jane", "John")
 
-        assert apply_input_edit(messages, "Jane\nJohn")
-
-    def test_a_single_message_takes_any_number_of_lines(self) -> None:
-        messages: list[BaseMessage] = [HumanMessage("Hello\nmail jane@x.com")]
-
-        assert apply_input_edit(messages, "Hello, mail [email]")
-
-        assert messages[0].content == "Hello, mail [email]"
+        assert apply_input_edit(messages, {"lookup": "Jane", "lookup (2)": "John"})
 
 
 class TestApplyAnswerEdit:
@@ -286,15 +391,7 @@ class TestApplyAnswerEdit:
         assert (reviewed.content, reviewed.id) == ("Write to [email]", "a1")
         assert answer.content == "Write to jane@x.com"
 
-    def test_a_single_text_part_takes_any_number_of_lines(self) -> None:
-        answer = AIMessage("Sure.\nMail jane@x.com", tool_calls=_calls({"to": "a"}))
-
-        reviewed = apply_answer_edit(answer, 'I can\'t share that.\n[{"to": "a"}]')
-
-        assert reviewed is not None
-        assert reviewed.text == "I can't share that."
-
-    def test_the_last_line_goes_back_to_the_calls_in_order(self) -> None:
+    def test_each_call_node_goes_back_to_its_call(self) -> None:
         answer = AIMessage(
             "Looking them up.",
             tool_calls=_calls({"query": "jane@x.com"}, {"query": "John"}),
@@ -302,7 +399,12 @@ class TestApplyAnswerEdit:
         )
 
         reviewed = apply_answer_edit(
-            answer, 'Looking them up.\n[{"query": "[email]"}, {"query": "John"}]'
+            answer,
+            {
+                "text": "Looking them up.",
+                "lookup": {"query": "[email]"},
+                "lookup (2)": {"query": "John"},
+            },
         )
 
         assert reviewed is not None
@@ -314,46 +416,83 @@ class TestApplyAnswerEdit:
         assert (reviewed.text, reviewed.id) == ("Looking them up.", "a1")
 
     def test_the_text_and_the_arguments_can_both_change(self) -> None:
-        answer = AIMessage("Mail jane@x.com", tool_calls=_calls({"to": "jane@x.com"}))
+        answer = AIMessage(
+            "Sure.\nMail jane@x.com", tool_calls=_calls({"to": "jane@x.com"})
+        )
 
-        reviewed = apply_answer_edit(answer, 'Mail [email]\n[{"to": "[email]"}]')
+        reviewed = apply_answer_edit(
+            answer, {"text": "I'll mail her.", "lookup": {"to": "[email]"}}
+        )
 
         assert reviewed is not None
-        assert reviewed.text == "Mail [email]"
+        assert reviewed.text == "I'll mail her."
         assert reviewed.tool_calls[0]["args"] == {"to": "[email]"}
 
-    def test_arguments_that_are_not_json_are_not_applied(self) -> None:
-        answer = AIMessage("", tool_calls=_calls({"query": "jane@x.com"}))
+    @pytest.mark.parametrize(
+        "edited",
+        [
+            "[redacted]",
+            {"lookup": {"query": "a"}},
+            {"text": "Hi", "lookup": "a"},
+            {"text": 5, "lookup": {"query": "a"}},
+            {"text": "Hi", "lookup": {"query": "a"}, "other": {}},
+        ],
+        ids=[
+            "not-object",
+            "node-removed",
+            "args-not-object",
+            "text-not-text",
+            "node-added",
+        ],
+    )
+    def test_an_edit_that_changes_the_nodes_is_not_applied(self, edited: Any) -> None:
+        answer = AIMessage("Hi", tool_calls=_calls({"query": "a"}))
 
-        assert apply_answer_edit(answer, "[redacted]") is None
+        assert apply_answer_edit(answer, edited) is None
 
-    def test_a_different_number_of_calls_is_not_applied(self) -> None:
+    def test_a_null_text_node_keeps_the_text(self) -> None:
+        answer = AIMessage("Mail jane@x.com", tool_calls=_calls({"to": "jane@x.com"}))
+
+        reviewed = apply_answer_edit(answer, {"text": None, "lookup": {"to": "[x]"}})
+
+        assert reviewed is not None
+        assert reviewed.text == "Mail jane@x.com"
+        assert reviewed.tool_calls[0]["args"] == {"to": "[x]"}
+
+    def test_a_null_call_node_keeps_the_call(self) -> None:
         answer = AIMessage("", tool_calls=_calls({"query": "a"}, {"query": "b"}))
 
-        assert apply_answer_edit(answer, '[{"query": "a"}]') is None
+        reviewed = apply_answer_edit(
+            answer, {"lookup": None, "lookup (2)": {"query": "[x]"}}
+        )
 
-    def test_arguments_that_are_not_objects_are_not_applied(self) -> None:
-        answer = AIMessage("", tool_calls=_calls({"query": "a"}))
-
-        assert apply_answer_edit(answer, '["a"]') is None
-
-    def test_pretty_printed_arguments_are_not_applied(self) -> None:
-        answer = AIMessage("", tool_calls=_calls({"query": "a"}))
-
-        assert apply_answer_edit(answer, '[\n  {"query": "b"}\n]') is None
+        assert reviewed is not None
+        assert [c["args"] for c in reviewed.tool_calls] == [
+            {"query": "a"},
+            {"query": "[x]"},
+        ]
 
     def test_an_unchanged_edit_returns_the_answer(self) -> None:
         answer = AIMessage("Hi", tool_calls=_calls({"query": "José"}))
 
         assert apply_answer_edit(answer, answer_payload(answer)) is answer
 
-    def test_a_text_edit_that_cannot_be_mapped_back_is_not_applied(self) -> None:
-        answer = AIMessage(
-            [{"type": "text", "text": "Mail"}, {"type": "text", "text": "jane@x.com"}],
-            tool_calls=_calls({"to": "jane@x.com"}),
-        )
+    def test_an_edit_drops_the_citations_of_the_edited_text(self) -> None:
+        cited = {
+            "type": "text",
+            "text": "Email jane@acme.com",
+            "citations": [{"cited_text": "reach jane@acme.com", "url": "u"}],
+            "annotations": [{"start": 6, "end": 19}],
+        }
+        answer = AIMessage([cited])
 
-        assert apply_answer_edit(answer, 'Mail [email]\n[{"to": "jane@x.com"}]') is None
+        reviewed = apply_answer_edit(answer, "Email [redacted]")
+
+        assert reviewed is not None
+        assert reviewed.content == [{"type": "text", "text": "Email [redacted]"}]
+
+    def test_an_answer_with_no_text_takes_no_text_edit(self) -> None:
+        assert apply_answer_edit(AIMessage(""), "[no text content]") is None
 
 
 class TestApplyTextEdit:
@@ -371,6 +510,19 @@ class TestApplyTextEdit:
         message = HumanMessage([{"type": "citation", "title": "jane@x.com"}])
 
         assert apply_text_edit(message, '{"type": "citation"}') is None
+
+    def test_several_blocks_keep_their_lines_when_the_count_is_kept(self) -> None:
+        message = AIMessage(
+            [{"type": "text", "text": "Hi"}, {"type": "text", "text": "jane@x.com"}]
+        )
+
+        reviewed = apply_text_edit(message, "Hi\n[email]")
+
+        assert reviewed is not None
+        assert reviewed.content == [
+            {"type": "text", "text": "Hi"},
+            {"type": "text", "text": "[email]"},
+        ]
 
 
 class TestWithToolCalls:

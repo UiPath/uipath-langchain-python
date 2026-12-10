@@ -736,6 +736,17 @@ def _edit(text: str) -> dict[str, Any]:
     }
 
 
+def _edit_object(edited: dict[str, Any]) -> dict[str, Any]:
+    """An approval with an edit of an object, JSON-encoded as the app sends it back."""
+    return {
+        "action": "Approve",
+        "data": {
+            "ReviewedOutputs": json.dumps(edited),
+            "ReviewedInputs": json.dumps(edited),
+        },
+    }
+
+
 def _llm_and_tool_run(scopes: list[list[str]]) -> _LeakRun:
     run = _LeakRun([_ai(_call("lookup", "x", "c1"))])
     run.graph = create_advanced_agent(
@@ -760,7 +771,8 @@ def test_an_llm_input_check_listed_first_reviews_a_held_tool_output() -> None:
     first = result["__interrupt__"][0].value.data
 
     assert first["ExecutionStage"] == "PreExecution"  # the model's input, first
-    result = run.resume(_edit("redacted"))
+    assert json.loads(first["Inputs"]) == {"lookup": f"lookup saw the {_FLAG} value"}
+    result = run.resume(_edit_object({"lookup": "redacted"}))
     assert "__interrupt__" not in result  # the Tool guardrail checked the edit again
     assert run.model.seen[-1] == "redacted"
 
@@ -797,8 +809,13 @@ def test_an_edit_of_parallel_tool_results_goes_to_each() -> None:
     result = run.start()
     shown = json.loads(result["__interrupt__"][0].value.data["Inputs"])
 
-    assert shown == f"lookup saw the {_FLAG} value\nother saw the {_FLAG} value"
-    result = run.resume(_edit("lookup saw a value\nother saw a value"))
+    assert shown == {
+        "lookup": f"lookup saw the {_FLAG} value",
+        "other": f"other saw the {_FLAG} value",
+    }
+    result = run.resume(
+        _edit_object({"lookup": "lookup saw a value", "other": "other saw a value"})
+    )
 
     assert "__interrupt__" not in result
     assert run.model.seen[-1] == "other saw a value"
@@ -831,8 +848,8 @@ def test_an_edit_of_the_structured_answer_is_the_agents_output() -> None:
     result = run.start()
     shown = result["__interrupt__"][0].value.data["Outputs"]
 
-    assert json.loads(shown) == json.dumps([{"reply": f"mail {_FLAG}"}])
-    result = run.resume(_edit('[{"reply": "mail redacted"}]'))
+    assert json.loads(shown) == {"answer": {"reply": f"mail {_FLAG}"}}
+    result = run.resume(_edit_object({"answer": {"reply": "mail redacted"}}))
 
     assert "__interrupt__" not in result
     assert result["structured_response"] == {"reply": "mail redacted"}
