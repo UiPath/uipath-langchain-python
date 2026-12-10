@@ -22,6 +22,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.advanced.agent import (
     _PayloadHandlerMiddleware,
+    _ProviderErrorMiddleware,
     _resolve_subagent_specs,
     create_advanced_agent,
 )
@@ -628,6 +629,7 @@ class TestGeneralPurposeSubagentParity:
 
         added = {
             ToolErrorMiddleware.__name__,
+            _ProviderErrorMiddleware.__name__,
             _PayloadHandlerMiddleware.__name__,
             JobAttachmentsMiddleware.__name__,
         }
@@ -635,7 +637,22 @@ class TestGeneralPurposeSubagentParity:
         assert [n for n in names if n not in added] == [
             m.name for m in baseline["middleware"]
         ]
-        assert added <= set(names)
+        assert added - {_ProviderErrorMiddleware.__name__} <= set(names)
+        assert _ProviderErrorMiddleware.__name__ not in names
+
+    def test_provider_errors_are_mapped_in_the_subagent_with_the_flag_on(self) -> None:
+        model = GenericFakeChatModel(messages=iter([]))
+        ours = _general_purpose_spec(
+            lambda: create_advanced_agent(
+                model=model,
+                system_prompt="p",
+                tools=[echo],
+                map_provider_errors=True,
+            )
+        )
+
+        names = [m.name for m in ours["middleware"]]
+        assert _ProviderErrorMiddleware.__name__ in names
 
     def test_skills_reach_the_subagent(self) -> None:
         """Restated on the spec: deepagents reads a supplied spec's skills from it."""

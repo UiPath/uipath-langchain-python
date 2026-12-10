@@ -140,6 +140,27 @@ def test_callable_system_prompt_enables_runtime_middleware() -> None:
     assert middleware.state_key == "uipath__system_prompt"
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_map_provider_errors_reaches_the_conversational_agent(enabled: bool) -> None:
+    from uipath_langchain.agent.advanced.agent import _ProviderErrorMiddleware
+
+    with patch(
+        "uipath_langchain.agent.advanced.agent._create_deep_agent",
+        return_value=MagicMock(),
+    ) as create_deep_agent:
+        create_conversational_advanced_agent_graph(
+            model=_mock_model(),
+            tools=[],
+            system_prompt="sys",
+            backend=None,
+            input_schema=_Input,
+            map_provider_errors=enabled,
+        )
+
+    middleware = create_deep_agent.call_args.kwargs["middleware"]
+    assert any(isinstance(m, _ProviderErrorMiddleware) for m in middleware) is enabled
+
+
 def test_static_system_prompt_skips_runtime_middleware() -> None:
     with patch(
         "uipath_langchain.agent.advanced.agent._create_deep_agent",
