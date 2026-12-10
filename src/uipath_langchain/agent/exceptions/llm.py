@@ -8,7 +8,8 @@ a ``UiPathError`` carrying a semantic ``error_code`` (handled by
 upstream handling can categorise without provider-specific logic. A request the
 LLM gateway's centralized (AI Trust Layer) guardrails blocked is recognised
 first, by the gateway's error code or its fixed rejection message
-(``centralized_guardrail_error``).
+(``centralized_guardrail_error``). ``raise_for_llm_call_error`` applies all of
+this to any exception an LLM call raised.
 """
 
 import re
@@ -17,7 +18,7 @@ from typing import NoReturn
 
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.llm_client.utils.exceptions import as_uipath_error
-from uipath.runtime.errors import UiPathErrorCategory
+from uipath.runtime.errors import UiPathBaseRuntimeError, UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
@@ -557,6 +558,32 @@ def _classify(status_code: int, body: object) -> _Verdict:
     """
     code, category, title, own_detail = _status_verdict(status_code, body)
     return code, category, title, _gateway_detail(body) or own_detail
+
+
+def raise_for_llm_call_error(error: Exception) -> None:
+    """Raise the structured agent error for a failed LLM call, when there is one.
+
+    Applies the mapping of :func:`raise_for_provider_http_error` and
+    :func:`raise_for_llm_client_error` to any exception an LLM call raised:
+    a normalized ``UiPathAPIError``, another ``UiPathError``, or a raw provider
+    SDK error that :func:`as_uipath_error` normalizes. An error that is already a
+    structured runtime error is left as it is.
+
+    Args:
+        error: The exception the LLM call raised.
+
+    Returns:
+        ``None`` when the error has no mapping; the caller re-raises it.
+    """
+    if isinstance(error, UiPathBaseRuntimeError):
+        return
+    if isinstance(error, UiPathAPIError):
+        raise_for_provider_http_error(error)
+    elif isinstance(error, UiPathError):
+        raise_for_llm_client_error(error)
+        return
+    if isinstance(uipath_error := as_uipath_error(error), UiPathAPIError):
+        raise_for_provider_http_error(uipath_error)
 
 
 def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:

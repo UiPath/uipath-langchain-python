@@ -337,6 +337,45 @@ def test_sync_hooks_share_the_budget() -> None:
     assert budget._running == {}
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_a_subagent_retry_spends_the_turn_budget(use_async: bool) -> None:
+    """A model call that returns a stalled reply and its retry spends two calls."""
+    budget = _IterationBudget(max_iterations=3)
+    main = _MaxIterationsMiddleware(budget)
+    subagent = _SubagentIterationsMiddleware(budget)
+    state = {"messages": [HumanMessage("delegate"), AIMessage("", id="a1")]}
+    answer = ToolMessage(content="done", tool_call_id="t1")
+    stalled_then_retried = ModelResponse(
+        result=[AIMessage("thinking aloud"), AIMessage("done")]
+    )
+
+    def call(request_state: Any) -> Any:
+        request = MagicMock(state=request_state)
+        if use_async:
+
+            async def handler(_: Any) -> ModelResponse[Any]:
+                return stalled_then_retried
+
+            return asyncio.run(subagent.awrap_model_call(request, handler))
+        return subagent.wrap_model_call(request, lambda _: stalled_then_retried)
+
+    def run_subagent(request: Any) -> ToolMessage:
+        first = call({})
+        assert first.command is not None
+        with pytest.raises(AgentRuntimeError):
+            call(first.command.update)
+        return answer
+
+    with patch(
+        "uipath_langchain.agent.advanced.agent.get_config",
+        return_value={"configurable": {"thread_id": "t"}},
+    ):
+        task_request = MagicMock(tool_call={"name": "task"}, state=state)
+        result = main.wrap_tool_call(task_request, run_subagent)
+
+    assert result == Command(update={"messages": [answer], _SUBAGENT_ITERATIONS_KEY: 2})
+
+
 def test_subagent_spend_rides_on_any_task_result() -> None:
     message = ToolMessage(content="no such subagent", tool_call_id="t1")
 

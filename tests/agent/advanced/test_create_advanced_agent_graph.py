@@ -12,6 +12,7 @@ from langchain_core.runnables import RunnableLambda
 from pydantic import BaseModel, ConfigDict, Field
 
 from uipath_langchain.agent.advanced.agent import (
+    _ProviderErrorMiddleware,
     _RuntimeSystemPromptMiddleware,
     create_advanced_agent_graph,
 )
@@ -122,6 +123,32 @@ def test_unforced_tool_choice_reaches_the_main_agent(enabled: bool) -> None:
 
     middleware = mock_create.call_args.kwargs["middleware"]
     assert any(isinstance(m, ToolChoiceMiddleware) for m in middleware) is enabled
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_thinking_tool_choice_reaches_the_main_agent(enabled: bool) -> None:
+    """The agents runtime sets this from EnableAdvancedAgentModelSettings."""
+    with patch(
+        "uipath_langchain.agent.advanced.agent._create_deep_agent",
+        return_value=MagicMock(),
+    ) as mock_create:
+        _build(thinking_tool_choice=enabled)
+
+    middleware = mock_create.call_args.kwargs["middleware"]
+    thinking = [m.thinking for m in middleware if isinstance(m, ToolChoiceMiddleware)]
+    assert thinking == ([True] if enabled else [])
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_map_provider_errors_reaches_the_main_agent(enabled: bool) -> None:
+    with patch(
+        "uipath_langchain.agent.advanced.agent._create_deep_agent",
+        return_value=MagicMock(),
+    ) as mock_create:
+        _build(map_provider_errors=enabled)
+
+    middleware = mock_create.call_args.kwargs["middleware"]
+    assert any(isinstance(m, _ProviderErrorMiddleware) for m in middleware) is enabled
 
 
 def test_static_system_prompt_skips_runtime_middleware() -> None:
