@@ -181,7 +181,6 @@ class BaseUiPathStructuredTool(StructuredTool):
             for name, field in source.model_fields.items()
             if name not in annotations
             and not source.__pydantic_custom_init__
-            and field.init is not False
             and not _is_injected_arg_type(field.rebuild_annotation())
         }
         fields.extend(omitted)

@@ -201,7 +201,11 @@ def test_tool_call_schema_restores_omitted_fields_and_caches_the_result() -> Non
     schema = tool.tool_call_schema
     assert isinstance(schema, type) and issubclass(schema, BaseModel)
     instance = schema.model_validate({"destination_address": "example"})
-    assert instance.model_dump()["reply_to"] == "example"
+    assert instance.model_dump() == {
+        "destination-output": "example",
+        "reply_to": "example",
+    }
+    assert schema.model_validate({"destination": "example"}) == instance
     assert schema.model_json_schema()["properties"] == {
         "destination_address": {
             "examples": ["example"],
@@ -223,6 +227,24 @@ def test_tool_call_schema_restores_omitted_fields_and_caches_the_result() -> Non
     tool.args_schema = Args
     assert tool.tool_call_schema is not schema
     assert tool.tool_call_schema is not renamed.tool_call_schema
+
+
+def test_tool_call_schema_respects_custom_initializer() -> None:
+    class Args(BaseModel):
+        message: str
+        runtime_only: str
+
+        def __init__(self, message: str) -> None:
+            super().__init__(message=message, runtime_only="internal")
+
+    tool = BaseUiPathStructuredTool(
+        coroutine=_noop_coroutine,
+        name="send",
+        description="Send a message",
+        args_schema=Args,
+    )
+
+    assert set(tool.args) == {"message"}
 
 
 @pytest.mark.asyncio
