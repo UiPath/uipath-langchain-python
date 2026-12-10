@@ -99,6 +99,19 @@ class TestAnswerPayload:
 
         assert answer_payload(answer) == '[{"name": "José Müller"}]'
 
+    def test_json_string_arguments_are_read_as_their_object(self) -> None:
+        answer = AIMessage("")
+        answer.tool_calls = cast(
+            list[ToolCall],
+            [
+                {"name": "lookup", "args": '{"query": "jane@x.com"}', "id": "c0"},
+                {"name": "lookup", "args": "not json", "id": "c1"},
+                {"name": "lookup", "args": '["jane@x.com"]', "id": "c2"},
+            ],
+        )
+
+        assert answer_payload(answer) == '[{"query": "jane@x.com"}]'
+
 
 class TestNewInput:
     def test_before_the_first_answer_it_is_the_users_input(self) -> None:
@@ -239,6 +252,17 @@ class TestApplyInputEdit:
 
         assert messages[0].content == [part]
 
+    def test_an_edit_of_a_json_part_beside_text_is_not_applied(self) -> None:
+        text = {"type": "text", "text": "see"}
+        part = {"type": "citation", "title": "jane@x.com"}
+        messages: list[BaseMessage] = [HumanMessage([text, part])]
+
+        assert not apply_input_edit(
+            messages, 'see\n{"type": "citation", "title": "[email]"}'
+        )
+
+        assert messages[0].content == [text, part]
+
     def test_an_unchanged_edit_changes_nothing(self) -> None:
         messages = _turn("Jane", "John")
 
@@ -323,6 +347,14 @@ class TestApplyAnswerEdit:
 
         assert apply_answer_edit(answer, answer_payload(answer)) is answer
 
+    def test_a_text_edit_that_cannot_be_mapped_back_is_not_applied(self) -> None:
+        answer = AIMessage(
+            [{"type": "text", "text": "Mail"}, {"type": "text", "text": "jane@x.com"}],
+            tool_calls=_calls({"to": "jane@x.com"}),
+        )
+
+        assert apply_answer_edit(answer, 'Mail [email]\n[{"to": "jane@x.com"}]') is None
+
 
 class TestApplyTextEdit:
     def test_the_edit_goes_to_a_copy(self) -> None:
@@ -330,7 +362,8 @@ class TestApplyTextEdit:
 
         reviewed = apply_text_edit(message, "Mail [email]")
 
-        assert reviewed is not None and reviewed is not message
+        assert reviewed is not None
+        assert reviewed is not message
         assert (reviewed.content, reviewed.id) == ("Mail [email]", "a1")
         assert message.content == "Mail jane@x.com"
 
@@ -402,6 +435,41 @@ class TestWithToolCalls:
         rebuilt = with_tool_calls(answer, [{**answer.tool_calls[0], "args": {}}])
 
         assert rebuilt.content == [{"type": "text", "text": "Mailing her."}]
+        assert rebuilt.additional_kwargs == {"tool_calls": []}
+
+    def test_a_wrapped_call_takes_the_new_arguments_and_text_is_kept(self) -> None:
+        call = {"type": "function_call", "call_id": "c0", "arguments": "{}"}
+        other = {"type": "function_call", "call_id": "other", "arguments": "{}"}
+        answer = AIMessage(
+            [
+                "Mailing her.",
+                {"type": "non_standard", "value": call},
+                {"type": "non_standard", "value": other},
+            ],
+            tool_calls=_calls({"to": "jane@x.com"}),
+        )
+
+        rebuilt = with_tool_calls(
+            answer, [{**answer.tool_calls[0], "args": {"to": "[email]"}}]
+        )
+
+        assert rebuilt.content == [
+            "Mailing her.",
+            {
+                "type": "non_standard",
+                "value": {**call, "arguments": '{"to": "[email]"}'},
+            },
+        ]
+
+    def test_a_providers_call_without_its_function_is_dropped(self) -> None:
+        answer = AIMessage(
+            "",
+            tool_calls=_calls({"to": "jane@x.com"}),
+            additional_kwargs={"tool_calls": [{"id": "c0", "function": "mail"}]},
+        )
+
+        rebuilt = with_tool_calls(answer, [{**answer.tool_calls[0], "args": {}}])
+
         assert rebuilt.additional_kwargs == {"tool_calls": []}
 
     def test_nothing_is_dropped_when_no_argument_changes(self) -> None:

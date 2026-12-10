@@ -15,8 +15,6 @@ logger = logging.getLogger(__name__)
 
 MessageT = TypeVar("MessageT", bound=BaseMessage)
 
-# Files and media go to the guardrail as attachments; tool calls and reasoning
-# are not the message's content.
 # Files and media go to the guardrail as attachments.
 _MEDIA = frozenset(
     {
@@ -56,6 +54,13 @@ class _Part(NamedTuple):
     editable: bool
 
 
+def _kind(part: dict[str, Any]) -> Any:
+    wrapped = part.get("value")
+    if part.get("type") == "non_standard" and isinstance(wrapped, dict):
+        return wrapped.get("type")
+    return part.get("type")
+
+
 def _parts(message: BaseMessage) -> list[_Part]:
     """The parts of the message a check reads, in order.
 
@@ -72,11 +77,7 @@ def _parts(message: BaseMessage) -> list[_Part]:
         if isinstance(part, str):
             parts.append(_Part(message, index, part, True))
         elif isinstance(part, dict):
-            kind = part.get("type")
-            wrapped = part.get("value")
-            if kind == "non_standard" and isinstance(wrapped, dict):
-                kind = wrapped.get("type")
-            if kind in skipped:
+            if _kind(part) in skipped:
                 continue
             text = part.get("text")
             if isinstance(text, str):

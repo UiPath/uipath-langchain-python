@@ -842,9 +842,10 @@ def test_an_edit_of_the_structured_answer_is_the_agents_output() -> None:
 def test_an_edit_of_the_structured_answer_that_breaks_it_ends_the_run() -> None:
     run = _structured_run()
     run.start()
+    edit = _edit("mail redacted")
 
     with pytest.raises(AgentRuntimeError) as raised:
-        run.resume(_edit("mail redacted"))
+        run.resume(edit)
 
     assert "doesn't map back" in str(raised.value.error_info.detail)
 

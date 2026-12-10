@@ -247,6 +247,19 @@ def _model_input_text(messages: Sequence[BaseMessage]) -> str | None:
     return input_payload(messages) or None
 
 
+def _checked_text(
+    messages: list[BaseMessage], *, llm_input: bool, llm_output: bool
+) -> str:
+    """The text a check reads: at LLM scope its payload, else the messages' text."""
+    if llm_input:
+        return input_payload(messages)
+    if llm_output:
+        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+        return answer_payload(answer) if answer is not None else ""
+    return extract_text_from_messages(messages)
+
+
+_MODEL_ANSWER = "model's answer"
 _STRUCTURED_PREFIX = "Returning structured response: "
 
 
@@ -266,16 +279,27 @@ def _reshaped(original: Any, edited: Any) -> Any:
             raise ValueError("the edit changed the response's fields")
         return {key: _reshaped(original[key], edited[key]) for key in original}
     if isinstance(original, list):
-        if not isinstance(edited, list):
-            raise ValueError("the edit changed a list")
-        if not original:
-            return edited
-        return [_reshaped_item(original, item) for item in edited]
+        return _reshaped_list(original, edited)
+    return _reshaped_value(original, edited)
+
+
+def _reshaped_list(originals: list[Any], edited: Any) -> list[Any]:
+    if not isinstance(edited, list):
+        raise ValueError("the edit changed a list")
+    if not originals:
+        return edited
+    return [_reshaped_item(originals, item) for item in edited]
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _reshaped_value(original: Any, edited: Any) -> Any:
     if original is None:
         return edited
-    numbers = (int, float)
-    if isinstance(original, numbers) and not isinstance(original, bool):
-        if isinstance(edited, numbers) and not isinstance(edited, bool):
+    if _is_number(original):
+        if _is_number(edited):
             return edited
     elif type(edited) is type(original):
         return edited
@@ -1949,16 +1973,30 @@ class BuiltInGuardrailMiddlewareMixin:
         payload = violation["payload"]
         input_text = violation.get("input_text")
         review = _acting_on(violation) if self._pauses else nullcontext()
-        with self._guardrail_errors(), review:
-            with guardrail_stage(scope, stage, beside_node=True):
-                modified_text = self._handle_validation_result(
-                    GuardrailValidationResult.model_validate(violation["result"]),
-                    payload,
-                    scope=scope,
-                    stage=stage,
-                    component=component_label(scope),
-                    input_payload=json.dumps(input_text) if input_text else None,
-                )
+        with (
+            self._guardrail_errors(),
+            review,
+            guardrail_stage(scope, stage, beside_node=True),
+        ):
+            modified_text = self._handle_validation_result(
+                GuardrailValidationResult.model_validate(violation["result"]),
+                payload,
+                scope=scope,
+                stage=stage,
+                component=component_label(scope),
+                input_payload=json.dumps(input_text) if input_text else None,
+            )
+        return self._answer_edit_update(state, answer, payload, modified_text, done)
+
+    def _answer_edit_update(
+        self,
+        state: Mapping[str, Any],
+        answer: AIMessage,
+        payload: str,
+        modified_text: str | dict[str, Any] | None,
+        done: dict[str, Any],
+    ) -> dict[str, Any]:
+        """The state update for an action's edit of the model's answer."""
         if modified_text is None or modified_text == payload:
             return done
         reviewed = None
@@ -1967,12 +2005,12 @@ class BuiltInGuardrailMiddlewareMixin:
         ):
             reviewed = apply_answer_edit(answer, modified_text)
         if reviewed is None:
-            raise self._unapplied_edit("model's answer")
+            raise self._unapplied_edit(_MODEL_ANSWER)
         if reviewed is answer:
             return done
         update = _structured_update(state, answer, reviewed)
         if update is None:
-            raise self._unapplied_edit("model's answer")
+            raise self._unapplied_edit(_MODEL_ANSWER)
         messages = [reviewed, *update.pop("messages", [])]
         return {**update, "messages": messages, **done}
 
@@ -2073,15 +2111,7 @@ class BuiltInGuardrailMiddlewareMixin:
         llm_output = (
             scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.POST
         )
-        if llm_input:
-            text = input_payload(messages)
-        elif llm_output:
-            answer = next(
-                (m for m in reversed(messages) if isinstance(m, AIMessage)), None
-            )
-            text = answer_payload(answer) if answer is not None else ""
-        else:
-            text = extract_text_from_messages(messages)
+        text = _checked_text(messages, llm_input=llm_input, llm_output=llm_output)
         if not text and not attachments:
             return
         payload = text or NO_TEXT_PLACEHOLDER
@@ -2101,17 +2131,31 @@ class BuiltInGuardrailMiddlewareMixin:
                 if text:
                     _apply_text_modification(messages, text, modified_text)
                 return
-            if modified_text is None or modified_text == payload:
-                return
-            if llm_output:
-                raise self._unapplied_edit("model's answer")
-            if (
-                not text
-                or not isinstance(modified_text, str)
-                or self._reviewed_other_text(payload, messages)
-                or not apply_input_edit(messages, modified_text)
-            ):
-                raise self._unapplied_edit("model's input")
+            self._write_llm_edit(
+                messages, text, payload, modified_text, llm_output=llm_output
+            )
+
+    def _write_llm_edit(
+        self,
+        messages: list[BaseMessage],
+        text: str,
+        payload: str,
+        modified_text: str | dict[str, Any] | None,
+        *,
+        llm_output: bool,
+    ) -> None:
+        """Write an action's edit of an LLM check's payload back, or end the run."""
+        if modified_text is None or modified_text == payload:
+            return
+        if llm_output:
+            raise self._unapplied_edit(_MODEL_ANSWER)
+        if (
+            not text
+            or not isinstance(modified_text, str)
+            or self._reviewed_other_text(payload, messages)
+            or not apply_input_edit(messages, modified_text)
+        ):
+            raise self._unapplied_edit("model's input")
 
     def _reviewed_other_text(self, payload: str, messages: list[BaseMessage]) -> bool:
         """Whether the verdict an action acts on was saved for other text.
