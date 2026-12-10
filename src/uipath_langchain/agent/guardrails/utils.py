@@ -12,7 +12,12 @@ from langchain_core.messages import (
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.guardrails.types import ExecutionStage
-from uipath_langchain.agent.messages.guardrail_payloads import tool_call_args
+from uipath_langchain.agent.messages.guardrail_payloads import (
+    Payload,
+    answer_payload,
+    input_payload,
+    tool_call_args,
+)
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
 from uipath_langchain.agent.react.utils import (
     extract_current_tool_call_index,
@@ -132,6 +137,14 @@ def current_tool_call_args(
 
 
 _extract_tools_args_from_message = tool_call_args
+
+
+def llm_payload(messages: list[AnyMessage], execution_stage: ExecutionStage) -> Payload:
+    """What an LLM check reads: the new input before the call, the answer after it."""
+    if execution_stage == ExecutionStage.PRE_EXECUTION:
+        return input_payload(messages)
+    answer = find_latest_ai_message(messages)
+    return answer_payload(answer) if answer else ""
 
 
 def _extract_tool_output_data(state: AgentGuardrailsGraphState) -> dict[str, Any]:

@@ -7,7 +7,13 @@ from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.types import Command
 from uipath.agent.models.agent import (
     AgentEscalationRecipientType,
@@ -28,9 +34,14 @@ from uipath_langchain.agent.guardrails.actions.escalate_action import (
     EscalateAction,
     _deep_merge,
     _parse_reviewed_data,
+    _process_llm_escalation_response,
 )
 from uipath_langchain.agent.guardrails.types import (
     ExecutionStage,
+)
+from uipath_langchain.agent.messages.guardrail_payloads import (
+    NO_TEXT_PLACEHOLDER,
+    message_text,
 )
 from uipath_langchain.agent.react.types import (
     AgentGuardrailsGraphState,
@@ -294,7 +305,7 @@ class TestEscalateAction:
             state = AgentGuardrailsGraphState(
                 messages=[
                     HumanMessage(content="Test message"),
-                    HumanMessage(content="Output message"),
+                    AIMessage(content="Output message"),
                 ],
                 inner_state=InnerAgentGuardrailsGraphState(
                     guardrail_validation_details="Validation failed"
@@ -318,11 +329,16 @@ class TestEscalateAction:
         assert data["GuardrailResult"] == "Validation failed"
         assert data["TenantName"] == "TestTenant"
 
+        expected_inputs = (
+            json.dumps({"input": "Test message"})
+            if scope == GuardrailScope.LLM
+            else '"Test message"'
+        )
         if stage == ExecutionStage.PRE_EXECUTION:
-            assert data["Inputs"] == '"Test message"'
+            assert data["Inputs"] == expected_inputs
             assert "Outputs" not in data
         else:
-            assert data["Inputs"] == '"Test message"'
+            assert data["Inputs"] == expected_inputs
             assert data["Outputs"] == '"Output message"'
 
         # Verify state update includes task info
@@ -622,13 +638,11 @@ class TestEscalateAction:
         call_kwargs = mock_client.tasks.create_async.call_args[1]
         data = call_kwargs["data"]
 
-        assert data["Inputs"] == '"Input message"'
-        tool_outputs = data["Outputs"]
-        parsed_obj = json.loads(tool_outputs)
-        parsed_list = parsed_obj["tool_calls"]
-        assert len(parsed_list) == 1
-        assert parsed_list[0]["name"] == "test_tool"
-        assert parsed_list[0]["args"] == {"content": {"input": "test"}}
+        assert data["Inputs"] == json.dumps({"input": "Input message"})
+        assert json.loads(data["Outputs"]) == {
+            "text": "AI response",
+            "test_tool": {"content": {"input": "test"}},
+        }
 
     # ── Interrupt node ────────────────────────────────────────────────────
 
@@ -828,21 +842,32 @@ class TestEscalateAction:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("scope", "stage"),
+        ("scope", "stage", "reviewed_content"),
         [
-            (GuardrailScope.LLM, ExecutionStage.PRE_EXECUTION),
-            (GuardrailScope.AGENT, ExecutionStage.PRE_EXECUTION),
+            (
+                GuardrailScope.LLM,
+                ExecutionStage.PRE_EXECUTION,
+                {"input": "Updated content"},
+            ),
+            (
+                GuardrailScope.AGENT,
+                ExecutionStage.PRE_EXECUTION,
+                {"updated": "content"},
+            ),
         ],
     )
     @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
     async def test_pre_execution_with_reviewed_inputs(
-        self, mock_interrupt, scope: GuardrailScope, stage: ExecutionStage
+        self,
+        mock_interrupt,
+        scope: GuardrailScope,
+        stage: ExecutionStage,
+        reviewed_content: Any,
     ):
         """PreExecution: updates message content with ReviewedInputs."""
         action = _make_default_action()
         guardrail = _make_default_guardrail()
 
-        reviewed_content = {"updated": "content"}
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {"ReviewedInputs": json.dumps(reviewed_content)}
@@ -861,41 +886,44 @@ class TestEscalateAction:
 
         assert isinstance(result, Command)
         assert result.update is not None
-        assert result.update["messages"][0].content == reviewed_content
+        expected = (
+            reviewed_content["input"]
+            if scope == GuardrailScope.LLM
+            else reviewed_content
+        )
+        assert result.update["messages"][0].content == expected
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("messages", "reviewed"),
+        [
+            (
+                [HumanMessage(content="Hi"), AIMessage(content="Original content")],
+                ["Updated content"],
+            ),
+            ([HumanMessage(content="Hi"), HumanMessage(content="Original")], "x"),
+        ],
+        ids=["review-not-text", "no-answer"],
+    )
     @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
-    async def test_post_execution_human_message_with_reviewed_outputs(
-        self, mock_interrupt
+    async def test_post_execution_review_that_cannot_be_written_back_ends_the_run(
+        self, mock_interrupt, messages: list[AnyMessage], reviewed: Any
     ):
-        """PostExecution with HumanMessage: updates content with ReviewedOutputs."""
-        action = _make_default_action()
-        guardrail = _make_default_guardrail()
-
-        reviewed_content = ["Updated content"]
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
-        mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_content)}
+        mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed)}
         mock_interrupt.return_value = mock_escalation_result
-
         create_task_name, _, _, interrupt_fn = _get_action_nodes(
-            action, guardrail, GuardrailScope.LLM, ExecutionStage.POST_EXECUTION
+            _make_default_action(),
+            _make_default_guardrail(),
+            GuardrailScope.LLM,
+            ExecutionStage.POST_EXECUTION,
         )
 
-        state = _make_state_with_task_info(
-            messages=[
-                AIMessage(content="Previous AI message"),
-                HumanMessage(content="Original content"),
-            ],
-            create_task_name=create_task_name,
-        )
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await interrupt_fn(_make_state_with_task_info(messages, create_task_name))
 
-        result = await interrupt_fn(state)
-
-        assert isinstance(result, Command)
-        assert result.update is not None
-        assert result.update["messages"][0].content == "Previous AI message"
-        assert result.update["messages"][1].content == json.dumps(reviewed_content)
+        assert _ended_unedited(excinfo.value)
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
@@ -907,9 +935,7 @@ class TestEscalateAction:
         guardrail = _make_default_guardrail()
 
         reviewed_tool_args = {"updated": "tool_content"}
-        reviewed_outputs = {
-            "tool_calls": [{"name": "test_tool", "args": reviewed_tool_args}]
-        }
+        reviewed_outputs = {"text": "Original content", "test_tool": reviewed_tool_args}
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_outputs)}
@@ -954,7 +980,7 @@ class TestEscalateAction:
         action = _make_default_action()
         guardrail = _make_default_guardrail()
 
-        reviewed_outputs = {"tool_calls": [{"name": "test_tool", "args": None}]}
+        reviewed_outputs = {"text": "Original content", "test_tool": None}
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {"ReviewedOutputs": json.dumps(reviewed_outputs)}
@@ -985,10 +1011,9 @@ class TestEscalateAction:
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
-    async def test_post_execution_reviewed_tool_calls_skip_entries_that_are_not_tool_calls(
+    async def test_post_execution_review_with_an_entry_that_is_not_a_tool_call_ends_the_run(
         self, mock_interrupt
     ):
-        """An entry without a tool name is ignored; the named one is still applied."""
         action = _make_default_action()
         guardrail = _make_default_guardrail()
 
@@ -1023,12 +1048,10 @@ class TestEscalateAction:
             create_task_name=create_task_name,
         )
 
-        result = await interrupt_fn(state)
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await interrupt_fn(state)
 
-        assert isinstance(result, Command)
-        assert result.update is not None
-        updated_message = result.update["messages"][1]
-        assert updated_message.tool_calls[0]["args"] == reviewed_args
+        assert _ended_unedited(excinfo.value)
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.guardrails.actions.escalate_action.interrupt")
@@ -1116,10 +1139,7 @@ class TestEscalateAction:
         with pytest.raises(AgentRuntimeError) as excinfo:
             await interrupt_fn(state)
 
-        assert excinfo.value.error_info.code == AgentRuntimeError.full_code(
-            AgentRuntimeErrorCode.TERMINATION_ESCALATION_REJECTED
-        )
-        assert excinfo.value.error_info.title == "Escalation rejected"
+        assert _ended_unedited(excinfo.value)
 
     # ── TOOL scope interrupt processing ───────────────────────────────────
 
@@ -1521,10 +1541,11 @@ class TestEscalateAction:
         action = _make_default_action()
         guardrail = _make_default_guardrail()
 
-        reviewed_content = {"updated": "content"}
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
-        mock_escalation_result.data = {"ReviewedInputs": json.dumps(reviewed_content)}
+        mock_escalation_result.data = {
+            "ReviewedInputs": json.dumps({"input": "Edited"})
+        }
         mock_interrupt.return_value = mock_escalation_result
 
         create_task_name, _, _, interrupt_fn = _get_action_nodes(
@@ -1555,7 +1576,7 @@ class TestEscalateAction:
         mock_escalation_result = MagicMock()
         mock_escalation_result.action = "Approve"
         mock_escalation_result.data = {
-            "ReviewedInputs": json.dumps({"updated": "input"}),
+            "ReviewedInputs": json.dumps({"input": "Tested"}),
             "ReviewedOutputs": json.dumps({"updated": "output"}),
             "Reason": "Looks good",
         }
@@ -1580,7 +1601,7 @@ class TestEscalateAction:
         update = result.update if isinstance(result, Command) else result
         assert update is not None
         review_data = update["inner_state"]["escalation_review_data"]
-        assert review_data["reviewed_inputs"] == {"updated": "input"}
+        assert review_data["reviewed_inputs"] == {"input": "Tested"}
         assert review_data["reviewed_outputs"] == {"updated": "output"}
         assert review_data["reason"] == "Looks good"
         assert review_data["reviewed_by"] == "Jane Doe"
@@ -1648,37 +1669,25 @@ class TestEscalateAction:
         assert result == ""
 
     @pytest.mark.asyncio
-    async def test_extract_llm_content_pre_execution_tool_message(self):
-        """Extract LLM content PreExecution with ToolMessage: returns tool message content."""
+    async def test_extract_llm_content_empty_answer(self):
+        """Extract LLM content of an answer without text or tool calls: an empty string."""
         from uipath_langchain.agent.guardrails.actions.escalate_action import (
             _extract_llm_escalation_content,
         )
 
-        tool_message = ToolMessage(
-            content="Tool result",
-            tool_call_id="call_1",
+        empty = AIMessage(content="")
+        state = AgentGuardrailsGraphState(messages=[empty])
+        with_files = AgentGuardrailsGraphState(
+            messages=[empty],
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_attachments=[_attachment()]
+            ),
         )
 
-        result = _extract_llm_escalation_content(
-            tool_message, ExecutionStage.PRE_EXECUTION
+        assert _extract_llm_escalation_content(empty, state) == '""'
+        assert _extract_llm_escalation_content(empty, with_files) == json.dumps(
+            NO_TEXT_PLACEHOLDER
         )
-
-        assert result == "Tool result"
-
-    @pytest.mark.asyncio
-    async def test_extract_llm_content_pre_execution_empty_content(self):
-        """Extract LLM content PreExecution with empty content: returns empty string."""
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _extract_llm_escalation_content,
-        )
-
-        ai_message = AIMessage(content="")
-
-        result = _extract_llm_escalation_content(
-            ai_message, ExecutionStage.PRE_EXECUTION
-        )
-
-        assert result == '""'
 
     @pytest.mark.asyncio
     async def test_extract_llm_content_post_execution_tool_calls_no_content_field(self):
@@ -1699,15 +1708,13 @@ class TestEscalateAction:
         )
 
         result = _extract_llm_escalation_content(
-            ai_message, ExecutionStage.POST_EXECUTION
+            ai_message, AgentGuardrailsGraphState(messages=[ai_message])
         )
 
-        assert isinstance(result, str)
-        parsed_obj = json.loads(result)
-        parsed_list = parsed_obj["tool_calls"]
-        assert len(parsed_list) == 1
-        assert parsed_list[0]["name"] == "tool_without_content"
-        assert parsed_list[0]["args"] == {"param": "value"}
+        assert json.loads(result) == {
+            "text": "Response",
+            "tool_without_content": {"param": "value"},
+        }
 
     @pytest.mark.asyncio
     async def test_validate_message_count_empty_messages_raises_exception(self):
@@ -2448,7 +2455,7 @@ class TestEscalationTaskFiles:
         ("scope", "expected_input"),
         [
             (GuardrailScope.AGENT, "Test message"),
-            (GuardrailScope.LLM, "Test message"),
+            (GuardrailScope.LLM, {"input": "Test message"}),
             (GuardrailScope.TOOL, {"input": "test"}),
         ],
     )
@@ -2536,13 +2543,11 @@ class TestEscalationTaskFiles:
             GuardrailScope.LLM, ExecutionStage.POST_EXECUTION, state
         )
 
-        assert data["Inputs"] == '"Input message"'
+        assert data["Inputs"] == json.dumps({"input": "Input message"})
         assert data["ToolInputs"] == data["Inputs"]
         outputs = json.loads(data["Outputs"])
         assert list(outputs) == ["Files", "Output"]
-        assert outputs["Output"] == {
-            "tool_calls": [{"name": "test_tool", "args": {"a": 1}}]
-        }
+        assert outputs["Output"] == {"text": "AI response", "test_tool": {"a": 1}}
         assert data["ToolOutputs"] == data["Outputs"]
 
     @pytest.mark.asyncio
@@ -2661,7 +2666,22 @@ class TestEscalationTaskFiles:
 
         inputs = json.loads(data["Inputs"])
         assert list(inputs) == ["Files", "Input"]
-        assert inputs["Input"] == "not json"
+        assert inputs["Input"] == {"tool": "not json"}
+
+    @pytest.mark.asyncio
+    async def test_a_files_only_input_shows_the_placeholder_it_was_checked_as(self):
+        state = AgentGuardrailsGraphState(
+            messages=[HumanMessage(content="")],
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_attachments=[_attachment()]
+            ),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.LLM, ExecutionStage.PRE_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"])["Input"] == NO_TEXT_PLACEHOLDER
 
     @pytest.mark.asyncio
     async def test_malformed_attachment_is_skipped_with_a_warning(self, caplog):
@@ -2884,12 +2904,17 @@ class TestEscalationFilesResume:
         return json.dumps({"Files": {"evil.pdf": "https://x"}, inner: edited})
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("scope", [GuardrailScope.AGENT, GuardrailScope.LLM])
+    @pytest.mark.parametrize(
+        ("scope", "edited", "expected"),
+        [
+            (GuardrailScope.AGENT, {"updated": "content"}, {"updated": "content"}),
+            (GuardrailScope.LLM, {"input": "Updated content"}, "Updated content"),
+        ],
+    )
     @patch(f"{_ESCALATE_MODULE}.interrupt")
     async def test_message_scopes_receive_the_edited_input_only(
-        self, mock_interrupt, scope
+        self, mock_interrupt, scope, edited, expected
     ):
-        edited = {"updated": "content"}
         mock_interrupt.return_value = self._approved(
             {"ReviewedInputs": self._wrapped(edited)}
         )
@@ -2907,7 +2932,7 @@ class TestEscalationFilesResume:
 
         result = await interrupt_fn(state)
 
-        assert result.update["messages"][0].content == edited
+        assert result.update["messages"][0].content == expected
         review = result.update["inner_state"]["escalation_review_data"]
         assert review["reviewed_inputs"] == edited
 
@@ -3086,7 +3111,7 @@ class TestEscalationFilesResume:
     async def test_llm_post_execution_receives_the_edited_tool_calls_only(
         self, mock_interrupt
     ):
-        edited = {"tool_calls": [{"name": "test_tool", "args": {"a": 2}}]}
+        edited = {"test_tool": {"a": 2}}
         mock_interrupt.return_value = self._approved(
             {"ReviewedOutputs": self._wrapped(edited, "Output")}
         )
@@ -3407,3 +3432,552 @@ class TestEscalationTaskToolCallUnderReview:
 
         assert json.loads(data["Inputs"]) == second["args"]
         assert data["Outputs"] == "summary of b"
+
+
+def _parallel_nodes() -> dict[str, str]:
+    return {"lookup": "jane.doe@example.com", "lookup (2)": "No email on file"}
+
+
+def _ended_unedited(error: AgentRuntimeError) -> bool:
+    """Whether the run ended because the reviewer's edit couldn't be written back."""
+    return (
+        error.error_info.code
+        == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR
+        )
+        and error.error_info.title == "The guardrail's edit could not be applied"
+    )
+
+
+def _parallel_results() -> list[AnyMessage]:
+    return [
+        SystemMessage("You are a helpful agent."),
+        HumanMessage("Look up both customers."),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "lookup", "args": {"id": 1}, "id": "c1"},
+                {"name": "lookup", "args": {"id": 2}, "id": "c2"},
+            ],
+        ),
+        ToolMessage("jane.doe@example.com", tool_call_id="c1"),
+        ToolMessage("No email on file", tool_call_id="c2"),
+    ]
+
+
+def _one_result() -> list[AnyMessage]:
+    return [
+        SystemMessage("You are a helpful agent."),
+        HumanMessage("Look up the customer."),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "lookup", "args": {"id": 1}, "id": "c1"}],
+        ),
+        ToolMessage("jane.doe@example.com", tool_call_id="c1"),
+    ]
+
+
+def _answer_text() -> str:
+    return "Reach me at john@x.com"
+
+
+def _thinking_content(text: str) -> list[str | dict[str, Any]]:
+    return [
+        {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+        {"type": "text", "text": text},
+    ]
+
+
+class TestLlmEscalationPayloads:
+    """An LLM-scope task shows the text the check read, and an edit of it goes back
+    into the one message it came from."""
+
+    @staticmethod
+    async def _validated_text(
+        monkeypatch: pytest.MonkeyPatch,
+        messages: list[AnyMessage],
+        stage: ExecutionStage = ExecutionStage.PRE_EXECUTION,
+    ) -> str:
+        from uipath.core.guardrails import (
+            GuardrailValidationResult,
+            GuardrailValidationResultType,
+        )
+        from uipath.platform.guardrails import BuiltInValidatorGuardrail
+
+        from uipath_langchain.agent.guardrails.guardrail_nodes import (
+            create_llm_guardrail_node,
+        )
+
+        evaluate = MagicMock(
+            return_value=GuardrailValidationResult(
+                result=GuardrailValidationResultType.VALIDATION_FAILED, reason="PII"
+            )
+        )
+        client = MagicMock()
+        client.guardrails.evaluate_guardrail = evaluate
+        monkeypatch.setattr(
+            "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath", lambda: client
+        )
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "PII"
+        _, node = create_llm_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=stage,
+            success_node="ok",
+            failure_node="nope",
+        )
+        await node(AgentGuardrailsGraphState(messages=messages))
+        return evaluate.call_args.args[0]
+
+    @staticmethod
+    async def _approve(
+        monkeypatch: pytest.MonkeyPatch,
+        messages: list[AnyMessage],
+        stage: ExecutionStage,
+        data: Dict[str, Any],
+    ) -> Any:
+        result = MagicMock()
+        result.action = "Approve"
+        result.data = data
+        result.completed_by_user = None
+        monkeypatch.setattr(f"{_ESCALATE_MODULE}.interrupt", lambda _: result)
+        name, _, _, interrupt_fn = _get_action_nodes(
+            _make_default_action(), _make_default_guardrail(), GuardrailScope.LLM, stage
+        )
+        return await interrupt_fn(_make_state_with_task_info(messages, name))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            [SystemMessage("You are a helpful agent."), HumanMessage("Hello")],
+            _one_result(),
+            _parallel_results(),
+        ],
+        ids=["first-call", "one-result", "parallel-results"],
+    )
+    async def test_pre_execution_inputs_are_the_validated_text(
+        self, monkeypatch: pytest.MonkeyPatch, messages: list[AnyMessage]
+    ) -> None:
+        validated = await self._validated_text(monkeypatch, messages)
+        state = AgentGuardrailsGraphState(
+            messages=messages,
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_validation_details="PII"
+            ),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.LLM, ExecutionStage.PRE_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"]) == json.loads(validated)
+        assert data["ToolInputs"] == data["Inputs"]
+
+    @pytest.mark.asyncio
+    async def test_pre_execution_inputs_show_each_parallel_result(self) -> None:
+        state = AgentGuardrailsGraphState(messages=_parallel_results())
+
+        data = await _created_task_data(
+            GuardrailScope.LLM, ExecutionStage.PRE_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"]) == _parallel_nodes()
+
+    @pytest.mark.asyncio
+    async def test_post_execution_inputs_are_the_new_input_before_the_answer(
+        self,
+    ) -> None:
+        answer = AIMessage(
+            content="Saving.",
+            tool_calls=[{"name": "create_file", "args": {"a": 1}, "id": "c3"}],
+        )
+        state = AgentGuardrailsGraphState(messages=[*_parallel_results(), answer])
+
+        data = await _created_task_data(
+            GuardrailScope.LLM, ExecutionStage.POST_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"]) == _parallel_nodes()
+        assert json.loads(data["Outputs"]) == {
+            "text": "Saving.",
+            "create_file": {"a": 1},
+        }
+
+    @pytest.mark.asyncio
+    async def test_pre_execution_edit_lands_in_the_one_new_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        messages = _one_result()
+
+        result = await self._approve(
+            monkeypatch,
+            messages,
+            ExecutionStage.PRE_EXECUTION,
+            {"ReviewedInputs": json.dumps({"lookup": "[redacted]"})},
+        )
+
+        assert isinstance(result, Command)
+        assert result.update is not None
+        updated = result.update["messages"]
+        assert updated[-1].content == "[redacted]"
+        assert updated[1].content == "Look up the customer."
+
+    @pytest.mark.asyncio
+    async def test_pre_execution_edit_of_several_new_messages_goes_to_each(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        messages = _parallel_results()
+
+        result = await self._approve(
+            monkeypatch,
+            messages,
+            ExecutionStage.PRE_EXECUTION,
+            {
+                "ReviewedInputs": json.dumps(
+                    {"lookup": "[redacted]", "lookup (2)": "No email on file"}
+                )
+            },
+        )
+
+        contents = [m.content for m in result.update["messages"][-2:]]
+        assert contents == ["[redacted]", "No email on file"]
+        assert messages[-2].content == "jane.doe@example.com"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reviewed",
+        ["[redacted]", {"lookup": "[redacted]"}, {"text": "[redacted]"}],
+        ids=["not-an-object", "a-node-removed", "other-nodes"],
+    )
+    async def test_pre_execution_edit_that_cannot_be_written_back_ends_the_run(
+        self, monkeypatch: pytest.MonkeyPatch, reviewed: Any
+    ) -> None:
+        messages = _parallel_results()
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await self._approve(
+                monkeypatch,
+                messages,
+                ExecutionStage.PRE_EXECUTION,
+                {"ReviewedInputs": json.dumps(reviewed)},
+            )
+
+        assert _ended_unedited(excinfo.value)
+        assert messages[-2].content == "jane.doe@example.com"
+
+    @pytest.mark.asyncio
+    async def test_pre_execution_approval_without_an_edit_changes_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        messages = _parallel_results()
+
+        with caplog.at_level("WARNING", logger=_ESCALATE_MODULE):
+            result = await self._approve(
+                monkeypatch,
+                messages,
+                ExecutionStage.PRE_EXECUTION,
+                {"ReviewedInputs": json.dumps(_parallel_nodes())},
+            )
+
+        contents = [m.content for m in result.update["messages"][-2:]]
+        assert contents == ["jane.doe@example.com", "No email on file"]
+        assert "not applied" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_post_execution_edit_maps_each_call_node_to_its_call(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        answer = AIMessage(
+            content="Saving.",
+            tool_calls=[
+                {"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"},
+                {"name": "end_execution", "args": {"done": True}, "id": "c4"},
+            ],
+        )
+        reviewed = {
+            "text": "Saving.",
+            "create_file": {"name": "b.txt"},
+            "end_execution": {"done": True},
+        }
+
+        result = await self._approve(
+            monkeypatch,
+            [*_parallel_results(), answer],
+            ExecutionStage.POST_EXECUTION,
+            {"ReviewedOutputs": json.dumps(reviewed)},
+        )
+
+        updated = result.update["messages"][-1]
+        assert [c["args"] for c in updated.tool_calls] == [
+            {"name": "b.txt"},
+            {"done": True},
+        ]
+        assert [c["id"] for c in updated.tool_calls] == ["c3", "c4"]
+        assert result.update["messages"][-2].content == "No email on file"
+
+    @pytest.mark.asyncio
+    async def test_post_execution_calls_of_one_tool_are_numbered_nodes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        answer = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "lookup", "args": {"q": "jane@x.com"}, "id": "c1"},
+                {"name": "lookup", "args": {"q": "john@x.com"}, "id": "c2"},
+            ],
+        )
+        reviewed = {"lookup": {"q": "[jane]"}, "lookup (2)": None}
+
+        result = await self._approve(
+            monkeypatch,
+            [HumanMessage("find them"), answer],
+            ExecutionStage.POST_EXECUTION,
+            {"ReviewedOutputs": json.dumps(reviewed)},
+        )
+
+        updated = result.update["messages"][-1]
+        assert [c["args"] for c in updated.tool_calls] == [
+            {"q": "[jane]"},
+            {"q": "john@x.com"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reviewed",
+        [
+            {"create_file": {"name": "b.txt"}},
+            {
+                "create_file": {"name": "b.txt"},
+                "end_execution": {"done": True},
+                "delete_file": {"name": "a.txt"},
+            },
+            {"create_file": "b.txt", "end_execution": {"done": True}},
+        ],
+        ids=["a-node-removed", "a-node-added", "args-not-object"],
+    )
+    async def test_post_execution_review_of_calls_that_does_not_match_ends_the_run(
+        self, monkeypatch: pytest.MonkeyPatch, reviewed: dict[str, Any]
+    ) -> None:
+        answer = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"},
+                {"name": "end_execution", "args": {"done": True}, "id": "c4"},
+            ],
+        )
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await self._approve(
+                monkeypatch,
+                [HumanMessage("save it"), answer],
+                ExecutionStage.POST_EXECUTION,
+                {"ReviewedOutputs": json.dumps(reviewed)},
+            )
+
+        assert _ended_unedited(excinfo.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content",
+        [_answer_text(), _thinking_content(_answer_text())],
+        ids=["text", "thinking"],
+    )
+    async def test_post_execution_outputs_are_the_validated_text_of_an_answer_without_tool_calls(
+        self, monkeypatch: pytest.MonkeyPatch, content: Any
+    ) -> None:
+        messages: list[AnyMessage] = [HumanMessage("Hi"), AIMessage(content=content)]
+        validated = await self._validated_text(
+            monkeypatch, messages, ExecutionStage.POST_EXECUTION
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.LLM,
+            ExecutionStage.POST_EXECUTION,
+            AgentGuardrailsGraphState(messages=messages),
+        )
+
+        assert json.loads(data["Outputs"]) == validated == _answer_text()
+
+    @pytest.mark.asyncio
+    async def test_post_execution_outputs_show_the_text_validated_with_the_tool_calls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        answer = AIMessage(
+            content="Saving jane.doe@example.com",
+            tool_calls=[{"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"}],
+        )
+        messages: list[AnyMessage] = [HumanMessage("save it"), answer]
+        validated = await self._validated_text(
+            monkeypatch, messages, ExecutionStage.POST_EXECUTION
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.LLM,
+            ExecutionStage.POST_EXECUTION,
+            AgentGuardrailsGraphState(messages=messages),
+        )
+
+        expected = {
+            "text": "Saving jane.doe@example.com",
+            "create_file": {"name": "a.txt"},
+        }
+        assert json.loads(validated) == expected
+        assert json.loads(data["Outputs"]) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "Café opens at 9.\nCall jane@x.com",
+            "Pass the tool_calls to jane@x.com",
+            _thinking_content(_answer_text()),
+        ],
+        ids=["non-ascii-and-newline", "mentions-tool-calls", "thinking"],
+    )
+    async def test_post_execution_approval_without_an_edit_leaves_the_answer_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch, content: Any
+    ) -> None:
+        data = await _created_task_data(
+            GuardrailScope.LLM,
+            ExecutionStage.POST_EXECUTION,
+            AgentGuardrailsGraphState(
+                messages=[HumanMessage("Hi"), AIMessage(content=content)]
+            ),
+        )
+
+        result = await self._approve(
+            monkeypatch,
+            [HumanMessage("Hi"), AIMessage(content=content)],
+            ExecutionStage.POST_EXECUTION,
+            {"ReviewedOutputs": data["Outputs"]},
+        )
+
+        assert result.update["messages"][-1].content == content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "edited"),
+        [
+            ("Mail jane@x.com", "Mail [redacted]"),
+            (
+                _thinking_content("Mail jane@x.com"),
+                _thinking_content("Mail [redacted]"),
+            ),
+        ],
+        ids=["text", "thinking"],
+    )
+    async def test_post_execution_edit_lands_in_the_text_of_an_answer_without_tool_calls(
+        self, monkeypatch: pytest.MonkeyPatch, content: Any, edited: Any
+    ) -> None:
+        result = await self._approve(
+            monkeypatch,
+            [HumanMessage("Hi"), AIMessage(content=content)],
+            ExecutionStage.POST_EXECUTION,
+            {"ReviewedOutputs": json.dumps("Mail [redacted]")},
+        )
+
+        assert result.update["messages"][-1].content == edited
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "Saving jane.doe@example.com",
+            _thinking_content("Saving jane.doe@example.com"),
+        ],
+        ids=["text", "thinking"],
+    )
+    async def test_post_execution_edit_of_the_text_and_a_call_goes_to_both(
+        self, monkeypatch: pytest.MonkeyPatch, content: Any
+    ) -> None:
+        answer = AIMessage(
+            content=content,
+            tool_calls=[{"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"}],
+        )
+        reviewed = {"text": "Saving [redacted]", "create_file": {"name": "b.txt"}}
+
+        result = await self._approve(
+            monkeypatch,
+            [HumanMessage("save it"), answer],
+            ExecutionStage.POST_EXECUTION,
+            {"ReviewedOutputs": json.dumps(reviewed)},
+        )
+
+        updated = result.update["messages"][-1]
+        assert message_text(updated) == "Saving [redacted]"
+        assert updated.tool_calls[0]["args"] == {"name": "b.txt"}
+
+    @pytest.mark.parametrize(
+        "shown",
+        [
+            json.dumps("No email on file"),
+            json.dumps({"Files": {"a.pdf": "https://x"}, "Input": "No email on file"}),
+        ],
+        ids=["text", "with-files"],
+    )
+    def test_an_approval_as_an_earlier_version_showed_it_changes_nothing(
+        self, shown: str
+    ) -> None:
+        """A task created before the upgrade showed only the last result."""
+        state = AgentGuardrailsGraphState(messages=_parallel_results())
+        reviewed = {"Inputs": shown, "ReviewedInputs": json.dumps("No email on file")}
+
+        result = _process_llm_escalation_response(
+            state, reviewed, ExecutionStage.PRE_EXECUTION
+        )
+
+        assert result == {}
+
+    @pytest.mark.asyncio
+    async def test_post_execution_edit_that_empties_the_answer_ends_the_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await self._approve(
+                monkeypatch,
+                [HumanMessage("Hi"), AIMessage(content=_answer_text())],
+                ExecutionStage.POST_EXECUTION,
+                {"ReviewedOutputs": json.dumps("")},
+            )
+
+        assert excinfo.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR
+        )
+        assert "empty" in str(excinfo.value.error_info.detail)
+
+    @pytest.mark.asyncio
+    async def test_post_execution_files_only_answer_takes_no_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await self._approve(
+                monkeypatch,
+                [HumanMessage("Hi"), AIMessage(content="")],
+                ExecutionStage.POST_EXECUTION,
+                {
+                    "Outputs": json.dumps(NO_TEXT_PLACEHOLDER),
+                    "ReviewedOutputs": json.dumps("Here is the file."),
+                },
+            )
+
+        assert _ended_unedited(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_post_execution_review_without_its_tool_calls_ends_the_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        answer = AIMessage(
+            content="Saving.",
+            tool_calls=[{"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"}],
+        )
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await self._approve(
+                monkeypatch,
+                [HumanMessage("save it"), answer],
+                ExecutionStage.POST_EXECUTION,
+                {"ReviewedOutputs": json.dumps({"text": "Saving."})},
+            )
+
+        assert _ended_unedited(excinfo.value)
