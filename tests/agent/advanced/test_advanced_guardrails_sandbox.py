@@ -857,7 +857,7 @@ def test_private_upstream_bridge_helpers_still_resolve() -> None:
 def test_static_args_between_the_copies_and_the_interpreter_is_rejected() -> None:
     tools = [_lookup_tool([])]
     converted = build_advanced_agent_guardrails([_tool_guardrail("log", _LOG)], tools)
-    swap_in, interpreter, swap_out = build_code_interpreter_middleware(
+    swap_in, interpreter, swap_out, _ = build_code_interpreter_middleware(
         tools, ptc_tool_wrapper=converted.sandbox_tool
     )
 

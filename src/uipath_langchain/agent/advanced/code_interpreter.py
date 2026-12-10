@@ -16,16 +16,25 @@ Requires the ``code-interpreter`` extra::
     uv add "uipath-langchain[code-interpreter]"
 """
 
-import atexit
+import asyncio
 import functools
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from typing import Any, Literal, get_args
 
 from deepagents import CompiledSubAgent, FsToolName, SubAgent
-from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    AgentState,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
+from langgraph.types import Command
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
 from uipath_langchain.agent.tools.static_args import ToolWithBoundArguments
@@ -51,6 +60,9 @@ _RESERVED_TOOL_NAMES = frozenset({"task"})
 # Upstream's default ``tool_name``; the factory does not override it.
 EVAL_TOOL_NAME = "eval"
 
+_WARM_UP_LOCK = threading.Lock()
+_WARMED_UP = threading.Event()
+
 # Subagent spec keys that make deepagents interrupt without a stamped tool.
 _SUBAGENT_INTERRUPT_KEYS = ("interrupt_on", "permissions", "middleware")
 
@@ -59,9 +71,9 @@ PersistenceMode = Literal["thread", "turn", "call"]
 rather than importing ``langchain_quickjs.middleware.PersistenceMode``, so this
 module imports without the optional extra.
 
-``"thread"`` writes a snapshot of the interpreter's memory into the checkpoint on
-every run, measured at ~1.25 MB even when the agent never calls ``eval``. The
-other two write nothing.
+``"thread"`` writes a snapshot of the interpreter's memory into the checkpoint at
+the end of every run that called ``eval``, measured at ~1.25 MB. The other two
+write nothing.
 """
 
 # Per-eval wall clock. The REPL is for orchestration and arithmetic, not long
@@ -216,7 +228,8 @@ def build_code_interpreter_middleware(
     """The code-interpreter middleware for ``tools``, ready to pass as ``middleware``.
 
     Returned as a list so a caller can splice it into a middleware sequence
-    without branching.
+    without branching. It ends with :class:`EvalWarmUpMiddleware`, which compiles
+    the sandbox on the first ``eval`` call rather than here.
 
     Args:
         tools: The agent's tools. Eligible ones become callable from the REPL.
@@ -245,7 +258,6 @@ def build_code_interpreter_middleware(
         ImportError: If the ``code-interpreter`` extra is not installed.
     """
     middleware_cls = _code_interpreter_middleware_cls()
-    warm_code_interpreter()
     excluded = {sanitize_tool_name(name) for name in exclude_from_ptc}
     exposed = [
         name
@@ -276,11 +288,10 @@ def build_code_interpreter_middleware(
         timeout=timeout,
     )
     _append_single_in_flight_note(middleware)
-    _close_at_exit(middleware)
     if not copies:
-        return [middleware]
+        return [middleware, EvalWarmUpMiddleware()]
     swap = _PtcCopies(copies)
-    return [_SwapIn(swap), middleware, _SwapOut(swap)]
+    return [_SwapIn(swap), middleware, _SwapOut(swap), EvalWarmUpMiddleware()]
 
 
 class _PtcCopies:
@@ -396,17 +407,55 @@ class _SwapOut(AgentMiddleware[Any, Any]):
         return await handler(self._swap.swap_out(request))
 
 
+class EvalWarmUpMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Compile the sandbox right before an ``eval`` call, outside its deadline.
+
+    Every JavaScript evaluation of the interpreter runs inside the ``eval`` tool,
+    so an agent that never calls it never pays the compile. Overlapping first
+    calls share one compile, and later calls skip the warm-up. Other tools pass
+    straight through.
+    """
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        if _needs_warm_up(request):
+            _warm_up_once()
+        return handler(request)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        if _needs_warm_up(request):
+            await asyncio.to_thread(_warm_up_once)
+        return await handler(request)
+
+
+def _needs_warm_up(request: ToolCallRequest) -> bool:
+    return request.tool_call["name"] == EVAL_TOOL_NAME and not _WARMED_UP.is_set()
+
+
+def _warm_up_once() -> None:
+    with _WARM_UP_LOCK:
+        warm_code_interpreter()
+    _WARMED_UP.set()
+
+
 @functools.cache
 def warm_code_interpreter() -> None:
     """Compile the interpreter's WebAssembly modules before any eval deadline is armed.
 
-    quickjs_rs compiles its source-transform module lazily, inside the first eval of
-    the process, and that eval runs under the same per-call deadline as user code.
-    On a CPU-starved instance the compile alone can outlast the deadline, which
-    fails the run at its first model call, before the model ever asks for ``eval``.
-    The compiled modules are cached for the life of the process, so one call here
-    serves every REPL built afterwards. A host that preloads modules at process
-    start can call it then. Without the ``code-interpreter`` extra it does nothing.
+    quickjs_rs compiles its source-transform module lazily, inside the first JS
+    evaluation of the process, and that evaluation runs under the same per-call
+    deadline as user code. On a CPU-starved instance the compile alone can outlast
+    the deadline and fail the ``eval``. The compiled modules are cached for the life
+    of the process, so one call serves every REPL built afterwards.
+    :class:`EvalWarmUpMiddleware` calls it before ``eval`` calls until one warm-up
+    succeeds. Without the ``code-interpreter`` extra it does nothing.
     """
     try:
         from quickjs_rs import Runtime, SourceTransform, transform_source
@@ -420,24 +469,6 @@ def warm_code_interpreter() -> None:
         runtime.new_context().close()
     finally:
         runtime.close()
-
-
-def _close_at_exit(middleware: Any) -> None:
-    """Close the REPL registry from ``atexit`` instead of leaving it to ``__del__``.
-
-    langchain-quickjs 0.3.7 closes its QuickJS contexts from ``__del__`` by posting
-    to the daemon worker thread and waiting on the result with no timeout. During
-    interpreter finalization that thread no longer runs, so the wait never returns
-    and the process cannot exit. ``atexit`` handlers run before finalization, while
-    the worker still serves requests.
-    """
-    registry = getattr(middleware, "_registry", None)
-    if registry is None or not callable(getattr(registry, "close", None)):
-        logger.warning(
-            "Code interpreter: middleware exposes no REPL registry to close at exit"
-        )
-        return
-    atexit.register(registry.close)
 
 
 def _append_single_in_flight_note(middleware: Any) -> None:
