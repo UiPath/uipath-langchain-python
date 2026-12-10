@@ -140,8 +140,10 @@ class TestOutcomeMapping:
             ],
         )
 
+        resource = _resource()
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await _invoke(_resource(), result)
+            await _invoke(resource, result)
 
         assert "divide by zero" in str(excinfo.value)
         assert excinfo.value.error_info.category == UiPathErrorCategory.USER
@@ -157,8 +159,10 @@ class TestOutcomeMapping:
             ],
         )
 
+        resource = _resource()
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await _invoke(_resource(), result)
+            await _invoke(resource, result)
 
         assert "creditScore missing" in str(excinfo.value)
 
@@ -170,8 +174,10 @@ class TestOutcomeMapping:
             top_level_error="RULE_NOT_ACTIVE",
         )
 
+        resource = _resource()
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await _invoke(_resource(), result)
+            await _invoke(resource, result)
 
         assert "RULE_NOT_ACTIVE" in str(excinfo.value)
 
@@ -224,8 +230,10 @@ class TestErrorMapping:
     async def test_missing_rule_is_reported_as_a_user_error(self):
         enriched = _http_error(404, "not found")
 
+        resource = _resource()
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await _invoke(_resource(), enriched)
+            await _invoke(resource, enriched)
 
         assert "Loan Pricing" in str(excinfo.value)
         assert excinfo.value.error_info.category == UiPathErrorCategory.USER
@@ -244,8 +252,10 @@ class TestErrorMapping:
         """A 400 or 403 is the author's to fix, so it names the rule and the server's reason."""
         enriched = _http_error(status, server_message)
 
+        resource = _resource()
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await _invoke(_resource(), enriched)
+            await _invoke(resource, enriched)
 
         detail = str(excinfo.value)
         assert expected_phrase in detail
@@ -257,8 +267,10 @@ class TestErrorMapping:
     async def test_an_unmapped_status_reraises_the_original(self):
         enriched = _http_error(500, "boom")
 
+        resource = _resource()
+
         with pytest.raises(EnrichedException):
-            await _invoke(_resource(), enriched)
+            await _invoke(resource, enriched)
 
 
 class TestToolShape:
