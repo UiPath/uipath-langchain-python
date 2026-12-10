@@ -907,6 +907,73 @@ class TestCreateIntegrationToolWithArgumentProperties:
         return _create_resource
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_literal_parameter_names_reach_provider_and_activity(
+        self, mock_uipath_cls, resource_factory
+    ) -> None:
+        invoke_activity = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+        tool = create_integration_tool(
+            resource_factory(
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "from": {"type": "string", "description": "Sender"},
+                        "from_": {"type": "string"},
+                        "class": {"type": "string", "default": "standard"},
+                        "X-Elements-Service-Profile": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["from", "from_", "X-Elements-Service-Profile"],
+                },
+                parameters=[
+                    AgentIntegrationToolParameter(
+                        name=name, type=kind, field_location=location
+                    )
+                    for name, kind, location in (
+                        ("from", "string", "query"),
+                        ("from_", "string", "query"),
+                        ("class", "string", "query"),
+                        ("X-Elements-Service-Profile", "integer", "header"),
+                    )
+                ],
+            )
+        )
+
+        assert isinstance(tool.args_schema, type) and issubclass(
+            tool.args_schema, BaseModel
+        )
+        assert "from" in tool.args_schema.model_fields
+        declaration = convert_to_openai_tool(tool)["function"]["parameters"]
+        assert set(declaration["properties"]) == {
+            "from",
+            "from_",
+            "class",
+            "X-Elements-Service-Profile",
+        }
+        assert set(declaration["required"]) == {
+            "from",
+            "from_",
+            "X-Elements-Service-Profile",
+        }
+        assert declaration["properties"]["from"]["description"] == "Sender"
+        assert declaration["properties"]["class"]["default"] == "standard"
+        assert declaration["properties"]["X-Elements-Service-Profile"]["minimum"] == 1
+
+        await tool.ainvoke(
+            {
+                "from": "sender",
+                "from_": "separate value",
+                "X-Elements-Service-Profile": 2,
+            }
+        )
+        invoke_activity.assert_awaited_once()
+        assert invoke_activity.call_args.kwargs["activity_input"] == {
+            "from": "sender",
+            "from_": "separate value",
+            "class": "standard",
+            "X-Elements-Service-Profile": 2,
+        }
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize(
         "required, referenced, fixed",
         [
