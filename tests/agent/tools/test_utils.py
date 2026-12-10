@@ -1,5 +1,7 @@
 """Tests for tools/utils.py module."""
 
+import re
+
 import pytest
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
@@ -184,3 +186,24 @@ class TestToReplayableToolName:
     )
     def test_to_replayable_tool_name(self, name: str, expected: str) -> None:
         assert to_replayable_tool_name(name) == expected
+
+    @pytest.mark.parametrize(
+        "name,avoid,expected",
+        [
+            ("get weather", frozenset({"get_weather"}), "unknown_tool"),
+            ("\u691c\u7d22", frozenset({"unknown_tool"}), "unknown_tool_2"),
+            (
+                "get weather",
+                frozenset({"get_weather", "unknown_tool", "unknown_tool_2"}),
+                "unknown_tool_3",
+            ),
+            ("Slack Notifier", frozenset({"get_weather"}), "Slack_Notifier"),
+        ],
+    )
+    def test_avoids_given_names(
+        self, name: str, avoid: frozenset[str], expected: str
+    ) -> None:
+        result = to_replayable_tool_name(name, avoid)
+
+        assert result == expected
+        assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", result)

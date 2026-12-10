@@ -19,15 +19,17 @@ logger = logging.getLogger(__name__)
 class UnknownToolMiddleware(AgentMiddleware[AgentState[Any], Any]):
     """Answer an unknown tool call with a tool error and a provider-valid name.
 
-    Every replacement renames all calls of the AIMessage, so replacements from
-    parallel unknown calls are identical.
+    Every replacement renames the calls of the AIMessage the tool node can't
+    resolve, so replacements from parallel unknown calls are identical.
     """
 
     def _answer(self, request: ToolCallRequest) -> Command[Any] | None:
         call = request.tool_call
         if request.tool is not None:
             return None
-        if call["name"] in disclosed_skill_tool_names(request.state):
+        known = {tool.name for tool in request.runtime.tools}
+        known |= disclosed_skill_tool_names(request.state)
+        if call["name"] in known:
             return None
         logger.warning("The model called '%s', which is not a tool", call["name"])
 
@@ -43,14 +45,16 @@ class UnknownToolMiddleware(AgentMiddleware[AgentState[Any], Any]):
         )
         if ai_message is not None:
             renamed: list[ToolCall] = [
-                {**c, "name": to_replayable_tool_name(c["name"])}
+                c
+                if c["name"] in known
+                else {**c, "name": to_replayable_tool_name(c["name"], known)}
                 for c in ai_message.tool_calls
             ]
             if renamed != list(ai_message.tool_calls):
                 messages.append(replace_tool_calls(ai_message, renamed))
         messages.append(
             unknown_tool_message(
-                to_replayable_tool_name(call["name"]), cast(str, call["id"])
+                to_replayable_tool_name(call["name"], known), cast(str, call["id"])
             )
         )
         return Command(update={"messages": messages})

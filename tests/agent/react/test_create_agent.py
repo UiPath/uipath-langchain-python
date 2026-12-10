@@ -99,8 +99,8 @@ class TestCreateAgent:
         return [SystemMessage(content="You are a helpful assistant.")]
 
     def test_user_tool_named_like_recovery_node_does_not_collide(
-        self, mock_model, messages
-    ):
+        self, mock_model: MagicMock, messages: list[SystemMessage]
+    ) -> None:
         """Should build the graph when a user tool is named unknown-tool."""
         assert AgentGraphNode.UNKNOWN_TOOL.value != sanitize_tool_name(
             AgentGraphNode.UNKNOWN_TOOL.value
@@ -112,7 +112,9 @@ class TestCreateAgent:
         assert "unknown-tool" in graph.nodes
         assert AgentGraphNode.UNKNOWN_TOOL in graph.nodes
 
-    def test_user_tool_named_like_recovery_node_is_rejected(self, mock_model, messages):
+    def test_user_tool_named_like_recovery_node_is_rejected(
+        self, mock_model: MagicMock, messages: list[SystemMessage]
+    ) -> None:
         """Should raise a startup error when a user tool uses the reserved node name."""
         with pytest.raises(AgentStartupError) as exc_info:
             create_agent(
@@ -598,4 +600,78 @@ class TestCreateAgentUnknownTool:
         assert tool_message.tool_call_id == "c1"
         assert tool_message.name == replayed_name
         assert tool_message.status == "error"
+        assert f"{replayed_name} is not a valid tool" in tool_message.content
+
+    @pytest.mark.asyncio
+    async def test_unadvertised_flow_control_next_to_end_execution_terminates(
+        self,
+    ) -> None:
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.model_details = {}
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(
+            return_value=AIMessage(
+                content="",
+                tool_calls=[
+                    create_tool_call(
+                        name="set_conversational_output", args={}, id="c1"
+                    ),
+                    create_tool_call(
+                        name="end_execution", args={"answer": "Lisbon"}, id="c2"
+                    ),
+                ],
+            )
+        )
+        graph: Any = create_agent(
+            model,
+            [],
+            [SystemMessage(content="system")],
+            output_schema=_AnswerOutput,
+        ).compile()
+
+        assert await graph.ainvoke({}) == {"answer": "Lisbon"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_name", "called_name", "replayed_name"),
+        [
+            ("get_weather", "get weather", "unknown_tool"),
+            ("unknown_tool", "\u77e5\u8bc6\u5e93", "unknown_tool_2"),
+        ],
+    )
+    async def test_name_colliding_with_a_given_tool_is_replayed_as_fallback(
+        self, tool_name: str, called_name: str, replayed_name: str
+    ) -> None:
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.model_details = {}
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(
+            side_effect=[
+                AIMessage(
+                    content="",
+                    tool_calls=[create_tool_call(name=called_name, args={}, id="c1")],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        create_tool_call(
+                            name="end_execution", args={"answer": "Lisbon"}, id="c2"
+                        )
+                    ],
+                ),
+            ]
+        )
+        graph: Any = create_agent(
+            model,
+            [_make_mock_tool(tool_name)],
+            [SystemMessage(content="system")],
+            output_schema=_AnswerOutput,
+        ).compile()
+
+        assert await graph.ainvoke({}) == {"answer": "Lisbon"}
+        *_, replayed_call, tool_message = model.ainvoke.call_args_list[1].args[0]
+        assert isinstance(replayed_call, AIMessage)
+        assert replayed_call.tool_calls[0]["name"] == replayed_name
+        assert isinstance(tool_message, ToolMessage)
+        assert tool_message.name == replayed_name
         assert f"{replayed_name} is not a valid tool" in tool_message.content

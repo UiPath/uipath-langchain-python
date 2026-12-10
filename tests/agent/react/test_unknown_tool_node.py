@@ -50,6 +50,31 @@ class TestUnknownToolNode:
         assert isinstance(messages[0], ToolMessage)
         assert messages[0].name == "other_tool"
 
+    def test_name_sanitized_to_a_given_tool_uses_fallback(self) -> None:
+        messages = unknown_tool_node(_state("get weather"), tool_names={"get_weather"})[
+            "messages"
+        ]
+
+        ai_message, tool_message = messages
+        assert isinstance(ai_message, AIMessage)
+        assert ai_message.tool_calls[0]["name"] == "unknown_tool"
+        assert isinstance(tool_message, ToolMessage)
+        assert tool_message.name == "unknown_tool"
+        assert str(tool_message.content).startswith(
+            "Error: unknown_tool is not a valid tool"
+        )
+
+    def test_fallback_skips_a_given_tool_named_unknown_tool(self) -> None:
+        messages = unknown_tool_node(_state("検索"), tool_names={"unknown_tool"})[
+            "messages"
+        ]
+
+        ai_message, tool_message = messages
+        assert isinstance(ai_message, AIMessage)
+        assert ai_message.tool_calls[0]["name"] == "unknown_tool_2"
+        assert isinstance(tool_message, ToolMessage)
+        assert tool_message.name == "unknown_tool_2"
+
     def test_without_pending_tool_call_raises_routing_error(self) -> None:
         answered = _state("other_tool").messages
         state = AgentGraphState(

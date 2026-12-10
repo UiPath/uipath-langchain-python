@@ -1,7 +1,7 @@
 """Tool-related utility functions."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any, cast
 
 from langchain_core.messages import ToolMessage
@@ -43,13 +43,43 @@ def sanitize_tool_name(name: str) -> str:
 UNKNOWN_TOOL_FALLBACK_NAME = "unknown_tool"
 
 
-def to_replayable_tool_name(name: str) -> str:
-    """Return a tool name that providers accept, falling back when nothing valid remains."""
-    return sanitize_tool_name(name) or UNKNOWN_TOOL_FALLBACK_NAME
+def to_replayable_tool_name(name: str, avoid: Collection[str] = frozenset()) -> str:
+    """Return a tool name that providers accept, falling back when nothing valid remains.
+
+    A name that would take one of ``avoid`` becomes ``unknown_tool``, or
+    ``unknown_tool_2``, ``unknown_tool_3``, ... when that is also avoided. The
+    result is deterministic, so the same inputs always give the same name.
+
+    Args:
+        name: The tool name the model called.
+        avoid: Names the result must not take, such as the tools the model was
+            given. Callers pass it only for names that are not among them.
+
+    Returns:
+        A name matching ``^[a-zA-Z0-9_-]{1,64}$`` that is not in ``avoid``.
+    """
+    base = sanitize_tool_name(name) or UNKNOWN_TOOL_FALLBACK_NAME
+    if base not in avoid:
+        return base
+    candidate = UNKNOWN_TOOL_FALLBACK_NAME
+    suffix = 2
+    while candidate in avoid:
+        candidate = f"{UNKNOWN_TOOL_FALLBACK_NAME}_{suffix}"
+        suffix += 1
+    return candidate
 
 
 def unknown_tool_message(tool_name: str, tool_call_id: str) -> ToolMessage:
-    """Build the tool error that answers a call to a tool the model was not given."""
+    """Build the tool error that answers a call to a tool the model was not given.
+
+    Args:
+        tool_name: The replayed tool name, used in the error text and as the
+            ToolMessage name.
+        tool_call_id: The id of the tool call to answer.
+
+    Returns:
+        An error-status ToolMessage for the call.
+    """
     return ToolMessage(
         content=f"Error: {tool_name} is not a valid tool. Call only the tools you were given.",
         tool_call_id=tool_call_id,

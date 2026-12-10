@@ -7,6 +7,7 @@ its tool node, so only a real graph exercises it.
 import asyncio
 import re
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -70,11 +71,14 @@ def _run(
     script: list[AIMessage],
     middleware: list[AgentMiddleware[Any, Any]] | None = None,
     tool_calls: list[str] | None = None,
+    tools: list[StructuredTool] | None = None,
 ) -> dict[str, Any]:
     model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
     graph = create_advanced_agent(
         model=model,
-        tools=[_weather(tool_calls if tool_calls is not None else [])],
+        tools=tools
+        if tools is not None
+        else [_weather(tool_calls if tool_calls is not None else [])],
         middleware=middleware or [],
     )
     payload = {"messages": [{"role": "user", "content": "go"}]}
@@ -144,14 +148,21 @@ def test_parallel_unknown_calls_all_get_valid_names() -> None:
 
 
 def test_parallel_replacements_are_identical() -> None:
-    ai_message = _call(("Slack Notifier", {}, "c1"), ("Jira Bot", {}, "c2"))
+    ai_message = _call(
+        ("Slack Notifier", {}, "c1"),
+        ("Jira Bot", {}, "c2"),
+        ("github.search", {}, "c3"),
+    )
     ai_message.id = "ai1"
     state = {"messages": [ai_message]}
+    runtime = SimpleNamespace(tools=[SimpleNamespace(name="github.search")])
     middleware = UnknownToolMiddleware()
 
     def answer(call_id: str) -> Command[Any]:
         call = next(c for c in ai_message.tool_calls if c["id"] == call_id)
-        request = type("R", (), {"tool": None, "tool_call": call, "state": state})()
+        request: Any = SimpleNamespace(
+            tool=None, tool_call=call, state=state, runtime=runtime
+        )
         result = middleware.wrap_tool_call(request, lambda r: pytest.fail("called"))
         assert isinstance(result, Command)
         return result
@@ -162,7 +173,11 @@ def test_parallel_replacements_are_identical() -> None:
     first_ai, second_ai = first["messages"][0], second["messages"][0]
     assert first_ai.id == second_ai.id == "ai1"
     assert first_ai.tool_calls == second_ai.tool_calls
-    assert [c["name"] for c in first_ai.tool_calls] == ["Slack_Notifier", "Jira_Bot"]
+    assert [c["name"] for c in first_ai.tool_calls] == [
+        "Slack_Notifier",
+        "Jira_Bot",
+        "github.search",
+    ]
     assert [m.tool_call_id for m in (first["messages"][1], second["messages"][1])] == [
         "c1",
         "c2",
@@ -223,9 +238,53 @@ def test_disclosed_skill_tool_is_passed_to_the_handler(
         lambda state: frozenset({"skill_tool"}),
     )
     call = {"name": "skill_tool", "args": {}, "id": "c1"}
-    request = type("R", (), {"tool": None, "tool_call": call, "state": {}})()
+    request: Any = SimpleNamespace(
+        tool=None, tool_call=call, state={}, runtime=SimpleNamespace(tools=[])
+    )
     sentinel = ToolMessage(content="ok", tool_call_id="c1")
 
     result = UnknownToolMiddleware().wrap_tool_call(request, lambda r: sentinel)
 
     assert result is sentinel
+
+
+def _search(calls: list[str]) -> StructuredTool:
+    def search(query: str) -> str:
+        calls.append(query)
+        return "found"
+
+    return StructuredTool.from_function(
+        func=search, name="github.search", description="Search GitHub."
+    )
+
+
+def test_registered_calls_keep_their_names() -> None:
+    calls: list[str] = []
+
+    result = _run(
+        [_call(("github.search", {"query": "x"}, "c1"), ("Slack Notifier", {}, "c2"))],
+        tools=[_search(calls), _weather([])],
+    )
+
+    answers = _tool_messages(result)
+    assert _ai_names(result) == ["github.search", "Slack_Notifier"]
+    assert calls == ["x"]
+    assert answers["c1"].status == "success"
+    assert answers["c2"].name == "Slack_Notifier"
+    assert answers["c2"].status == "error"
+
+
+def test_unknown_name_sanitized_to_a_registered_tool_uses_fallback() -> None:
+    result = _run([_call(("get weather", {}, "c1"))])
+
+    answer = _tool_messages(result)["c1"]
+    assert _ai_names(result) == ["unknown_tool"]
+    assert answer.name == "unknown_tool"
+    assert "unknown_tool is not a valid tool" in str(answer.content)
+
+
+def test_fallback_avoids_deepagents_builtin_names() -> None:
+    result = _run([_call(("read file", {}, "c1"))])
+
+    assert _ai_names(result) == ["unknown_tool"]
+    assert _tool_messages(result)["c1"].name == "unknown_tool"

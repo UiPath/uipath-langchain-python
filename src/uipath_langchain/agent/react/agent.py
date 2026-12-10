@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Callable, Sequence, Type, TypeVar
 
 from langchain_core.language_models import BaseChatModel
@@ -234,7 +235,10 @@ def create_agent(
     builder.add_edge(AgentGraphNode.INIT, AgentGraphNode.AGENT)
 
     llm_tool_names = [tool.name for tool in llm_tools]
-    builder.add_node(AgentGraphNode.UNKNOWN_TOOL, unknown_tool_node)
+    builder.add_node(
+        AgentGraphNode.UNKNOWN_TOOL,
+        partial(unknown_tool_node, tool_names=frozenset(llm_tool_names)),
+    )
 
     tool_node_names = list(tool_nodes_with_guardrails.keys())
 

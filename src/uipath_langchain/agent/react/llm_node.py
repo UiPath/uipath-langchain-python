@@ -1,6 +1,7 @@
 """LLM node for ReAct Agent graph."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Container
 from typing import Generic, Literal, NamedTuple, Sequence, TypeVar
 
 from langchain_core.language_models import BaseChatModel
@@ -47,14 +48,32 @@ from .utils import count_consecutive_tool_less_turns
 
 def _filter_control_flow_tool_calls(
     tool_calls: list[ToolCall],
+    tool_names: Container[str],
 ) -> list[ToolCall]:
     """Remove control flow tool calls only when regular tool calls exist alongside them.
 
-    When only control flow tool calls are present and raise_error is among them,
-    keep only the first raise_error (takes precedence over end_execution).
+    Control flow calls the model was not given are dropped first, unless that
+    leaves no call. When only control flow tool calls are present and raise_error
+    is among them, keep only the first raise_error (takes precedence over
+    end_execution).
+
+    Args:
+        tool_calls: The tool calls of the model response.
+        tool_names: The names of the tools given to the model.
+
+    Returns:
+        The tool calls to keep.
     """
     if len(tool_calls) <= 1:
         return tool_calls
+
+    given_tool_calls = [
+        tc
+        for tc in tool_calls
+        if tc.get("name") not in FLOW_CONTROL_TOOLS or tc.get("name") in tool_names
+    ]
+    # A turn with only unadvertised flow control calls still routes to UNKNOWN_TOOL.
+    tool_calls = given_tool_calls or tool_calls
 
     non_control_flow_tool_calls = [
         tc for tc in tool_calls if tc.get("name") not in FLOW_CONTROL_TOOLS
@@ -166,7 +185,9 @@ class LLMNode(ABC, Generic[StateT]):
 
         # filter out flow control tools when multiple tool calls exist
         if response.tool_calls:
-            filtered_tool_calls = _filter_control_flow_tool_calls(response.tool_calls)
+            filtered_tool_calls = _filter_control_flow_tool_calls(
+                response.tool_calls, {tool.name for tool in self.tools}
+            )
             if len(filtered_tool_calls) != len(response.tool_calls):
                 response = replace_tool_calls(response, filtered_tool_calls)
 

@@ -245,7 +245,9 @@ class UiPathChatMessagesMapper:
                         replay_name = (
                             uipath_tool_call.name
                             if uipath_tool_call.name in self.registered_tool_names
-                            else to_replayable_tool_name(uipath_tool_call.name)
+                            else to_replayable_tool_name(
+                                uipath_tool_call.name, self.registered_tool_names
+                            )
                         )
                         tool_call = ToolCall(
                             name=replay_name,

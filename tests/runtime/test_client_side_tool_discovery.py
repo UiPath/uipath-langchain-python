@@ -104,13 +104,13 @@ class TestClientSideToolDiscovery:
 
 
 class TestRegisteredToolNames:
-    def test_filled_from_graph_tools(self):
+    def test_filled_from_graph_tools(self) -> None:
         graph = _compile_graph_with_wrapped_tools([_ClientSideTool()])
         runtime = UiPathLangGraphRuntime(graph)
 
         assert runtime.chat.registered_tool_names == frozenset({"client_tool"})
 
-    def test_includes_tools_of_subgraphs(self):
+    def test_includes_tools_of_subgraphs(self) -> None:
         inner: StateGraph[_MinimalState] = StateGraph(_MinimalState)
         inner.add_node("tools", ToolNode([_DottedTool(), _ClientSideTool()]))
         inner.add_edge(START, "tools")

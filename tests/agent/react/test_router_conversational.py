@@ -268,7 +268,7 @@ class TestRouteAgentConversationalTargetValidation:
         )
         assert exc_info.value.error_info.category == UiPathErrorCategory.SYSTEM
 
-    def test_call_named_like_graph_node_routes_to_unknown_tool(self):
+    def test_call_named_like_graph_node_routes_to_unknown_tool(self) -> None:
         """Should route an unadvertised call named like a graph node to recovery."""
         route_func = create_route_agent_conversational(
             valid_targets=[
@@ -306,7 +306,7 @@ class TestRouteAgentConversationalTargetValidation:
 
         assert route_func(state) == "real_tool"
 
-    def test_tool_not_given_to_model_routes_to_unknown_tool(self):
+    def test_tool_not_given_to_model_routes_to_unknown_tool(self) -> None:
         """Should route a call to a tool the model was not given to UNKNOWN_TOOL."""
         route_func = create_route_agent_conversational(
             valid_targets=[AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, "real_tool"],
@@ -320,7 +320,7 @@ class TestRouteAgentConversationalTargetValidation:
 
         assert route_func(state) == AgentGraphNode.UNKNOWN_TOOL
 
-    def test_given_tool_without_node_raises_routing_error(self):
+    def test_given_tool_without_node_raises_routing_error(self) -> None:
         """Should raise ROUTING_ERROR (SYSTEM) for a given tool that has no node."""
         route_func = create_route_agent_conversational(
             valid_targets=[AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, "real_tool"],
