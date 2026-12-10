@@ -96,6 +96,8 @@ def apply_static_value_to_schema(
 def _navigate_schema_inlining_refs(
     schema: dict[str, Any],
     json_path: list[str],
+    *,
+    preserve_ref_description: bool = False,
 ) -> dict[str, Any]:
     """Navigate to a location in schema using JSON path, inlining $refs as needed."""
     if not json_path:
@@ -103,22 +105,33 @@ def _navigate_schema_inlining_refs(
 
     current = schema
     for key in json_path:
-        current = _skip_anyof_inlining_ref(schema, current)
+        current = _skip_anyof_inlining_ref(
+            schema, current, preserve_description=preserve_ref_description
+        )
 
         schema_type = current.get("type")
 
         if schema_type == "object":
-            _inline_ref_if_present(schema, current["properties"], key)
+            _inline_ref_if_present(
+                schema,
+                current["properties"],
+                key,
+                preserve_description=preserve_ref_description,
+            )
             current = current["properties"][key]
         elif schema_type == "array" and key == "*":
-            _inline_ref_if_present(schema, current, "items")
+            _inline_ref_if_present(
+                schema, current, "items", preserve_description=preserve_ref_description
+            )
             current = current["items"]
         else:
             raise SchemaNavigationError(
                 f"Invalid schema type {schema_type} for key {key} in schema {schema}"
             )
 
-        current = _skip_anyof_inlining_ref(schema, current)
+        current = _skip_anyof_inlining_ref(
+            schema, current, preserve_description=preserve_ref_description
+        )
 
     return current
 
@@ -143,7 +156,9 @@ def handle_enum(
         fixed_value: The configured static value, if this field is fixed.
     """
     try:
-        field_schema = _navigate_schema_inlining_refs(schema, path_segments)
+        field_schema = _navigate_schema_inlining_refs(
+            schema, path_segments, preserve_ref_description=fixed_value is not _UNBOUND
+        )
     except SchemaNavigationError:
         return
 
@@ -230,9 +245,16 @@ def _apply_const_schema_modification(
         field_name: str,
         value: Any,
     ) -> None:
-        _inline_ref_if_present(schema, properties_object, field_name)
+        _inline_ref_if_present(
+            schema,
+            properties_object,
+            field_name,
+            preserve_description=pin_literal_choices,
+        )
         field = properties_object[field_name]
-        field_schema = _skip_anyof_inlining_ref(schema, field)
+        field_schema = _skip_anyof_inlining_ref(
+            schema, field, preserve_description=pin_literal_choices
+        )
         if pin_literal_choices and (
             _pin_literal_union(field, value)
             or (field_schema is not field and _pin_literal_union(field_schema, value))
@@ -264,12 +286,13 @@ def _apply_const_schema_modification(
                     _apply_recursive(field_schema["properties"], prop_name, prop_value)
 
     parent_path = path_parts[:-1]
-    parent_object_schema = _navigate_schema_inlining_refs(schema, parent_path)
+    parent_object_schema = _navigate_schema_inlining_refs(
+        schema, parent_path, preserve_ref_description=pin_literal_choices
+    )
     field_name = path_parts[-1]
 
     parent_type = parent_object_schema.get("type")
     if parent_type == "array" and field_name == "*":
-        _inline_ref_if_present(schema, parent_object_schema, "items")
         _apply_recursive(parent_object_schema, "items", static_value)
     elif parent_type == "object":
         _apply_recursive(parent_object_schema["properties"], field_name, static_value)
@@ -350,13 +373,15 @@ def _inline_ref_if_present(
     schema: dict[str, Any],
     container: dict[Any, Any] | list[Any],
     key: Any,
+    *,
+    preserve_description: bool = False,
 ) -> None:
     """Inlines a $ref if present in container[key]."""
     try:
         candidate = container[key]
         if isinstance(candidate, dict) and "$ref" in candidate:
             resolved = _resolve_definition(schema, candidate["$ref"])
-            if "description" in candidate:
+            if preserve_description and "description" in candidate:
                 resolved["description"] = candidate["description"]
             container[key] = resolved
     except (KeyError, IndexError, TypeError) as e:
@@ -366,13 +391,17 @@ def _inline_ref_if_present(
 
 
 def _skip_anyof_inlining_ref(
-    schema: dict[str, Any], container: dict[str, Any]
+    schema: dict[str, Any],
+    container: dict[str, Any],
+    *,
+    preserve_description: bool = False,
 ) -> dict[str, Any]:
     """Enters an anyOf union and inlines the ref if present.
 
     Args:
         schema: The root schema containing $defs
         container: The container of the anyOf, modified in place
+        preserve_description: Keep the description authored at a reference site.
 
     Returns:
         The non-null schema of the anyOf, inlined if needed. If there is no anyOf, returns the container.
@@ -402,5 +431,10 @@ def _skip_anyof_inlining_ref(
     if target_index is None:
         return container
 
-    _inline_ref_if_present(schema, container["anyOf"], target_index)
+    _inline_ref_if_present(
+        schema,
+        container["anyOf"],
+        target_index,
+        preserve_description=preserve_description,
+    )
     return container["anyOf"][target_index]

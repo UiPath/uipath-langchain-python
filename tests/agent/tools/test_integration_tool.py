@@ -776,6 +776,29 @@ class TestStripEnumsFromSchema:
 
         assert result == schema
 
+    def test_keeps_the_hint_for_static_mixed_oneof(self) -> None:
+        mode = {
+            "description": "Configured mode",
+            "oneOf": [{"const": "auto"}, {"const": "manual"}, {"type": "integer"}],
+        }
+        schema = {"type": "object", "properties": {"mode": mode}}
+        parameters = [
+            AgentIntegrationToolParameter(
+                name="mode",
+                type="string",
+                value="auto",
+                field_location="body",
+                field_variant="static",
+            )
+        ]
+
+        cleaned = strip_enums_from_schema(schema, parameters)
+
+        assert cleaned["properties"]["mode"] == {
+            **mode,
+            "description": "Configured mode (Allowed value(s): auto, manual)",
+        }
+
     def test_folds_oneof_const_value_into_description(self):
         """A field whose fixed value is encoded as both `enum` and `oneOf`/`const`
         gets its value folded into the description."""
