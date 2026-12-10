@@ -99,6 +99,7 @@ from .types import (
     ConversationalAdvancedAgentGraphState,
     _ConversationalAdvancedAgentGraphInput,
 )
+from .unknown_tool_middleware import UnknownToolMiddleware
 from .utils import (
     MEMORY_INDEX_VIRTUAL_PATH,
     create_state_with_input,
@@ -929,8 +930,9 @@ def _resolve_subagent_specs(
     goes ahead of a spec's own middleware, so a code interpreter the spec brings
     sees only what it lets through. ``isolated_middleware`` follows the spec's own,
     on every subagent but a fork: a fork already inherits the main agent's
-    middleware. A compiled (``runnable``) or remote (``graph_id``) subagent takes
-    none of these lists.
+    middleware. Each subagent gets its own outermost ``UnknownToolMiddleware``.
+    A compiled (``runnable``) or remote (``graph_id``) subagent takes none of
+    these.
     """
     resolved: list[SubAgent | CompiledSubAgent | AsyncSubAgent] = []
     for spec in subagents or ():
@@ -943,6 +945,7 @@ def _resolve_subagent_specs(
                 **spec,
                 "tools": list(spec["tools"] if "tools" in spec else shared_tools),
                 "middleware": [
+                    UnknownToolMiddleware(),
                     *leading_middleware,
                     *spec.get("middleware", []),
                     *(isolated_middleware if spec.get("mode") != "fork" else ()),
@@ -957,7 +960,12 @@ def _resolve_subagent_specs(
         gp: dict[str, Any] = {
             **GENERAL_PURPOSE_SUBAGENT,
             "tools": list(shared_tools),
-            "middleware": [*leading_middleware, *isolated_middleware, *middleware],
+            "middleware": [
+                UnknownToolMiddleware(),
+                *leading_middleware,
+                *isolated_middleware,
+                *middleware,
+            ],
         }
         if skills:
             gp["skills"] = list(skills)
@@ -1036,6 +1044,9 @@ def create_advanced_agent(
 
     ``middleware`` runs on the main agent only. ``isolated_subagent_middleware``
     runs on every declarative subagent except a fork, which inherits ``middleware``.
+
+    ``UnknownToolMiddleware`` is the outermost user middleware of the main agent
+    and of each declarative subagent.
     """
     check_static_args_order(middleware)
     tools = [
@@ -1090,6 +1101,7 @@ def create_advanced_agent(
         response_format=response_format,
         memory=list(memory) or None,
         middleware=[
+            UnknownToolMiddleware(),
             *main_budget,
             *tool_filter,
             *middleware,

@@ -17,6 +17,7 @@ from .utils import (
 def create_route_agent(
     valid_targets: Container[str] | None = None,
     verify_output_files: bool = False,
+    tool_names: Container[str] | None = None,
 ):
     """Create the conditional-edge routing function.
 
@@ -24,6 +25,8 @@ def create_route_agent(
         valid_targets: Allowed routing destinations
         verify_output_files: Send ``end_execution`` through the output-file
             verification node instead of straight to TERMINATE.
+        tool_names: Names of the tools given to the model. A call to another
+            name routes to UNKNOWN_TOOL, which answers it with a tool error.
 
     Returns:
         Routing function for LangGraph conditional edges
@@ -38,7 +41,8 @@ def create_route_agent(
         1. Get current tool call index from messages
         2. If current tool call index is None (all tools completed), route to AGENT
         3. If current tool call is a flow control tool, route to TERMINATE
-        4. Otherwise, route to the specific tool node
+        4. If the tool was not given to the model, route to UNKNOWN_TOOL
+        5. Otherwise, route to the specific tool node
 
         A tool-less turn with content always loops back to AGENT: the router can't
         tell whether tool_choice was actually forced on the wire (handlers silently
@@ -84,10 +88,15 @@ def create_route_agent(
         current_tool_call = last_message.tool_calls[current_index]
         current_tool_name = current_tool_call["name"]
 
-        if current_tool_name in FLOW_CONTROL_TOOLS:
+        if current_tool_name in FLOW_CONTROL_TOOLS and (
+            tool_names is None or current_tool_name in tool_names
+        ):
             if verify_output_files and current_tool_name == END_EXECUTION_TOOL.name:
                 return AgentGraphNode.VERIFY_OUTPUT_FILES
             return AgentGraphNode.TERMINATE
+
+        if tool_names is not None and current_tool_name not in tool_names:
+            return AgentGraphNode.UNKNOWN_TOOL
 
         if valid_targets is not None and current_tool_name not in valid_targets:
             raise AgentRuntimeError(
