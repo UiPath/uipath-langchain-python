@@ -231,6 +231,29 @@ class TestErrorMapping:
         assert excinfo.value.error_info.category == UiPathErrorCategory.USER
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("status", "server_message", "expected_phrase"),
+        [
+            (400, "creditScore must be a number", "rejected the input sent by tool"),
+            (403, "no permission on Finance", "Not allowed to run business rule"),
+        ],
+    )
+    async def test_a_rejected_call_is_reported_as_a_user_error(
+        self, status, server_message, expected_phrase
+    ):
+        """A 400 or 403 is the author's to fix, so it names the rule and the server's reason."""
+        enriched = _http_error(status, server_message)
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await _invoke(_resource(), enriched)
+
+        detail = str(excinfo.value)
+        assert expected_phrase in detail
+        assert "Loan Pricing" in detail
+        assert server_message in detail
+        assert excinfo.value.error_info.category == UiPathErrorCategory.USER
+
+    @pytest.mark.anyio
     async def test_an_unmapped_status_reraises_the_original(self):
         enriched = _http_error(500, "boom")
 
