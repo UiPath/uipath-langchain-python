@@ -157,7 +157,7 @@ def handle_enum(
     """
     try:
         field_schema = _navigate_schema_inlining_refs(
-            schema, path_segments, preserve_ref_description=fixed_value is not _UNBOUND
+            schema, path_segments, preserve_ref_description=True
         )
     except SchemaNavigationError:
         return
@@ -252,13 +252,8 @@ def _apply_const_schema_modification(
             preserve_description=pin_literal_choices,
         )
         field = properties_object[field_name]
-        field_schema = _skip_anyof_inlining_ref(
-            schema, field, preserve_description=pin_literal_choices
-        )
-        if pin_literal_choices and (
-            _pin_literal_union(field, value)
-            or (field_schema is not field and _pin_literal_union(field_schema, value))
-        ):
+        field_schema = _skip_anyof_inlining_ref(schema, field)
+        if pin_literal_choices and _pin_literal_union(field, value):
             return
         schema_type = field_schema.get("type")
 

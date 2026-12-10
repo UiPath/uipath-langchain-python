@@ -1007,6 +1007,109 @@ class TestCreateIntegrationToolWithArgumentProperties:
         }
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize("static_first", [True, False])
+    def test_shared_reference_description_survives_either_parameter_order(
+        self, mock_uipath_cls, resource_factory, static_first: bool
+    ) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "settings": {
+                    "$ref": "#/$defs/Settings",
+                    "description": "Settings for this activity",
+                },
+            },
+            "required": ["settings"],
+            "$defs": {
+                "Settings": {
+                    "type": "object",
+                    "description": "Reusable settings",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "oneOf": [{"const": "FAIL"}, {"const": "SEPARATE"}],
+                        },
+                        "filename": {"type": "string"},
+                    },
+                    "required": ["mode", "filename"],
+                },
+            },
+        }
+        parameters = [
+            AgentIntegrationToolParameter(
+                name="settings.mode",
+                type="string",
+                value="SEPARATE",
+                field_location="body",
+                field_variant="static",
+            ),
+            AgentIntegrationToolParameter(
+                name="settings.filename",
+                type="string",
+                value="{{$.filename}}",
+                field_location="body",
+                field_variant="argument",
+            ),
+        ]
+        if not static_first:
+            parameters.reverse()
+
+        tool = create_integration_tool(
+            resource_factory(input_schema=schema, parameters=parameters)
+        )
+        [offered_tool] = StaticArgsResolution({"filename": "test.txt"}).pin([tool])
+        declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
+        settings = declaration["properties"]["settings"]
+        assert settings["description"] == "Settings for this activity"
+        assert settings["properties"]["mode"]["enum"] == ["SEPARATE"]
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize("whole_object", [True, False])
+    def test_fixed_is_binding_preserves_ref_description_at_pin_time(
+        self, mock_uipath_cls, resource_factory, whole_object: bool
+    ) -> None:
+        inner = {"$ref": "#/$defs/Inner"}
+        description = "Host settings for this activity"
+        settings_schema = (
+            {
+                "type": "object",
+                "properties": {"inner": {**inner, "description": description}},
+                "required": ["inner"],
+            }
+            if whole_object
+            else {"anyOf": [inner], "description": description}
+        )
+        schema = {
+            "type": "object",
+            "properties": {"settings": settings_schema},
+            "required": ["settings"],
+            "$defs": {
+                "Inner": {
+                    "type": "object",
+                    "description": "Reusable host settings",
+                    "properties": {"host": {"type": "string"}},
+                    "required": ["host"],
+                },
+            },
+        }
+        parameter = AgentIntegrationToolParameter(
+            name="settings" if whole_object else "settings.host",
+            type="object" if whole_object else "string",
+            value={"inner": {"host": "example.com"}} if whole_object else "example.com",
+            field_location="body",
+            field_variant="static",
+        )
+        tool = create_integration_tool(
+            resource_factory(input_schema=schema, parameters=[parameter])
+        )
+        [offered_tool] = StaticArgsResolution({}).pin([tool])
+        declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
+        settings = declaration["properties"]["settings"]
+        host_settings = settings["properties"]["inner"] if whole_object else settings
+        assert host_settings["description"] == description
+        assert host_settings["properties"]["host"]["enum"] == ["example.com"]
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize(
         "dropdown_type, choices, fixed_value, authored_default, required",
         [
