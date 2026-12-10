@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 MessageT = TypeVar("MessageT", bound=BaseMessage)
 
+NO_TEXT_PLACEHOLDER = "[no text content]"
+"""What a check sends when it has no text: the guardrails API rejects an empty one."""
+
 Payload = str | dict[str, Any]
 """An answer's text, or an object with one node per message or tool call."""
 
