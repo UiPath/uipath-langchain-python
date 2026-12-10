@@ -1,5 +1,8 @@
 """Tests for tools/utils.py module."""
 
+import re
+
+import pytest
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
 from pydantic import BaseModel
@@ -8,7 +11,22 @@ from uipath_langchain.agent.tools.utils import (
     config_without_streaming,
     sanitize_dict_for_serialization,
     sanitize_tool_name,
+    to_replayable_tool_name,
+    unknown_tool_message,
 )
+
+
+def test_unknown_tool_message_does_not_list_tools() -> None:
+    message = unknown_tool_message("foo", "c1")
+
+    assert message.content == (
+        "Error: foo is not a valid tool. Call only the tools you were given."
+    )
+    assert (message.tool_call_id, message.name, message.status) == (
+        "c1",
+        "foo",
+        "error",
+    )
 
 
 class MockEnumLike:
@@ -151,3 +169,41 @@ class TestConfigWithoutStreaming:
         config: RunnableConfig = {"metadata": {"key": "value"}}
         result = config_without_streaming(config)
         assert result["tags"] == [TAG_NOSTREAM]
+
+
+class TestToReplayableToolName:
+    """Test cases for to_replayable_tool_name function."""
+
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("\u691c\u7d22", "unknown_tool"),
+            ("!!!", "unknown_tool"),
+            ("", "unknown_tool"),
+            ("Slack Notifier", "Slack_Notifier"),
+            ("ok_name", "ok_name"),
+        ],
+    )
+    def test_to_replayable_tool_name(self, name: str, expected: str) -> None:
+        assert to_replayable_tool_name(name) == expected
+
+    @pytest.mark.parametrize(
+        "name,avoid,expected",
+        [
+            ("get weather", frozenset({"get_weather"}), "unknown_tool"),
+            ("\u691c\u7d22", frozenset({"unknown_tool"}), "unknown_tool_2"),
+            (
+                "get weather",
+                frozenset({"get_weather", "unknown_tool", "unknown_tool_2"}),
+                "unknown_tool_3",
+            ),
+            ("Slack Notifier", frozenset({"get_weather"}), "Slack_Notifier"),
+        ],
+    )
+    def test_avoids_given_names(
+        self, name: str, avoid: frozenset[str], expected: str
+    ) -> None:
+        result = to_replayable_tool_name(name, avoid)
+
+        assert result == expected
+        assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", result)

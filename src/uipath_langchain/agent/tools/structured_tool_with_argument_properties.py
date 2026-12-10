@@ -1,4 +1,6 @@
-from uipath_langchain.agent.tools.static_args import ArgumentPropertiesMixin
+from uipath_langchain.agent.tools.argument_properties_mixin import (
+    ArgumentPropertiesMixin,
+)
 from uipath_langchain.agent.tools.structured_tool_with_output_type import (
     StructuredToolWithOutputType,
 )

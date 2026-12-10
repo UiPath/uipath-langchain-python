@@ -161,9 +161,10 @@ async def _run(factory: UiPathLangGraphRuntimeFactory, *llms: FakeListChatModel)
     runtime = await factory._create_runtime_instance(
         compiled_graph=_graph(*llms), runtime_id="rt", entrypoint="agent"
     )
+    graph_runtime: Any = runtime.delegate.delegate  # type: ignore[attr-defined]
     try:
-        config = runtime.delegate._get_graph_config()  # type: ignore[attr-defined]
-        return await runtime.delegate.graph.ainvoke({"text": "hi"}, config=config)  # type: ignore[attr-defined]
+        config = graph_runtime._get_graph_config()
+        return await graph_runtime.graph.ainvoke({"text": "hi"}, config=config)
     finally:
         await factory.dispose()
 
@@ -266,7 +267,7 @@ class TestSkipClientLlmSpans:
             compiled_graph=_graph(), runtime_id="rt", entrypoint="agent"
         )
         try:
-            config = runtime.delegate._get_graph_config()  # type: ignore[attr-defined]
+            config = runtime.delegate.delegate._get_graph_config()  # type: ignore[attr-defined]
         finally:
             await factory.dispose()
 
@@ -287,7 +288,7 @@ class TestSkipClientLlmSpans:
             compiled_graph=_graph(), runtime_id="rt", entrypoint="agent"
         )
         try:
-            config = runtime.delegate._get_graph_config()  # type: ignore[attr-defined]
+            config = runtime.delegate.delegate._get_graph_config()  # type: ignore[attr-defined]
         finally:
             await local_factory.dispose()
 

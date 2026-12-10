@@ -27,7 +27,7 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
     StructuredToolWithArgumentProperties,
 )
 
-from ..utils import sanitize_tool_name
+from ..utils import sanitize_tool_name, stamp_resource_id
 from .mcp_client import McpClient, SessionInfoFactory
 from .mcp_task_suspension import (
     PollWindowElapsed,
@@ -634,6 +634,7 @@ async def create_mcp_tools_and_clients(
         clients.append(mcpClient)
 
         resource_tools = await create_mcp_tools(resource, mcpClient)
+        stamp_resource_id(resource_tools, resource)
         tools.extend(resource_tools)
         logger.info(
             f"Created {len(resource_tools)} tools for MCP resource '{resource.name}'"

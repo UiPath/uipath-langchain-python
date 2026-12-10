@@ -3,16 +3,18 @@
 Agent checks run as their own LangGraph nodes, so the checks of one stage
 (e.g. agent input) are spread over several nodes, and their container goes
 next to those nodes. LLM and tool checks run inside the model and ``tools``
-nodes, so theirs goes inside them. The first check of a stage starts the
-container; later checks reuse it. ``GuardrailStageCloser`` ends it when something else
-starts beside it or its parent ends, and ``is_exported`` hides the now-empty
-guardrail node spans.
+nodes, so theirs goes inside them. An LLM input check whose action may pause
+the run is the exception: it runs in a node before the model, so its container
+starts beside that node and moves inside the model span when the model starts.
+The first check of a stage starts the container; later checks reuse it.
+``GuardrailStageCloser`` ends it when something else starts beside it or its
+parent ends, and ``is_exported`` hides the now-empty guardrail node spans.
 """
 
 import logging
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -22,7 +24,14 @@ from langgraph.errors import GraphBubbleUp
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, StatusCode
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    Span,
+    SpanContext,
+    SpanKind,
+    StatusCode,
+    TraceFlags,
+)
 from uipath.core.guardrails import GuardrailScope
 from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
@@ -43,6 +52,10 @@ class _Stage(NamedTuple):
 
 _PRE = GuardrailExecutionStage.PRE
 _POST = GuardrailExecutionStage.POST
+
+# LangChain's names for the agent's model node and for a middleware's node before it.
+_MODEL_NODE = "model"
+_BEFORE_MODEL_NODE_SUFFIX = ".before_model"
 
 _STAGES: dict[tuple[GuardrailScope, GuardrailExecutionStage], _Stage] = {
     (GuardrailScope.AGENT, _PRE): _Stage(
@@ -82,9 +95,15 @@ _STAGES: dict[tuple[GuardrailScope, GuardrailExecutionStage], _Stage] = {
 class _Container:
     span: Span
     span_type: str
+    # Started beside a node before the model, to move inside the model span.
+    awaits_model: bool = False
     last_check_end: int = 0  # ns
+    ended: bool = False
 
     def end(self, end_time: int | None) -> None:
+        if self.ended:
+            return
+        self.ended = True
         status = getattr(self.span, "status", None)
         if status is None or status.status_code is StatusCode.UNSET:
             self.span.set_status(StatusCode.OK)
@@ -104,6 +123,8 @@ class _GroupingState:
         # Parent span id -> its open container. One at a time: starting a
         # stage's container ends the other stage's one under the same parent.
         self.containers: dict[int, _Container] = {}
+        # Containers under an ended span, by that span's parent id.
+        self.deferred: dict[int, list[_Container]] = {}
         # Re-entrant: starting a container runs the closer's on_start, which
         # takes it again on the same thread.
         self.lock = threading.RLock()
@@ -115,9 +136,138 @@ class _GroupingState:
 
 _state = _GroupingState()
 
+GuardrailParentResolver = Callable[
+    [GuardrailScope | None, GuardrailExecutionStage | None, str | None, str | None],
+    Span | None,
+]
+"""(scope, stage, tool name, tool call id) -> parent span, or ``None``."""
+
+_parent_resolver: GuardrailParentResolver | None = None
+
+
+def register_guardrail_parent_resolver(
+    resolver: GuardrailParentResolver | None,
+) -> None:
+    """Let the runtime choose where a check's container goes."""
+    global _parent_resolver
+    _parent_resolver = resolver
+
+
+def close_deferred_guardrail_containers(parent: Span) -> None:
+    """End the containers waiting under ``parent``'s ended calls."""
+    _end_deferred(parent.get_span_context().span_id)
+
+
+def _end_deferred(parent_span_id: int) -> None:
+    with _state.lock:
+        waiting = _state.deferred.pop(parent_span_id, [])
+        for container in waiting:
+            call = getattr(container.span, "parent", None)
+            if call is not None and _state.containers.get(call.span_id) is container:
+                del _state.containers[call.span_id]
+    for container in waiting:
+        container.end(container.last_check_end or None)
+
+
+def close_guardrail_container_under(span: Span) -> None:
+    """End the open container under ``span`` now."""
+    with _state.lock:
+        container = _state.containers.pop(span.get_span_context().span_id, None)
+    if container is not None:
+        container.end(time.time_ns())
+
+
+def last_guardrail_check_end_under(span: Span) -> int | None:
+    """When the last check of the open container under ``span`` ended, in ns."""
+    with _state.lock:
+        container = _state.containers.get(span.get_span_context().span_id)
+    return (container.last_check_end or None) if container is not None else None
+
+
 _current_container: ContextVar[Span | None] = ContextVar(
     "uipath_guardrail_container", default=None
 )
+
+# The container an action's check ran in, while the action runs in a later node.
+_checked_container: ContextVar[Span | None] = ContextVar(
+    "uipath_guardrail_checked_container", default=None
+)
+
+
+def checking_container() -> dict[str, str] | None:
+    """Where the running check's container is, to save with its verdict.
+
+    An action that runs in a later node, after a pause, puts its span there,
+    next to the check it acts on.
+    """
+    span = _current_container.get()
+    if span is None:
+        return None
+    context = span.get_span_context()
+    if not _can_group_under(context):
+        return None
+    return {
+        "trace_id": format(context.trace_id, "032x"),
+        "span_id": format(context.span_id, "016x"),
+    }
+
+
+@contextmanager
+def in_checked_container(saved: Mapping[str, Any] | None) -> Generator[None]:
+    """Run an action's checks in the container ``saved``, where its check ran.
+
+    They open no container of their own: it would hold only the action's span,
+    away from the check.
+    """
+    token = _checked_container.set(_saved_container(saved))
+    try:
+        yield
+    finally:
+        _checked_container.reset(token)
+
+
+def checked_container_context() -> otel_context.Context | None:
+    """The context of the container the running action's check ran in, if saved.
+
+    Given explicitly to the action's span: a current span deeper than the saved
+    container, such as a runtime root under a restored span, would otherwise win.
+    """
+    checked = _checked_container.get()
+    return trace.set_span_in_context(checked) if checked is not None else None
+
+
+def _saved_container(saved: Mapping[str, Any] | None) -> Span | None:
+    if not isinstance(saved, Mapping):
+        return None
+    try:
+        context = SpanContext(
+            trace_id=int(saved["trace_id"], 16),
+            span_id=int(saved["span_id"], 16),
+            is_remote=True,
+            trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return NonRecordingSpan(context) if context.is_valid else None
+
+
+# Set while a span starts whose upload ``is_exported`` holds back until it ends:
+# a container that waits for the model, whose parent is final only then, and a
+# span that ends as soon as it starts, whose upload at its start could land
+# after the one at its end.
+_held_until_end: ContextVar[bool] = ContextVar(
+    "uipath_guardrail_held_until_end", default=False
+)
+
+
+@contextmanager
+def held_until_end() -> Generator[None]:
+    """Upload the spans started inside only when they end."""
+    token = _held_until_end.set(True)
+    try:
+        yield
+    finally:
+        _held_until_end.reset(token)
 
 
 def enable_guardrail_grouping(
@@ -148,6 +298,16 @@ def register_guardrail_node(
     guardrails_in_use()
 
 
+def is_guardrail_node(node_name: str) -> bool:
+    """Whether ``node_name`` is the node of a guardrail hook."""
+    return node_name in _state.guardrail_nodes
+
+
+#: The private state key where guardrails keep their verdicts and the tool results
+#: held for review; content no reviewer approved, so a host doesn't show it.
+GUARDRAIL_STATE_KEY = "uipath_guardrail_output_actions"
+
+
 def _activate() -> None:
     """Attach a closer to the offered trace manager if guardrails are in use."""
     with _state.lock:
@@ -165,14 +325,28 @@ def guardrail_stage(
     stage: GuardrailExecutionStage | None,
     *,
     beside_node: bool = False,
+    component: str | None = None,
+    call_id: str | None = None,
 ) -> Generator[None]:
     """Run one check inside its stage's shared container.
 
     ``beside_node`` puts an LLM check's container beside its node, as an agent
-    check's: the node after the model, where an output's action runs, is hidden.
+    check's: the nodes around the model, where an input is checked and an
+    output's action runs, are hidden. An input's container then moves inside
+    the model span when the model starts.
+
+    An action acting on a check saved before a pause uses the check's container.
     """
+    checked = _checked_container.get()
+    if checked is not None:
+        token = _current_container.set(checked)
+        try:
+            yield
+        finally:
+            _current_container.reset(token)
+        return
     try:
-        container = _shared_container(scope, stage, beside_node)
+        container = _shared_container(scope, stage, beside_node, component, call_id)
     except Exception:
         logger.warning("Could not group a guardrail check", exc_info=True)
         container = None
@@ -207,16 +381,47 @@ def _shared_container(
     scope: GuardrailScope | None,
     stage: GuardrailExecutionStage | None,
     beside_node: bool = False,
+    component: str | None = None,
+    call_id: str | None = None,
 ) -> _Container | None:
     """Get the stage's open container, or start one. ``None`` if not grouped."""
     stage_spans = _STAGES.get((scope, stage))  # type: ignore[arg-type]
     if not _state.enabled or stage_spans is None:
         return None
-    place = _container_place(scope, beside_node)
+    resolved = _resolved_place(scope, stage, component, call_id)
+    place = resolved or _container_place(scope, beside_node)
     if place is None:
         return None
     node, parent = place
-    return _open_container(stage_spans, parent, node)
+    awaits_model = (
+        resolved is None
+        and beside_node
+        and (scope, stage) == (GuardrailScope.LLM, _PRE)
+    )
+    container = _open_container(stage_spans, parent, node, awaits_model=awaits_model)
+    grandparent = getattr(node, "parent", None)
+    if resolved is not None and not node.is_recording() and grandparent is not None:
+        with _state.lock:
+            waiting = _state.deferred.setdefault(grandparent.span_id, [])
+            if container not in waiting:
+                waiting.append(container)
+    return container
+
+
+def _resolved_place(
+    scope: GuardrailScope | None,
+    stage: GuardrailExecutionStage | None,
+    component: str | None,
+    call_id: str | None,
+) -> tuple[Span, SpanContext] | None:
+    """The runtime's choice of parent, if any."""
+    if _parent_resolver is None:
+        return None
+    span = _parent_resolver(scope, stage, component, call_id)
+    if span is None:
+        return None
+    parent = span.get_span_context()
+    return (span, parent) if _can_group_under(parent) else None
 
 
 def _container_place(
@@ -239,7 +444,9 @@ def _container_place(
     return node, parent
 
 
-def _open_container(stage: _Stage, parent: SpanContext, node: Span) -> _Container:
+def _open_container(
+    stage: _Stage, parent: SpanContext, node: Span, *, awaits_model: bool = False
+) -> _Container:
     """Reuse ``stage``'s open container under ``parent``, or start it there.
 
     Starting it ends the other stage's container under the same parent, even if
@@ -252,12 +459,16 @@ def _open_container(stage: _Stage, parent: SpanContext, node: Span) -> _Containe
         # Out while the new one starts, so the closer doesn't end it under the
         # lock; back in if the start fails.
         _state.containers.pop(parent.span_id, None)
+        token = _held_until_end.set(awaits_model)
         try:
             container = _start_container(stage, parent, node)
+            container.awaits_model = awaits_model
         except Exception:
             if previous is not None:
                 _state.containers[parent.span_id] = previous
             raise
+        finally:
+            _held_until_end.reset(token)
         _state.containers[parent.span_id] = container
     if previous is not None:
         previous.end(getattr(container.span, "start_time", None))
@@ -286,8 +497,25 @@ def _start_container(stage: _Stage, parent: SpanContext, node: Span) -> _Contain
     return _Container(span, stage.span_type)
 
 
+def _move_inside(container: _Container, model: ReadableSpan) -> bool:
+    """Make ``model`` the open container's parent. ``False`` if it can't be moved.
+
+    The parent is read when a span is exported. The container was not uploaded
+    when it started (see ``is_exported``), so it only ever shows in its place.
+    """
+    span = container.span
+    if not isinstance(span, ReadableSpan) or model.context is None:
+        return False
+    span._parent = model.context
+    container.awaits_model = False
+    return True
+
+
 class GuardrailStageCloser(SpanProcessor):
-    """End a container when a non-guardrail sibling starts or its parent ends."""
+    """End a container when a non-guardrail sibling starts or its parent ends.
+
+    A container that waits for the model moves inside the model span instead.
+    """
 
     def __init__(self, trace_manager: Any = None) -> None:
         self.trace_manager = trace_manager
@@ -297,6 +525,8 @@ class GuardrailStageCloser(SpanProcessor):
     ) -> None:
         if not _state.containers or span.parent is None:
             return
+        if span.kind is SpanKind.CLIENT:
+            return
         with _state.lock:
             container = _state.containers.get(span.parent.span_id)
             # A guardrail node of the same stage joins the container; anything
@@ -305,10 +535,20 @@ class GuardrailStageCloser(SpanProcessor):
                 span.name
             ):
                 return
+            if container.awaits_model:
+                if span.name.endswith(_BEFORE_MODEL_NODE_SUFFIX):
+                    return  # another middleware's node before the same model call
+                if span.name == _MODEL_NODE and _move_inside(container, span):
+                    # Open until the model runs: checks inside the node join it.
+                    del _state.containers[span.parent.span_id]
+                    _state.containers[span.context.span_id] = container
+                    return
             del _state.containers[span.parent.span_id]
         container.end(span.start_time)
 
     def on_end(self, span: ReadableSpan) -> None:
+        if span.context is not None and _state.deferred:
+            _end_deferred(span.context.span_id)
         if not _state.containers or span.context is None:
             return
         with _state.lock:
@@ -325,13 +565,25 @@ class GuardrailStageCloser(SpanProcessor):
             if _state.trace_manager is self.trace_manager:
                 _state.trace_manager = None
             still_open = list(_state.containers.values())
+            still_open += [
+                c
+                for waiting in _state.deferred.values()
+                for c in waiting
+                if c not in still_open
+            ]
             _state.containers.clear()
+            _state.deferred.clear()
         for container in still_open:
             container.end(None)
 
 
 def is_exported(span: ReadableSpan) -> bool:
-    """Hide guardrail node spans. Decided by name: a span uploads when it starts."""
+    """Hide guardrail node spans. Decided by name: a span uploads when it starts.
+
+    A span started ``held_until_end`` is held back at its start only.
+    """
+    if _held_until_end.get():
+        return False
     if not _state.enabled or span.name not in _state.guardrail_nodes:
         return True
     if not _can_group_under(span.parent):

@@ -19,7 +19,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
-from uipath.platform.guardrails import GuardrailScope
+from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 from uipath.platform.guardrails.guardrails import (
@@ -43,6 +43,12 @@ def _hook_names(middleware: Iterable[Any]) -> list[str]:
     return [inst.name for inst in middleware]
 
 
+def _built_in(middleware: Any) -> BuiltInValidatorGuardrail:
+    guardrail = middleware._guardrail
+    assert isinstance(guardrail, BuiltInValidatorGuardrail)
+    return guardrail
+
+
 def _byo(**overrides: Any) -> UiPathByoGuardrailMiddleware:
     kwargs: dict[str, Any] = {
         "validator_name": _VALIDATOR_NAME,
@@ -58,11 +64,11 @@ class TestByoGuardrailConstruction:
 
     def test_guardrail_uses_byo_sentinel_validator_type(self) -> None:
         middleware = _byo()
-        assert middleware._guardrail.validator_type == BYO_VALIDATOR_TYPE
+        assert _built_in(middleware).validator_type == BYO_VALIDATOR_TYPE
 
     def test_guardrail_carries_validator_name(self) -> None:
         middleware = _byo()
-        assert middleware._guardrail.byo_validator_name == _VALIDATOR_NAME
+        assert _built_in(middleware).byo_validator_name == _VALIDATOR_NAME
 
     def test_aliases_serialize_for_the_wire(self) -> None:
         middleware = _byo()
@@ -80,11 +86,11 @@ class TestByoGuardrailConstruction:
             parameter_type="number", id="threshold", value=0.7
         )
         middleware = _byo(validator_parameters=[parameter])
-        assert middleware._guardrail.validator_parameters == [parameter]
+        assert _built_in(middleware).validator_parameters == [parameter]
 
     def test_validator_parameters_default_empty(self) -> None:
         middleware = _byo()
-        assert middleware._guardrail.validator_parameters == []
+        assert _built_in(middleware).validator_parameters == []
 
     def test_default_name_and_description_include_validator_name(self) -> None:
         middleware = _byo()

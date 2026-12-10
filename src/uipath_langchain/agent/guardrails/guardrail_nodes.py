@@ -35,6 +35,11 @@ from uipath_langchain.agent.guardrails.utils import (
     _extract_tools_args_from_message,
     current_tool_call_args,
     get_message_content,
+    llm_payload,
+)
+from uipath_langchain.agent.messages.guardrail_payloads import (
+    NO_TEXT_PLACEHOLDER,
+    payload_text,
 )
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
 
@@ -45,6 +50,10 @@ from ..exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+_NOTHING_TO_CHECK = GuardrailValidationResult(
+    result=GuardrailValidationResultType.PASSED, reason=""
+)
 
 
 def _evaluate_deterministic_guardrail(
@@ -131,6 +140,14 @@ async def _evaluate_builtin_guardrail(
         # must never fail the run, so evaluate the text alone.
         if not attachments or exc.status_code != 400:
             raise
+        if text == NO_TEXT_PLACEHOLDER:
+            raise AgentRuntimeError(
+                code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+                title="The guardrail could not check the files",
+                detail=f"Guardrail '{guardrail.name}': the service rejected the "
+                "files, and there is no text to check without them.",
+                category=UiPathErrorCategory.USER,
+            ) from exc
         logger.warning(
             "Guardrail '%s' rejected the attachment references (HTTP 400); "
             "re-evaluating without attachments.",
@@ -293,6 +310,7 @@ def _create_guardrail_node(
     termination_mode: GuardrailTerminationMode | None = None,
     attachment_source: AttachmentSource | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    skip_without_content: bool = False,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
     """Private factory for guardrail evaluation nodes.
 
@@ -302,7 +320,9 @@ def _create_guardrail_node(
 
     ``attachment_source`` picks the files a built-in guardrail inspects; see
     :func:`_resolve_attachments`. ``enforcement_context`` is sent with a built-in
-    check for the service's evaluation span.
+    check for the service's evaluation span. With ``skip_without_content`` a
+    built-in check with neither text nor files passes without an evaluation, and
+    one with files but no text evaluates ``NO_TEXT_PLACEHOLDER``.
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
@@ -347,14 +367,19 @@ def _create_guardrail_node(
             elif isinstance(guardrail, BuiltInValidatorGuardrail):
                 # Generate and store payload for observability
                 payload = payload_generator(state)
+                attachments = await _resolve_attachments(
+                    state, guardrail, attachment_source
+                )
+                if skip_without_content and not payload:
+                    if not attachments:
+                        return _create_validation_command(
+                            _NOTHING_TO_CHECK, success_node, failure_node
+                        )
+                    payload = NO_TEXT_PLACEHOLDER
                 if execution_stage == ExecutionStage.PRE_EXECUTION:
                     metadata["payload"]["input"] = payload
                 else:
                     metadata["payload"]["output"] = payload
-
-                attachments = await _resolve_attachments(
-                    state, guardrail, attachment_source
-                )
 
                 result, attachments = await _evaluate_builtin_guardrail(
                     guardrail,
@@ -410,13 +435,8 @@ def create_llm_guardrail_node(
     enforcement_context: GuardrailEnforcementContext | None = None,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
-        if not state.messages:
-            return ""
-        match execution_stage:
-            case ExecutionStage.PRE_EXECUTION:
-                return get_message_content(state.messages[-1])
-            case ExecutionStage.POST_EXECUTION:
-                return json.dumps(_extract_tools_args_from_message(state.messages[-1]))
+        payload = llm_payload(state.messages, execution_stage)
+        return payload_text(payload) if payload else ""
 
     def _tool_call_args(state: AgentGuardrailsGraphState) -> Any:
         if not state.messages:
@@ -437,6 +457,7 @@ def create_llm_guardrail_node(
             else None
         ),
         enforcement_context=enforcement_context,
+        skip_without_content=True,
     )
 
 

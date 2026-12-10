@@ -1,18 +1,26 @@
 """The advanced agent loop honors the configured iteration budget."""
 
 import asyncio
-from collections.abc import Iterator
-from typing import Any
+import operator
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from itertools import chain
+from typing import Annotated, Any, NotRequired, get_type_hints
 from unittest.mock import MagicMock, patch
 
 import pytest
+from langchain.agents.middleware import AgentMiddleware, AgentState
+from langchain.agents.middleware.types import ModelResponse, PrivateStateAttr
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import tool
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool, tool
+from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 from uipath.agent.models.agent import AdvancedAgentBuiltInToolSettings
 from uipath.runtime.errors import UiPathErrorCategory
@@ -23,6 +31,7 @@ from uipath_langchain.agent.advanced.agent import (
     _MaxIterationsMiddleware,
     _SubagentIterationsMiddleware,
     _with_subagent_spend,
+    create_advanced_agent,
     create_advanced_agent_graph,
     create_conversational_advanced_agent_graph,
 )
@@ -85,10 +94,13 @@ def _autonomous_graph(
     model: BaseChatModel,
     max_iterations: int | None,
     built_in_tools: ResolvedBuiltInTools | None = None,
+    *,
+    tools: Sequence[BaseTool] = (ping,),
+    checkpointer: InMemorySaver | None = None,
 ) -> Any:
     return create_advanced_agent_graph(
         model=model,
-        tools=[ping],
+        tools=tools,
         system_prompt="sys",
         backend=None,
         response_format=None,
@@ -97,7 +109,7 @@ def _autonomous_graph(
         build_user_message=lambda args: args.get("task", ""),
         max_iterations=max_iterations,
         built_in_tools=built_in_tools,
-    ).compile()
+    ).compile(checkpointer=checkpointer)
 
 
 @pytest.mark.asyncio
@@ -286,22 +298,6 @@ async def test_each_exchange_gets_a_fresh_subagent_budget() -> None:
     assert len(model.calls) == 6
 
 
-def test_running_subagents_are_forgotten_once_their_task_ends() -> None:
-    budget = _IterationBudget(max_iterations=5)
-    with patch(
-        "uipath_langchain.agent.advanced.agent.get_config",
-        return_value={"configurable": {"thread_id": "t"}},
-    ):
-        budget.start_task(spent=1)
-        budget.start_task(spent=1)
-        budget.spend_subagent()
-        assert budget.finish_task() == 1
-        budget.spend_subagent()
-        assert budget.finish_task() == 1
-
-    assert budget._running == {}
-
-
 def test_sync_hooks_share_the_budget() -> None:
     """The sync hooks charge the same budget as the async ones."""
     budget = _IterationBudget(max_iterations=3)
@@ -311,10 +307,17 @@ def test_sync_hooks_share_the_budget() -> None:
     answer = ToolMessage(content="done", tool_call_id="t1")
 
     def run_subagent(request: Any) -> ToolMessage:
-        subagent.wrap_model_call(MagicMock(), lambda _: MagicMock())
-        subagent.wrap_model_call(MagicMock(), lambda _: MagicMock())
+        model_response = ModelResponse(result=[AIMessage("done")])
+        first = subagent.wrap_model_call(MagicMock(state={}), lambda _: model_response)
+        assert first.command is not None
+        second = subagent.wrap_model_call(
+            MagicMock(state=first.command.update), lambda _: model_response
+        )
+        assert second.command is not None
         with pytest.raises(AgentRuntimeError):
-            subagent.wrap_model_call(MagicMock(), lambda _: MagicMock())
+            subagent.wrap_model_call(
+                MagicMock(state=second.command.update), lambda _: model_response
+            )
         return answer
 
     with patch(
@@ -334,15 +337,43 @@ def test_sync_hooks_share_the_budget() -> None:
     assert budget._running == {}
 
 
-def test_a_subagent_outside_a_task_call_is_not_charged() -> None:
-    budget = _IterationBudget(max_iterations=1)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_a_subagent_retry_spends_the_turn_budget(use_async: bool) -> None:
+    """A model call that returns a stalled reply and its retry spends two calls."""
+    budget = _IterationBudget(max_iterations=3)
+    main = _MaxIterationsMiddleware(budget)
+    subagent = _SubagentIterationsMiddleware(budget)
+    state = {"messages": [HumanMessage("delegate"), AIMessage("", id="a1")]}
+    answer = ToolMessage(content="done", tool_call_id="t1")
+    stalled_then_retried = ModelResponse(
+        result=[AIMessage("thinking aloud"), AIMessage("done")]
+    )
+
+    def call(request_state: Any) -> Any:
+        request = MagicMock(state=request_state)
+        if use_async:
+
+            async def handler(_: Any) -> ModelResponse[Any]:
+                return stalled_then_retried
+
+            return asyncio.run(subagent.awrap_model_call(request, handler))
+        return subagent.wrap_model_call(request, lambda _: stalled_then_retried)
+
+    def run_subagent(request: Any) -> ToolMessage:
+        first = call({})
+        assert first.command is not None
+        with pytest.raises(AgentRuntimeError):
+            call(first.command.update)
+        return answer
+
     with patch(
         "uipath_langchain.agent.advanced.agent.get_config",
         return_value={"configurable": {"thread_id": "t"}},
     ):
-        budget.spend_subagent()
+        task_request = MagicMock(tool_call={"name": "task"}, state=state)
+        result = main.wrap_tool_call(task_request, run_subagent)
 
-    assert budget._running == {}
+    assert result == Command(update={"messages": [answer], _SUBAGENT_ITERATIONS_KEY: 2})
 
 
 def test_subagent_spend_rides_on_any_task_result() -> None:
@@ -354,3 +385,309 @@ def test_subagent_spend_rides_on_any_task_result() -> None:
     )
     with_list_update: Command[Any] = Command(update=[("messages", [message])])
     assert _with_subagent_spend(with_list_update, 2) is with_list_update
+
+
+def test_parallel_state_updates_sum_subagent_iterations() -> None:
+    schema = _MaxIterationsMiddleware(_IterationBudget(5)).state_schema
+    builder = StateGraph(schema)
+    builder.add_node("first", lambda state: {_SUBAGENT_ITERATIONS_KEY: 2})
+    builder.add_node("second", lambda state: {_SUBAGENT_ITERATIONS_KEY: 3})
+    builder.add_edge(START, "first")
+    builder.add_edge(START, "second")
+
+    result = builder.compile().invoke({"messages": []})
+
+    assert result[_SUBAGENT_ITERATIONS_KEY] == 5
+
+
+def _delegate(*task_ids: str) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "task",
+                "id": task_id,
+                "args": {"description": task_id, "subagent_type": "general-purpose"},
+            }
+            for task_id in task_ids
+        ],
+    )
+
+
+class _RecordSpend(AgentMiddleware[AgentState[Any], Any]):
+    def __init__(self) -> None:
+        self.totals: list[int | None] = []
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        self.totals.append(request.state.get(_SUBAGENT_ITERATIONS_KEY))
+        return await handler(request)
+
+
+@pytest.mark.asyncio
+async def test_parallel_tasks_both_report_to_the_main_agent() -> None:
+    model = _ToolCallingFakeModel(
+        messages=iter([_delegate("first", "second"), "done", "done", "final answer"])
+    )
+    main = _RecordSpend()
+    graph = create_advanced_agent(model, max_iterations=5, middleware=[main])
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]})
+
+    tasks = [
+        message.tool_call_id
+        for message in result["messages"]
+        if isinstance(message, ToolMessage) and message.name == "task"
+    ]
+    assert sorted(tasks) == ["first", "second"]
+    assert main.totals[1:] == [2]
+    assert result["messages"][-1].content == "final answer"
+    assert isinstance(graph.channels[_SUBAGENT_ITERATIONS_KEY], BinaryOperatorAggregate)
+
+
+@pytest.mark.asyncio
+async def test_parallel_tasks_with_staggered_model_calls_sum_to_three() -> None:
+    first_returned = asyncio.Event()
+
+    class SignalFirstTask(AgentMiddleware[AgentState[Any], Any]):
+        async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            result = await handler(request)
+            if request.tool_call["id"] == "first":
+                first_returned.set()
+            return result
+
+    class WaitForFirstTask(AgentMiddleware[AgentState[Any], Any]):
+        async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+            if request.messages[-1].content == "second":
+                await first_returned.wait()
+            return await handler(request)
+
+    call_ping = AIMessage(
+        content="", tool_calls=[{"name": "ping", "id": "echo", "args": {"value": "x"}}]
+    )
+    model = _ToolCallingFakeModel(
+        messages=iter(
+            [
+                _delegate("first", "second"),
+                "first result",
+                call_ping,
+                "second result",
+                "final answer",
+            ]
+        )
+    )
+    graph = create_advanced_agent(
+        model,
+        tools=[ping],
+        max_iterations=5,
+        middleware=[SignalFirstTask()],
+        subagent_middleware=[WaitForFirstTask()],
+    )
+
+    async with asyncio.timeout(10):
+        states = [
+            state
+            async for state in graph.astream(
+                {"messages": [HumanMessage("delegate")]}, stream_mode="values"
+            )
+        ]
+
+    assert states[-1][_SUBAGENT_ITERATIONS_KEY] == 3
+    assert states[-1]["messages"][-1].content == "final answer"
+
+
+def _sequential_delegations() -> Iterator[AIMessage]:
+    yield _delegate("first")
+    yield AIMessage("first result")
+    yield _delegate("second")
+    yield AIMessage("second result")
+
+
+@pytest.mark.asyncio
+async def test_sequential_tasks_accumulate_in_main_model_requests() -> None:
+    model = _ToolCallingFakeModel(
+        messages=chain(_sequential_delegations(), [AIMessage("final answer")])
+    )
+    main = _RecordSpend()
+    graph = create_advanced_agent(model, max_iterations=5, middleware=[main])
+
+    await graph.ainvoke({"messages": [HumanMessage("delegate")]})
+
+    assert main.totals[1:] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_sequential_tasks_count_toward_the_autonomous_budget() -> None:
+    calls: list[int] = []
+
+    def messages() -> Iterator[AIMessage]:
+        for response in _sequential_delegations():
+            calls.append(len(calls) + 1)
+            yield response
+        yield from _ping_forever(calls)
+
+    graph = _autonomous_graph(
+        _ToolCallingFakeModel(messages=messages()), max_iterations=5
+    )
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await graph.ainvoke({"task": "delegate"}, {"recursion_limit": 100})
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
+    assert len(calls) == 5
+
+
+class _SubagentSpendState(AgentState[Any]):
+    uipath__subagent_iterations: NotRequired[int]
+
+
+class _RecordSubagentSpend(_RecordSpend):
+    state_schema = _SubagentSpendState
+
+
+@pytest.mark.asyncio
+async def test_second_subagent_cannot_see_main_agent_spend() -> None:
+    model = _ToolCallingFakeModel(
+        messages=chain(_sequential_delegations(), [AIMessage("final answer")])
+    )
+    main = _RecordSpend()
+    subagent = _RecordSubagentSpend()
+    graph = create_advanced_agent(
+        model, max_iterations=5, middleware=[main], subagent_middleware=[subagent]
+    )
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]})
+
+    assert main.totals[1] == 1
+    assert subagent.totals == [None, None]
+    assert _SUBAGENT_ITERATIONS_KEY not in result
+
+
+def test_subagent_spend_is_private_in_public_schemas() -> None:
+    schema = _MaxIterationsMiddleware(_IterationBudget(5)).state_schema
+    annotation = get_type_hints(schema, include_extras=True)[_SUBAGENT_ITERATIONS_KEY]
+    graph = create_advanced_agent(
+        _ToolCallingFakeModel(messages=iter([])), max_iterations=5
+    )
+
+    assert _SUBAGENT_ITERATIONS_KEY not in graph.get_input_jsonschema()["properties"]
+    assert _SUBAGENT_ITERATIONS_KEY not in graph.get_output_jsonschema()["properties"]
+    assert annotation == NotRequired[Annotated[int, PrivateStateAttr, operator.add]]
+
+
+@tool
+def ask() -> str:
+    """Ask for approval before continuing."""
+    return interrupt("continue?")
+
+
+def _ping_call(number: int) -> AIMessage:
+    return AIMessage(
+        "", tool_calls=[{"name": "ping", "args": {"value": "x"}, "id": f"p{number}"}]
+    )
+
+
+class _TaskScriptModel(_ToolCallingFakeModel):
+    """Select each task's next response from its checkpointed message history."""
+
+    scripts: dict[str, list[AIMessage]]
+    calls: list[str] = []
+
+    def _generate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        task = next(m.text for m in reversed(messages) if isinstance(m, HumanMessage))
+        self.calls.append(task)
+        index = sum(isinstance(m, AIMessage) for m in messages)
+        script = self.scripts[task]
+        response = script[index] if index < len(script) else _ping_call(index + 1)
+        return ChatResult(generations=[ChatGeneration(message=response)])
+
+
+def _sibling_graph(saver: InMemorySaver) -> tuple[Any, _TaskScriptModel]:
+    model = _TaskScriptModel(
+        messages=iter([]),
+        scripts={
+            "delegate": [_delegate("Y", "X")],
+            "Y": [*(_ping_call(n) for n in range(1, 6)), AIMessage("Y done")],
+            "X": [AIMessage("", tool_calls=[{"name": "ask", "args": {}, "id": "a"}])],
+        },
+    )
+    return _autonomous_graph(model, 10, tools=[ping, ask], checkpointer=saver), model
+
+
+_TURN: RunnableConfig = {"recursion_limit": 100, "configurable": {"thread_id": "t"}}
+
+
+async def _suspend_siblings(saver: InMemorySaver) -> tuple[Any, _TaskScriptModel]:
+    graph, model = _sibling_graph(saver)
+    result = await graph.ainvoke({"task": "delegate"}, _TURN)
+    assert [i.value for i in result["__interrupt__"]] == ["continue?"]
+    assert Counter(model.calls) == {"delegate": 1, "X": 1, "Y": 6}
+    return graph, model
+
+
+@pytest.mark.asyncio
+async def test_resumed_turn_keeps_the_spend_of_parallel_subagents() -> None:
+    saver = InMemorySaver()
+    _, first_model = await _suspend_siblings(saver)
+    resumed, model = _sibling_graph(saver)
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await resumed.ainvoke(Command(resume="yes"), _TURN)
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
+    assert model.calls == ["X", "X"]
+    assert len(first_model.calls) + len(model.calls) == 10
+
+
+@pytest.mark.asyncio
+async def test_a_paused_sibling_keeps_the_finished_siblings_spend() -> None:
+    graph, _ = await _suspend_siblings(InMemorySaver())
+
+    (inner,) = (await graph.aget_state(_TURN, subgraphs=True)).tasks
+
+    assert inner.state.values[_SUBAGENT_ITERATIONS_KEY] == 6
+
+
+@pytest.mark.asyncio
+async def test_resume_after_a_subagent_answer_still_charges_its_call() -> None:
+    class ReviewAnswer(AgentMiddleware[AgentState[Any], Any]):
+        def after_model(self, state: AgentState[Any], runtime: Any) -> None:
+            interrupt(state["messages"][-1].content)
+
+    saver = InMemorySaver()
+
+    def build() -> tuple[Any, _TaskScriptModel]:
+        model = _TaskScriptModel(
+            messages=iter([]),
+            scripts={
+                "delegate": [_delegate("first"), _delegate("second")],
+                "first": [AIMessage("first answer")],
+            },
+        )
+        graph = create_advanced_agent(
+            model,
+            max_iterations=3,
+            subagents=[
+                {
+                    "name": "general-purpose",
+                    "description": "Answer the delegated request.",
+                    "system_prompt": "Answer the request.",
+                    "middleware": [ReviewAnswer()],
+                }
+            ],
+        )
+        graph.checkpointer = saver
+        return graph, model
+
+    graph, first_model = build()
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+    assert [i.value for i in result["__interrupt__"]] == ["first answer"]
+    assert first_model.calls == ["delegate", "first"]
+
+    resumed, model = build()
+    with pytest.raises(AgentRuntimeError) as error:
+        await resumed.ainvoke(Command(resume="approved"), _TURN)
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
+    assert model.calls == ["delegate"]

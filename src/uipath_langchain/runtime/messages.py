@@ -77,6 +77,7 @@ class UiPathChatMessagesMapper:
         self.client_side_tools: dict[str, ClientSideToolInfo] = {}
         # Process tools the client runs on the user's local robot this exchange, by tool name.
         self.local_robot_processes: dict[str, LocalRobotProcess] = {}
+        self.registered_tool_names: frozenset[str] = frozenset()
         self.seen_message_ids: set[str] = set()
         self._attachment_metadata: dict[str, dict[str, str]] = {}
         self._storage_lock = asyncio.Lock()
@@ -243,9 +244,20 @@ class UiPathChatMessagesMapper:
                 tool_calls: list[ToolCall] = []
                 tool_messages: list[ToolMessage] = []
                 if uipath_message.tool_calls:
+                    from uipath_langchain.agent.tools.utils import (
+                        to_replayable_tool_name,
+                    )
+
                     for uipath_tool_call in uipath_message.tool_calls:
+                        replay_name = (
+                            uipath_tool_call.name
+                            if uipath_tool_call.name in self.registered_tool_names
+                            else to_replayable_tool_name(
+                                uipath_tool_call.name, self.registered_tool_names
+                            )
+                        )
                         tool_call = ToolCall(
-                            name=uipath_tool_call.name.replace(" ", "_"),
+                            name=replay_name,
                             args=uipath_tool_call.input or {},
                             id=uipath_tool_call.tool_call_id,
                         )

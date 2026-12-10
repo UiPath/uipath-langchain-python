@@ -67,7 +67,7 @@ from uipath_langchain._utils import get_execution_folder_path
 from uipath_langchain._utils.durable_interrupt import SUSPENDS_RUN
 from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.tools.tool_node import ToolWrapperReturnType
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
 from .a2a_tool import (
@@ -971,6 +971,7 @@ def create_conversational_agent_tools_and_clients(
             protocol_version,
         )
         tool = _create_conversational_agent_tool(resource, a2a_client, agent_card)
+        stamp_resource_id([tool], resource)
         if (
             is_conversational
             and resource.properties.require_conversational_confirmation

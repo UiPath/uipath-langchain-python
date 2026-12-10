@@ -1,10 +1,18 @@
 """Tests for BaseUiPathStructuredTool to ensure it stays in sync with StructuredTool."""
 
+import ast
+from hashlib import sha256
+from inspect import getsource
+from textwrap import dedent
 from types import CodeType
+from typing import Annotated, Any
 
 import pytest
-from langchain_core.tools import StructuredTool
-from pydantic import BaseModel
+from langchain_core.callbacks import AsyncCallbackManager, CallbackManager
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool, InjectedToolArg, StructuredTool
+from pydantic import BaseModel, Field
+from pydantic import create_model as create_pydantic_model
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import (
@@ -116,6 +124,30 @@ def test_arun_implementation_matches_structured_tool():
         raise AssertionError(msg + str(e)) from e
 
 
+def test_upstream_tool_call_schema_has_not_drifted() -> None:
+    """Pin the getter's implementation across the supported Python versions."""
+    drift_message = (
+        "LangChain's BaseTool.tool_call_schema changed. Compare the upstream getter "
+        "with BaseUiPathStructuredTool.tool_call_schema and review the field filtering "
+        "and cache behavior before updating this fingerprint."
+    )
+    schema_property = vars(BaseTool).get("tool_call_schema")
+    assert isinstance(schema_property, property) and schema_property.fget is not None, (
+        drift_message
+    )
+    definition = ast.parse(dedent(getsource(schema_property.fget))).body[0]
+    assert isinstance(definition, ast.FunctionDef), drift_message
+    body = (
+        definition.body[1:]
+        if ast.get_docstring(definition) is not None
+        else definition.body
+    )
+    fingerprint = sha256(ast.unparse(ast.Module(body, [])).encode()).hexdigest()
+
+    expected = "4e9409ce21a061dd074faa9960d05d2d58165d320b2865ba4a430e386ebba4b4"
+    assert fingerprint == expected, drift_message
+
+
 def test_function_with_self_parameter():
     """Verify that a function with 'self' parameter can be invoked without conflicts."""
 
@@ -136,6 +168,70 @@ def test_function_with_self_parameter():
 
     result = tool.invoke({"self": "test", "value": 42})
     assert result == "test:42"
+
+
+class _ValueArgs(BaseModel):
+    value: int
+
+
+def test_function_receives_callbacks_when_it_declares_them():
+    def my_function(value: int, callbacks: Any = None) -> bool:
+        return isinstance(callbacks, CallbackManager)
+
+    tool = BaseUiPathStructuredTool(
+        func=my_function,
+        name="callbacks_tool",
+        description="Tool taking callbacks",
+        args_schema=_ValueArgs,
+    )
+
+    assert tool.invoke({"value": 1}) is True
+
+
+@pytest.mark.asyncio
+async def test_coroutine_receives_callbacks_when_it_declares_them():
+    async def my_coroutine(value: int, callbacks: Any = None) -> bool:
+        return isinstance(callbacks, AsyncCallbackManager)
+
+    tool = BaseUiPathStructuredTool(
+        coroutine=my_coroutine,
+        name="callbacks_tool_async",
+        description="Async tool taking callbacks",
+        args_schema=_ValueArgs,
+    )
+
+    assert await tool.ainvoke({"value": 1}) is True
+
+
+def test_function_receives_the_runnable_config():
+    def my_function(value: int, config: RunnableConfig) -> Any:
+        return config["metadata"]["run"]
+
+    tool = BaseUiPathStructuredTool(
+        func=my_function,
+        name="config_tool",
+        description="Tool taking the config",
+        args_schema=_ValueArgs,
+    )
+
+    assert tool.invoke({"value": 1}, config={"metadata": {"run": "r-1"}}) == "r-1"
+
+
+@pytest.mark.asyncio
+async def test_coroutine_receives_the_runnable_config():
+    async def my_coroutine(value: int, config: RunnableConfig) -> Any:
+        return config["metadata"]["run"]
+
+    tool = BaseUiPathStructuredTool(
+        coroutine=my_coroutine,
+        name="config_tool_async",
+        description="Async tool taking the config",
+        args_schema=_ValueArgs,
+    )
+
+    result = await tool.ainvoke({"value": 1}, config={"metadata": {"run": "r-2"}})
+
+    assert result == "r-2"
 
 
 async def _noop_coroutine(**kwargs: object) -> dict[str, object]:
@@ -172,6 +268,77 @@ def test_tool_call_schema_preserves_reserved_name_aliases():
     )
     properties = tool_call_schema.model_json_schema()["properties"]
     assert set(properties) == {"schema", "json"}
+
+
+def test_tool_call_schema_restores_omitted_fields_and_caches_the_result() -> None:
+    class Args(BaseModel):
+        destination: str = Field(
+            validation_alias="destination_address",
+            serialization_alias="destination-output",
+            examples=["example"],
+        )
+        reply_to: str = Field(default_factory=lambda data: data["destination"])
+        injected: Annotated[str, InjectedToolArg]
+
+    input_schema = create_pydantic_model(  # type: ignore[call-overload]
+        "ArgsWithHiddenInjection",
+        __base__=Args,
+        **{"runtime-only": (Annotated[str, InjectedToolArg], "runtime")},
+    )
+    tool = BaseUiPathStructuredTool(
+        coroutine=_noop_coroutine,
+        name="send",
+        description="Send a message",
+        args_schema=input_schema,
+    )
+
+    schema = tool.tool_call_schema
+    assert isinstance(schema, type) and issubclass(schema, BaseModel)
+    instance = schema.model_validate({"destination_address": "example"})
+    assert instance.model_dump() == {
+        "destination-output": "example",
+        "reply_to": "example",
+    }
+    assert schema.model_validate({"destination": "example"}) == instance
+    assert schema.model_json_schema()["properties"] == {
+        "destination_address": {
+            "examples": ["example"],
+            "title": "Destination Address",
+            "type": "string",
+        },
+        "reply_to": {"title": "Reply To", "type": "string"},
+    }
+    assert schema.model_json_schema()["required"] == ["destination_address"]
+    assert set(schema.model_json_schema(mode="serialization")["properties"]) == {
+        "destination-output",
+        "reply_to",
+    }
+    assert tool.tool_call_schema is schema
+    assert schema.model_json_schema() is schema.model_json_schema()
+
+    renamed = tool.model_copy(update={"name": "forward"})
+    assert renamed.tool_call_schema is not schema
+    tool.args_schema = Args
+    assert tool.tool_call_schema is not schema
+    assert tool.tool_call_schema is not renamed.tool_call_schema
+
+
+def test_tool_call_schema_respects_custom_initializer() -> None:
+    class Args(BaseModel):
+        message: str
+        runtime_only: str
+
+        def __init__(self, message: str) -> None:
+            super().__init__(message=message, runtime_only="internal")
+
+    tool = BaseUiPathStructuredTool(
+        coroutine=_noop_coroutine,
+        name="send",
+        description="Send a message",
+        args_schema=Args,
+    )
+
+    assert set(tool.args) == {"message"}
 
 
 @pytest.mark.asyncio
@@ -228,8 +395,8 @@ async def test_coroutine_with_self_parameter():
         args_schema=Args,
     )
 
-    result = await tool.ainvoke({"self": "async_test", "value": 99})
-    assert result == "async_test:99"
+    result = await tool.ainvoke({"self": "test", "value": 42})
+    assert result == "test:42"
 
 
 @pytest.mark.asyncio
