@@ -40,6 +40,7 @@ from uipath_langchain._utils._attachments import (
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.multimodal.invoke import build_file_content_blocks_for
 from uipath_langchain.agent.multimodal.types import FileInfo
+from uipath_langchain.guardrails._action_context import current_action_context
 from uipath_langchain.guardrails.enums import (
     GuardrailExecutionStage,
     PIIDetectionEntityType,
@@ -741,6 +742,123 @@ class TestMessageHooks:
             (_OTHER_ID, "b.csv", "text/csv"),
         ]
 
+    @staticmethod
+    def _after_a_tool_call(
+        result: str,
+        *sent: dict[str, str],
+        analyzed: str = _HELD_ID,
+        stored: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """A second model call: the user sent files, the model analysed one and the
+        tool answered."""
+        files = sent or (_wire(), _wire(_OTHER_ID, "b.csv", "text/csv"))
+        call = {"name": "analyze", "args": {"document": {"ID": analyzed}}, "id": "tc1"}
+        return {
+            "messages": [
+                HumanMessage(content=f"Screen the CV. {_block(*files)}"),
+                AIMessage(content="", tool_calls=[call]),
+                ToolMessage(content=result, name="analyze", tool_call_id="tc1"),
+            ],
+            JOB_ATTACHMENTS_STATE_KEY: stored or {},
+        }
+
+    @pytest.mark.parametrize("action", [_LOG, BlockAction()], ids=["log", "block"])
+    async def test_llm_pre_after_a_text_result_forwards_no_file(
+        self, evaluate: MagicMock, action: GuardrailAction
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE, action=action)
+
+        await call_model_hook(middleware, self._after_a_tool_call("It is a CV."))
+
+        (call,) = evaluate.call_args_list
+        assert call.args[0] == json.dumps({"analyze": "It is a CV."})
+        assert _file_options(call) == {"attachments": []}
+
+    async def test_llm_pre_forwards_the_file_a_tool_result_brings(
+        self, evaluate: MagicMock
+    ) -> None:
+        report = _wire(_THIRD_ID, "report.pdf")
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        await call_model_hook(
+            middleware, self._after_a_tool_call(json.dumps({"report": report}))
+        )
+
+        (call,) = evaluate.call_args_list
+        assert _forwarded(call) == [(_THIRD_ID, "report.pdf", "application/pdf")]
+
+    async def test_llm_pre_forwards_a_new_tool_file_past_five_read_files(
+        self, evaluate: MagicMock
+    ) -> None:
+        sent = [_wire(str(uuid.uuid4()), f"{i}.pdf") for i in range(6)]
+        new = _wire(_THIRD_ID, "report.pdf")
+        state = self._after_a_tool_call(
+            json.dumps({"ID": _THIRD_ID}),
+            *sent,
+            stored={f["ID"]: f for f in [*sent, new]},
+        )
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        await call_model_hook(middleware, state)
+
+        (call,) = evaluate.call_args_list
+        assert _forwarded(call) == [(_THIRD_ID, "report.pdf", "application/pdf")]
+
+    @pytest.mark.parametrize(
+        "analyzed",
+        [_HELD_ID, _THIRD_ID],
+        ids=["held-by-a-lookup", "named-only-in-the-last-tool-call"],
+    )
+    async def test_llm_pre_forwards_a_file_held_since_the_last_answer(
+        self, evaluate: MagicMock, analyzed: str
+    ) -> None:
+        new = _wire(_THIRD_ID, "report.pdf")
+        state = self._after_a_tool_call(
+            "It is a CV.",
+            analyzed=analyzed,
+            stored={_THIRD_ID: new},
+        )
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        await call_model_hook(middleware, state)
+
+        (call,) = evaluate.call_args_list
+        assert _forwarded(call) == [(_THIRD_ID, "report.pdf", "application/pdf")]
+
+    async def test_llm_pre_forwards_the_files_a_new_user_message_carries(
+        self, evaluate: MagicMock
+    ) -> None:
+        attached = {"id": _THIRD_ID, "full_name": "c.pdf", "mime_type": "text/csv"}
+        state = {
+            "messages": [
+                HumanMessage(content=f"Screen the CV. {_block(_wire())}"),
+                AIMessage(content="Done."),
+                HumanMessage(
+                    content="And this?", additional_kwargs={"attachments": [attached]}
+                ),
+            ]
+        }
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        await call_model_hook(middleware, state)
+
+        (call,) = evaluate.call_args_list
+        assert _forwarded(call) == [(_THIRD_ID, "c.pdf", "text/csv")]
+
+    async def test_llm_pre_forwards_every_held_file_when_it_cannot_tell_what_was_read(
+        self, evaluate: MagicMock
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with patch(
+            "uipath_langchain.agent.attachments.job_attachments._searchable",
+            side_effect=RuntimeError("unreadable"),
+        ):
+            await call_model_hook(middleware, self._after_a_tool_call("It is a CV."))
+
+        (call,) = evaluate.call_args_list
+        assert [a[0] for a in _forwarded(call)] == [_HELD_ID, _OTHER_ID]
+
     @pytest.mark.parametrize(
         "message",
         [
@@ -1323,6 +1441,91 @@ class TestAttachmentRejection:
         assert isinstance(exc_info.value.__cause__, EnrichedException)
 
 
+class _ContextRecorder(GuardrailAction):
+    """Records the files the middleware publishes to the action."""
+
+    def __init__(self) -> None:
+        self.files: list[list[tuple[str, str]]] = []
+
+    def handle_validation_result(
+        self, result: Any, data: Any, guardrail_name: str
+    ) -> Any:
+        context = current_action_context()
+        assert context is not None
+        self.files.append([(a.id, a.file_name) for a in context.attachments])
+        return None
+
+
+class TestFilesPublishedToTheAction:
+    """The action is told the files sent with the evaluation whose verdict it handles."""
+
+    @pytest.mark.parametrize(("scope", "run_input_check"), _MESSAGE_HOOKS)
+    async def test_a_message_check_publishes_the_files_it_sent(
+        self, evaluate: MagicMock, scope: GuardrailScope, run_input_check: Any
+    ) -> None:
+        evaluate.return_value = _FAILED
+        recorder = _ContextRecorder()
+        middleware = _pii([scope], stage=_PRE, action=recorder)
+        text = f"mail me at a@b.com {_block(_wire())}"
+
+        await run_input_check(middleware, {"messages": [HumanMessage(content=text)]})
+
+        assert recorder.files == [[(_HELD_ID, "cv.pdf")]]
+
+    @pytest.mark.parametrize("stage", [_PRE, _POST])
+    async def test_a_tool_check_publishes_the_files_it_sent(
+        self, evaluate: MagicMock, stage: GuardrailExecutionStage
+    ) -> None:
+        evaluate.return_value = _FAILED
+        recorder = _ContextRecorder()
+        middleware = _pii(
+            [GuardrailScope.TOOL], stage=stage, tools=["analyze"], action=recorder
+        )
+        wire = json.dumps(_wire())
+        request = TestToolHook._request(
+            {"document": _wire()}, TestToolHook._held_state()
+        )
+
+        await _hook(middleware, "wrap_tool_call").awrap_tool_call(
+            request, TestToolHook._returning(wire)
+        )
+
+        assert recorder.files == [[(_HELD_ID, "cv.pdf")]]
+
+    @pytest.mark.parametrize(("scope", "run_input_check"), _MESSAGE_HOOKS)
+    async def test_a_text_only_retry_publishes_no_files(
+        self, evaluate: MagicMock, scope: GuardrailScope, run_input_check: Any
+    ) -> None:
+        evaluate.side_effect = _reject_files_then(_FAILED)
+        recorder = _ContextRecorder()
+        middleware = _pii([scope], stage=_PRE, action=recorder)
+        text = f"mail me at a@b.com {_block(_wire())}"
+
+        await run_input_check(middleware, {"messages": [HumanMessage(content=text)]})
+
+        assert recorder.files == [[]]
+
+    async def test_a_text_scoped_check_publishes_no_files(
+        self, evaluate: MagicMock
+    ) -> None:
+        evaluate.return_value = _FAILED
+        recorder = _ContextRecorder()
+        middleware = _pii(
+            [GuardrailScope.AGENT],
+            stage=_PRE,
+            action=recorder,
+            detection_scope=DetectionScope.TEXT,
+        )
+        state = cast(
+            AgentState[Any],
+            {"messages": [HumanMessage(content=f"a@b.com {_block(_wire())}")]},
+        )
+
+        await _hook(middleware, "before_agent").abefore_agent(state, MagicMock())
+
+        assert recorder.files == [[]]
+
+
 _FACTORIES: dict[str, Callable[..., Any]] = {
     "llm_as_judge": lambda **kwargs: UiPathLLMAsJudgeMiddleware(
         scopes=[GuardrailScope.AGENT],
@@ -1485,4 +1688,6 @@ class TestAgentRun:
         ]
         assert seen[0] == (text, [_HELD_ID, _OTHER_ID])
         assert ({"document": {"ID": _HELD_ID}}, [_HELD_ID]) in seen
+        second_model_input = json.dumps({"analyze": "It is a CV."})
+        assert (second_model_input, []) in seen
         assert seen[-1] == ("The CV is fine.", [])

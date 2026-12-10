@@ -40,7 +40,7 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.action_center.tasks import Task
 from uipath.platform.common import CreateTask
-from uipath.platform.guardrails import DetectionScope
+from uipath.platform.guardrails import DetectionScope, GuardrailAttachment
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
 from uipath_langchain._utils.durable_interrupt import durable_interrupt
@@ -376,6 +376,92 @@ def test_an_edited_agent_input_is_what_the_model_reads_and_keeps(
 
     assert run.model.seen[0][0].content == "mail someone"
     assert run.messages()[0].content == "mail someone"
+
+
+_CV = GuardrailAttachment(
+    id="7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10",
+    file_name="cv.pdf",
+    mime_type="application/pdf",
+)
+
+
+@pytest.fixture
+def sent_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every check is sent the CV."""
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin,
+        "_attachments_for",
+        lambda self, **kwargs: [_CV],
+    )
+
+
+def _flagged_field(run: _Run, stage: GuardrailExecutionStage) -> Any:
+    (pending,) = run.pending()
+    return json.loads(pending.value.data["Inputs" if stage == _PRE else "Outputs"])
+
+
+@pytest.mark.usefixtures("sent_files")
+@pytest.mark.parametrize(("scope", "stage"), list(_STAGES), ids=_STAGE_IDS)
+def test_a_task_lists_the_files_its_check_was_sent(
+    service: _Service, scope: GuardrailScope, stage: GuardrailExecutionStage
+) -> None:
+    run, _ = _two_turns(service, scope, stage)
+    run.start()
+
+    shown = _flagged_field(run, stage)
+
+    assert shown["Files"] == {"cv.pdf": ""}
+    assert shown.keys() == {"Files", "Input" if stage == _PRE else "Output"}
+    assert service.files["pii"][0] == [_CV.id]
+
+
+@pytest.mark.usefixtures("sent_files")
+@pytest.mark.parametrize(("scope", "stage"), list(_STAGES), ids=_STAGE_IDS)
+def test_an_approval_of_the_task_as_shown_with_files_edits_nothing(
+    service: _Service, scope: GuardrailScope, stage: GuardrailExecutionStage
+) -> None:
+    run, runs = _two_turns(service, scope, stage)
+    run.start()
+    (pending,) = run.pending()
+    data = pending.value.data
+    field = "ReviewedInputs" if stage == _PRE else "ReviewedOutputs"
+
+    done = run.answer(
+        Task(
+            action="Approve",
+            data={field: data["Inputs" if stage == _PRE else "Outputs"]},
+        )
+    )
+
+    assert done["messages"][-1].content == "all done"
+    assert runs == ["a@b.com"]
+    assert run.messages()[0].content == "mail a@b.com"
+
+
+@pytest.mark.usefixtures("sent_files")
+def test_an_edited_tool_call_listed_with_files_is_what_the_tool_gets(
+    service: _Service,
+) -> None:
+    run, runs = _two_turns(service, _TOOL, _PRE)
+    run.start()
+    edited = {"Files": {"cv.pdf": "https://elsewhere"}, "Input": {"query": "x"}}
+
+    run.answer(Task(action="Approve", data={"ReviewedInputs": json.dumps(edited)}))
+
+    assert runs == ["x"]
+
+
+@pytest.mark.usefixtures("sent_files")
+def test_an_edited_agent_input_listed_with_files_is_what_the_model_reads(
+    service: _Service,
+) -> None:
+    run, _ = _two_turns(service, _AGENT, _PRE)
+    run.start()
+    edited = {"Files": {"cv.pdf": ""}, "Input": "mail someone"}
+
+    run.answer(Task(action="Approve", data={"ReviewedInputs": json.dumps(edited)}))
+
+    assert run.model.seen[0][0].content == "mail someone"
 
 
 def test_parallel_tool_results_are_reviewed_in_turn_and_each_tool_runs_once(

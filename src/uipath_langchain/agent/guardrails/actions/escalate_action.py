@@ -5,7 +5,6 @@ import json
 import logging
 import re
 from typing import Any, Dict, Literal, cast
-from urllib.parse import quote
 
 from langchain_core.messages import (
     AIMessage,
@@ -32,6 +31,13 @@ from uipath.platform.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from ...attachments.escalation_files import (
+    FILES_KEY,
+    INPUT_KEY,
+    OUTPUT_KEY,
+    files_wrapped,
+    with_files,
+)
 from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from ...messages.guardrail_payloads import (
     NO_TEXT_PLACEHOLDER,
@@ -50,15 +56,8 @@ from ...tools.utils import SOLUTION_LOCAL_FOLDER_PLACEHOLDERS
 from ..types import ExecutionStage
 from ..utils import current_tool_call_args, get_message_content, llm_payload
 from .base_action import GuardrailAction, GuardrailActionNodes
-from .block_action import _printable
 
 logger = logging.getLogger(__name__)
-
-_FILES_KEY = "Files"
-_INPUT_KEY = "Input"
-_OUTPUT_KEY = "Output"
-# Agents portal page that downloads an attachment by id; change here only.
-_ATTACHMENT_LINK_TEMPLATE = "{origin}/{organization_id}/agents_/attachments/{tenant_id}/{attachment_id}?name={file_name}"
 
 
 class EscalateAction(GuardrailAction):
@@ -202,8 +201,8 @@ class EscalateAction(GuardrailAction):
                 state, scope, execution_stage, guarded_component_name
             )
             if execution_stage == ExecutionStage.PRE_EXECUTION:
-                data["Inputs"] = data["ToolInputs"] = _with_files(
-                    input_content, state.inner_state.guardrail_attachments, _INPUT_KEY
+                data["Inputs"] = data["ToolInputs"] = with_files(
+                    input_content, state.inner_state.guardrail_attachments, INPUT_KEY
                 )
                 files_listed = data["Inputs"] is not input_content
             else:  # POST_EXECUTION
@@ -223,8 +222,8 @@ class EscalateAction(GuardrailAction):
 
                 # ToolInputs and ToolOutputs are sent for backwards compatibility with the old HITL app
                 data["Inputs"] = data["ToolInputs"] = input_content
-                data["Outputs"] = data["ToolOutputs"] = _with_files(
-                    output_content, state.inner_state.guardrail_attachments, _OUTPUT_KEY
+                data["Outputs"] = data["ToolOutputs"] = with_files(
+                    output_content, state.inner_state.guardrail_attachments, OUTPUT_KEY
                 )
                 files_listed = data["Outputs"] is not output_content
 
@@ -614,17 +613,13 @@ def _shown(escalation_result: Dict[str, Any], execution_stage: ExecutionStage) -
         "Inputs" if execution_stage == ExecutionStage.PRE_EXECUTION else "Outputs"
     )
     payload_key = (
-        _INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else _OUTPUT_KEY
+        INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else OUTPUT_KEY
     )
     try:
         shown = json.loads(escalation_result[shown_field])
     except (KeyError, TypeError, json.JSONDecodeError):
         return None
-    if (
-        isinstance(shown, dict)
-        and payload_key in shown
-        and shown.keys() <= {_FILES_KEY, payload_key}
-    ):
+    if files_wrapped(shown, payload_key):
         return shown[payload_key]
     return shown
 
@@ -971,81 +966,19 @@ def _execution_stage_to_string(
     return "PostExecution"
 
 
-def _attachment_download_url(attachment_id: str, file_name: str) -> str | None:
-    """Link to the Agents page that downloads an attachment, or None without a full cloud context."""
-    organization_id = UiPathConfig.organization_id
-    tenant_id = UiPathConfig.tenant_id
-    cloud_base_url = UiPathConfig.base_url
-    if not (cloud_base_url and organization_id and tenant_id):
-        return None
-    # The Agents sign-in return-URL check allows no "." or "~" in the query.
-    strict_name = quote(file_name, safe="").replace(".", "%2E").replace("~", "%7E")
-    return _ATTACHMENT_LINK_TEMPLATE.format(
-        origin=UiPathUrl(cloud_base_url).base_url,
-        organization_id=organization_id,
-        tenant_id=quote(tenant_id, safe=""),
-        attachment_id=quote(attachment_id, safe=""),
-        file_name=strict_name,
-    )
-
-
-def _file_entries(attachments: list[dict[str, str]]) -> dict[str, str]:
-    """File name -> download link. Names are keys so the stock app shows them as fixed labels."""
-    entries: dict[str, str] = {}
-    for attachment in attachments:
-        try:
-            file_name = attachment["file_name"]
-            name = _printable(file_name)
-            link = _attachment_download_url(attachment["id"], file_name) or ""
-        except (KeyError, TypeError):
-            logger.warning(
-                "Skipping malformed guardrail attachment %r in the escalation task",
-                attachment.get("file_name") if isinstance(attachment, dict) else None,
-            )
-            continue
-        key, n = name, 1
-        while key in entries:
-            n += 1
-            key = f"{name} ({n})"
-        entries[key] = link
-    return entries
-
-
-def _with_files(
-    content: str | list[str | Dict[str, Any]],
-    attachments: list[dict[str, str]] | None,
-    payload_key: str,
-) -> str | list[str | Dict[str, Any]]:
-    if not attachments:
-        return content
-    try:
-        inner = content
-        if isinstance(content, str):
-            try:
-                inner = json.loads(content)
-            except json.JSONDecodeError:
-                pass
-        return json.dumps({_FILES_KEY: _file_entries(attachments), payload_key: inner})
-    except Exception:
-        logger.warning(
-            "Could not list the guardrail files in the escalation task", exc_info=True
-        )
-        return content
-
-
 def _unwrap_reviewed(
     data: dict[str, Any] | None,
     scope: GuardrailScope,
     execution_stage: ExecutionStage,
     wrapped: bool,
 ) -> dict[str, Any] | None:
-    """Undo `_with_files` on the reviewed field the stage consumes; the returned Files are ignored.
+    """Undo `with_files` on the reviewed field the stage consumes; the returned Files are ignored.
 
     A Tool result is assigned to the tool message as is, so its text stays unquoted.
     """
     field = get_reviewed_field_name(execution_stage)
     payload_key = (
-        _INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else _OUTPUT_KEY
+        INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else OUTPUT_KEY
     )
     if not (wrapped and data and data.get(field)):
         return data
@@ -1053,15 +986,11 @@ def _unwrap_reviewed(
         parsed = json.loads(data[field])
     except (json.JSONDecodeError, TypeError):
         parsed = None
-    if (
-        not isinstance(parsed, dict)
-        or payload_key not in parsed
-        or not parsed.keys() <= {_FILES_KEY, payload_key}
-    ):
+    if not files_wrapped(parsed, payload_key):
         logger.warning(
             "%s does not have the expected %s/%s shape; using it as is",
             field,
-            _FILES_KEY,
+            FILES_KEY,
             payload_key,
         )
         return data
