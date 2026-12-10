@@ -920,8 +920,10 @@ class TestEscalateAction:
             ExecutionStage.POST_EXECUTION,
         )
 
+        state = _make_state_with_task_info(messages, create_task_name)
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await interrupt_fn(_make_state_with_task_info(messages, create_task_name))
+            await interrupt_fn(state)
 
         assert _ended_unedited(excinfo.value)
 
@@ -3658,12 +3660,11 @@ class TestLlmEscalationPayloads:
     ) -> None:
         messages = _parallel_results()
 
+        data = {"ReviewedInputs": json.dumps(reviewed)}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                messages,
-                ExecutionStage.PRE_EXECUTION,
-                {"ReviewedInputs": json.dumps(reviewed)},
+                monkeypatch, messages, ExecutionStage.PRE_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
@@ -3770,12 +3771,12 @@ class TestLlmEscalationPayloads:
             ],
         )
 
+        messages: list[AnyMessage] = [HumanMessage("save it"), answer]
+        data = {"ReviewedOutputs": json.dumps(reviewed)}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("save it"), answer],
-                ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps(reviewed)},
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
@@ -3936,12 +3937,15 @@ class TestLlmEscalationPayloads:
     async def test_post_execution_edit_that_empties_the_answer_ends_the_run(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        messages: list[AnyMessage] = [
+            HumanMessage("Hi"),
+            AIMessage(content=_answer_text()),
+        ]
+        data = {"ReviewedOutputs": json.dumps("")}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("Hi"), AIMessage(content=_answer_text())],
-                ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps("")},
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert excinfo.value.error_info.code == AgentRuntimeError.full_code(
@@ -3953,15 +3957,15 @@ class TestLlmEscalationPayloads:
     async def test_post_execution_files_only_answer_takes_no_text(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        messages: list[AnyMessage] = [HumanMessage("Hi"), AIMessage(content="")]
+        data = {
+            "Outputs": json.dumps(NO_TEXT_PLACEHOLDER),
+            "ReviewedOutputs": json.dumps("Here is the file."),
+        }
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("Hi"), AIMessage(content="")],
-                ExecutionStage.POST_EXECUTION,
-                {
-                    "Outputs": json.dumps(NO_TEXT_PLACEHOLDER),
-                    "ReviewedOutputs": json.dumps("Here is the file."),
-                },
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
@@ -3975,12 +3979,12 @@ class TestLlmEscalationPayloads:
             tool_calls=[{"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"}],
         )
 
+        messages: list[AnyMessage] = [HumanMessage("save it"), answer]
+        data = {"ReviewedOutputs": json.dumps({"Answer": "Saving."})}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("save it"), answer],
-                ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps({"Answer": "Saving."})},
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
