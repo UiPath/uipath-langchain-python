@@ -1,10 +1,12 @@
 """Tests for BaseUiPathStructuredTool to ensure it stays in sync with StructuredTool."""
 
 from types import CodeType
+from typing import Annotated
 
 import pytest
-from langchain_core.tools import StructuredTool
-from pydantic import BaseModel
+from langchain_core.tools import InjectedToolArg, StructuredTool
+from pydantic import BaseModel, Field
+from pydantic import create_model as create_pydantic_model
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import (
@@ -172,6 +174,50 @@ def test_tool_call_schema_preserves_reserved_name_aliases():
     )
     properties = tool_call_schema.model_json_schema()["properties"]
     assert set(properties) == {"schema", "json"}
+
+
+def test_tool_call_schema_restores_omitted_fields_and_caches_the_result() -> None:
+    class Args(BaseModel):
+        destination: str = Field(
+            validation_alias="destination_address",
+            serialization_alias="destination-output",
+            examples=["example"],
+        )
+        injected: Annotated[str, InjectedToolArg]
+
+    input_schema = create_pydantic_model(  # type: ignore[call-overload]
+        "ArgsWithHiddenInjection",
+        __base__=Args,
+        **{"runtime-only": (Annotated[str, InjectedToolArg], "runtime")},
+    )
+    tool = BaseUiPathStructuredTool(
+        coroutine=_noop_coroutine,
+        name="send",
+        description="Send a message",
+        args_schema=input_schema,
+    )
+
+    schema = tool.tool_call_schema
+    assert isinstance(schema, type) and issubclass(schema, BaseModel)
+    assert schema.model_json_schema()["properties"] == {
+        "destination_address": {
+            "examples": ["example"],
+            "title": "Destination Address",
+            "type": "string",
+        }
+    }
+    assert schema.model_json_schema()["required"] == ["destination_address"]
+    assert set(schema.model_json_schema(mode="serialization")["properties"]) == {
+        "destination-output"
+    }
+    assert tool.tool_call_schema is schema
+    assert schema.model_json_schema() is schema.model_json_schema()
+
+    renamed = tool.model_copy(update={"name": "forward"})
+    assert renamed.tool_call_schema is not schema
+    tool.args_schema = Args
+    assert tool.tool_call_schema is not schema
+    assert tool.tool_call_schema is not renamed.tool_call_schema
 
 
 @pytest.mark.asyncio
