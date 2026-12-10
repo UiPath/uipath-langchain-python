@@ -1,10 +1,11 @@
 """Per-call keys and reviewed arguments for the tool calls a guardrail checks."""
 
-import json
 from collections.abc import Mapping
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolCall
+
+from uipath_langchain.agent.messages.guardrail_payloads import with_tool_calls
 
 
 def _tool_input(tool_call: Mapping[str, Any]) -> str | dict[str, Any]:
@@ -47,64 +48,16 @@ def _was_cleared(record: Mapping[str, Any] | None, call: Mapping[str, Any]) -> b
     )
 
 
-def _reviewed_args(
-    args: Mapping[str, dict[str, Any]], call_id: Any
-) -> dict[str, Any] | None:
-    return args.get(str(call_id)) if call_id is not None else None
-
-
-def _block_with_tool_args(block: Any, args: Mapping[str, dict[str, Any]]) -> Any:
-    """A content block with the reviewed arguments of its tool call, if any."""
-    if not isinstance(block, dict):
-        return block
-    if block.get("type") == "tool_use":
-        edit = _reviewed_args(args, block.get("id"))
-        return {**block, "input": edit} if edit is not None else block
-    if block.get("type") == "function_call":
-        edit = _reviewed_args(args, block.get("call_id") or block.get("id"))
-        return {**block, "arguments": json.dumps(edit)} if edit is not None else block
-    return block
-
-
-def _raw_call_with_tool_args(raw: Any, args: Mapping[str, dict[str, Any]]) -> Any:
-    """An OpenAI chat tool call with its reviewed arguments, if any."""
-    if not isinstance(raw, dict):
-        return raw
-    edit = _reviewed_args(args, raw.get("id"))
-    if edit is None or not isinstance(raw.get("function"), dict):
-        return raw
-    return {
-        **raw,
-        "function": {**raw.get("function", {}), "arguments": json.dumps(edit)},
-    }
-
-
 def _with_tool_args(answer: AIMessage, args: Mapping[str, dict[str, Any]]) -> AIMessage:
     """``answer`` with the reviewed arguments of its tool calls, under the same id.
 
-    Also in the provider forms the next model call may be sent: Anthropic
-    ``tool_use`` and OpenAI Responses ``function_call`` content blocks, and OpenAI
-    chat ``tool_calls`` in ``additional_kwargs``.
+    Also in the provider forms the next model call may be sent (see
+    ``with_tool_calls``).
     """
-    tool_calls = [
+    tool_calls: list[ToolCall] = [
         {**call, "args": args[_call_key(call, position)]}
         if _call_key(call, position) in args
         else call
         for position, call in enumerate(answer.tool_calls)
     ]
-    content: Any = answer.content
-    if isinstance(content, list):
-        content = [_block_with_tool_args(block, args) for block in content]
-    kwargs = dict(answer.additional_kwargs)
-    raw_calls = kwargs.get("tool_calls")
-    if isinstance(raw_calls, list):
-        kwargs["tool_calls"] = [
-            _raw_call_with_tool_args(raw, args) for raw in raw_calls
-        ]
-    return answer.model_copy(
-        update={
-            "tool_calls": tool_calls,
-            "content": content,
-            "additional_kwargs": kwargs,
-        }
-    )
+    return with_tool_calls(answer, tool_calls)

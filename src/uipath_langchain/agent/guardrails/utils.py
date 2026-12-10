@@ -12,6 +12,7 @@ from langchain_core.messages import (
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.guardrails.types import ExecutionStage
+from uipath_langchain.agent.messages.guardrail_payloads import tool_call_args
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
 from uipath_langchain.agent.react.utils import (
     extract_current_tool_call_index,
@@ -130,35 +131,7 @@ def current_tool_call_args(
     )
 
 
-def _extract_tools_args_from_message(message: AnyMessage) -> list[dict[str, Any]]:
-    if not isinstance(message, AIMessage):
-        return []
-
-    if not message.tool_calls:
-        return []
-
-    result: list[dict[str, Any]] = []
-
-    for tool_call in message.tool_calls:
-        args = (
-            tool_call.get("args")
-            if isinstance(tool_call, dict)
-            else getattr(tool_call, "args", None)
-        )
-        if args is not None:
-            # Args should already be a dict
-            if isinstance(args, dict):
-                result.append(args)
-            # If it's a JSON string, parse it
-            elif isinstance(args, str):
-                try:
-                    parsed = json.loads(args)
-                    if isinstance(parsed, dict):
-                        result.append(parsed)
-                except json.JSONDecodeError:
-                    logger.warning("Failed to parse tool args as JSON")
-
-    return result
+_extract_tools_args_from_message = tool_call_args
 
 
 def _extract_tool_output_data(state: AgentGuardrailsGraphState) -> dict[str, Any]:

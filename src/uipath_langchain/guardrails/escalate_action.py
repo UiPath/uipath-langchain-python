@@ -263,14 +263,19 @@ def _reviewer(raw: Any) -> str | None:
 
 
 def _coerce_reviewed(reviewed: Any, want_dict: bool) -> str | dict[str, Any]:
-    """Coerce the reviewed value back to the original data's shape."""
-    if want_dict and isinstance(reviewed, str):
+    """Decode the reviewed value, which the app returns JSON-encoded as it was sent.
+
+    A text comes back as a JSON string, and an object as a JSON object; an object
+    is decoded only when the original data was one. A value that doesn't decode to
+    either is returned as it is.
+    """
+    if isinstance(reviewed, str):
         try:
             parsed = json.loads(reviewed)
-            if isinstance(parsed, dict):
-                return parsed
         except (json.JSONDecodeError, TypeError):
-            pass
+            return reviewed
+        if isinstance(parsed, str) or (want_dict and isinstance(parsed, dict)):
+            return parsed
     return reviewed
 
 
