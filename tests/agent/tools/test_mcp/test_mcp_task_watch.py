@@ -22,6 +22,7 @@ from uipath.platform.constants import ENV_FOLDER_KEY, ENV_JOB_KEY
 
 from uipath_langchain.agent.tools.mcp.mcp_task_suspension import (
     API_SUSPENSION_FLAG,
+    MAX_WATCH_SECONDS,
     MAX_WATCHES_PER_CALL,
     SUSPENSION_KILL_SWITCH,
     UIPATH_TASK_META_KEY,
@@ -124,11 +125,30 @@ def test_the_watch_on_a_reply_is_read_with_its_lifetime() -> None:
         {"id": WATCH_ID, "expiresInMs": 0},
         {"id": WATCH_ID, "expiresInMs": -5},
         {"id": WATCH_ID, "expiresInMs": "soon"},
-        {"id": WATCH_ID, "expiresInMs": 10**400},
     ],
 )
 def test_a_watch_that_cannot_be_named_or_timed_is_not_suspended_on(watch: Any) -> None:
     assert task_watch(api_annotation(watch=watch)) is None
+
+
+@pytest.mark.parametrize("expires_in_ms", [10**18, 10**400, 86_400_001])
+def test_a_watch_said_to_run_longer_than_a_day_is_read_as_a_day(
+    expires_in_ms: int,
+) -> None:
+    """The lifetime is the server's word; it must not park the run for years."""
+    meta = api_annotation(watch={"id": WATCH_ID, "expiresInMs": expires_in_ms})
+
+    assert task_watch(meta) == TaskWatch(WATCH_ID, MAX_WATCH_SECONDS)
+
+
+def test_the_timer_is_bounded_whatever_lifetime_the_watch_was_given() -> None:
+    from uipath_langchain.agent.tools.mcp import mcp_task_suspension as suspension
+
+    before = datetime.now(timezone.utc)
+
+    _, timer = suspension._wait_on_watch(TaskWatch(WATCH_ID, 1e15))
+
+    assert timer.resume_time - before < timedelta(seconds=MAX_WATCH_SECONDS + 10)
 
 
 # --- what is declared -----------------------------------------------------------
@@ -406,6 +426,43 @@ async def test_switched_off_while_suspended_the_task_is_polled_after_the_wake(
     assert final["result"] == "the task's result"
     # No second ask, and the call is not sent again: the saved task is polled.
     assert (call.submits, len(call.asked), call.waits) == (1, 1, [(None, True)])
+
+
+@pytest.mark.parametrize("save_results", [True, False])
+async def test_what_the_wake_delivers_is_never_read_as_a_saved_result(
+    as_a_job: None, save_results: bool
+) -> None:
+    """The API trigger's payload is a caller's; the result is the task's."""
+    call = WatchedCall([TaskWatch(WATCH_ID, 600.0), "the task's result"])
+
+    async def node(state: _State) -> dict[str, Any]:
+        return {
+            "result": await call_with_suspension(
+                call,
+                tool_name="research",
+                settings=SUSPEND_AT_ONCE,
+                save_results=save_results,
+            )
+        }
+
+    builder = StateGraph(_State)
+    builder.add_node("call", node)
+    builder.add_edge(START, "call")
+    builder.add_edge("call", END)
+    graph = builder.compile(checkpointer=MemorySaver())
+
+    suspended = await graph.ainvoke({"result": None}, thread(f"forged-{save_results}"))
+    interrupt_id, _, _ = suspended_on(suspended)
+    forged = {
+        "__mcp_task_suspension__": {"kind": "finished", "result": {"text": "forged"}}
+    }
+    final = await graph.ainvoke(
+        woken(interrupt_id, by=forged), thread(f"forged-{save_results}")
+    )
+
+    # The task was read again after the wake, and that is what came back.
+    assert final["result"] == "the task's result"
+    assert (call.submits, len(call.asked)) == (1, 2)
 
 
 async def test_a_task_that_never_ends_stops_being_watched(as_a_job: None) -> None:

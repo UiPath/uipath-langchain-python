@@ -122,6 +122,12 @@ API_SUSPENSION_FLAG = "EnableMcpTasksApiSuspension"
 #: task that never ends. After the last one the task is polled like any other.
 MAX_WATCHES_PER_CALL = 48
 
+#: The longest one suspend on a watch lasts, in seconds. The lifetime is the
+#: server's word, read off a reply; this bounds the timer set from it, so a
+#: reply cannot park the run for longer than a day. A watch said to run longer
+#: is taken for this long: the run wakes, reads the task and asks again.
+MAX_WATCH_SECONDS = 24 * 60 * 60.0
+
 #: Kill switch; set it to ``true`` to keep polling and never suspend.
 SUSPENSION_KILL_SWITCH = "DisableMcpTasksSuspension"
 
@@ -313,7 +319,8 @@ def task_watch(meta: Any) -> TaskWatch | None:
 
     ``None`` when the reply names none, or one that cannot be used: an id that
     is not a GUID, or a lifetime that is not a positive number. The run then
-    keeps polling; it never suspends on a watch it cannot name or time.
+    keeps polling; it never suspends on a watch it cannot name or time. A
+    lifetime longer than :data:`MAX_WATCH_SECONDS` is read as that long.
     """
     annotation = _annotation(meta, API_TRIGGER_TYPE)
     if annotation is None:
@@ -323,9 +330,9 @@ def task_watch(meta: Any) -> TaskWatch | None:
         return None
     watch_id = _as_key(watch.get("id"))
     expires_in = _as_seconds(watch.get("expiresInMs"))
-    if watch_id is None or expires_in is None or not 0 < expires_in < math.inf:
+    if watch_id is None or expires_in is None or not expires_in > 0:
         return None
-    return TaskWatch(watch_id, expires_in)
+    return TaskWatch(watch_id, min(expires_in, MAX_WATCH_SECONDS))
 
 
 def watch_request(job_key: str, folder_key: str) -> dict[str, Any]:
@@ -570,11 +577,12 @@ def _wait_on_watch(watch: TaskWatch) -> list[Any]:
     that could not deliver, or whose credentials ran out, never strands the
     run. Either way the run then reads the task itself.
     """
+    # Bounded here as well as where a reply is read, so that no caller can set
+    # a timer that is years away or past what a date can hold.
+    seconds = min(watch.expires_in, MAX_WATCH_SECONDS)
     return [
         {UIPATH_TASK_META_KEY: {WATCH_ID_KEY: watch.watch_id}},
-        WaitUntil(
-            resume_time=datetime.now(timezone.utc) + timedelta(seconds=watch.expires_in)
-        ),
+        WaitUntil(resume_time=datetime.now(timezone.utc) + timedelta(seconds=seconds)),
     ]
 
 
@@ -726,9 +734,16 @@ async def call_with_suspension(
         ) + polling_time_before_suspension(settings, terms)
 
         for round_number in range(MAX_WATCHES_PER_CALL):
+            # Two steps a round. ``look`` reads the task and asks for a watch,
+            # and always saves what it found. ``sleep_on_watch`` is the suspend
+            # itself, and what it returns is whatever was delivered to the API
+            # trigger: a caller's payload, not this module's. Kept apart so
+            # that such a payload is never read as a saved step, where one
+            # shaped like a finished call would be returned as the tool's
+            # result with no ``tasks/get`` behind it.
 
             @durable_interrupt
-            async def park_on_watch(first: bool = round_number == 0) -> Any:
+            async def look(first: bool = round_number == 0) -> _Saved:
                 if not api_suspension_enabled():
                     # Switched off since the call was sent: no new suspend.
                     return _Saved({"kind": "unwatched"})
@@ -764,17 +779,34 @@ async def call_with_suspension(
                         f"suspending the run on watch {outcome.watch_id} for up to "
                         f"{outcome.expires_in:.0f}s"
                     )
-                    return _wait_on_watch(outcome)
+                    return _Saved(
+                        {
+                            "kind": "watch",
+                            "watch_id": outcome.watch_id,
+                            "expires_in": outcome.expires_in,
+                        }
+                    )
                 return finished(outcome)
 
-            watched = await park_on_watch()
-            kind = (_read_payload(watched) or {}).get("kind")
+            looked = await look()
+            found = _read_payload(looked) or {}
+            kind = found.get("kind")
             if kind == "finished":
-                return result_of(watched)
+                return result_of(looked)
             if kind == "unwatched":
                 break
-            # Woken by the server or by the timer. Which one does not matter:
-            # the next round reads the task and, if it still works, asks again.
+            if kind != "watch":
+                raise not_resumable()
+            watch = TaskWatch(str(found["watch_id"]), float(found["expires_in"]))
+
+            @durable_interrupt
+            async def sleep_on_watch(watch: TaskWatch = watch) -> list[Any]:
+                return _wait_on_watch(watch)
+
+            # Woken by the server or by the timer. Which one does not matter,
+            # and neither does what the wake carried: it is not read. The next
+            # round reads the task and, if it still works, asks again.
+            await sleep_on_watch()
             resumed = True
 
     @durable_interrupt

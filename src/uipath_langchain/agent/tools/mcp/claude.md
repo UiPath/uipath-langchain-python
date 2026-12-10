@@ -581,7 +581,8 @@ Orchestrator job behind one, so AgentHub annotates it with an `Api` trigger
 then, so a server never holds a reply for a caller that would not suspend.
 
 The flow, after `submit`, for a task whose handle carries the `Api` annotation
-(`task_watch_terms`), is a bounded loop of `park_on_watch` steps:
+(`task_watch_terms`), is a bounded loop of rounds, each two durable steps
+(`look`, then `sleep_on_watch`):
 
 1. The first round polls for the polling time, as `park` does.
 2. `TaskCall.watch(handle, job_key=…, folder_key=…)` sends one `tasks/get` whose
@@ -589,13 +590,23 @@ The flow, after `submit`, for a task whose handle carries the `Api` annotation
    the task's result (ended), a `TaskWatch(watch_id, expires_in)` (still
    working, and AgentHub is now watching it), or `None` (still working,
    unwatched).
-3. On a `TaskWatch` the step returns a **list** of two interrupt values, which
-   the runtime turns into sibling triggers: `{"com.uipath/task": {"watchId": …}}`
+3. `look` always saves what it found (`finished`, `unwatched` or `watch` with
+   the id and lifetime). On a `watch`, `sleep_on_watch` returns a **list** of
+   two interrupt values, which the runtime turns into sibling triggers: `{"com.uipath/task": {"watchId": …}}`
    (an API trigger; the server delivers only to a trigger whose request carries
    the watch id) and `WaitUntil(now + expires_in)`. The first to fire resumes.
 4. After a resume the next round asks again: the result, or a new watch.
 
 Rules to keep:
+
+- **What the wake delivers is not read.** `sleep_on_watch`'s return value is
+  the API trigger's payload, which is a caller's. It must never go through
+  `_read_payload`: a payload shaped like a saved `finished` step would become
+  the tool's result with no `tasks/get` behind it. That is why the look and the
+  suspend are separate steps.
+- **The lifetime is bounded here.** `expiresInMs` is the server's word.
+  `task_watch` and `_wait_on_watch` cap it at `MAX_WATCH_SECONDS` (a day), so a
+  reply can neither overflow the timer nor park the run for years.
 
 - **The timer is not optional.** A watch runs on credentials AgentHub captured
   from this run's own request and ends when they would (`expires_in`). The
