@@ -32,6 +32,7 @@ from uipath_langchain.agent.tools.argument_properties_mixin import (
 )
 from uipath_langchain.agent.tools.static_args import (
     StaticArgsHandler,
+    StaticArgsResolution,
     apply_static_args,
     resolve_static_args,
 )
@@ -343,6 +344,77 @@ class TestStaticArgsHandler:
         assert "api_key" not in schema["required"]
         host_def = schema["$defs"]["Host"]
         assert host_def["enum"] == ["api.example.com"]
+
+    @pytest.mark.parametrize(
+        "tool_type, binding",
+        [
+            pytest.param(
+                "process",
+                AgentToolStaticArgumentProperties(is_sensitive=False, value="auto"),
+                id="static-process",
+            ),
+            pytest.param(
+                "integration",
+                AgentToolArgumentArgumentProperties(
+                    is_sensitive=False, argument_path="$['selected_mode']"
+                ),
+                id="agent-input-integration",
+            ),
+        ],
+    )
+    def test_literal_union_pinning_is_limited_to_fixed_is_bindings(
+        self, tool_type: str, binding: AgentToolArgumentProperties
+    ) -> None:
+        choices = [{"const": "auto"}, {"const": "manual"}]
+        tool = _create_tool(
+            "test_tool",
+            {"$['mode']": binding},
+            args_schema=create_model(
+                {
+                    "type": "object",
+                    "properties": {"mode": {"oneOf": choices}},
+                    "required": ["mode"],
+                }
+            ),
+        )
+        tool.metadata = {"tool_type": tool_type}
+
+        resolution = StaticArgsResolution({"selected_mode": "auto"})
+        [offered_tool] = resolution.pin([tool])
+        schema = offered_tool.tool_call_schema
+        assert isinstance(schema, type) and issubclass(schema, BaseModel)
+        assert schema.model_json_schema()["properties"]["mode"].get("anyOf") == choices
+        call = _make_tool_call(tool.name, {"mode": "manual"})
+        resolution.apply_to_response([call])
+        assert call["args"] == {"mode": "auto"}
+
+    def test_process_binding_keeps_the_reference_definition_description(self) -> None:
+        class Config(BaseModel):
+            """Description from the definition."""
+
+            host: str
+
+        class Input(BaseModel):
+            config: Config = Field(description="Description from the property.")
+
+        tool = _create_tool(
+            "test_tool",
+            {
+                "$['config']['host']": AgentToolStaticArgumentProperties(
+                    is_sensitive=False, value="example.com"
+                )
+            },
+            args_schema=Input,
+        )
+        tool.metadata = {"tool_type": "process"}
+
+        [offered_tool] = StaticArgsResolution({}).pin([tool])
+        schema = offered_tool.tool_call_schema
+        assert isinstance(schema, type) and issubclass(schema, BaseModel)
+        declaration = schema.model_json_schema()
+        config_ref = declaration["properties"]["config"]["$ref"]
+        config = declaration["$defs"][config_ref.rsplit("/", 1)[-1]]
+        assert config["description"] == "Description from the definition."
 
     def test_initialize_returns_original_tool_when_no_static_args(self):
         """Test that tools without static argument properties are returned as-is."""
