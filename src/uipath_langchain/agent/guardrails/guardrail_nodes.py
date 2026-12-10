@@ -22,6 +22,7 @@ from uipath.platform.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.job_attachments import unread_attachments
 from uipath_langchain.agent.guardrails.attachment_refs import (
     resolve_guardrail_attachments,
     resolve_referenced_attachments,
@@ -270,16 +271,21 @@ async def _resolve_attachments(
     state: AgentGuardrailsGraphState,
     guardrail: BuiltInValidatorGuardrail,
     attachment_source: AttachmentSource | None,
+    skips_read_files: bool = False,
 ) -> list[GuardrailAttachment] | None:
     """Attachment references for one built-in guardrail evaluation.
 
     Without a source the guardrail judges the conversation so far, so it reads the run's
-    whole attachment registry. With one it judges a single payload, so it reads only the
-    files that payload mentions. ``None`` lets the backend fall back to the text; a
-    source that raises gets that too. Never raises.
+    whole attachment registry; with ``skips_read_files`` (the LLM input check), all but
+    the files an earlier input check read (see :func:`unread_attachments`). With a
+    source it judges a single payload, so it reads only the files that payload
+    mentions. ``None`` lets the backend fall back to the text; a source that raises
+    gets that too. Never raises.
     """
     registry = state.inner_state.job_attachments
     if attachment_source is None:
+        if skips_read_files:
+            registry = unread_attachments(state.messages, registry)
         return await resolve_guardrail_attachments(registry, guardrail)
     try:
         source = attachment_source(state)
@@ -310,6 +316,7 @@ def _create_guardrail_node(
     termination_mode: GuardrailTerminationMode | None = None,
     attachment_source: AttachmentSource | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    skips_read_files: bool = False,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
     """Private factory for guardrail evaluation nodes.
 
@@ -317,8 +324,8 @@ def _create_guardrail_node(
     - goto success_node on validation pass
     - goto failure_node on validation fail
 
-    ``attachment_source`` picks the files a built-in guardrail inspects; see
-    :func:`_resolve_attachments`. ``enforcement_context`` is sent with a built-in
+    ``attachment_source`` and ``skips_read_files`` pick the files a built-in
+    guardrail inspects; see :func:`_resolve_attachments`. ``enforcement_context`` is sent with a built-in
     check for the service's evaluation span. On the LLM scope a built-in check
     with neither text nor files passes without an evaluation, and one with files
     but no text evaluates ``NO_TEXT_PLACEHOLDER``.
@@ -367,7 +374,7 @@ def _create_guardrail_node(
                 # Generate and store payload for observability
                 payload = payload_generator(state)
                 attachments = await _resolve_attachments(
-                    state, guardrail, attachment_source
+                    state, guardrail, attachment_source, skips_read_files
                 )
                 if scope == GuardrailScope.LLM and not payload:
                     if not attachments:
@@ -456,6 +463,7 @@ def create_llm_guardrail_node(
             else None
         ),
         enforcement_context=enforcement_context,
+        skips_read_files=execution_stage == ExecutionStage.PRE_EXECUTION,
     )
 
 

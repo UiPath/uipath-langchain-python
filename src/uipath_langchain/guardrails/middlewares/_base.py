@@ -61,6 +61,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
     referenced_guardrail_attachments,
+    unread_attachments,
 )
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
@@ -725,9 +726,11 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> list[GuardrailAttachment] | None:
         """Return the attachment references one evaluation forwards.
 
-        An agent or LLM input check forwards every file the run holds; an output
-        check only the held files the output names. A tool call forwards the held
-        files its arguments name, and its result also the files the tool returned.
+        An agent input check forwards every file the run holds; an LLM input check
+        those an earlier input check did not read (see :func:`unread_attachments`);
+        an output check only the held files the output names. A tool call forwards
+        the held files its arguments name, and its result also the files the tool
+        returned.
         ``None`` says nothing about files: the guardrail is scoped to text, by
         ``detection_scope`` or by a ``detectionScope`` validator parameter, or the
         state cannot be read, so the text is evaluated as before instead of failing.
@@ -745,14 +748,16 @@ class BuiltInGuardrailMiddlewareMixin:
             run_starts = (
                 scope == GuardrailScope.AGENT and stage == GuardrailExecutionStage.PRE
             )
-            registry = build_registry(
-                state if run_starts else _with_held_results(state)
-            )
+            viewed = state if run_starts else _with_held_results(state)
+            registry = build_registry(viewed)
             if scope == GuardrailScope.TOOL:
                 if stage == GuardrailExecutionStage.PRE:
                     return referenced_guardrail_attachments(tool_args, registry)
                 return tool_result_references(tool_result, registry)
             if stage == GuardrailExecutionStage.PRE:
+                if scope == GuardrailScope.LLM:
+                    messages = (viewed or {}).get("messages") or []
+                    registry = unread_attachments(messages, registry)
                 return registry_references(registry)
             state = state or {}
             output = next(
