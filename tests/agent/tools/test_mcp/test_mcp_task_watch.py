@@ -724,7 +724,7 @@ async def test_a_coded_call_without_the_opt_in_declares_nothing_new() -> None:
 async def test_with_an_sdk_that_cannot_watch_a_coded_call_is_polled(
     as_a_job: None,
 ) -> None:
-    """uipath-platform before 0.3.28: no ``watch_task_async``."""
+    """uipath-platform before 0.3.33: no ``watch_task_async``."""
 
     class OlderMcp:
         def __init__(self) -> None:

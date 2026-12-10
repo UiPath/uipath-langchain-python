@@ -68,7 +68,7 @@ class _ServiceTaskCall:
         folder_path: str | None,
     ) -> None:
         self._mcp = sdk.mcp
-        # ``watch_task_async`` is in uipath-platform from 0.3.28. With an older
+        # ``watch_task_async`` is in uipath-platform from 0.3.33. With an older
         # one the Api kind is not declared, so the server never annotates a
         # Remote server's task and it is polled.
         self._can_watch = hasattr(self._mcp, "watch_task_async")
