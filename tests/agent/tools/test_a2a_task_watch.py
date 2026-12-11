@@ -442,3 +442,52 @@ async def test_the_resume_value_of_either_wake_makes_the_call_poll_again(
 
     assert final["result"] == {"state": "TASK_STATE_COMPLETED", "timed_out": False}
     assert len(client.poll_headers) == 2
+
+
+# --- a conversational run ---------------------------------------------------------
+
+
+@pytest.fixture
+def conversational(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A run whose config file carries a conversation id, as a conversational job's does."""
+    from uipath.platform.common import UiPathConfig
+
+    config = tmp_path / "uipath.json"
+    config.write_text(
+        '{"fpsProperties": {"conversationalService.conversationId": "conversation-1"}}'
+    )
+    monkeypatch.setenv("UIPATH_CONFIG_PATH", str(config))
+    UiPathConfig.__dict__.pop("_config_data", None)
+    yield
+    UiPathConfig.__dict__.pop("_config_data", None)
+
+
+async def test_a_conversational_run_never_asks_for_a_watch(
+    clock: _Clock, in_a_job: None, watch_on: None, conversational: None
+) -> None:
+    # Its runtime holds an API trigger open as a tool call waiting on the user, and
+    # cannot be woken by a delivery; the timer is what it already suspends on.
+    assert long_running._is_conversational()
+    client = _Client([_working()])
+
+    result = await _graph(client).ainvoke({"result": None}, CONFIG)
+
+    value = _suspended_on(result)[1]
+    assert isinstance(value, WaitUntil)
+    assert value.resume_time == START_TIME + timedelta(minutes=5)
+    assert client.poll_headers == [None]
+
+
+def test_a_run_without_a_conversation_id_is_not_conversational(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uipath.platform.common import UiPathConfig
+
+    config = tmp_path / "uipath.json"
+    config.write_text('{"fpsProperties": {}}')
+    monkeypatch.setenv("UIPATH_CONFIG_PATH", str(config))
+    UiPathConfig.__dict__.pop("_config_data", None)
+    try:
+        assert not long_running._is_conversational()
+    finally:
+        UiPathConfig.__dict__.pop("_config_data", None)

@@ -15,7 +15,8 @@ suspends also asks AgentHub to watch the task (see ``_WatchAsk``): the job then
 suspends on an API trigger as well as the timer, and AgentHub fires the trigger
 once the agent is done with the task. The poll is not told whether a watch
 started, and does not need to be: the timer is unchanged, so without a watch
-the wait is what it was.
+the wait is what it was. A conversational run never asks: its runtime cannot be
+woken through an API trigger.
 
 On resume the node replays. Every step done earlier returns its saved value
 without running its body: the send is never repeated, and only the poll after
@@ -195,6 +196,16 @@ def _own_job() -> tuple[str, str] | None:
     return job_key, folder_key
 
 
+def _is_conversational() -> bool:
+    """Whether this run is a conversational one.
+
+    A conversational run is not suspended in Orchestrator: its runtime holds an
+    API trigger open as a tool call waiting on the user, and has no way to be
+    woken by a delivery or a timer. So it is never given a watch to wait on.
+    """
+    return getattr(UiPathConfig, "conversation_id", None) is not None
+
+
 @dataclass(frozen=True)
 class _WatchAsk:
     """One poll's ask that AgentHub watch the task while the run is suspended.
@@ -219,7 +230,7 @@ class _WatchAsk:
     @classmethod
     def for_wait(cls, wait: timedelta) -> "_WatchAsk | None":
         """The ask for a suspend of ``wait``, or ``None`` when none is made."""
-        if wait < _MIN_WATCH or not task_watch_enabled():
+        if wait < _MIN_WATCH or not task_watch_enabled() or _is_conversational():
             return None
         owner = _own_job()
         if owner is None:
