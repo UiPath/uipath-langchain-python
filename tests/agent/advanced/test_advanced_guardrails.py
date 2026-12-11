@@ -1227,3 +1227,36 @@ def test_an_llm_input_check_sends_a_file_a_lookup_holds_though_the_user_named_it
     assert received[0]["FullName"] == "rpa.md"
     assert CHILD_ID in result[JOB_ATTACHMENTS_STATE_KEY]
     assert sent == [[], [CHILD_ID]]
+
+
+_REVIEWER = [
+    {
+        "name": "reviewer",
+        "description": "reviews",
+        "mode": "fork",
+        "system_prompt": "Act as a reviewer.",
+    }
+]
+
+
+def test_a_forks_first_llm_input_check_reads_only_its_task(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _lookup("q"),
+        _task("check the result", "reviewer"),
+        AIMessage(content="looks right"),
+    ]
+
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        script,
+        _lookup_tool([]),
+        subagents=_REVIEWER,
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    assert json.dumps({"User prompt": "check the result"}) in llm
+    assert sum("result for q" in text for text in llm) == 1
+    assert all("Act as a reviewer." not in text for text in llm)
+    assert all("prior conversation" not in text for text in llm)
