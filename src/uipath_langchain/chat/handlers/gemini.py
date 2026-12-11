@@ -124,8 +124,6 @@ class GeminiPayloadHandler(ModelPayloadHandler):
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
         mode = tool_choice.upper()
-        # VALIDATED permits a call, so it must not override NONE -- though
-        # Gemini does not reliably honor NONE either.
         if strict_mode and mode != "NONE":
             mode = "VALIDATED"
         return {
