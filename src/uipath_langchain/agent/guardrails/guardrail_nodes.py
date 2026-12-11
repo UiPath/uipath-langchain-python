@@ -23,8 +23,8 @@ from uipath.platform.guardrails import (
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
+    files_read,
     files_sent_key,
-    read_every_file,
     unsent_attachments,
 )
 from uipath_langchain.agent.guardrails.attachment_refs import (
@@ -191,14 +191,11 @@ def _files_read(
     attachments: list[GuardrailAttachment] | None,
     files_check: str | None,
 ) -> dict[str, list[str]] | None:
-    """The record of the files ``files_check`` sent, if the service read every one."""
-    if (
-        files_check
-        and attachments
-        and read_every_file(guardrail_result.reason, guardrail_result.error_type)
-    ):
-        return {files_check: [a.id.lower() for a in attachments]}
-    return None
+    """The record of the files ``files_check`` sent that the service read."""
+    if not (files_check and attachments):
+        return None
+    read = files_read(guardrail_result, attachments)
+    return {files_check: [a.id.lower() for a in read]} if read else None
 
 
 def _failure_details(guardrail_result: GuardrailValidationResult) -> str:

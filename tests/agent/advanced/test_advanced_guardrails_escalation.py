@@ -327,6 +327,8 @@ def test_reject_without_a_reason_still_ends_the_run(scope: str) -> None:
     with pytest.raises(AgentRuntimeError) as exc:
         run.resume({"action": "Reject", "data": {}})
     assert exc.value.error_info.code.endswith("TERMINATION_GUARDRAIL_VIOLATION")
+    assert "No reason provided." in exc.value.error_info.detail
+    assert "flagged" not in exc.value.error_info.detail
 
 
 def test_a_passing_check_keeps_later_slots_aligned_on_resume(

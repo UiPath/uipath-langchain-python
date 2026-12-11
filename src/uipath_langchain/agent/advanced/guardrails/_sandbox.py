@@ -9,11 +9,13 @@ resume replays the whole ``eval``.
 
 The JavaScript can catch a Block, so :class:`SandboxGuardrailLatch` latches it for
 the rest of the ``eval``: no tool, guarded or not, and no ``task()`` starts after
-it, and the run ends once ``eval`` returns, whatever the code did with the error.
+it, and ``eval`` raises it in place of its result, whatever the code did with the
+error, so the ``eval`` tool run fails and the run ends.
 The latch travels in the ``eval``'s own runtime, which the bridge reads; every tool
 the sandbox calls is a copy that checks it.
 """
 
+import functools
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -24,7 +26,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt import ToolRuntime
 from langgraph.types import Command
@@ -367,6 +369,22 @@ def _sandbox_runtime(runtime: ToolRuntime, scope: _EvalScope) -> ToolRuntime:
     return replace(runtime, config=sandbox_config, tools=tools)
 
 
+def _raising_latched(tool: BaseTool | None, scope: _EvalScope) -> BaseTool | None:
+    """``eval`` raising the latched Block in place of its result, inside its run."""
+    coroutine = getattr(tool, "coroutine", None)
+    if not isinstance(tool, StructuredTool) or coroutine is None:
+        return tool
+
+    @functools.wraps(coroutine)
+    async def _eval(*args: Any, **kwargs: Any) -> Any:
+        result = await coroutine(*args, **kwargs)
+        if scope.blocked is not None:
+            raise scope.blocked
+        return result
+
+    return tool.model_copy(update={"coroutine": _eval})
+
+
 class SandboxGuardrailLatch(AgentMiddleware[Any, Any]):
     """Latches a Block inside each ``eval`` call, and ends the run on it."""
 
@@ -378,12 +396,16 @@ class SandboxGuardrailLatch(AgentMiddleware[Any, Any]):
     async def awrap_tool_call(
         self, request: ToolCallRequest, handler: _Handler
     ) -> ToolMessage | Command[Any]:
-        """Run ``eval`` with the latch; raise the latched Block once it returns."""
+        """Run ``eval`` with the latch; ``eval`` raises a latched Block itself."""
         if request.tool_call.get("name") != EVAL_TOOL_NAME:
             return await handler(request)
         scope = _EvalScope(state=request.state, runtime=request.runtime)
         scope.runtime = _sandbox_runtime(request.runtime, scope)
-        sandboxed = replace(request, runtime=scope.runtime)
+        sandboxed = replace(
+            request,
+            runtime=scope.runtime,
+            tool=_raising_latched(request.tool, scope),
+        )
         try:
             result = await handler(sandboxed)
         except Exception as exc:

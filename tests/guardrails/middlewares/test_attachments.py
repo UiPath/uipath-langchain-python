@@ -956,6 +956,63 @@ class TestMessageHooks:
         assert _forwarded(second) == _forwarded(first)
         assert [a[0] for a in _forwarded(second)] == [_HELD_ID, _OTHER_ID]
 
+    async def test_llm_pre_records_only_the_files_the_service_inspected(
+        self, evaluate: MagicMock
+    ) -> None:
+        """A flag on one file while the other went unread: only the read one counts."""
+        evaluate.return_value = GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED, reason="flagged"
+        ).model_copy(update={"inspected_attachment_ids": [_HELD_ID.upper()]})
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        updates = await call_model_hook(middleware, state)
+        await call_model_hook(middleware, _after(state, updates))
+
+        assert list(_files_sent(updates).values()) == [[_HELD_ID]]
+        assert [a[0] for a in _forwarded(evaluate.call_args_list[1])] == [_OTHER_ID]
+
+    @pytest.mark.parametrize(
+        "update",
+        [
+            {"inspected_attachment_ids": []},
+            {"not_evaluated_reason": "noReadableFileContent"},
+        ],
+        ids=["none-inspected", "not-evaluated"],
+    )
+    async def test_llm_pre_sends_again_the_files_the_service_says_it_did_not_read(
+        self, evaluate: MagicMock, update: dict[str, Any]
+    ) -> None:
+        evaluate.return_value = _PASSED.model_copy(update=update)
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        updates = await call_model_hook(middleware, state)
+        await call_model_hook(middleware, _after(state, updates))
+
+        assert _files_sent(updates) == {}
+        assert [a[0] for a in _forwarded(evaluate.call_args_list[1])] == [
+            _HELD_ID,
+            _OTHER_ID,
+        ]
+
+    async def test_llm_pre_trusts_the_inspected_ids_over_the_reason(
+        self, evaluate: MagicMock
+    ) -> None:
+        evaluate.return_value = _PASSED.model_copy(
+            update={
+                "reason": "No PII found. Not inspected: 1 of the 2 supplied files.",
+                "inspected_attachment_ids": [_OTHER_ID],
+            }
+        )
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        updates = await call_model_hook(
+            middleware, self._after_a_tool_call("It is a CV.")
+        )
+
+        assert list(_files_sent(updates).values()) == [[_OTHER_ID]]
+
     async def test_llm_pre_records_no_file_of_a_check_that_could_not_run(
         self, evaluate: MagicMock
     ) -> None:
