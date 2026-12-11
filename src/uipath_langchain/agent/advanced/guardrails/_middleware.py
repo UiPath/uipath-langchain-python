@@ -117,15 +117,15 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
-    ) -> None:
+    ) -> list[GuardrailAttachment] | None:
         """Check messages; Agent input only on the first pass of a run."""
         if (
             scope == GuardrailScope.AGENT
             and stage == GuardrailExecutionStage.PRE
             and any(isinstance(m, AIMessage) for m in messages)
         ):
-            return
-        super()._check_messages(
+            return None
+        return super()._check_messages(
             messages,
             scope=scope,
             stage=stage,

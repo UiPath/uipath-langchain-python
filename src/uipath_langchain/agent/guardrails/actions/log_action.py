@@ -11,7 +11,7 @@ from uipath.platform.guardrails import (
 from uipath_langchain.agent.guardrails.types import ExecutionStage
 
 from ...react.types import AgentGuardrailsGraphState
-from .base_action import GuardrailAction, GuardrailActionNode
+from .base_action import GuardrailAction, GuardrailActionNode, files_let_through
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ class LogAction(GuardrailAction):
             )
 
             logger.log(self.level, message)
-            return {}
+            return files_let_through(_state)
 
         _node.__metadata__ = {  # type: ignore[attr-defined]
             "severity_level": logging.getLevelName(self.level),

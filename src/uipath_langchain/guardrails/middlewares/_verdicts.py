@@ -25,6 +25,7 @@ from uipath.core.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.job_attachments import merge_files_sent
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -37,6 +38,7 @@ from ._grouping import (
 )
 
 _OUTPUT_ACTIONS_KEY = GUARDRAIL_STATE_KEY
+_FILES_SENT_KEY = "uipath_guardrail_files_sent"
 
 
 _VERDICTS = (
@@ -102,10 +104,14 @@ def _merge_output_actions(
 
 
 class _OutputActionState(AgentState[Any]):
-    """Agent state with the actions waiting for their node, keyed by that node."""
+    """Agent state with the actions waiting for their node, keyed by that node,
+    and the attachment ids each LLM input check sent, keyed by its hook."""
 
     uipath_guardrail_output_actions: NotRequired[
         Annotated[dict[str, Any], PrivateStateAttr, _merge_output_actions]
+    ]
+    uipath_guardrail_files_sent: NotRequired[
+        Annotated[dict[str, list[str]], PrivateStateAttr, merge_files_sent]
     ]
 
 
@@ -227,11 +233,21 @@ def _with_output_action(
     response: Any, hook_name: str, action: dict[str, Any] | None
 ) -> ExtendedModelResponse[Any]:
     """``response`` with ``hook_name``'s pending output action set (``None`` clears)."""
-    if not isinstance(response, ModelResponse):
+    return _with_update(response, {_OUTPUT_ACTIONS_KEY: {hook_name: action}})
+
+
+def _with_update(
+    response: Any, update: Mapping[str, Any]
+) -> ExtendedModelResponse[Any]:
+    """``response`` with ``update`` added to the state update it makes."""
+    earlier: Mapping[str, Any] = {}
+    if isinstance(response, ExtendedModelResponse):
+        earlier = (response.command.update if response.command else None) or {}
+        response = response.model_response
+    elif not isinstance(response, ModelResponse):
         response = ModelResponse(result=[response])
     return ExtendedModelResponse(
-        model_response=response,
-        command=Command(update={_OUTPUT_ACTIONS_KEY: {hook_name: action}}),
+        model_response=response, command=Command(update={**earlier, **update})
     )
 
 

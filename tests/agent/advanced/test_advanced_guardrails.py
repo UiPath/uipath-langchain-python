@@ -41,6 +41,9 @@ from uipath_langchain.agent.advanced.guardrails._builder import (
     _NotInForks,
 )
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
+from uipath_langchain.agent.advanced.job_attachments_middleware import (
+    JOB_ATTACHMENTS_STATE_KEY,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -53,6 +56,9 @@ from uipath_langchain.guardrails.middlewares._base import (
 )
 from uipath_langchain.guardrails.middlewares._enforcement import action_type
 from uipath_langchain.guardrails.middlewares._spans import action_name
+
+from ..attachments.fake_orchestrator import patch_orchestrator
+from .test_job_attachments_middleware import CHILD_ID, _reader
 
 _FLAG = "FLAG"
 
@@ -76,10 +82,16 @@ def _guardrail(
     guardrail_type: str = "builtInValidator",
     validator_type: str = "pii_detection",
     rules: list[dict[str, Any]] | None = None,
+    detection_scope: str | None = None,
 ) -> AgentGuardrail:
     selector: dict[str, Any] = {"scopes": scopes}
     if match_names is not None:
         selector["matchNames"] = match_names
+    scoped = (
+        [{"$parameterType": "enum", "id": "detectionScope", "value": detection_scope}]
+        if detection_scope
+        else []
+    )
     adapter: TypeAdapter[Any] = TypeAdapter(cast(Any, AgentGuardrail))
     return adapter.validate_python(
         {
@@ -98,6 +110,7 @@ def _guardrail(
                     "id": "entityThresholds",
                     "value": {"Email": 0.5},
                 },
+                *scoped,
             ],
             "rules": rules or [],
         }
@@ -1172,3 +1185,45 @@ def test_a_custom_rule_checks_an_edited_tool_result_with_the_call_arguments(
     (second,) = pending()
     assert second.value.data["GuardrailName"] == "secret_project"
     assert calls == ["apollo"]
+
+
+def test_an_llm_input_check_sends_a_file_a_lookup_holds_though_the_user_named_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The user writes the id of a file the run doesn't hold; the tool call that
+    names it holds it by a lookup. The next input check sends it."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent: list[list[str]] = []
+
+    def fake(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append([a.id for a in attachments or []])
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.PASSED, reason=""
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    received: list[dict[str, Any]] = []
+    guardrail = _guardrail("pii", ["Llm"], _LOG, detection_scope="Both")
+    read = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "read_document",
+                "args": {"document": {"ID": CHILD_ID}},
+                "id": "r1",
+            }
+        ],
+    )
+
+    result = _run([guardrail], [read], _reader(received), user=f"Read {CHILD_ID}.")
+
+    assert received[0]["FullName"] == "rpa.md"
+    assert CHILD_ID in result[JOB_ATTACHMENTS_STATE_KEY]
+    assert sent == [[], [CHILD_ID]]
