@@ -285,7 +285,7 @@ def create_escalation_tool(
 ) -> StructuredTool:
     """Build the human-in-the-loop escalation tool for an escalation resource."""
 
-    tool_name: str = f"escalate_{sanitize_tool_name(resource.name)}"
+    tool_name: str = f"escalate_{sanitize_tool_name(resource.name, is_fragment=True)}"
     channel: EscalationChannel = _resolve_channel(resource)
 
     input_model: Any = create_model(channel.input_schema)

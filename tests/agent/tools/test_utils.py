@@ -71,6 +71,25 @@ class TestSanitizeToolName:
         assert len(result) == 64
         assert result == "a" * 64
 
+    @pytest.mark.parametrize(
+        "name,expected",
+        [
+            ("2nd Salesforce Lookup", "_2nd_Salesforce_Lookup"),
+            ("-lookup", "_-lookup"),
+            ("!2nd lookup", "_2nd_lookup"),
+            ("Search-by-id", "Search-by-id"),
+            ("_2nd_Salesforce_Lookup", "_2nd_Salesforce_Lookup"),
+            ("!", ""),
+        ],
+    )
+    def test_leading_character(self, name: str, expected: str) -> None:
+        sanitized = sanitize_tool_name(name)
+        assert sanitized == expected
+        assert sanitize_tool_name(sanitized) == sanitized
+
+    def test_prefix_counts_toward_length_cap(self) -> None:
+        assert sanitize_tool_name("2" + "a" * 63) == "_2" + "a" * 62
+
 
 class TestSanitizeDictForSerialization:
     """Test cases for sanitize_dict_for_serialization function."""
@@ -182,6 +201,7 @@ class TestToReplayableToolName:
             ("", "unknown_tool"),
             ("Slack Notifier", "Slack_Notifier"),
             ("ok_name", "ok_name"),
+            ("2nd lookup", "_2nd_lookup"),
         ],
     )
     def test_to_replayable_tool_name(self, name: str, expected: str) -> None:
@@ -206,4 +226,4 @@ class TestToReplayableToolName:
         result = to_replayable_tool_name(name, avoid)
 
         assert result == expected
-        assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", result)
+        assert re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,63}", result)

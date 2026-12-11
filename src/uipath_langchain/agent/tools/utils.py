@@ -32,12 +32,23 @@ def stamp_resource_id(tools: Iterable[BaseTool], resource: Any) -> None:
         tool.metadata = {**(tool.metadata or {}), RESOURCE_ID_METADATA_KEY: resource_id}
 
 
-def sanitize_tool_name(name: str) -> str:
-    """Sanitize tool name for LLM compatibility (alphanumeric, underscore, hyphen only, max 64 chars)."""
+def sanitize_tool_name(name: str, *, is_fragment: bool = False) -> str:
+    """Sanitize a tool name for LLM compatibility.
+
+    Args:
+        name: The name to clean and cap at 64 characters.
+        is_fragment: Allow a leading digit or hyphen in a fragment of a name
+            that already has a valid prefix.
+    """
     trim_whitespaces = "_".join(name.split())
     sanitized_tool_name = re.sub(r"[^a-zA-Z0-9_-]", "", trim_whitespaces)
-    sanitized_tool_name = sanitized_tool_name[:64]
-    return sanitized_tool_name
+    if (
+        not is_fragment
+        and sanitized_tool_name
+        and (sanitized_tool_name[0].isdigit() or sanitized_tool_name[0] == "-")
+    ):
+        sanitized_tool_name = f"_{sanitized_tool_name}"
+    return sanitized_tool_name[:64]
 
 
 UNKNOWN_TOOL_FALLBACK_NAME = "unknown_tool"
@@ -56,7 +67,7 @@ def to_replayable_tool_name(name: str, avoid: Collection[str] = frozenset()) -> 
             given. Callers pass it only for names that are not among them.
 
     Returns:
-        A name matching ``^[a-zA-Z0-9_-]{1,64}$`` that is not in ``avoid``.
+        A name matching ``^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$`` that is not in ``avoid``.
     """
     base = sanitize_tool_name(name) or UNKNOWN_TOOL_FALLBACK_NAME
     if base not in avoid:

@@ -72,8 +72,8 @@ def mcp_tool_identity(resource_name: str, tool_name: str) -> str:
     resource down to a stub. A digest of the full pair keeps two shortened names
     apart.
     """
-    resource = sanitize_tool_name(resource_name).lower()
-    tool = sanitize_tool_name(tool_name).lower()
+    resource = sanitize_tool_name(resource_name, is_fragment=True).lower()
+    tool = sanitize_tool_name(tool_name, is_fragment=True).lower()
     qualified = f"mcp-{resource}-tool-{tool}"
     if len(qualified) <= _MAX_TOOL_NAME_LENGTH:
         return qualified
