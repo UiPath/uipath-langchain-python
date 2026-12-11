@@ -52,7 +52,7 @@ def test_only_a_fork_gets_the_marker() -> None:
     spec: Any = {"name": "r", "description": "r", "system_prompt": "Review."}
 
     assert _fork_task_marker(spec) == []
-    [marker] = _fork_task_marker({**spec, "mode": "fork"})
+    [marker] = _fork_task_marker(cast(Any, {**spec, "mode": "fork"}))
     assert isinstance(marker, ForkTaskMiddleware)
 
 
