@@ -19,7 +19,8 @@ from uipath.platform.guardrails.decorators import (
 )
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
-from ._enforcement import EnforcementContext
+from .._configured_reason import ConfiguredReason
+from ._enforcement import EnforcementContext, action_type
 from ._span_name import SpanType
 
 
@@ -113,12 +114,6 @@ def span_guid(span: Span) -> str:
     return f"00000000-0000-0000-{span_id[:4]}-{span_id[4:]}"
 
 
-class ConfiguredReason:
-    """An action whose span records the reason it was configured with, not the check's."""
-
-    configured_reason: str | None = None
-
-
 def _action_reason(action: Any, result: GuardrailValidationResult) -> str | None:
     if isinstance(action, ConfiguredReason):
         return action.configured_reason
@@ -126,7 +121,10 @@ def _action_reason(action: Any, result: GuardrailValidationResult) -> str | None
 
 
 def action_name(action: Any) -> str:
-    """``BlockAction`` -> ``Block``."""
+    """``BlockAction`` -> ``Block``, also for a subclass of it."""
+    known = action_type(action)
+    if known is not None:
+        return known
     name = type(action).__name__
     return name.removesuffix("Action") or name
 

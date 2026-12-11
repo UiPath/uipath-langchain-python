@@ -11,7 +11,7 @@ from uipath.core.guardrails import (
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage, LogAction
 
 from uipath_langchain.guardrails._action_context import current_action_context
-from uipath_langchain.guardrails.middlewares._spans import ConfiguredReason
+from uipath_langchain.guardrails._configured_reason import ConfiguredReason
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,3 @@ class AgentJsonLogAction(LogAction, ConfiguredReason):
         )
         logger.log(self.severity_level, message)
         return None
-
-
-AgentJsonLogAction.__name__ = LogAction.__name__
-AgentJsonLogAction.__qualname__ = LogAction.__qualname__

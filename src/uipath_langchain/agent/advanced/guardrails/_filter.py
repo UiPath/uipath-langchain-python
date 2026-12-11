@@ -21,7 +21,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
 )
 from uipath_langchain.guardrails._action_context import current_action_context
-from uipath_langchain.guardrails.middlewares._spans import ConfiguredReason
+from uipath_langchain.guardrails._configured_reason import ConfiguredReason
 
 # Whether the tool output being checked is a JSON object, not wrapped text.
 tool_output_is_object: ContextVar[bool] = ContextVar(

@@ -35,8 +35,8 @@ from uipath_langchain.agent.tools.escalation_recipient import resolve_recipient_
 from uipath_langchain.agent.tools.utils import (
     SOLUTION_LOCAL_FOLDER_PLACEHOLDERS,
 )
+from uipath_langchain.guardrails._configured_reason import ConfiguredReason
 from uipath_langchain.guardrails.escalate_action import EscalateAction
-from uipath_langchain.guardrails.middlewares._spans import ConfiguredReason
 
 logger = logging.getLogger(__name__)
 
@@ -122,8 +122,6 @@ class AgentJsonEscalateAction(EscalateAction, ConfiguredReason):
 
 
 # Spans name actions after their class.
-AgentJsonEscalateAction.__name__ = EscalateAction.__name__
-AgentJsonEscalateAction.__qualname__ = EscalateAction.__qualname__
 
 
 def _convert_escalate_action(
