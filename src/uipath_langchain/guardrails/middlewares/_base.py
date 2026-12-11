@@ -62,8 +62,8 @@ from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockExce
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
+    files_read,
     files_sent_key,
-    read_every_file,
     referenced_guardrail_attachments,
     unsent_attachments,
 )
@@ -2268,8 +2268,7 @@ class BuiltInGuardrailMiddlewareMixin:
         as ``Inputs`` alongside the flagged ``Outputs``. ``attachments`` are the
         file references sent with the text; with files but no text, the
         placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead. Returns the files
-        the service read: those sent, unless the verdict says otherwise (see
-        :func:`read_every_file`).
+        the service read (see :func:`files_read`).
         """
         llm_input = scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE
         llm_output = (
@@ -2296,7 +2295,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     input_payload=json.dumps(input_text) if input_text else None,
                     attachments=sent,
                 )
-            read = sent if read_every_file(result.reason, result.error_type) else None
+            read = files_read(result, sent) if sent else None
             if not (llm_input or llm_output):
                 if isinstance(text, str) and text:
                     _apply_text_modification(messages, text, modified_text)
