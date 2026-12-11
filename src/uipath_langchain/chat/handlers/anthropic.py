@@ -76,12 +76,9 @@ class AnthropicPayloadHandler(ModelPayloadHandler):
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
-        # langchain_anthropic maps any string other than auto/any to a named
-        # tool, so "none" has to go over as the dict the API expects.
+        # Expects tool_choice "none" to be within an object with a "type" key
         choice: Any = {"type": "none"} if tool_choice == "none" else tool_choice
         kwargs: dict[str, Any] = {"tool_choice": choice}
-        # parallel_tool_calls is folded into the tool_choice dict as
-        # disable_parallel_tool_use, which the "none" variant rejects.
         if parallel_tool_calls is not None and tool_choice != "none":
             kwargs["parallel_tool_calls"] = parallel_tool_calls
         if strict_mode is True:

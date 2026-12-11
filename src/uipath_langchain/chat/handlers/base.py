@@ -7,8 +7,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
 
-# "none" is honored where the provider can express it; handlers that cannot
-# send no tool_choice at all, leaving the model free to call a tool.
+# The tool-choice configuration for the model call.
+# Note: 'none' may not be honored by all providers.
 ToolChoice = Literal["auto", "any", "none"]
 
 
