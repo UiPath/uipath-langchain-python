@@ -32,14 +32,17 @@ from uipath.platform.orchestrator.mcp_tasks import (
 
 from .mcp_task_suspension import (
     API_TRIGGER_TYPE,
+    WATCH_UNAVAILABLE,
     PollWindowElapsed,
     Submission,
     SuspensionSettings,
     TaskJob,
     TaskWatch,
     TaskWatchTerms,
+    _WatchUnavailable,
     call_with_suspension,
     durable_call_in_play,
+    retention_deadline,
     task_job,
     task_watch,
     task_watch_terms,
@@ -168,21 +171,21 @@ class _ServiceTaskCall:
 
     async def watch(
         self, handle: McpTask, *, job_key: str, folder_key: str
-    ) -> dict[str, Any] | TaskWatch | None:
+    ) -> dict[str, Any] | TaskWatch | _WatchUnavailable | None:
         try:
             snapshot = await self._mcp.watch_task_async(
                 handle, job_key=job_key, folder_key=folder_key
             )
         except _POLL_FAILURES:
-            # A look that failed says nothing about the task, and started no
-            # watch that is known of: the task is polled, and the waiter tells
-            # a passing failure from a final one.
+            # A look that failed says nothing about the task, and is not the
+            # server declining a watch: the run asks again later. A failure
+            # that is final shows on that later ask, or when the task is read.
             logger.warning(
                 f"Could not ask for a watch on the MCP task for tool "
-                f"'{self._tool_name}'; polling on",
+                f"'{self._tool_name}'; asking again later",
                 exc_info=True,
             )
-            return None
+            return WATCH_UNAVAILABLE
         if snapshot.status == McpTaskStatus.WORKING or not isinstance(
             snapshot.status, McpTaskStatus
         ):
@@ -190,6 +193,9 @@ class _ServiceTaskCall:
         # Settled: the waiter returns the result, or raises what the task
         # ended with, without polling again.
         return await self._mcp.wait_for_task_async(snapshot, timeout=0)
+
+    def retention_ends_at(self, handle: McpTask) -> float | None:
+        return retention_deadline(handle.created_at, handle.ttl_ms)
 
 
 async def call_mcp_tool(

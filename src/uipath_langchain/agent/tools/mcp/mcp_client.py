@@ -24,7 +24,7 @@ from uipath.runtime.base import UiPathDisposableProtocol
 
 from uipath_langchain._utils import get_execution_folder_path
 
-from .mcp_task_suspension import TaskWatch
+from .mcp_task_suspension import TaskWatch, _WatchUnavailable
 from .mcp_tasks import (
     McpTaskHandle,
     peek_claimed_task,
@@ -666,11 +666,12 @@ class McpClient(UiPathDisposableProtocol):
 
     async def watch_task(
         self, name: str, handle: McpTaskHandle, *, job_key: str, folder_key: str
-    ) -> CallToolResult | TaskWatch | None:
+    ) -> CallToolResult | TaskWatch | _WatchUnavailable | None:
         """Ask for a task once, and for a watch on it if it is still working.
 
         Returns the task's result, the watch the server started for the job
-        named, or ``None`` when the task is still working and unwatched.
+        named, ``None`` when the task is still working and unwatched, or
+        ``WATCH_UNAVAILABLE`` when the ask failed in a way a later one may not.
         """
         session = await self._ensure_session()
         return await watch_claimed_task(

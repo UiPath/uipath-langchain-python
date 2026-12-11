@@ -48,7 +48,9 @@ from uipath.core.feature_flags import FeatureFlags
 
 from .mcp_task_suspension import (
     UIPATH_TASKS_EXTENSION_ID,
+    WATCH_UNAVAILABLE,
     TaskWatch,
+    _WatchUnavailable,
     suspension_enabled,
     task_watch,
     tasks_capability,
@@ -494,14 +496,14 @@ async def watch_claimed_task(
     *,
     job_key: str,
     folder_key: str,
-) -> CallToolResult | TaskWatch | None:
+) -> CallToolResult | TaskWatch | _WatchUnavailable | None:
     """One ``tasks/get`` that also asks the server to watch the task.
 
     Returns:
         The task's validated result when it has ended; the watch the server
         started when it is still working; ``None`` when it is still working
-        and the server started none, or when the look failed in a way a later
-        poll may not.
+        and the server started none; ``WATCH_UNAVAILABLE`` when the look failed
+        in a way a later one may not.
 
     Raises:
         MCPError: As :func:`peek_claimed_task`.
@@ -524,7 +526,7 @@ async def watch_claimed_task(
                 f"Transient failure reading MCP task {_task_ref(handle.task_id)} "
                 f"for tool '{tool_name}': {poll_error}"
             )
-            return None
+            return WATCH_UNAVAILABLE
         raise
 
     final = _settled_result(handle, ctx, snapshot)

@@ -35,8 +35,10 @@ from .mcp_task_suspension import (
     TaskJob,
     TaskWatch,
     TaskWatchTerms,
+    _WatchUnavailable,
     call_with_suspension,
     durable_call_in_play,
+    retention_deadline,
     task_job,
     task_watch_terms,
 )
@@ -518,10 +520,14 @@ class _SessionTaskCall:
 
     async def watch(
         self, handle: McpTaskHandle, *, job_key: str, folder_key: str
-    ) -> CallToolResult | str | TaskWatch | None:
+    ) -> CallToolResult | str | TaskWatch | _WatchUnavailable | None:
         return await self._client.watch_task(
             self._mcp_tool.name, handle, job_key=job_key, folder_key=folder_key
         )
+
+    def retention_ends_at(self, handle: McpTaskHandle) -> float | None:
+        extra = handle.model_extra or {}
+        return retention_deadline(extra.get("createdAt"), extra.get("ttlMs"))
 
 
 def build_mcp_tool(

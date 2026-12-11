@@ -7,6 +7,7 @@ with a scripted call, and the one request that asks for a watch against a
 recorded session.
 """
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict
 
@@ -24,9 +25,13 @@ from uipath_langchain.agent.tools.mcp.mcp_task_suspension import (
     API_SUSPENSION_FLAG,
     MAX_WATCH_SECONDS,
     MAX_WATCHES_PER_CALL,
+    MIN_WATCH_SUSPEND_SECONDS,
+    RETENTION_HEADROOM_SECONDS,
     SUSPENSION_KILL_SWITCH,
     UIPATH_TASK_META_KEY,
     UIPATH_TASKS_EXTENSION_ID,
+    WATCH_RETRY_SECONDS,
+    WATCH_UNAVAILABLE,
     PollWindowElapsed,
     Submission,
     SuspensionSettings,
@@ -35,6 +40,7 @@ from uipath_langchain.agent.tools.mcp.mcp_task_suspension import (
     TaskWatchTerms,
     call_with_suspension,
     own_job,
+    retention_deadline,
     task_job,
     task_watch,
     task_watch_terms,
@@ -466,6 +472,183 @@ async def test_what_the_wake_delivers_is_never_read_as_a_saved_result(
     assert (call.submits, len(call.asked)) == (1, 2)
 
 
+# --- an ask that got no answer -------------------------------------------------
+
+
+async def test_an_ask_that_fails_is_asked_again_after_a_sleep_on_a_timer(
+    as_a_job: None,
+) -> None:
+    """One network blip must not end watching for the call."""
+    call = WatchedCall([WATCH_UNAVAILABLE, TaskWatch(WATCH_ID, 600.0)])
+    graph = flow_graph(call)
+    config = thread("blip")
+    before = datetime.now(timezone.utc)
+
+    asleep = await graph.ainvoke({"result": None}, config)
+
+    # Suspended on a timer alone: there is no watch whose trigger could fire.
+    interrupts = asleep["__interrupt__"]
+    assert len(interrupts) == 1
+    timer = interrupts[0].value
+    assert isinstance(timer, WaitUntil)
+    assert (
+        timedelta(seconds=WATCH_RETRY_SECONDS - 5)
+        < timer.resume_time - before
+        <= timedelta(seconds=WATCH_RETRY_SECONDS + 5)
+    )
+
+    # Woken by that timer, the run asks again, and this time is watched.
+    watched = await graph.ainvoke(
+        Command(resume={interrupts[0].id: {"resumeTime": "now"}}), config
+    )
+
+    _, api_request, _ = suspended_on(watched)
+    assert api_request == {"com.uipath/task": {"watchId": WATCH_ID}}
+    assert len(call.asked) == 2
+    assert call.submits == 1
+
+
+async def test_an_ask_that_keeps_failing_does_not_poll_the_task_in_the_job(
+    as_a_job: None,
+) -> None:
+    call = WatchedCall([WATCH_UNAVAILABLE])
+    graph = flow_graph(call)
+    config = thread("down")
+
+    result = await graph.ainvoke({"result": None}, config)
+    for _ in range(3):
+        interrupts = result["__interrupt__"]
+        assert isinstance(interrupts[0].value, WaitUntil)
+        result = await graph.ainvoke(
+            Command(resume={interrupts[0].id: {"resumeTime": "now"}}), config
+        )
+
+    assert len(call.asked) == 4
+    # Only the bounded wait before the first ask ran; the task was never polled
+    # to its end inside the job.
+    assert all(seconds is not None for seconds, _ in call.waits)
+
+
+# --- a task the server keeps only for so long -----------------------------------
+
+
+class KeptCall(WatchedCall):
+    """A watched call whose task the server keeps until a known time."""
+
+    def __init__(self, watches: list[Any], *, kept_for: float) -> None:
+        super().__init__(watches)
+        self.kept_until = time.time() + kept_for
+
+    def retention_ends_at(self, handle: dict[str, Any]) -> float | None:
+        return self.kept_until
+
+
+async def test_the_timer_wakes_the_run_before_the_server_drops_the_task(
+    as_a_job: None,
+) -> None:
+    """A watch of six hours on a task kept for ten minutes: the timer is the ten."""
+    call = KeptCall([TaskWatch(WATCH_ID, 6 * 3600.0)], kept_for=600.0)
+    before = datetime.now(timezone.utc)
+
+    suspended = await flow_graph(call).ainvoke({"result": None}, thread("kept"))
+
+    _, _, timer = suspended_on(suspended)
+    wait = (timer.resume_time - before).total_seconds()
+    assert (
+        600.0 - RETENTION_HEADROOM_SECONDS - 5
+        < wait
+        <= 600.0 - RETENTION_HEADROOM_SECONDS + 5
+    )
+
+
+async def test_a_task_kept_too_briefly_to_suspend_on_is_polled(as_a_job: None) -> None:
+    call = KeptCall(
+        [TaskWatch(WATCH_ID, 6 * 3600.0)],
+        kept_for=RETENTION_HEADROOM_SECONDS + MIN_WATCH_SUSPEND_SECONDS - 5,
+    )
+
+    result = await flow_graph(call).ainvoke({"result": None}, thread("brief"))
+
+    assert "__interrupt__" not in result
+    assert result["result"] == "the task's result"
+    assert call.waits[-1] == (None, False)
+
+
+async def test_a_task_kept_without_limit_is_suspended_on_for_the_whole_watch(
+    as_a_job: None,
+) -> None:
+    call = WatchedCall([TaskWatch(WATCH_ID, 900.0)])
+    before = datetime.now(timezone.utc)
+
+    suspended = await flow_graph(call).ainvoke({"result": None}, thread("unlimited"))
+
+    _, _, timer = suspended_on(suspended)
+    assert 895 < (timer.resume_time - before).total_seconds() <= 905
+
+
+@pytest.mark.parametrize(
+    ("created_at", "ttl_ms", "expected"),
+    [
+        (
+            "2026-12-11T12:00:00Z",
+            600_000,
+            datetime(2026, 12, 11, 12, 10, tzinfo=timezone.utc).timestamp(),
+        ),
+        (
+            "2026-12-11T12:00:00+00:00",
+            0,
+            datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc).timestamp(),
+        ),
+        ("2026-12-11T12:00:00Z", None, None),
+        (None, 600_000, None),
+        ("not a date", 600_000, None),
+        ("2026-12-11T12:00:00Z", "600000", None),
+        ("2026-12-11T12:00:00Z", -1, None),
+    ],
+)
+def test_a_task_is_kept_until_its_ttl_after_it_was_created(
+    created_at: Any, ttl_ms: Any, expected: float | None
+) -> None:
+    assert retention_deadline(created_at, ttl_ms) == expected
+
+
+# --- a conversational run ----------------------------------------------------------
+
+
+@pytest.fixture
+def conversational(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A run whose config file carries a conversation id, as a conversational job's does."""
+    from uipath.platform.common import UiPathConfig
+
+    config = tmp_path / "uipath.json"
+    config.write_text(
+        '{"fpsProperties": {"conversationalService.conversationId": "conversation-1"}}'
+    )
+    monkeypatch.setenv("UIPATH_CONFIG_PATH", str(config))
+    UiPathConfig.__dict__.pop("_config_data", None)
+    yield
+    UiPathConfig.__dict__.pop("_config_data", None)
+
+
+def test_a_conversational_run_does_not_declare_api(
+    as_a_job: None, conversational: None
+) -> None:
+    """It is not suspended in Orchestrator, so no delivery could ever wake it."""
+    assert tasks_capability() == {"resumeTriggerTypes": ["Job"]}
+
+
+async def test_a_conversational_run_polls_a_watchable_task(
+    as_a_job: None, conversational: None
+) -> None:
+    call = WatchedCall([TaskWatch(WATCH_ID, 600.0)])
+
+    result = await flow_graph(call).ainvoke({"result": None}, thread("chat"))
+
+    assert "__interrupt__" not in result
+    assert result["result"] == "the task's result"
+    assert call.asked == []
+
+
 async def test_a_task_that_never_ends_stops_being_watched(as_a_job: None) -> None:
     call = WatchedCall([TaskWatch(WATCH_ID, 600.0)])
     graph = flow_graph(call)
@@ -584,10 +767,10 @@ async def test_a_finished_task_answers_its_validated_result() -> None:
     assert session.validated == ["research"]
 
 
-async def test_a_look_that_fails_for_now_answers_none_and_starts_no_suspend() -> None:
+async def test_a_look_that_fails_for_now_is_not_the_server_declining() -> None:
     session = RecordedSession(MCPError(INTERNAL_ERROR, "bad gateway"))
 
-    assert await ask(session) is None
+    assert await ask(session) is WATCH_UNAVAILABLE
 
 
 async def test_a_failed_task_is_raised_like_any_poll() -> None:
@@ -790,13 +973,28 @@ async def test_a_coded_call_that_finds_the_task_ended_returns_its_result(
     assert result == {"content": [{"type": "text", "text": "done"}]}
 
 
-async def test_a_coded_call_whose_ask_fails_starts_no_suspend(as_a_job: None) -> None:
+async def test_a_coded_call_whose_ask_fails_is_not_the_server_declining(
+    as_a_job: None,
+) -> None:
     import httpx
 
     call = service_call(WatchingMcp(httpx.ConnectError("no route")))
     handle = service_task("working", api_annotation())
 
-    assert await call.watch(handle, job_key=JOB_KEY, folder_key=FOLDER_KEY) is None
+    answer = await call.watch(handle, job_key=JOB_KEY, folder_key=FOLDER_KEY)
+
+    assert answer is WATCH_UNAVAILABLE
+
+
+def test_a_coded_calls_task_is_kept_until_its_ttl_after_it_was_created() -> None:
+    call = service_call(WatchingMcp(None))
+    handle = service_task("working", api_annotation())
+    handle.created_at = "2026-12-11T12:00:00Z"
+    handle.ttl_ms = 600_000
+
+    assert call.retention_ends_at(handle) == pytest.approx(
+        datetime(2026, 12, 11, 12, 10, tzinfo=timezone.utc).timestamp()
+    )
 
 
 async def test_a_coded_call_without_the_opt_in_declares_nothing_new() -> None:
