@@ -406,9 +406,11 @@ def merge_files_sent(
     return merged
 
 
-# The validate API answers PASSED when it skipped the check, or read none or only some of
-# the files it was sent, and uipath-platform keeps only the details text of that answer
-# (it drops notEvaluatedReason). The wording is the Agents backend's, in helix
+# Fallback for an SDK or backend that does not return not_evaluated_reason and
+# inspected_attachment_ids yet (UiPath/uipath-python#2079, UiPath/Agents#7413): the
+# validate API answers PASSED when it skipped the check, or read none or only some of the
+# files it was sent, and says so only in the details text. Remove the markers once both
+# are released. The wording is the Agents backend's, in UiPath/Agents
 # backend/Execution.Shared/Guardrails: Attachments/GuardrailUninspectedFiles.cs
 # (NotEvaluatedDetails, AppendUninspected) and Models/GuardrailValidationModels.cs
 # (SkippedByPolicyDetails).
@@ -424,10 +426,10 @@ def files_read(
 ) -> list[GuardrailAttachment]:
     """The sent files a verdict shows the guardrail service read.
 
-    None when it could not complete the check (``error_type``) or says it read no
-    file (``not_evaluated_reason``). The files it names as inspected when it lists
-    them (``inspected_attachment_ids``); a service or SDK that does not, all of them
-    unless its reason says it skipped the check or left a file unread.
+    An empty list when it could not complete the check (``error_type``) or says it
+    read no file (``not_evaluated_reason``). Otherwise the files it names as inspected
+    when it lists them (``inspected_attachment_ids``); with a service or SDK that does
+    not, all of them unless its reason says it skipped the check or left a file unread.
     """
     if getattr(result, "error_type", None) is not None:
         return []
