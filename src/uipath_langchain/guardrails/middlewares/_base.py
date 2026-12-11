@@ -1915,11 +1915,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 GuardrailScope.LLM,
                 GuardrailExecutionStage.PRE,
             )
-            before = (
-                partial(mw._save_input_verdict, f"{hook_name}_input_action")
-                if self._pauses
-                else mw._run_input_check
-            )
+            before = mw._input_check_hook(hook_name)
         if include_post:
             register_guardrail_node(
                 f"{hook_name}.after_model",
@@ -1937,6 +1933,12 @@ class BuiltInGuardrailMiddlewareMixin:
             (True, True): _WithInputCheckAndOutputAction,
         }[(before is not None, after is not None)]
         return hook_class(hook_name, _wrap_model_call_func, before, after)
+
+    def _input_check_hook(self, hook_name: str) -> StateHook:
+        """The ``before_model`` hook that checks the model's input."""
+        if self._pauses:
+            return partial(self._save_input_verdict, f"{hook_name}_input_action")
+        return self._run_input_check
 
     def _check_model_input(self, request: ModelRequest) -> dict[str, Any]:
         """Check the messages the model gets (Log only: no edits, no raise).

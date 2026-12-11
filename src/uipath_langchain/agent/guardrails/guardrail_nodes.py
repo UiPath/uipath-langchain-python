@@ -186,6 +186,35 @@ def _flagged_file_names(
     return names or None
 
 
+def _files_read(
+    guardrail_result: GuardrailValidationResult,
+    attachments: list[GuardrailAttachment] | None,
+    files_check: str | None,
+) -> dict[str, list[str]] | None:
+    """The record of the files ``files_check`` sent, if the service read every one."""
+    if (
+        files_check
+        and attachments
+        and read_every_file(guardrail_result.reason, guardrail_result.error_type)
+    ):
+        return {files_check: [a.id.lower() for a in attachments]}
+    return None
+
+
+def _failure_details(guardrail_result: GuardrailValidationResult) -> str:
+    """The details of a failed verdict.
+
+    A guardrail that could not be evaluated (fail-closed) says so instead of
+    reporting the provider error as a violation.
+    """
+    if guardrail_result.error_type is None:
+        return guardrail_result.reason
+    return (
+        f"Guardrail could not be evaluated "
+        f"({guardrail_result.error_type.value}): {guardrail_result.reason}"
+    )
+
+
 def _create_validation_command(
     guardrail_result: GuardrailValidationResult,
     success_node: str,
@@ -217,13 +246,7 @@ def _create_validation_command(
     span_id = getattr(guardrail_result, "span_id", None)
     flagged_file_names = _flagged_file_names(guardrail_result, attachments)
     sent_attachments = [a.model_dump() for a in attachments] if attachments else None
-    files_read = (
-        {files_check: [a.id.lower() for a in attachments]}
-        if files_check
-        and attachments
-        and read_every_file(guardrail_result.reason, guardrail_result.error_type)
-        else None
-    )
+    files_read = _files_read(guardrail_result, attachments, files_check)
 
     if guardrail_result.result == GuardrailValidationResultType.PASSED:
         inner_state: dict[str, Any] = {
@@ -243,17 +266,9 @@ def _create_validation_command(
         )
 
     if guardrail_result.result == GuardrailValidationResultType.VALIDATION_FAILED:
-        details = guardrail_result.reason
-        # The guardrail could not be evaluated (fail-closed); say so instead of
-        # reporting the provider error as a violation.
-        if guardrail_result.error_type is not None:
-            details = (
-                f"Guardrail could not be evaluated "
-                f"({guardrail_result.error_type.value}): {guardrail_result.reason}"
-            )
         inner_state = {
             "guardrail_validation_result": False,
-            "guardrail_validation_details": details,
+            "guardrail_validation_details": _failure_details(guardrail_result),
             "guardrail_validation_error_type": (
                 guardrail_result.error_type.value
                 if guardrail_result.error_type is not None
