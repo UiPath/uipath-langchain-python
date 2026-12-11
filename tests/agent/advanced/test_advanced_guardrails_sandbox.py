@@ -45,6 +45,7 @@ from uipath_langchain.agent.advanced.guardrails._sandbox import (
     _LatchedSandboxTool,
     _tool_hooks,
     guarded_sandbox_tool,
+    latched_sandbox_tool,
 )
 from uipath_langchain.agent.advanced.static_args import check_static_args_order
 from uipath_langchain.agent.exceptions import (
@@ -1008,3 +1009,47 @@ async def test_a_subagent_from_eval_runs_under_the_eval_call(
     ]
     assert subagent_lookups
     assert all("tool:eval" in parents.ancestors(run_id) for run_id in subagent_lookups)
+
+
+def _sync_lookup(calls: list[str]) -> BaseTool:
+    def lookup(query: str) -> str:
+        calls.append(query)
+        return f"result for {query}"
+
+    return StructuredTool.from_function(
+        func=lookup, name="lookup", description="Look something up."
+    )
+
+
+def test_a_latched_copy_runs_its_tool_when_called_sync() -> None:
+    calls: list[str] = []
+
+    result = latched_sandbox_tool(_sync_lookup(calls)).run({"query": "q"})
+
+    assert result == "result for q"
+    assert calls == ["q"]
+
+
+def test_a_latched_copy_called_sync_is_refused_after_a_block() -> None:
+    calls: list[str] = []
+    scope = _EvalScope(state={}, runtime=cast(Any, None))
+    blocked = AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title="blocked",
+        detail="blocked",
+    )
+    scope.latch(blocked)
+    config: Any = {"configurable": {_SCOPE_KEY: scope}}
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        latched_sandbox_tool(_sync_lookup(calls)).run({"query": "q"}, config=config)
+
+    assert raised.value.__cause__ is blocked
+    assert calls == []
+
+
+def test_a_latched_copy_does_not_run_on_its_own() -> None:
+    copy = latched_sandbox_tool(_sync_lookup([]))
+
+    with pytest.raises(AgentRuntimeError, match="sandbox bridge"):
+        copy._run(query="q")
