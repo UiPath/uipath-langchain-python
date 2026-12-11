@@ -3,9 +3,10 @@
 import copy
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
     AgentIntegrationToolResourceConfig,
@@ -13,6 +14,7 @@ from uipath.agent.models.agent import (
     AgentToolArgumentProperties,
     AgentToolStaticArgumentProperties,
 )
+from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.eval.mocks import mockable
 from uipath.platform import UiPath
 from uipath.platform.connections import ActivityMetadata, ActivityParameterLocationInfo
@@ -36,6 +38,8 @@ from .structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
 from .utils import sanitize_dict_for_serialization, sanitize_tool_name
+
+_ACTIVITY_PATH = re.compile(r"/elements_/v3/element/instances/[^/]+/.+")
 
 _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory]] = {
     (400, None): (
@@ -350,7 +354,7 @@ def create_integration_tool(
         output_schema=output_model.model_json_schema(),
         example_calls=resource.properties.example_calls,
     )
-    async def integration_tool_fn(**kwargs: Any):
+    async def integration_tool_fn(**kwargs: Any) -> Any:
         try:
             result = await sdk.connections.invoke_activity_async(
                 activity_metadata=activity_metadata,
@@ -358,6 +362,30 @@ def create_integration_tool(
                 activity_input=sanitize_dict_for_serialization(kwargs),
             )
         except EnrichedException as e:
+            info = e.error_info
+            if (
+                info
+                and info.message
+                and info.message.strip()
+                and (
+                    e.status_code in (400, 404)
+                    or (e.status_code == 422 and info.error_code == "INVALID_DATA")
+                )
+                and _ACTIVITY_PATH.search(urlsplit(e.url).path)
+            ):
+                span = UiPathSpanUtils.get_external_current_span()
+                if span is not None:
+                    span.set_attributes(
+                        {
+                            "uipath.integration.error.tool_name": resource.name,
+                            "uipath.integration.error.http_status": e.status_code,
+                        }
+                    )
+                raise ToolException(
+                    f"Integration service returned an error for tool "
+                    f"'{resource.name}': {info.message}"
+                ) from e
+
             raise_for_enriched(
                 e,
                 _INTEGRATION_ERRORS,
@@ -385,6 +413,7 @@ def create_integration_tool(
         description=resource.description,
         args_schema=input_model,
         coroutine=integration_tool_fn,
+        handle_tool_error=True,
         output_type=output_model,
         metadata={
             "tool_type": "integration",

@@ -5,8 +5,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from langchain_core.messages import ToolCall
+from langchain_core.messages import ToolCall, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
@@ -15,6 +18,7 @@ from uipath.agent.models.agent import (
     AgentToolArgumentArgumentProperties,
     AgentToolStaticArgumentProperties,
 )
+from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.connections import ActivityParameterLocationInfo, Connection
 from uipath.platform.errors import EnrichedException
 from uipath.runtime.errors import UiPathErrorCategory
@@ -1575,102 +1579,159 @@ class TestIntegrationToolErrorHandling:
             },
         )
 
-    @pytest.mark.asyncio
-    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
-    async def test_400_raises_agent_runtime_error_with_user_category(
-        self, mock_uipath_cls, resource, make_enriched_exception
-    ):
-        mock_sdk = MagicMock()
-        mock_sdk.connections.invoke_activity_async = AsyncMock(
-            side_effect=make_enriched_exception(400, "Bad Request")
+    @pytest.fixture
+    def tool_call(self) -> ToolCall:
+        return ToolCall(
+            name="test_tool", args={"query": "missing"}, id="call-1", type="tool_call"
         )
-        mock_uipath_cls.return_value = mock_sdk
+
+    @pytest.mark.parametrize(
+        "status, code, message",
+        [
+            (400, "BAD_REQUEST", "The query parameter is invalid."),
+            (404, "NOT_FOUND", "The specified item does not exist."),
+            (422, "INVALID_DATA", "Choose a valid value for /contactId."),
+        ],
+    )
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_activity_rejections_return_error_tool_messages(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+        monkeypatch: pytest.MonkeyPatch,
+        status: int,
+        code: str,
+        message: str,
+    ) -> None:
+        resource.name = "Test Tool"
+        body = json.dumps({"providerErrorCode": code, "providerMessage": message})
+        error = make_enriched_exception(
+            status,
+            body,
+            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/test",
+        )
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=error
+        )
+        tool = create_integration_tool(resource)
+        tool_call["name"] = tool.name
+        provider = TracerProvider()
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+        with provider.get_tracer(__name__).start_as_current_span(tool.name) as span:
+            monkeypatch.setattr(UiPathSpanUtils, "_current_span_provider", lambda: span)
+            result = await tool.ainvoke(tool_call)
+
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.tool_call_id == tool_call["id"]
+        assert result.name == tool.name
+        assert resource.name in result.content
+        assert message in result.content
+        [tool_span] = exporter.get_finished_spans()
+        assert tool_span.attributes is not None
+        assert (
+            tool_span.attributes["uipath.integration.error.tool_name"] == resource.name
+        )
+        assert tool_span.attributes["uipath.integration.error.http_status"] == status
+
+    @pytest.mark.parametrize(
+        "status, code, message, path",
+        [
+            (
+                401,
+                "UNAUTHORIZED",
+                "Unauthorized",
+                "/elements_/v3/element/instances/1/test",
+            ),
+            (403, "FORBIDDEN", "Forbidden", "/elements_/v3/element/instances/1/test"),
+            (
+                429,
+                "THROTTLED",
+                "Too many requests",
+                "/elements_/v3/element/instances/1/test",
+            ),
+            (
+                500,
+                "SERVER_ERROR",
+                "Server error",
+                "/elements_/v3/element/instances/1/test",
+            ),
+            (
+                404,
+                "NOT_FOUND",
+                "Connection missing",
+                "/connections_/api/v1/Connections/1",
+            ),
+            (
+                422,
+                "CONNECTOR_ERROR",
+                "Connector error",
+                "/elements_/v3/element/instances/1/test",
+            ),
+            (422, "INVALID_DATA", None, "/elements_/v3/element/instances/1/test"),
+            (404, "NOT_FOUND", "   ", "/elements_/v3/element/instances/1/test"),
+        ],
+    )
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_fatal_http_errors_propagate(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+        status: int,
+        code: str,
+        message: str | None,
+        path: str,
+    ) -> None:
+        body = json.dumps({"providerErrorCode": code, "providerMessage": message})
+        original = make_enriched_exception(
+            status, body, f"https://cloud.uipath.com/test{path}"
+        )
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=original
+        )
 
         tool = create_integration_tool(resource)
 
+        if (status, code) == (422, "INVALID_DATA"):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await tool.ainvoke(tool_call)
+            assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+                AgentRuntimeErrorCode.HTTP_ERROR
+            )
+            assert exc_info.value.error_info.status == status
+            assert exc_info.value.__cause__ is original
+        else:
+            with pytest.raises(EnrichedException) as enriched_info:
+                await tool.ainvoke(tool_call)
+            assert enriched_info.value is original
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_non_activity_400_keeps_existing_error_mapping(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+    ) -> None:
+        original = make_enriched_exception(400, '{"message":"Invalid connection"}')
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=original
+        )
+
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await tool.ainvoke({"query": "test"})
+            await create_integration_tool(resource).ainvoke(tool_call)
         assert exc_info.value.error_info.category == UiPathErrorCategory.USER
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.HTTP_ERROR
         )
-
-    @pytest.mark.asyncio
-    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
-    async def test_422_raises_agent_runtime_error_with_user_category_and_detail(
-        self, mock_uipath_cls, resource, make_enriched_exception
-    ):
-        provider_message = (
-            "errorCode - INVALID_DATA, message - The data is invalid due to "
-            "validation restrictions, errors - [{fieldName=/contactId, "
-            "errorType=invalid, errorMessage=}]"
-        )
-        mock_sdk = MagicMock()
-        mock_sdk.connections.invoke_activity_async = AsyncMock(
-            side_effect=make_enriched_exception(
-                422,
-                json.dumps(
-                    {
-                        "providerErrorCode": "INVALID_DATA",
-                        "providerMessage": provider_message,
-                    }
-                ),
-                "https://cloud.uipath.com/test/elements_/v3/element/instances/1/create_ticket",
-            )
-        )
-        mock_uipath_cls.return_value = mock_sdk
-
-        tool = create_integration_tool(resource)
-
-        with pytest.raises(AgentRuntimeError) as exc_info:
-            await tool.ainvoke({"query": "test"})
-        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
-            AgentRuntimeErrorCode.HTTP_ERROR
-        )
-        assert exc_info.value.error_info.status == 422
-        assert provider_message in exc_info.value.error_info.detail
-        assert "/contactId" in exc_info.value.error_info.detail
-
-    @pytest.mark.asyncio
-    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
-    async def test_500_enriched_exception_propagates(
-        self, mock_uipath_cls, resource, make_enriched_exception
-    ):
-        original = make_enriched_exception(500, "Internal Server Error")
-        mock_sdk = MagicMock()
-        mock_sdk.connections.invoke_activity_async = AsyncMock(side_effect=original)
-        mock_uipath_cls.return_value = mock_sdk
-
-        tool = create_integration_tool(resource)
-
-        with pytest.raises(EnrichedException) as exc_info:
-            await tool.ainvoke({"query": "test"})
-        assert exc_info.value is original
-
-    @pytest.mark.asyncio
-    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
-    async def test_non_validation_422_enriched_exception_propagates(
-        self, mock_uipath_cls, resource, make_enriched_exception
-    ):
-        original = make_enriched_exception(
-            422,
-            json.dumps(
-                {
-                    "providerErrorCode": "CONNECTOR_ERROR",
-                    "providerMessage": "The connector could not process the request.",
-                }
-            ),
-            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/action",
-        )
-        mock_sdk = MagicMock()
-        mock_sdk.connections.invoke_activity_async = AsyncMock(side_effect=original)
-        mock_uipath_cls.return_value = mock_sdk
-
-        tool = create_integration_tool(resource)
-
-        with pytest.raises(EnrichedException) as exc_info:
-            await tool.ainvoke({"query": "test"})
-        assert exc_info.value is original
+        assert "Invalid connection" in exc_info.value.error_info.detail
+        assert exc_info.value.__cause__ is original
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
