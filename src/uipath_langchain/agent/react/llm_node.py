@@ -87,6 +87,24 @@ def filter_control_flow_tool_calls(
     return non_control_flow_tool_calls
 
 
+def _omit_invalid_tool_calls(message: AIMessage) -> AIMessage:
+    """Drop malformed calls that the graph cannot answer."""
+    content = message.content
+    if isinstance(content, list):
+        invalid_ids = {call["id"] for call in message.invalid_tool_calls} - {None}
+        # OpenAI Responses also replays raw function calls from content.
+        content = [
+            block
+            for block in content
+            if not (
+                isinstance(block, dict)
+                and block.get("type") in ("function_call", "invalid_tool_call")
+                and block.get("call_id", block.get("id")) in invalid_ids
+            )
+        ]
+    return message.model_copy(update={"content": content, "invalid_tool_calls": []})
+
+
 async def _ainvoke(
     llm: Runnable[Sequence[AnyMessage], BaseMessage], messages: Sequence[AnyMessage]
 ) -> BaseMessage:
@@ -188,7 +206,10 @@ class LLMNode(ABC, Generic[StateT]):
         defer_control_calls = self.defer_control_calls and has_premature_end_execution(
             response.tool_calls
         )
-        if response.tool_calls and not defer_control_calls:
+        if defer_control_calls:
+            if response.invalid_tool_calls:
+                response = _omit_invalid_tool_calls(response)
+        elif response.tool_calls:
             filtered_tool_calls = filter_control_flow_tool_calls(
                 response.tool_calls, {tool.name for tool in self.tools}
             )

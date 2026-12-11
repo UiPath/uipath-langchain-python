@@ -283,3 +283,112 @@ async def test_gpt_and_claude_replay_matching_results(
         ] == call_ids
     activity.assert_awaited_once()
     assert result == {"summary": "Final output"}
+
+
+@pytest.mark.parametrize(
+    ("use_responses_api", "invalid_arguments"),
+    [(False, True), (True, True), (False, False)],
+    ids=["chat-completions-malformed", "responses-malformed", "unadvertised-control"],
+)
+async def test_gpt_recovers_from_an_extra_call_in_a_mixed_batch(
+    httpx_mock: HTTPXMock,
+    connector: tuple[BaseTool, AsyncMock],
+    use_responses_api: bool,
+    invalid_arguments: bool,
+) -> None:
+    tool, activity = connector
+    extra_name = _CONNECTOR if invalid_arguments else "set_conversational_output"
+    extra_args = "{" if invalid_arguments else "{}"
+    first_calls = [
+        ("extra", extra_name, extra_args),
+        ("end", _END, '{"summary":"Premature output"}'),
+        ("lookup", _CONNECTOR, '{"query":"invoices"}'),
+    ]
+    final_calls = [("final", _END, '{"summary":"Final output"}')]
+    for index, calls in enumerate([first_calls, final_calls]):
+        if use_responses_api:
+            httpx_mock.add_response(
+                json={
+                    "id": f"resp_{index}",
+                    "object": "response",
+                    "model": "gpt-4.1",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "id": f"fc_{call_id}",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": args,
+                        }
+                        for call_id, name, args in calls
+                    ],
+                }
+            )
+        else:
+            httpx_mock.add_response(
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "id": call_id,
+                                        "type": "function",
+                                        "function": {"name": name, "arguments": args},
+                                    }
+                                    for call_id, name, args in calls
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+            )
+
+    model = ChatOpenAI(
+        model="gpt-4.1",
+        api_key=SecretStr("test"),
+        max_retries=0,
+        use_responses_api=use_responses_api,
+    )
+    agent: Any = create_agent(
+        model,
+        [tool],
+        [HumanMessage(content="List the invoices.")],
+        output_schema=Output,
+    ).compile()
+    assert await agent.ainvoke({}) == {"summary": "Final output"}
+
+    first_request, follow_up = httpx_mock.get_requests()
+    body = json.loads(follow_up.content)
+    if use_responses_api:
+        assert first_request.url.path.endswith("/responses")
+        replayed_ids = [
+            item["call_id"] for item in body["input"] if item["type"] == "function_call"
+        ]
+        response_pairs = [
+            (item["call_id"], item["output"])
+            for item in body["input"]
+            if item["type"] == "function_call_output"
+        ]
+    else:
+        messages = body["messages"]
+        replayed_ids = [call["id"] for call in messages[1]["tool_calls"]]
+        response_pairs = [
+            (msg["tool_call_id"], msg["content"])
+            for msg in messages
+            if msg["role"] == "tool"
+        ]
+    expected_ids = (
+        ["end", "lookup"] if invalid_arguments else ["extra", "end", "lookup"]
+    )
+    assert replayed_ids == expected_ids
+    assert [call_id for call_id, _ in response_pairs] == expected_ids
+    responses = dict(response_pairs)
+    assert responses["end"].startswith("Deferred:")
+    assert json.loads(responses["lookup"]) == _RESULT
+    if not invalid_arguments:
+        assert f"Error: {extra_name} is not a valid tool" in responses["extra"]
+    activity.assert_awaited_once()
