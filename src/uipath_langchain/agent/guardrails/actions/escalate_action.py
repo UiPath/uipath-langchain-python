@@ -55,7 +55,7 @@ from ...tools.escalation_recipient import resolve_recipient_value
 from ...tools.utils import SOLUTION_LOCAL_FOLDER_PLACEHOLDERS
 from ..types import ExecutionStage
 from ..utils import current_tool_call_args, get_message_content, llm_payload
-from .base_action import GuardrailAction, GuardrailActionNodes
+from .base_action import GuardrailAction, GuardrailActionNodes, files_let_through
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +337,7 @@ class EscalateAction(GuardrailAction):
             }
 
             if escalation_result.action == "Approve":
+                _deep_merge(cleanup_update, files_let_through(state))
                 result = _process_escalation_response(
                     state,
                     escalation_data,

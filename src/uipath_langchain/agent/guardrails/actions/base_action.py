@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Sequence, Union
+from typing import TYPE_CHECKING, Any, Sequence, Union
 
 from uipath.platform.guardrails import (
     BaseGuardrail,
@@ -9,6 +9,9 @@ from uipath.platform.guardrails import (
 
 from uipath_langchain.agent.guardrails.types import ExecutionStage
 
+if TYPE_CHECKING:
+    from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
+
 GuardrailActionNode = tuple[str, Any]
 
 # A single node or an ordered sequence of nodes that will be chained with edges.
@@ -16,6 +19,19 @@ GuardrailActionNode = tuple[str, Any]
 # guardrail evaluation node routes to on failure) and the **last** node gets the
 # outgoing edge to `next_node`.
 GuardrailActionNodes = Union[GuardrailActionNode, Sequence[GuardrailActionNode]]
+
+
+def files_let_through(state: "AgentGuardrailsGraphState") -> dict[str, Any]:
+    """The update recording the files a failed LLM input check sent, as the run goes on."""
+    pending = state.inner_state.guardrail_files_sent_pending
+    if not pending:
+        return {}
+    return {
+        "inner_state": {
+            "guardrail_files_sent": pending,
+            "guardrail_files_sent_pending": None,
+        }
+    }
 
 
 class GuardrailAction(ABC):

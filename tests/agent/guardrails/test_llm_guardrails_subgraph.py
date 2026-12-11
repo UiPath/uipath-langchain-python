@@ -11,13 +11,16 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command
+from uipath.agent.models.agent import AgentEscalationRecipientType, StandardRecipient
 from uipath.core.guardrails import (
     BaseGuardrail,
     GuardrailSelector,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
+from uipath.platform.action_center.tasks import Task
 from uipath.platform.attachments import Attachment
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.guardrails import EnumParameterValue
@@ -28,9 +31,13 @@ from tests.agent.guardrails.test_guardrail_utils import (
     fake_action,
     fake_factory,
 )
-from uipath_langchain.agent.guardrails.actions import GuardrailAction
-from uipath_langchain.agent.guardrails.actions.base_action import GuardrailActionNode
-from uipath_langchain.agent.guardrails.types import ExecutionStage
+from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.guardrails.actions import (
+    BlockAction,
+    EscalateAction,
+    GuardrailAction,
+    LogAction,
+)
 from uipath_langchain.agent.react.types import AgentGraphState, InnerAgentGraphState
 
 
@@ -131,55 +138,64 @@ class TestLlmGuardrailsSubgraph:
             assert name in node_names
 
 
-class _Review(GuardrailAction):
-    """Pauses the run for a review, as an escalation does; a rejection ends it."""
-
-    @property
-    def action_type(self) -> str:
-        return "Escalate"
-
-    def action_node(
-        self,
-        *,
-        guardrail: BaseGuardrail,
-        scope: GuardrailScope,
-        execution_stage: ExecutionStage,
-        guarded_component_name: str,
-    ) -> GuardrailActionNode:
-        def review(state: Any) -> dict[str, Any]:
-            if interrupt("review") == "rejected":
-                raise RuntimeError("rejected")
-            return {}
-
-        return f"review_{execution_stage.name.lower()}", review
+_PROVIDER_ERROR = GuardrailValidationErrorType.PROVIDER_ERROR
+_NOT_READ = "Not evaluated: the supplied file could not be read (text/plain)."
+_SKIPPED = "Skipped: this guardrail is disabled by AI Trust Layer policy: Strict."
+_PASSED = GuardrailValidationResult(
+    result=GuardrailValidationResultType.PASSED, reason=""
+)
+_FAILED = GuardrailValidationResult(
+    result=GuardrailValidationResultType.VALIDATION_FAILED, reason="flagged"
+)
+_ACTIONS = {
+    "log": LogAction(message=None),
+    "block": BlockAction(reason="flagged"),
+    "escalate": EscalateAction(
+        app_name="app",
+        app_folder_path="Shared",
+        version=1,
+        recipient=StandardRecipient(
+            type=AgentEscalationRecipientType.USER_EMAIL, value="a@b.com"
+        ),
+    ),
+}
 
 
 class TestLlmInputFilesAcrossModelCalls:
-    """The files an LLM input check sent are kept in the agent's state."""
+    """The files an LLM input check sent are kept in the agent's state once the
+    service read them and the run went on with them."""
 
     _CV = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
-    _RECORD = {"llm_pre_execution_attacks": [_CV]}
 
     @staticmethod
-    def _graph(monkeypatch: pytest.MonkeyPatch, sent: list[list[str]]) -> Any:
-        """An agent whose LLM input check fails once, then passes."""
+    def _graph(
+        monkeypatch: pytest.MonkeyPatch,
+        sent: list[list[str]],
+        action: str,
+        first: GuardrailValidationResult,
+    ) -> Any:
+        """An agent whose LLM input check answers ``first``, then passes."""
 
         class Guardrails:
             def evaluate_guardrail(self, text, guardrail, *, attachments=None, **_):
                 sent.append([a.id for a in attachments or []])
-                return GuardrailValidationResult(
-                    result=GuardrailValidationResultType.VALIDATION_FAILED
-                    if len(sent) == 1
-                    else GuardrailValidationResultType.PASSED,
-                    reason="",
-                )
+                return first if len(sent) == 1 else _PASSED
+
+        class Tasks:
+            async def create_async(self, **_: Any) -> Task:
+                return Task(id=1, key="k", title="t")
 
         monkeypatch.setattr(
             "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath",
             lambda: SimpleNamespace(guardrails=Guardrails()),
         )
+        monkeypatch.setattr(
+            "uipath_langchain.agent.guardrails.actions.escalate_action.UiPath",
+            lambda: SimpleNamespace(tasks=Tasks()),
+        )
         guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
         guardrail.name = "attacks"
+        guardrail.description = "attacks"
         guardrail.validator_type = "user_prompt_attacks"
         guardrail.selector = GuardrailSelector(scopes=[GuardrailScope.LLM])
         guardrail.validator_parameters = [
@@ -188,51 +204,84 @@ class TestLlmInputFilesAcrossModelCalls:
             )
         ]
         llm = ("llm", lambda state: {"messages": [AIMessage("ok")]})
+        guarded = [(guardrail, _ACTIONS[action])]
         builder = StateGraph(AgentGraphState)
-        builder.add_node(
-            "agent", mod.create_llm_guardrails_subgraph(llm, [(guardrail, _Review())])
-        )
+        builder.add_node("agent", mod.create_llm_guardrails_subgraph(llm, guarded))
         builder.add_edge(START, "agent")
         builder.add_edge("agent", END)
         return builder.compile(checkpointer=InMemorySaver())
 
-    def _first_run(self) -> dict[str, Any]:
+    async def _two_runs(
+        self, graph: Any, decision: str | None = None
+    ) -> dict[str, list[str]]:
+        """A run, its review if one pauses it, and a second run; the record after."""
+        config: Any = {"configurable": {"thread_id": "t"}}
         cv = Attachment(
             id=uuid.UUID(self._CV), full_name="cv.pdf", mime_type="application/pdf"
         )
-        return {
+        first = {
             "messages": [HumanMessage("Screen the CV.")],
             "inner_state": InnerAgentGraphState(job_attachments={self._CV: cv}),
         }
-
-    @pytest.mark.asyncio
-    async def test_a_held_file_is_sent_once_across_a_paused_review(self, monkeypatch):
-        sent: list[list[str]] = []
-        graph = self._graph(monkeypatch, sent)
-        config: Any = {"configurable": {"thread_id": "t"}}
-
-        await graph.ainvoke(self._first_run(), config)
-        (task,) = graph.get_state(config, subgraphs=True).tasks
-        paused = task.state.values["inner_state"].guardrail_files_sent
-        await graph.ainvoke(Command(resume="approved"), config)
+        try:
+            await graph.ainvoke(first, config)
+            if decision is not None:
+                await graph.ainvoke(
+                    Command(resume=Task(action=decision, data={})), config
+                )
+        except AgentRuntimeError:
+            pass
         await graph.ainvoke({"messages": [HumanMessage("And again.")]}, config)
-
-        assert paused == self._RECORD
-        assert sent == [[self._CV], []]
-        state = graph.get_state(config).values
-        assert state["inner_state"].guardrail_files_sent == self._RECORD
+        return graph.get_state(config).values["inner_state"].guardrail_files_sent
 
     @pytest.mark.asyncio
-    async def test_a_file_a_reviewer_rejected_is_sent_again_on_the_next_run(
-        self, monkeypatch
-    ):
+    @pytest.mark.parametrize(
+        ("action", "first", "decision"),
+        [
+            ("log", _PASSED, None),
+            ("log", _FAILED, None),
+            ("escalate", _FAILED, "Approve"),
+        ],
+        ids=["passed", "failed-and-logged", "escalated-and-approved"],
+    )
+    async def test_a_file_the_run_went_on_with_is_sent_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+        first: GuardrailValidationResult,
+        decision: str | None,
+    ) -> None:
         sent: list[list[str]] = []
-        graph = self._graph(monkeypatch, sent)
-        config: Any = {"configurable": {"thread_id": "t"}}
-        await graph.ainvoke(self._first_run(), config)
-        with pytest.raises(RuntimeError):
-            await graph.ainvoke(Command(resume="rejected"), config)
+        graph = self._graph(monkeypatch, sent, action, first)
 
-        await graph.ainvoke({"messages": [HumanMessage("Again.")]}, config)
+        record = await self._two_runs(graph, decision)
+
+        assert sent == [[self._CV], []]
+        assert list(record.values()) == [[self._CV]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "first", "decision"),
+        [
+            ("block", _FAILED, None),
+            ("escalate", _FAILED, "Reject"),
+            ("log", _FAILED.model_copy(update={"error_type": _PROVIDER_ERROR}), None),
+            ("log", _PASSED.model_copy(update={"reason": _NOT_READ}), None),
+            ("log", _PASSED.model_copy(update={"reason": _SKIPPED}), None),
+        ],
+        ids=["blocked", "rejected", "not-checked", "file-not-read", "skipped"],
+    )
+    async def test_a_file_the_service_or_the_run_did_not_let_through_is_sent_again(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+        first: GuardrailValidationResult,
+        decision: str | None,
+    ) -> None:
+        sent: list[list[str]] = []
+        graph = self._graph(monkeypatch, sent, action, first)
+
+        record = await self._two_runs(graph, decision)
 
         assert sent == [[self._CV], [self._CV]]
+        assert list(record.values()) == [[self._CV]]

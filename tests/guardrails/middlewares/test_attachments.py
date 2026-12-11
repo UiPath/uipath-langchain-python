@@ -19,6 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from pytest_httpx import HTTPXMock
 from uipath.core.guardrails import (
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -152,7 +153,7 @@ def _hook(middleware: Any, suffix: str) -> AgentMiddleware:
 
 def _sent_by(middleware: Any, *ids: str) -> dict[str, list[str]]:
     """A record of the LLM input check of ``middleware`` that sent ``ids``."""
-    return {model_hook(middleware).name: list(ids)}
+    return {middleware._files_sent_key: list(ids)}
 
 
 def _recorded(middleware: Any, state: dict[str, Any], *ids: str) -> dict[str, Any]:
@@ -931,13 +932,76 @@ class TestMessageHooks:
         assert _file_options(first) == {"attachments": []}
         assert [a[0] for a in _forwarded(second)] == [_HELD_ID, _OTHER_ID]
 
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "Not evaluated: none of the 2 supplied files could be read (text/plain).",
+            "No PII found. Not inspected: 1 of the 2 supplied files (text/plain).",
+            "Skipped: this guardrail is disabled by the AI Trust Layer policy.",
+        ],
+        ids=["none-read", "one-read", "skipped-by-policy"],
+    )
+    async def test_llm_pre_sends_again_the_files_a_pass_says_were_not_read(
+        self, evaluate: MagicMock, reason: str
+    ) -> None:
+        evaluate.return_value = _PASSED.model_copy(update={"reason": reason})
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        updates = await call_model_hook(middleware, state)
+        await call_model_hook(middleware, _after(state, updates))
+
+        assert _files_sent(updates) == {}
+        first, second = evaluate.call_args_list
+        assert _forwarded(second) == _forwarded(first)
+        assert [a[0] for a in _forwarded(second)] == [_HELD_ID, _OTHER_ID]
+
+    async def test_llm_pre_records_no_file_of_a_check_that_could_not_run(
+        self, evaluate: MagicMock
+    ) -> None:
+        """Log lets the run go on, but the service read nothing."""
+        evaluate.return_value = GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED,
+            reason="provider down",
+            error_type=GuardrailValidationErrorType.PROVIDER_ERROR,
+        )
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        updates = await call_model_hook(
+            middleware, self._after_a_tool_call("It is a CV.")
+        )
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_HELD_ID, _OTHER_ID]
+        assert _files_sent(updates) == {}
+
+    async def test_llm_pre_sends_the_files_again_once_a_guardrail_checks_otherwise(
+        self, evaluate: MagicMock
+    ) -> None:
+        """Same name, other entities: the files were never checked for them."""
+        earlier = _pii([GuardrailScope.LLM], stage=_PRE)
+        changed = UiPathPIIDetectionMiddleware(
+            scopes=[GuardrailScope.LLM],
+            action=_LOG,
+            entities=[PIIDetectionEntity(PIIDetectionEntityType.ADDRESS)],
+            stage=_PRE,
+            detection_scope=DetectionScope.BOTH,
+        )
+        state = _recorded(
+            earlier, self._after_a_tool_call("It is a CV."), _HELD_ID, _OTHER_ID
+        )
+
+        await call_model_hook(changed, state)
+
+        assert model_hook(changed).name == model_hook(earlier).name
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_HELD_ID, _OTHER_ID]
+
     async def test_llm_pre_sends_every_held_file_when_its_record_cannot_be_read(
         self, evaluate: MagicMock
     ) -> None:
         middleware = _pii([GuardrailScope.LLM], stage=_PRE)
         state = {
             **self._after_a_tool_call("It is a CV."),
-            _FILES_SENT_KEY: {model_hook(middleware).name: 5},
+            _FILES_SENT_KEY: {middleware._files_sent_key: 5},
         }
 
         updates = await call_model_hook(middleware, state)

@@ -22,7 +22,11 @@ from uipath.platform.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
-from uipath_langchain.agent.attachments.job_attachments import unsent_attachments
+from uipath_langchain.agent.attachments.job_attachments import (
+    files_sent_key,
+    read_every_file,
+    unsent_attachments,
+)
 from uipath_langchain.agent.guardrails.attachment_refs import (
     resolve_guardrail_attachments,
     resolve_referenced_attachments,
@@ -201,7 +205,8 @@ def _create_validation_command(
         success_node: Node to route to on validation pass.
         failure_node: Node to route to on validation fail.
         attachments: Attachment references sent with the evaluation.
-        files_check: The LLM input check whose record of sent files gets them.
+        files_check: The LLM input check whose record of sent files gets them: on a
+            pass at once, on a failure once an action lets the run continue.
 
     Returns:
         Command to update state and route to appropriate node.
@@ -212,10 +217,12 @@ def _create_validation_command(
     span_id = getattr(guardrail_result, "span_id", None)
     flagged_file_names = _flagged_file_names(guardrail_result, attachments)
     sent_attachments = [a.model_dump() for a in attachments] if attachments else None
-    files_sent = (
-        {"guardrail_files_sent": {files_check: [a.id.lower() for a in attachments]}}
-        if files_check and attachments
-        else {}
+    files_read = (
+        {files_check: [a.id.lower() for a in attachments]}
+        if files_check
+        and attachments
+        and read_every_file(guardrail_result.reason, guardrail_result.error_type)
+        else None
     )
 
     if guardrail_result.result == GuardrailValidationResultType.PASSED:
@@ -225,8 +232,9 @@ def _create_validation_command(
             "guardrail_validation_error_type": None,
             "guardrail_flagged_file_names": flagged_file_names,
             "guardrail_attachments": sent_attachments,
-            **files_sent,
         }
+        if files_read:
+            inner_state["guardrail_files_sent"] = files_read
         if span_id:
             inner_state["guardrail_span_id"] = span_id
         return Command(
@@ -253,8 +261,9 @@ def _create_validation_command(
             ),
             "guardrail_flagged_file_names": flagged_file_names,
             "guardrail_attachments": sent_attachments,
-            **files_sent,
         }
+        if files_read:
+            inner_state["guardrail_files_sent_pending"] = files_read
         if span_id:
             inner_state["guardrail_span_id"] = span_id
         return Command(
@@ -335,16 +344,18 @@ def _create_guardrail_node(
     - goto failure_node on validation fail
 
     ``attachment_source`` picks the files a built-in guardrail inspects; see
-    :func:`_resolve_attachments`. An LLM input check records the files it sent
-    under its node's name, so it sends each held file once. ``enforcement_context``
-    is sent with a built-in check for the service's evaluation span. On the LLM
-    scope a built-in check with neither text nor files passes without an
-    evaluation, and one with files but no text evaluates ``NO_TEXT_PLACEHOLDER``.
+    :func:`_resolve_attachments`. An LLM input check records the files the service
+    read under its node's name and settings, so it sends each held file once; a
+    failed check leaves them in ``guardrail_files_sent_pending`` for an action that
+    lets the run continue. ``enforcement_context`` is sent with a built-in check for
+    the service's evaluation span. On the LLM scope a built-in check with neither
+    text nor files passes without an evaluation, and one with files but no text
+    evaluates ``NO_TEXT_PLACEHOLDER``.
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
     files_check = (
-        node_name
+        files_sent_key(node_name, guardrail)
         if scope == GuardrailScope.LLM
         and execution_stage == ExecutionStage.PRE_EXECUTION
         else None

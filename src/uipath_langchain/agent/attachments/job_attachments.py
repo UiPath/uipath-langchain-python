@@ -1,6 +1,7 @@
 """Job attachment utilities shared by agent implementations."""
 
 import copy
+import hashlib
 import json
 import logging
 import uuid
@@ -403,6 +404,47 @@ def merge_files_sent(
         known = earlier if isinstance(earlier, list) else []
         merged[check] = list(dict.fromkeys([*known, *ids]))
     return merged
+
+
+# The validate API answers PASSED when it skipped the check, or read none or only some of
+# the files it was sent, and uipath-platform keeps only the details text of that answer
+# (it drops notEvaluatedReason). The wording is the Agents backend's, in helix
+# backend/Execution.Shared/Guardrails: Attachments/GuardrailUninspectedFiles.cs
+# (NotEvaluatedDetails, AppendUninspected) and Models/GuardrailValidationModels.cs
+# (SkippedByPolicyDetails).
+_UNREAD_FILES_MARKERS = (
+    "Not evaluated: ",
+    "Not inspected: ",
+    "Skipped: this guardrail is disabled by ",
+)
+
+
+def read_every_file(reason: str | None, error_type: Any) -> bool:
+    """Whether a verdict shows the guardrail service read the files it was sent.
+
+    Not when it could not complete the check (``error_type``), nor when its reason
+    says it skipped the check or left a file unread.
+    """
+    text = reason or ""
+    return error_type is None and not any(m in text for m in _UNREAD_FILES_MARKERS)
+
+
+def files_sent_key(check: str, guardrail: Any) -> str:
+    """The record key of an LLM input check: its name and a digest of what it evaluates.
+
+    A guardrail evaluated with other settings under the same name starts a new record.
+    """
+    parameters = [
+        p.model_dump(by_alias=True, mode="json")
+        for p in getattr(guardrail, "validator_parameters", None) or []
+    ]
+    settings = {
+        "validator": getattr(guardrail, "validator_type", None),
+        "byo": getattr(guardrail, "byo_validator_name", None),
+        "parameters": sorted(parameters, key=lambda p: str(p.get("id"))),
+    }
+    encoded = json.dumps(settings, sort_keys=True, default=str).encode()
+    return f"{check}_{hashlib.sha256(encoded).hexdigest()[:12]}"
 
 
 def guardrail_references(*groups: Iterable[Any]) -> list[GuardrailAttachment]:

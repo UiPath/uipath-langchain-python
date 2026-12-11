@@ -62,6 +62,8 @@ from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockExce
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
+    files_sent_key,
+    read_every_file,
     referenced_guardrail_attachments,
     unsent_attachments,
 )
@@ -849,15 +851,15 @@ class BuiltInGuardrailMiddlewareMixin:
             )
             return None
 
-    _llm_hook_name: str = ""
+    _files_sent_key: str = ""
 
     def _llm_input_attachments(
         self, state: Mapping[str, Any] | None, registry: Mapping[str, Attachment]
     ) -> list[GuardrailAttachment]:
         """The held files this LLM input check has not sent yet.
 
-        The state records the files each LLM input check sent, by its hook; an
-        action's node is given the files its verdict was saved with.
+        The state records the files each LLM input check sent, by its hook and
+        settings; an action's node is given the files its verdict was saved with.
         """
         review = _review.get()
         if review is not None and review.verdict is not None:
@@ -866,7 +868,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 return saved
         record = (state or {}).get(_FILES_SENT_KEY)
         return registry_references(
-            unsent_attachments(registry, record, self._llm_hook_name)
+            unsent_attachments(registry, record, self._files_sent_key)
         )
 
     def _files_sent_update(
@@ -875,7 +877,7 @@ class BuiltInGuardrailMiddlewareMixin:
         """The state update recording the files this LLM input check sent."""
         if not sent:
             return {}
-        return {_FILES_SENT_KEY: {self._llm_hook_name: [a.id.lower() for a in sent]}}
+        return {_FILES_SENT_KEY: {self._files_sent_key: [a.id.lower() for a in sent]}}
 
     def _handle_validation_result(
         self,
@@ -1883,7 +1885,7 @@ class BuiltInGuardrailMiddlewareMixin:
         # The stage keeps same-named PRE and POST guardrails distinct.
         stage = _HOOK_STAGES[(include_pre, include_post)]
         hook_name = f"{guardrail_name}_{stage}_wrap_model_call"
-        self._llm_hook_name = hook_name
+        self._files_sent_key = files_sent_key(hook_name, self._guardrail)
         # Exactly LogAction: a subclass may pause the run.
         outside_model = type(self.action) is not LogAction
         check_before_model = include_pre and outside_model
@@ -2250,7 +2252,8 @@ class BuiltInGuardrailMiddlewareMixin:
         as ``Inputs`` alongside the flagged ``Outputs``. ``attachments`` are the
         file references sent with the text; with files but no text, the
         placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead. Returns the files
-        the evaluation was sent.
+        the service read: those sent, unless the verdict says otherwise (see
+        :func:`read_every_file`).
         """
         llm_input = scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE
         llm_output = (
@@ -2275,14 +2278,15 @@ class BuiltInGuardrailMiddlewareMixin:
                     input_payload=json.dumps(input_text) if input_text else None,
                     attachments=sent,
                 )
+            read = sent if read_every_file(result.reason, result.error_type) else None
             if not (llm_input or llm_output):
                 if isinstance(text, str) and text:
                     _apply_text_modification(messages, text, modified_text)
-                return sent
+                return read
             self._write_llm_edit(
                 messages, text, payload, modified_text, llm_output=llm_output
             )
-        return sent
+        return read
 
     def _write_llm_edit(
         self,

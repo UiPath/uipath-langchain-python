@@ -35,6 +35,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.trace import StatusCode
 from uipath.core.guardrails import (
     GuardrailScope,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -485,16 +486,14 @@ def _holding(text: str, ids: list[str]) -> str:
     return f"{text} {render_attachments_block(files)}"
 
 
-def _llm_input_check(action: GuardrailAction) -> list[Any]:
-    return list(
-        UiPathPIIDetectionMiddleware(
-            name="pii",
-            scopes=[_LLM],
-            action=action,
-            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
-            stage=_PRE,
-            detection_scope=DetectionScope.BOTH,
-        )
+def _llm_input_check(action: GuardrailAction) -> UiPathPIIDetectionMiddleware:
+    return UiPathPIIDetectionMiddleware(
+        name="pii",
+        scopes=[_LLM],
+        action=action,
+        entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+        stage=_PRE,
+        detection_scope=DetectionScope.BOTH,
     )
 
 
@@ -514,11 +513,11 @@ def test_an_llm_input_check_sends_each_held_file_once(
     its review (Escalate)."""
     service.failing = set() if action == "block" else {"pii"}
     middleware = _llm_input_check(_INPUT_ACTIONS[action])
-    hook = next(h.name for h in middleware if h.name.endswith("_wrap_model_call"))
+    hook = middleware._files_sent_key
     run = _Run(
         _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
         [_lookup([])],
-        middleware,
+        list(middleware),
     )
     (cv,) = _files(1)
 
@@ -532,12 +531,40 @@ def test_an_llm_input_check_sends_each_held_file_once(
     assert run.values()[_verdicts._FILES_SENT_KEY] == {hook: [cv]}
 
 
+def test_an_approved_check_that_could_not_run_records_no_file(
+    service: _Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer let the run go on, but the service read nothing."""
+    service.failing = {"pii"}
+    verdict = service.verdict
+
+    def unchecked(*args: Any, **kwargs: Any) -> GuardrailValidationResult:
+        result = verdict(*args, **kwargs)
+        if result.result == GuardrailValidationResultType.PASSED:
+            return result
+        error = GuardrailValidationErrorType.RATE_LIMIT_EXCEEDED
+        return result.model_copy(update={"error_type": error})
+
+    monkeypatch.setattr(service, "verdict", unchecked)
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [_lookup([])],
+        list(_llm_input_check(_INPUT_ACTIONS["escalate"])),
+    )
+    (cv,) = _files(1)
+
+    run.start(_holding("mail a@b.com", [cv]))
+    run.answer(_APPROVE)
+
+    assert service.files["pii"] == [[cv], [cv]]
+
+
 def test_a_file_a_reviewer_rejected_is_sent_again_on_the_next_run(
     service: _Service,
 ) -> None:
     """Only a file its check let through counts as sent."""
     service.failing = {"pii"}
-    run = _Run(_model(), [], _llm_input_check(_INPUT_ACTIONS["escalate"]))
+    run = _Run(_model(), [], list(_llm_input_check(_INPUT_ACTIONS["escalate"])))
     (cv,) = _files(1)
     run.start(_holding("mail a@b.com", [cv]))
     with pytest.raises(AgentRuntimeError):
@@ -556,7 +583,7 @@ def test_an_approved_llm_input_check_sends_the_files_past_five_next(
     run = _Run(
         _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
         [_lookup([])],
-        _llm_input_check(_INPUT_ACTIONS["escalate"]),
+        list(_llm_input_check(_INPUT_ACTIONS["escalate"])),
     )
     held = _files(7)
 
@@ -587,7 +614,7 @@ def test_a_review_of_a_text_only_retry_records_no_file(
     run = _Run(
         _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
         [_lookup([])],
-        _llm_input_check(_INPUT_ACTIONS["escalate"]),
+        list(_llm_input_check(_INPUT_ACTIONS["escalate"])),
     )
 
     run.start(_holding("mail a@b.com", _files(1)))
@@ -600,7 +627,7 @@ def test_a_review_of_a_text_only_retry_records_no_file(
 def test_a_review_of_files_alone_runs_its_action(service: _Service) -> None:
     """The action's node acts on the files its check sent, which the record holds."""
     service.failing = {"pii"}
-    run = _Run(_model(), [], _llm_input_check(_INPUT_ACTIONS["escalate"]))
+    run = _Run(_model(), [], list(_llm_input_check(_INPUT_ACTIONS["escalate"])))
     (cv,) = _files(1)
     extras = {
         ATTACHMENT_ID_EXTRA: cv,

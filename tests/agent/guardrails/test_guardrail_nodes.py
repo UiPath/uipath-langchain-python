@@ -22,6 +22,7 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailAttachment
 
+from uipath_langchain.agent.attachments.job_attachments import files_sent_key
 from uipath_langchain.agent.guardrails.guardrail_nodes import (
     _create_guardrail_node,
     create_agent_init_guardrail_node,
@@ -1857,7 +1858,9 @@ class TestGuardrailNodeAttachments:
         assert fake.guardrails.last_attachments == []
 
     _NEW = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
-    _CHECK = "llm_pre_execution_protected_code"
+    _CHECK = files_sent_key(
+        "llm_pre_execution_protected_code", _scoped_guardrail("Files")
+    )
 
     def _llm_pre_state(
         self,
@@ -2045,7 +2048,44 @@ class TestGuardrailNodeAttachments:
 
         assert [a.id for a in sent] == [self._IN, self._OUT]
         assert self._recorded(command) == {
-            "llm_pre_execution_added": [self._IN, self._OUT]
+            files_sent_key("llm_pre_execution_added", added): [self._IN, self._OUT]
+        }
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_the_files_again_once_a_guardrail_checks_otherwise(
+        self, monkeypatch
+    ):
+        """Same name, files and text now: the files were never checked that way."""
+        state = self._llm_pre_state(self._text_result(), sent=(self._IN, self._OUT))
+
+        _, sent, command = await self._llm_pre_check(
+            monkeypatch, state, self._scoped_guardrail("Both")
+        )
+
+        assert [a.id for a in sent] == [self._IN, self._OUT]
+        assert self._CHECK not in self._recorded(command)
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_leaves_a_failed_checks_files_to_its_action(
+        self, monkeypatch
+    ):
+        fake = _patch_uipath(
+            monkeypatch, result=GuardrailValidationResultType.VALIDATION_FAILED
+        )
+        _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail("Files"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        command = await node(self._llm_pre_state())
+
+        assert command.goto == "nope"
+        assert fake.guardrails.last_attachments
+        assert self._recorded(command) is None
+        assert command.update["inner_state"]["guardrail_files_sent_pending"] == {
+            self._CHECK: [self._IN, self._OUT]
         }
 
     @pytest.mark.asyncio
