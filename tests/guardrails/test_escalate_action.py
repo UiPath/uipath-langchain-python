@@ -436,6 +436,17 @@ class TestCoerceReviewed:
     def test_want_str_returns_as_is(self) -> None:
         assert _coerce_reviewed("clean", want_dict=False) == "clean"
 
+    def test_a_json_encoded_text_is_decoded(self) -> None:
+        edited = "line one\nline two"
+
+        assert _coerce_reviewed(json.dumps(edited), want_dict=False) == edited
+        assert _coerce_reviewed(json.dumps(edited), want_dict=True) == edited
+
+    def test_an_object_for_a_text_is_left_as_sent(self) -> None:
+        reviewed = json.dumps({"a": 1})
+
+        assert _coerce_reviewed(reviewed, want_dict=False) == reviewed
+
 
 class TestExecutionStageLabel:
     def test_pre(self) -> None:

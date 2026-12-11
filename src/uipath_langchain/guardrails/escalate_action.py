@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, ClassVar
 
 from langgraph.types import interrupt
@@ -146,6 +147,7 @@ class EscalateAction(GuardrailAction):
                 reviewed_inputs=response.get("ReviewedInputs") or None,
                 reviewed_outputs=response.get("ReviewedOutputs") or None,
                 task_id=_task_field(raw, "id"),
+                completed_at=_completed_at(raw),
             )
         )
 
@@ -236,6 +238,21 @@ def _task_field(raw: Any, name: str) -> Any:
     return raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
 
 
+def _completed_at(raw: Any) -> int | None:
+    """When the task was completed, in ns."""
+    value = _task_field(raw, "completion_time") or _task_field(raw, "completionTime")
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return int(value.timestamp() * 1_000_000) * 1_000
+
+
 def _reviewer(raw: Any) -> str | None:
     """Who completed the task: their display name, else their email."""
     user = _task_field(raw, "completed_by_user") or _task_field(raw, "completedByUser")
@@ -246,14 +263,19 @@ def _reviewer(raw: Any) -> str | None:
 
 
 def _coerce_reviewed(reviewed: Any, want_dict: bool) -> str | dict[str, Any]:
-    """Coerce the reviewed value back to the original data's shape."""
-    if want_dict and isinstance(reviewed, str):
+    """Decode the reviewed value, which the app returns JSON-encoded as it was sent.
+
+    A text comes back as a JSON string, and an object as a JSON object; an object
+    is decoded only when the original data was one. A value that doesn't decode to
+    either is returned as it is.
+    """
+    if isinstance(reviewed, str):
         try:
             parsed = json.loads(reviewed)
-            if isinstance(parsed, dict):
-                return parsed
         except (json.JSONDecodeError, TypeError):
-            pass
+            return reviewed
+        if isinstance(parsed, str) or (want_dict and isinstance(parsed, dict)):
+            return parsed
     return reviewed
 
 

@@ -67,12 +67,17 @@ from uipath_langchain.guardrails.middlewares._grouping import (
     is_exported,
     register_guardrail_parent_resolver,
 )
-from uipath_langchain.guardrails.middlewares._spans import (
-    current_span_context,
-    record_guardrail_action_span,
+from uipath_langchain.guardrails.middlewares._review_spans import (
+    REVIEW_TASK,
+    review_task_spans,
 )
+from uipath_langchain.guardrails.middlewares._spans import current_span_context
 from uipath_langchain.guardrails.models import PIIDetectionEntity
-from uipath_langchain.guardrails.tracing import last_guardrail_check_end_under
+from uipath_langchain.guardrails.tracing import (
+    GuardrailReview,
+    GuardrailReviewOutcome,
+    last_guardrail_check_end_under,
+)
 
 from ._llm_hooks import model_hook, model_request
 from ._reviews import tracking_reviews
@@ -1010,7 +1015,7 @@ class TestRealAgent:
 
         self._assert_well_formed(spans)
         assert len(_named(spans, "LLM input guardrail check")) == 2
-        assert len(_named(spans, "LLM output guardrail check")) == 1
+        assert len(_named(spans, "LLM output guardrail check")) == 2
         assert len(_named(spans, "Tool input guardrail check")) == 2
         assert len(_named(spans, "Tool output guardrail check")) == 2
         for container in _named(spans, "LLM input guardrail check"):
@@ -1069,7 +1074,7 @@ class TestRealAgent:
             *_named(spans, "LLM input guardrail check"),
             *_named(spans, "LLM output guardrail check"),
         ]
-        assert len(containers) == 3
+        assert len(containers) == 4
         for container in containers:
             assert container.parent is not None
             assert by_id[container.parent.span_id].name == "model"
@@ -1201,9 +1206,10 @@ class TestRealAgent:
         ]
         # An action that pauses has its output checked in a hidden node of its
         # own after the model: both checks share one container beside it. The
-        # escalation records its span once it is decided, so none yet.
+        # review's span stays open while it waits.
         assert parents == ["LangGraph"]
         assert not _named(spans, "Escalate")
+        assert not _named(spans, REVIEW_TASK)
 
     @staticmethod
     async def _escalate_then_approve(
@@ -1311,11 +1317,12 @@ class TestRealAgent:
         stage: GuardrailExecutionStage,
         container: str,
     ) -> None:
-        # The span is recorded once the reviewer decides, in the resumed run,
+        # The span is completed once the reviewer decides, in the resumed run,
         # but in the container the check ran in before the pause.
         spans = await self._escalate_then_approve(exporter, scope, stage)
 
-        (escalation,) = _named(spans, "Escalate")
+        assert _named(spans, "Escalate") == []
+        (escalation,) = _named(spans, REVIEW_TASK)
         # A later model call checks its own input in a container of its own.
         checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
         assert escalation.parent is not None
@@ -1375,6 +1382,7 @@ class TestRealAgent:
         assert review.parent.span_id == checked_in.context.span_id
         assert [outcome.approved for _, outcome in reviews.decisions] == [True]
         assert _named(spans, "Escalate") == []
+        assert _named(spans, REVIEW_TASK) == []
 
     async def test_an_escalation_resumed_under_a_deeper_span_stays_in_its_container(
         self, exporter: InMemorySpanExporter, instrumented: None
@@ -1430,7 +1438,7 @@ class TestRealAgent:
             await run(Command(resume={pending.id: Task(action="Approve", data={})}))
 
         spans = list(exporter.get_finished_spans())
-        (escalation,) = _named(spans, "Escalate")
+        (escalation,) = _named(spans, REVIEW_TASK)
         checked_in = min(
             _named(spans, "Agent input guardrail check"),
             key=lambda s: s.start_time or 0,
@@ -1440,7 +1448,7 @@ class TestRealAgent:
 
 
 class TestCheckedContainer:
-    """An action that runs after a pause records its span where its check ran."""
+    """An action that runs after a pause writes its review where its check ran."""
 
     _AGENT_PRE = (GuardrailScope.AGENT, GuardrailExecutionStage.PRE)
 
@@ -1458,14 +1466,10 @@ class TestCheckedContainer:
             in_checked_container(saved),
             guardrail_stage(*self._AGENT_PRE),
         ):
-            record_guardrail_action_span(
-                "pii",
-                EscalateAction(app_name="app"),
-                _FAILED,
-                None,
-                None,
-                context=checked_container_context() or current_span_context(),
-            )
+            context = checked_container_context() or current_span_context()
+            parent = trace.get_current_span(context).get_span_context()
+            review = GuardrailReview("pii", *self._AGENT_PRE, None, parent)
+            review_task_spans.decided(review, GuardrailReviewOutcome(approved=True))
 
     def test_an_action_records_in_the_saved_container_and_opens_none(
         self, graph: _Graph
@@ -1475,7 +1479,7 @@ class TestCheckedContainer:
         spans = graph.finish()
 
         (container,) = _named(spans, "Agent input guardrail check")
-        (escalation,) = _named(spans, "Escalate")
+        (escalation,) = _named(spans, REVIEW_TASK)
         assert saved == {
             "trace_id": format(container.context.trace_id, "032x"),
             "span_id": format(container.context.span_id, "016x"),
@@ -1499,7 +1503,7 @@ class TestCheckedContainer:
             _named(spans, "Agent input guardrail check"),
             key=lambda s: s.start_time or 0,
         )
-        (escalation,) = _named(spans, "Escalate")
+        (escalation,) = _named(spans, REVIEW_TASK)
         assert escalation.parent is not None
         assert escalation.parent.span_id == second.context.span_id
 

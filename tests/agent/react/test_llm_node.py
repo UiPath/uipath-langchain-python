@@ -23,7 +23,11 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import AzureChatOpenAI
 from pydantic import BaseModel
 from uipath.agent.models.agent import AgentToolArgumentArgumentProperties
-from uipath.agent.react import END_EXECUTION_TOOL, RAISE_ERROR_TOOL
+from uipath.agent.react import (
+    END_EXECUTION_TOOL,
+    RAISE_ERROR_TOOL,
+    SET_CONVERSATIONAL_OUTPUT_TOOL,
+)
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -372,6 +376,64 @@ class TestLLMNodeToolCallFiltering:
         assert len(response_message.tool_calls) == 1
         assert response_message.tool_calls[0]["name"] == RAISE_ERROR_TOOL.name
         assert response_message.tool_calls[0]["args"]["message"] == "first error"
+
+    @pytest.mark.asyncio
+    async def test_unadvertised_flow_control_call_is_dropped_next_to_end_execution(
+        self,
+    ) -> None:
+        """A flow control call the model was not given is dropped, not routed."""
+        mock_response = AIMessage(
+            content_blocks=[
+                create_tool_call(
+                    name=SET_CONVERSATIONAL_OUTPUT_TOOL.name, args={}, id="call_1"
+                ),
+                create_tool_call(name=END_EXECUTION_TOOL.name, args={}, id="call_2"),
+            ],
+            tool_calls=[
+                {
+                    "name": SET_CONVERSATIONAL_OUTPUT_TOOL.name,
+                    "args": {},
+                    "id": "call_1",
+                },
+                {"name": END_EXECUTION_TOOL.name, "args": {}, "id": "call_2"},
+            ],
+        )
+        self.mock_model.ainvoke = AsyncMock(return_value=mock_response)
+
+        llm_node = create_llm_node(
+            self.mock_model, [self.regular_tool, *create_flow_control_tools(None)]
+        )
+
+        result = await llm_node(self.test_state)
+
+        response_message = result["messages"][0]
+        assert [c["name"] for c in response_message.tool_calls] == [
+            END_EXECUTION_TOOL.name
+        ]
+        tool_call_blocks = [
+            b for b in response_message.content_blocks if b["type"] == "tool_call"
+        ]
+        assert [b["name"] for b in tool_call_blocks] == [END_EXECUTION_TOOL.name]
+
+    @pytest.mark.asyncio
+    async def test_lone_unadvertised_flow_control_calls_are_kept(self) -> None:
+        """Unadvertised flow control calls are kept when nothing else remains."""
+        mock_response = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": SET_CONVERSATIONAL_OUTPUT_TOOL.name, "args": {}, "id": "c1"},
+                {"name": SET_CONVERSATIONAL_OUTPUT_TOOL.name, "args": {}, "id": "c2"},
+            ],
+        )
+        self.mock_model.ainvoke = AsyncMock(return_value=mock_response)
+
+        llm_node = create_llm_node(
+            self.mock_model, [self.regular_tool, *create_flow_control_tools(None)]
+        )
+
+        result = await llm_node(self.test_state)
+
+        assert [c["id"] for c in result["messages"][0].tool_calls] == ["c1", "c2"]
 
 
 class TestLLMNodeProviderErrorHandling:

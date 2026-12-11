@@ -106,179 +106,211 @@ def create_memory_recall_node(
     async def memory_recall_node(state: Any) -> dict[str, Any]:
         input_model = input_schema if input_schema is not None else BaseModel
         input_arguments = extract_input_data_from_state(state, input_model)
-        if not input_arguments:
-            logger.debug("Memory recall: no user inputs found in state")
-            return {}
-
-        tracer, otel_trace = _get_tracer()
-
-        # File-key analysis pre-step (query-side, ephemeral). Soft-fails to the
-        # text-only behavior on any error. Never mutates state/input — only the
-        # local search arguments are substituted. Settings are fetched live so an
-        # edit to the space's analysis prompt takes effect on the next run.
-        search_arguments = input_arguments
-        if model is not None:
-            # Only agents that declare attachment fields can carry file keys.
-            # Compute that from the schema first (pure, no I/O) and skip the
-            # settings GET entirely for text-only agents, so their recall stays
-            # byte-identical to the pre-file-analysis behavior (no extra HTTP call).
-            # Fields excluded from the memory key (not in field_weights) can never
-            # be analyzed either, so they don't justify the fetch.
-            attachment_fields = _top_level_attachment_fields(input_model)
-            if memory_config.field_weights:
-                attachment_fields &= set(memory_config.field_weights)
-            settings = (
-                await _fetch_space_settings(memory_config.memory_space_id)
-                if attachment_fields
-                else None
-            )
-            if settings:
-                analyzed, skipped = await _analyze_file_fields_for_search(
-                    input_arguments=input_arguments,
-                    attachment_fields=attachment_fields,
-                    settings=settings,
-                    field_weights=memory_config.field_weights or None,
-                    agent_model=model,
-                    tracer=tracer,
-                )
-                if analyzed or skipped:
-                    search_arguments = dict(input_arguments)
-                    search_arguments.update(analyzed)
-                    for field in skipped:
-                        # Enabled file field with no usable analysis text: drop it
-                        # entirely rather than searching on the raw attachment ref.
-                        search_arguments.pop(field, None)
-
-        fields = _build_search_fields(
-            search_arguments, field_weights=memory_config.field_weights or None
+        injection = await recall_memory_injection(
+            memory_config, input_arguments, input_schema=input_schema, model=model
         )
-        if not fields:
-            logger.debug(
-                "Memory recall: no search fields after filtering (inputs=%s, weights=%s)",
-                list(input_arguments.keys()),
-                memory_config.field_weights,
-            )
+        if not injection:
             return {}
+        return {"inner_state": {"memory_injection": injection}}
 
-        request = MemorySearchRequest(
-            fields=fields,
-            settings=SearchSettings(
-                threshold=memory_config.threshold,
-                result_count=memory_config.result_count,
-                search_mode=memory_config.search_mode,
-                field_matching=memory_config.field_matching,
-            ),
-            definition_system_prompt="",
+    return memory_recall_node
+
+
+async def recall_memory_injection(
+    memory_config: MemoryConfig,
+    input_arguments: dict[str, Any],
+    input_schema: type[BaseModel] | None = None,
+    model: BaseChatModel | None = None,
+) -> str:
+    """Search the memory space for the agent input and return the prompt injection.
+
+    Shared by the ReAct recall node and the advanced agent, which delivers the
+    same text as a memory file instead of appending it to the system prompt.
+    Builds the search fields from ``input_arguments`` (after the optional
+    file-analysis pre-step), calls ``sdk.memory.search_async()`` inside the
+    "Find previous memories" / "Apply dynamic few shot" spans, and returns the
+    server-generated ``systemPromptInjection``. Never raises: any failure is
+    logged and recorded on the spans, and an empty string is returned.
+
+    Args:
+        memory_config: Memory configuration with space ID and search settings.
+        input_arguments: The agent's input, before attachments are resolved.
+        input_schema: The agent's input schema, used to locate attachment fields.
+        model: The agent's chat model, used for file-key analysis; ``None``
+            skips that pre-step.
+
+    Returns:
+        The prompt injection, or ``""`` when nothing matched or recall failed.
+    """
+    if not input_arguments:
+        logger.debug("Memory recall: no user inputs found in state")
+        return ""
+    input_model = input_schema if input_schema is not None else BaseModel
+
+    tracer, otel_trace = _get_tracer()
+
+    # File-key analysis pre-step (query-side, ephemeral). Soft-fails to the
+    # text-only behavior on any error. Never mutates state/input — only the
+    # local search arguments are substituted. Settings are fetched live so an
+    # edit to the space's analysis prompt takes effect on the next run.
+    search_arguments = input_arguments
+    if model is not None:
+        # Only agents that declare attachment fields can carry file keys.
+        # Compute that from the schema first (pure, no I/O) and skip the
+        # settings GET entirely for text-only agents, so their recall stays
+        # byte-identical to the pre-file-analysis behavior (no extra HTTP call).
+        # Fields excluded from the memory key (not in field_weights) can never
+        # be analyzed either, so they don't justify the fetch.
+        attachment_fields = _top_level_attachment_fields(input_model)
+        if memory_config.field_weights:
+            attachment_fields &= set(memory_config.field_weights)
+        settings = (
+            await _fetch_space_settings(memory_config.memory_space_id)
+            if attachment_fields
+            else None
         )
+        if settings:
+            analyzed, skipped = await _analyze_file_fields_for_search(
+                input_arguments=input_arguments,
+                attachment_fields=attachment_fields,
+                settings=settings,
+                field_weights=memory_config.field_weights or None,
+                agent_model=model,
+                tracer=tracer,
+            )
+            if analyzed or skipped:
+                search_arguments = dict(input_arguments)
+                search_arguments.update(analyzed)
+                for field in skipped:
+                    # Enabled file field with no usable analysis text: drop it
+                    # entirely rather than searching on the raw attachment ref.
+                    search_arguments.pop(field, None)
 
-        results_count = 0
-        # Wrap the search in OTel spans so "Find previous memories" and
-        # "Apply dynamic few shot" appear in the Execution Trace with
-        # correct timing. The LlmOpsHttpExporter picks these up.
-        injection = ""
+    fields = _build_search_fields(
+        search_arguments, field_weights=memory_config.field_weights or None
+    )
+    if not fields:
+        logger.debug(
+            "Memory recall: no search fields after filtering (inputs=%s, weights=%s)",
+            list(input_arguments.keys()),
+            memory_config.field_weights,
+        )
+        return ""
 
-        # Span attribute keys matching what the LlmOpsHttpExporter and
-        # Studio UI expect. "openinference.span.kind" sets SpanType.
-        lookup_span_ctx = (
+    request = MemorySearchRequest(
+        fields=fields,
+        settings=SearchSettings(
+            threshold=memory_config.threshold,
+            result_count=memory_config.result_count,
+            search_mode=memory_config.search_mode,
+            field_matching=memory_config.field_matching,
+        ),
+        definition_system_prompt="",
+    )
+
+    results_count = 0
+    # Wrap the search in OTel spans so "Find previous memories" and
+    # "Apply dynamic few shot" appear in the Execution Trace with
+    # correct timing. The LlmOpsHttpExporter picks these up.
+    injection = ""
+
+    # Span attribute keys matching what the LlmOpsHttpExporter and
+    # Studio UI expect. "openinference.span.kind" sets SpanType.
+    lookup_span_ctx = (
+        tracer.start_as_current_span(
+            "Find previous memories",
+            attributes={
+                "openinference.span.kind": "agentMemoryLookup",
+                "type": "agentMemoryLookup",
+                "span_type": "agentMemoryLookup",
+                "uipath.custom_instrumentation": True,
+                "memorySpaceName": memory_config.memory_space_name or "",
+                "memorySpaceId": memory_config.memory_space_id,
+                "strategy": "DynamicFewShotPrompt",
+            },
+        )
+        if tracer
+        else _noop_context()
+    )
+
+    with lookup_span_ctx as lookup_span:
+        fewshot_span_ctx = (
             tracer.start_as_current_span(
-                "Find previous memories",
+                "Apply dynamic few shot",
                 attributes={
-                    "openinference.span.kind": "agentMemoryLookup",
-                    "type": "agentMemoryLookup",
-                    "span_type": "agentMemoryLookup",
+                    "openinference.span.kind": "applyDynamicFewShot",
+                    "type": "applyDynamicFewShot",
+                    "span_type": "applyDynamicFewShot",
                     "uipath.custom_instrumentation": True,
                     "memorySpaceName": memory_config.memory_space_name or "",
                     "memorySpaceId": memory_config.memory_space_id,
-                    "strategy": "DynamicFewShotPrompt",
                 },
             )
             if tracer
             else _noop_context()
         )
 
-        with lookup_span_ctx as lookup_span:
-            fewshot_span_ctx = (
-                tracer.start_as_current_span(
-                    "Apply dynamic few shot",
-                    attributes={
-                        "openinference.span.kind": "applyDynamicFewShot",
-                        "type": "applyDynamicFewShot",
-                        "span_type": "applyDynamicFewShot",
-                        "uipath.custom_instrumentation": True,
-                        "memorySpaceName": memory_config.memory_space_name or "",
-                        "memorySpaceId": memory_config.memory_space_id,
-                    },
+        with fewshot_span_ctx as fewshot_span:
+            try:
+                sdk = UiPath()
+                folder_key = memory_config.folder_key
+                if not folder_key and memory_config.folder_path:
+                    folder_key = await sdk.folders.retrieve_folder_key_async(
+                        memory_config.folder_path
+                    )
+                response = await sdk.memory.search_async(
+                    memory_space_id=memory_config.memory_space_id,
+                    request=request,
+                    folder_key=folder_key,
                 )
-                if tracer
-                else _noop_context()
-            )
+                injection = response.system_prompt_injection
+                results_count = len(response.results)
+                logger.info(
+                    "Memory recall returned %d results for space '%s'",
+                    results_count,
+                    memory_config.memory_space_id,
+                )
+                # Set request/response on fewshot span as JSON strings.
+                # The exporter parses JSON strings back to objects.
+                # The UI reads "response" to display matched memory items.
+                if fewshot_span and hasattr(fewshot_span, "set_attribute"):
+                    import json
 
-            with fewshot_span_ctx as fewshot_span:
-                try:
-                    sdk = UiPath()
-                    folder_key = memory_config.folder_key
-                    if not folder_key and memory_config.folder_path:
-                        folder_key = await sdk.folders.retrieve_folder_key_async(
-                            memory_config.folder_path
-                        )
-                    response = await sdk.memory.search_async(
-                        memory_space_id=memory_config.memory_space_id,
-                        request=request,
-                        folder_key=folder_key,
+                    fewshot_span.set_attribute(
+                        "request",
+                        json.dumps(
+                            request.model_dump(by_alias=True, exclude_none=True)
+                        ),
                     )
-                    injection = response.system_prompt_injection
-                    results_count = len(response.results)
-                    logger.info(
-                        "Memory recall returned %d results for space '%s'",
-                        results_count,
-                        memory_config.memory_space_id,
+                    fewshot_span.set_attribute(
+                        "response",
+                        json.dumps(
+                            response.model_dump(by_alias=True, exclude_none=True)
+                        ),
                     )
-                    # Set request/response on fewshot span as JSON strings.
-                    # The exporter parses JSON strings back to objects.
-                    # The UI reads "response" to display matched memory items.
-                    if fewshot_span and hasattr(fewshot_span, "set_attribute"):
-                        import json
-
-                        fewshot_span.set_attribute(
-                            "request",
-                            json.dumps(
-                                request.model_dump(by_alias=True, exclude_none=True)
-                            ),
-                        )
-                        fewshot_span.set_attribute(
-                            "response",
-                            json.dumps(
-                                response.model_dump(by_alias=True, exclude_none=True)
-                            ),
-                        )
-                except Exception as e:
-                    if isinstance(e, EnrichedException):
-                        error_detail = (
-                            f"{e} | status={e.status_code} body={e.response_content}"
-                        )
-                    else:
-                        error_detail = repr(e)
-                    logger.warning(
-                        "Memory recall failed for space '%s': %s",
-                        memory_config.memory_space_id,
-                        error_detail,
+            except Exception as e:
+                if isinstance(e, EnrichedException):
+                    error_detail = (
+                        f"{e} | status={e.status_code} body={e.response_content}"
                     )
-                    span_error = _query_too_long_message(e) or error_detail
-                    for span in (fewshot_span, lookup_span):
-                        _set_span_error(span, otel_trace, span_error)
+                else:
+                    error_detail = repr(e)
+                logger.warning(
+                    "Memory recall failed for space '%s': %s",
+                    memory_config.memory_space_id,
+                    error_detail,
+                )
+                span_error = _query_too_long_message(e) or error_detail
+                for span in (fewshot_span, lookup_span):
+                    _set_span_error(span, otel_trace, span_error)
 
-            # Set result attributes after search completes
-            if lookup_span and hasattr(lookup_span, "set_attribute"):
-                lookup_span.set_attribute("memoryItemsMatched", results_count)
-                if injection:
-                    lookup_span.set_attribute("result", injection)
+        # Set result attributes after search completes
+        if lookup_span and hasattr(lookup_span, "set_attribute"):
+            lookup_span.set_attribute("memoryItemsMatched", results_count)
+            if injection:
+                lookup_span.set_attribute("result", injection)
 
-        if not injection:
-            return {}
-
-        return {"inner_state": {"memory_injection": injection}}
-
-    return memory_recall_node
+    return injection
 
 
 def _query_too_long_message(error: Exception) -> str | None:

@@ -209,3 +209,13 @@ def max_iterations_error(max_iterations: int) -> AgentRuntimeError:
         detail="Verify the agent's trajectory or consider increasing the max iterations in the agent's settings.",
         category=UiPathErrorCategory.USER,
     )
+
+
+def llm_raised_error(message: str, details: str) -> AgentRuntimeError:
+    """The termination error raised when the model calls the raise_error tool."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_LLM_RAISED_ERROR,
+        title=message,
+        detail=details,
+        category=UiPathErrorCategory.USER,
+    )

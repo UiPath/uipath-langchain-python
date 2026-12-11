@@ -14,7 +14,7 @@ from uipath.core.chat import UiPathConversationMessageData
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ...runtime.messages import UiPathChatMessagesMapper
-from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode, llm_raised_error
 from .constants import UIPATH_CONVERSATIONAL_AGENT_RESPONSE_MESSAGES_FIELD
 from .types import AgentGraphState
 
@@ -41,13 +41,9 @@ def _handle_end_execution(
 
 def _handle_raise_error(args: dict[str, Any]) -> NoReturn:
     """Handle LLM-initiated error via RAISE_ERROR_TOOL."""
-    error_message = args.get("message", "The LLM did not set the error message")
-    detail = args.get("details", "")
-    raise AgentRuntimeError(
-        code=AgentRuntimeErrorCode.TERMINATION_LLM_RAISED_ERROR,
-        title=error_message,
-        detail=detail,
-        category=UiPathErrorCategory.USER,
+    raise llm_raised_error(
+        args.get("message", "The LLM did not set the error message"),
+        args.get("details", ""),
     )
 
 

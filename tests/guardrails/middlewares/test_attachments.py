@@ -735,7 +735,7 @@ class TestMessageHooks:
         await call_model_hook(middleware, {"messages": [HumanMessage(content=text)]})
 
         (call,) = evaluate.call_args_list
-        assert call.args[0] == text
+        assert call.args[0] == json.dumps({"User prompt": text}, ensure_ascii=False)
         assert _forwarded(call) == [
             (_HELD_ID, "cv.pdf", "application/pdf"),
             (_OTHER_ID, "b.csv", "text/csv"),
@@ -853,7 +853,10 @@ class TestMessageHooks:
         await call_model_hook(middleware, state, reply)
 
         (call,) = evaluate.call_args_list
-        assert call.args[0] == "Analyzing the second file."
+        assert json.loads(call.args[0]) == {
+            "Answer": "Analyzing the second file.",
+            "analyze": {"attachments": [{"ID": _OTHER_ID}]},
+        }
         assert _forwarded(call) == [(_OTHER_ID, "cv.pdf", "application/pdf")]
 
     async def test_llm_post_finds_files_held_outside_the_model_request(
@@ -1187,7 +1190,10 @@ class TestAttachmentRejection:
         )
         with_files, text_only = evaluate.call_args_list
         assert _forwarded(with_files) == [(_HELD_ID, "cv.pdf", "application/pdf")]
-        assert text_only.args == (text, middleware._guardrail)
+        checked = (
+            text if scope == GuardrailScope.AGENT else json.dumps({"User prompt": text})
+        )
+        assert text_only.args == (checked, middleware._guardrail)
         assert _file_options(text_only) == {}
         assert "rejected the attachment references" in caplog.text
 
@@ -1454,7 +1460,7 @@ class TestAgentRun:
             {"messages": [HumanMessage(content="Is this a CV?")]}
         )
 
-        assert len(evaluate.call_args_list) == 7
+        assert len(evaluate.call_args_list) == 8
         for call in evaluate.call_args_list:
             assert len(call.args) == 2
             assert call.args[1] is middleware._guardrail

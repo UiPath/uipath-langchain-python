@@ -26,6 +26,10 @@ from uipath.runtime.errors import UiPathErrorCategory
 from uipath_langchain_client import UIPATH_SKIP_CLIENT_LLM_SPANS_KEY
 
 from uipath_langchain._tracing import _instrument_traceable_attributes
+from uipath_langchain._utils._fallback_workspace import (
+    FALLBACK_SCOPE_KEY,
+    FallbackScope,
+)
 from uipath_langchain.chat.chat_model_factory import _TraceContextHeadersCallback
 from uipath_langchain.governance import GovernanceCallbackHandler
 from uipath_langchain.guardrails.middlewares._grouping import (
@@ -35,6 +39,7 @@ from uipath_langchain.guardrails.middlewares._grouping import (
 from uipath_langchain.runtime.config import LangGraphConfig
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.graph import LangGraphLoader
+from uipath_langchain.runtime.review_tasks import UiPathReviewTaskRuntime
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 from uipath_langchain.runtime.storage import SqliteResumableStorage
 
@@ -64,6 +69,7 @@ class UiPathLangGraphRuntimeFactory:
         self._graph_cache: dict[str, CompiledStateGraph[Any, Any, Any, Any]] = {}
         self._graph_loaders: dict[str, LangGraphLoader] = {}
         self._graph_lock = asyncio.Lock()
+        self._fallback_scope = FallbackScope()
 
         self._setup_instrumentation(self.context.trace_manager)
 
@@ -228,6 +234,9 @@ class UiPathLangGraphRuntimeFactory:
             loaded_graph = await self._load_graph(entrypoint, **kwargs)
 
             compiled_graph = await self._compile_graph(loaded_graph, memory)
+            compiled_graph = compiled_graph.with_config(
+                {"configurable": {FALLBACK_SCOPE_KEY: self._fallback_scope}}
+            )
 
             self._graph_cache[entrypoint] = compiled_graph
 
@@ -256,6 +265,7 @@ class UiPathLangGraphRuntimeFactory:
             agent_type=_AGENT_TYPE_CODED,
             agent_framework=_AGENT_FRAMEWORK,
             trace_settings=UiPathTraceSettings(span_filter=is_exported),
+            managed_workspace=True,
         )
 
     async def get_storage(self) -> UiPathRuntimeStorageProtocol | None:
@@ -321,11 +331,13 @@ class UiPathLangGraphRuntimeFactory:
             ),
         )
 
-        return UiPathResumableRuntime(
-            delegate=base_runtime,
-            storage=storage,
-            trigger_manager=trigger_manager,
-            runtime_id=runtime_id,
+        return UiPathReviewTaskRuntime(
+            UiPathResumableRuntime(
+                delegate=base_runtime,
+                storage=storage,
+                trigger_manager=trigger_manager,
+                runtime_id=runtime_id,
+            )
         )
 
     async def new_runtime(
@@ -364,8 +376,11 @@ class UiPathLangGraphRuntimeFactory:
 
     async def dispose(self) -> None:
         """Cleanup factory resources."""
-        for loader in self._graph_loaders.values():
-            await loader.cleanup()
+        try:
+            for loader in self._graph_loaders.values():
+                await loader.cleanup()
+        finally:
+            self._fallback_scope.release()
 
         self._graph_loaders.clear()
         self._graph_cache.clear()

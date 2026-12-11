@@ -2,11 +2,13 @@
 
 import ast
 import asyncio
+import copy
+import dataclasses
 import json
 import logging
-import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
+from enum import Enum
 from functools import partial
 from typing import Any, Literal, Sequence, cast
 from uuid import uuid4
@@ -19,6 +21,7 @@ from langchain.agents.middleware import (
     before_agent,
     wrap_tool_call,
 )
+from langchain.agents.structured_output import ProviderStrategyBinding
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -32,6 +35,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from opentelemetry import context as otel_context
 from opentelemetry import trace
+from pydantic import BaseModel, TypeAdapter
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
@@ -63,6 +67,14 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
 )
+from uipath_langchain.agent.messages.guardrail_payloads import (
+    Payload,
+    answer_payload,
+    apply_answer_edit,
+    apply_input_edit,
+    input_payload,
+    payload_text,
+)
 
 from .._action_context import (
     GuardrailActionContext,
@@ -74,6 +86,7 @@ from .._reviews import (
     GuardrailReviewTracker,
     action_assignee,
     noting_review_outcomes,
+    reading_answers,
     review_outcome,
     review_tracker,
 )
@@ -121,11 +134,12 @@ from ._nodes import (
     _WithInputCheckAndOutputAction,
     _WithOutputAction,
 )
+from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
     current_span_context,
     guardrail_action_span,
     guardrail_evaluation_span,
-    record_guardrail_action_span,
+    record_action_span,
     set_validation_result,
 )
 from ._tool_args import (
@@ -149,11 +163,9 @@ from ._verdicts import (
     _evaluation_error,
     _last_ai_message,
     _mark_pending,
-    _one_span_per_decision,
     _pending,
     _pending_answers,
     _pending_key,
-    _record_decision,
     _require_verdict,
     _restored_error,
     _review,
@@ -231,6 +243,168 @@ def _apply_text_modification(
         ):
             msg.content = msg.content.replace(original, modified, 1)
             return
+
+
+def _model_input_text(messages: Sequence[BaseMessage]) -> dict[str, str] | None:
+    """The input the model answered, from the messages before its answer."""
+    return input_payload(messages) or None
+
+
+def _structured_text(answer: AIMessage) -> str:
+    """The answer's text as langchain reads a native structured response from it."""
+    return ProviderStrategyBinding._extract_text_content_from_message(answer)
+
+
+def _checked_text(
+    messages: list[BaseMessage], *, llm_input: bool, llm_output: bool
+) -> Payload:
+    """What a check reads: at LLM scope its payload, else the messages' text."""
+    if llm_input:
+        return input_payload(messages)
+    if llm_output:
+        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+        return answer_payload(answer) if answer is not None else ""
+    return extract_text_from_messages(messages)
+
+
+_MODEL_ANSWER = "model's answer"
+_MODEL_INPUT = "model's input"
+_UNSAVED = object()
+_STRUCTURED_PREFIX = "Returning structured response: "
+
+
+def _reshaped(original: Any, edited: Any) -> Any:
+    """``edited`` in the shape of the structured response ``original``.
+
+    A model or dataclass is validated as its type; an object keeps its keys, a
+    list's items each fit one of the original items, and a value keeps its type.
+    Raises ``ValueError`` (or a validation error) when ``edited`` doesn't fit.
+    """
+    if isinstance(original, BaseModel) or (
+        dataclasses.is_dataclass(original) and not isinstance(original, type)
+    ):
+        return TypeAdapter(type(original)).validate_python(edited)
+    if isinstance(original, dict):
+        if not isinstance(edited, dict) or edited.keys() != original.keys():
+            raise ValueError("the edit changed the response's fields")
+        return {key: _reshaped(original[key], edited[key]) for key in original}
+    if isinstance(original, list):
+        return _reshaped_list(original, edited)
+    return _reshaped_value(original, edited)
+
+
+def _reshaped_list(originals: list[Any], edited: Any) -> list[Any]:
+    if not isinstance(edited, list):
+        raise ValueError("the edit changed a list")
+    if not originals:
+        return edited
+    return [_reshaped_item(originals, item) for item in edited]
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+_JSON_VALUES = (str, int, float, bool)
+
+
+def _reshaped_value(original: Any, edited: Any) -> Any:
+    if original is None:
+        if edited is None:
+            return edited
+        raise ValueError("the edit gave a value to an empty field")
+    if _is_number(original):
+        if _is_number(edited):
+            return edited
+    elif type(edited) is type(original):
+        return edited
+    elif not isinstance(original, _JSON_VALUES) or isinstance(original, Enum):
+        return TypeAdapter(type(original)).validate_python(edited)
+    raise ValueError("the edit changed a value's type")
+
+
+def _reshaped_item(originals: list[Any], edited: Any) -> Any:
+    for original in originals:
+        try:
+            return _reshaped(original, edited)
+        except Exception:
+            continue
+    raise ValueError("the edit changed a list's items")
+
+
+_UNFIT = object()
+
+
+def _rebuilt(structured: Any, edited: Any) -> Any:
+    """The structured response for ``edited``, or ``_UNFIT``."""
+    try:
+        return _reshaped(structured, edited)
+    except Exception:
+        logger.warning("The edited structured response doesn't fit its schema.")
+        return _UNFIT
+
+
+def _parses_to(text: str, structured: Any) -> bool:
+    """Whether the structured response was parsed from ``text``."""
+    try:
+        return bool(_reshaped(structured, json.loads(text)) == structured)
+    except Exception:
+        return False
+
+
+def _structured_update(
+    state: Mapping[str, Any], answer: AIMessage, reviewed: AIMessage
+) -> dict[str, Any] | None:
+    """The state update for an edit of an answer the model's turn already used.
+
+    A structured-output call is answered in the model's turn: its parsed value
+    is the ``structured_response``, and a tool message returns it. With a
+    provider's native structured output, the response is the answer's text,
+    parsed. Either is rebuilt from the edit, in the response's shape. None when
+    that can't be done.
+    """
+    structured = state.get("structured_response")
+    messages = list(state.get("messages", []))
+    position = next(
+        (
+            i
+            for i, m in enumerate(messages)
+            if m is answer or (answer.id is not None and m.id == answer.id)
+        ),
+        len(messages),
+    )
+    original = {call["id"]: call["args"] for call in answer.tool_calls}
+    edited = {
+        call["id"]: call["args"]
+        for call in reviewed.tool_calls
+        if original.get(call["id"]) != call["args"]
+    }
+    answered = [
+        m
+        for m in messages[position + 1 :]
+        if isinstance(m, ToolMessage) and m.tool_call_id in edited
+    ]
+    if answered:
+        if structured is None or len(answered) != 1:
+            return None
+        rebuilt = _rebuilt(structured, edited[answered[0].tool_call_id])
+        if rebuilt is _UNFIT:
+            return None
+        returned = answered[0].model_copy(
+            update={"content": f"{_STRUCTURED_PREFIX}{rebuilt}"}
+        )
+        return {"structured_response": rebuilt, "messages": [returned]}
+    text = _structured_text(answer)
+    if structured is None or answer.tool_calls or not _parses_to(text, structured):
+        return {}
+    edited_text = _structured_text(reviewed)
+    if edited_text == text:
+        return {}
+    try:
+        rebuilt = _rebuilt(structured, json.loads(edited_text))
+    except ValueError:
+        return None
+    return None if rebuilt is _UNFIT else {"structured_response": rebuilt}
 
 
 class BuiltInGuardrailMiddlewareMixin:
@@ -447,7 +621,8 @@ class BuiltInGuardrailMiddlewareMixin:
         try:
             return evaluate(attachments=attachments)
         except EnrichedException as exc:
-            if exc.status_code != 400:
+            # Without the files, a check of the no-text placeholder reads nothing.
+            if exc.status_code != 400 or input_data == NO_TEXT_PLACEHOLDER:
                 raise
             logger.warning(
                 "Guardrail '%s' rejected the attachment references (HTTP 400); "
@@ -630,14 +805,12 @@ class BuiltInGuardrailMiddlewareMixin:
             return None
         review = _review.get()
         if review is not None and review.saved is not None:
-            review.saved.append(
-                _with_container(
-                    {
-                        "result": result.model_dump(mode="json"),
-                        "checked_at": _checked_at(),
-                    }
-                )
-            )
+            saved: dict[str, Any] = {
+                "result": result.model_dump(mode="json"),
+                "checked_at": _checked_at(),
+            }
+            saved["payload"] = input_data
+            review.saved.append(_with_container(saved))
             return None
         token = _action_context.set(
             GuardrailActionContext(
@@ -648,18 +821,18 @@ class BuiltInGuardrailMiddlewareMixin:
                 input_payload=input_payload,
             )
         )
+        # A copy, so an action that edits an object in place still returns an edit.
+        data = copy.deepcopy(input_data)
         try:
             if review is not None and review.verdict is not None:
-                return self._act_once(result, input_data, scope, stage, review.verdict)
+                return self._act_once(result, data, scope, stage, review.verdict)
             with guardrail_action_span(
                 self._name,
                 self.action,
                 result,
                 enforcement=self._enforcement(scope, stage),
             ):
-                return self.action.handle_validation_result(
-                    result, input_data, self._name
-                )
+                return self.action.handle_validation_result(result, data, self._name)
         finally:
             _action_context.reset(token)
 
@@ -671,39 +844,25 @@ class BuiltInGuardrailMiddlewareMixin:
         stage: GuardrailExecutionStage | None,
         verdict: Mapping[str, Any],
     ) -> str | dict[str, Any] | None:
-        """Run the action in its own node; record its span once it decides.
-
-        The node runs again from its first line on resume, so a span opened
-        before a pause would be recorded twice. The span starts at the check.
+        """Run the action in its own node, as a review that starts at the check.
 
         A runtime that traces reviews is told when the review waits and when it
-        is decided, in place of the span.
+        is decided. Without one, the review is a 'Review task' span.
         """
         context = checked_container_context() or current_span_context()
-        tracker = review_tracker()
-        if tracker is not None:
-            review = self._review_of(result, scope, stage, context, verdict)
-            return self._act_tracked(tracker, review, result, input_data)
-        record = partial(
-            record_guardrail_action_span,
+        review = self._review_of(result, scope, stage, context, verdict)
+        tracker = review_tracker() or review_task_spans
+        unreviewed = partial(
+            record_action_span,
             self._name,
             self.action,
             result,
             self._enforcement(scope, stage),
-            verdict.get("checked_at"),
             context=context,
+            start_time=review.checked_at,
+            span_id=action_span_id(review),
         )
-        try:
-            modified = self.action.handle_validation_result(
-                result, input_data, self._name
-            )
-        except GraphBubbleUp:
-            raise
-        except Exception as error:
-            _record_decision(partial(record, error, end_time=time.time_ns()))
-            raise
-        _record_decision(partial(record, end_time=time.time_ns()))
-        return modified
+        return self._act_tracked(tracker, review, result, input_data, unreviewed)
 
     def _act_tracked(
         self,
@@ -711,12 +870,14 @@ class BuiltInGuardrailMiddlewareMixin:
         review: GuardrailReview,
         result: GuardrailValidationResult,
         input_data: str | dict[str, Any],
+        unreviewed: Callable[[BaseException | None], None],
     ) -> str | dict[str, Any] | None:
         """Run the action, telling ``tracker`` when its review waits and ends.
 
-        A decision a later pass replays is told again; the tracker ignores it.
+        A decision a later pass replays is told as not ``fresh``. One made
+        without asking anyone is no review: ``unreviewed`` records it.
         """
-        with noting_review_outcomes() as outcomes:
+        with noting_review_outcomes() as outcomes, reading_answers() as answers:
             try:
                 modified = self.action.handle_validation_result(
                     result, input_data, self._name
@@ -725,9 +886,17 @@ class BuiltInGuardrailMiddlewareMixin:
                 tracker.paused(review)
                 raise
             except Exception as error:
-                tracker.decided(review, review_outcome(outcomes, error))
+                if answers.read:
+                    outcome = review_outcome(outcomes, error, fresh=answers.fresh())
+                    tracker.decided(review, outcome)
+                else:
+                    unreviewed(error)
                 raise
-        tracker.decided(review, review_outcome(outcomes, None))
+        if answers.read:
+            outcome = review_outcome(outcomes, None, fresh=answers.fresh())
+            tracker.decided(review, outcome)
+        else:
+            unreviewed(None)
         return modified
 
     def _review_of(
@@ -1554,9 +1723,17 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> dict[str, Any]:
         """Check the model's answer; leave a failed verdict for the action's node."""
         messages = state.get("messages", [])
-        answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
-        if answer is None:
+        position = next(
+            (
+                i
+                for i in range(len(messages) - 1, -1, -1)
+                if isinstance(messages[i], AIMessage)
+            ),
+            None,
+        )
+        if position is None:
             return _pending(hook_name, None)
+        answer = messages[position]
         if answer.id is not None:
             _pending_answers.discard(_pending_key(answer.id))
         violation = self._failed_output_check(
@@ -1571,7 +1748,7 @@ class BuiltInGuardrailMiddlewareMixin:
         if violation is not None:
             violation.update(
                 message_id=answer.id,
-                input_text=self._last_input_text(messages),
+                input_text=_model_input_text(messages[:position]),
                 checked_at=_checked_at(),
             )
         return _pending(hook_name, violation)
@@ -1709,8 +1886,8 @@ class BuiltInGuardrailMiddlewareMixin:
         stale = hook_name in (state.get(_OUTPUT_ACTIONS_KEY) or {})
         if answer is None:
             return _with_output_action(response, hook_name, None) if stale else response
-        # The question from the state if an earlier middleware trimmed the request.
-        input_text = self._last_input_text(request.messages) or self._last_input_text(
+        # The input from the state if an earlier middleware trimmed the request.
+        input_text = _model_input_text(request.messages) or _model_input_text(
             state.get("messages", [])
         )
         attachments = self._attachments_for(
@@ -1755,20 +1932,28 @@ class BuiltInGuardrailMiddlewareMixin:
         *,
         beside_node: bool = False,
     ) -> dict[str, Any] | None:
-        """Check the model's answer; if it fails, what its action's node needs."""
-        text = extract_text_from_messages([answer])
-        if not text and not attachments:
+        """Check the model's answer; if it fails, what its action's node needs.
+
+        The payload is the answer's text, or with tool calls an object of its
+        text and its calls' arguments. ``has_text`` is for an earlier version
+        resuming the verdict: it writes an edit back only when the payload is the
+        answer's text alone.
+        """
+        checked = answer_payload(answer)
+        if not checked and not attachments:
             return None
-        payload = text or NO_TEXT_PLACEHOLDER
+        payload = checked or NO_TEXT_PLACEHOLDER
         scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(payload, attachments, scope, stage)
+                result = self._evaluated(
+                    payload_text(payload), attachments, scope, stage
+                )
                 failed = _with_container(
                     {
                         "result": result.model_dump(mode="json"),
                         "payload": payload,
-                        "has_text": bool(text),
+                        "has_text": isinstance(checked, str) and bool(checked),
                     }
                 )
             _require_verdict(result)
@@ -1807,24 +1992,45 @@ class BuiltInGuardrailMiddlewareMixin:
         scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
         payload = violation["payload"]
         input_text = violation.get("input_text")
-        reviewed = answer.model_copy()
         review = _acting_on(violation) if self._pauses else nullcontext()
-        once = _one_span_per_decision() if self._pauses else nullcontext()
-        with self._guardrail_errors(), once, review:
-            with guardrail_stage(scope, stage, beside_node=True):
-                modified_text = self._handle_validation_result(
-                    GuardrailValidationResult.model_validate(violation["result"]),
-                    payload,
-                    scope=scope,
-                    stage=stage,
-                    component=component_label(scope),
-                    input_payload=json.dumps(input_text) if input_text else None,
-                )
-            if violation.get("has_text"):
-                _apply_text_modification([reviewed], payload, modified_text)
-        if reviewed.content == answer.content:
+        with (
+            self._guardrail_errors(),
+            review,
+            guardrail_stage(scope, stage, beside_node=True),
+        ):
+            modified_text = self._handle_validation_result(
+                GuardrailValidationResult.model_validate(violation["result"]),
+                payload,
+                scope=scope,
+                stage=stage,
+                component=component_label(scope),
+                input_payload=json.dumps(input_text) if input_text else None,
+            )
+        return self._answer_edit_update(state, answer, payload, modified_text, done)
+
+    def _answer_edit_update(
+        self,
+        state: Mapping[str, Any],
+        answer: AIMessage,
+        payload: Payload,
+        modified_text: str | dict[str, Any] | None,
+        done: dict[str, Any],
+    ) -> dict[str, Any]:
+        """The state update for an action's edit of the model's answer."""
+        if modified_text is None or modified_text == payload:
             return done
-        return {"messages": [reviewed], **done}
+        reviewed = None
+        if payload == (answer_payload(answer) or NO_TEXT_PLACEHOLDER):
+            reviewed = apply_answer_edit(answer, modified_text)
+        if reviewed is None:
+            raise self._unapplied_edit(_MODEL_ANSWER)
+        if reviewed is answer:
+            return done
+        update = _structured_update(state, answer, reviewed)
+        if update is None:
+            raise self._unapplied_edit(_MODEL_ANSWER)
+        messages = [reviewed, *update.pop("messages", [])]
+        return {**update, "messages": messages, **done}
 
     def _violation_now(
         self,
@@ -1833,9 +2039,9 @@ class BuiltInGuardrailMiddlewareMixin:
         state: Mapping[str, Any],
     ) -> dict[str, Any] | None:
         """The violation for the answer as it is now; re-checks it if it changed."""
-        checked = "result" in violation and not (
-            violation.get("has_text")
-            and extract_text_from_messages([answer]) != violation["payload"]
+        checked = (
+            "result" in violation
+            and (answer_payload(answer) or NO_TEXT_PLACEHOLDER) == violation["payload"]
         )
         if checked:
             return violation
@@ -1901,12 +2107,17 @@ class BuiltInGuardrailMiddlewareMixin:
         messages: list[BaseMessage],
         scope: GuardrailScope | None = None,
         stage: GuardrailExecutionStage | None = None,
-        input_text: str | None = None,
+        input_text: Payload | None = None,
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
     ) -> None:
         """Evaluate guardrail against message text; apply action on violation.
+
+        At LLM scope the input check reads only what is new since the model's last
+        answer (tool results included), and the output check reads the answer's
+        text and its tool calls' arguments. An action's edit of the input is
+        written back line by line; one that can't be ends the run.
 
         ``input_text`` is the original input for a POST (output) check — the
         message that produced the flagged output — so an escalation can show it
@@ -1914,14 +2125,20 @@ class BuiltInGuardrailMiddlewareMixin:
         file references sent with the text; with files but no text, the
         placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead.
         """
-        text = extract_text_from_messages(messages)
+        llm_input = scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE
+        llm_output = (
+            scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.POST
+        )
+        text = _checked_text(messages, llm_input=llm_input, llm_output=llm_output)
         if not text and not attachments:
             return
         payload = text or NO_TEXT_PLACEHOLDER
 
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(payload, attachments, scope, stage)
+                result = self._evaluated(
+                    payload_text(payload), attachments, scope, stage
+                )
                 modified_text = self._handle_validation_result(
                     result,
                     payload,
@@ -1930,5 +2147,63 @@ class BuiltInGuardrailMiddlewareMixin:
                     component=component_label(scope),
                     input_payload=json.dumps(input_text) if input_text else None,
                 )
-            if text:
-                _apply_text_modification(messages, text, modified_text)
+            if not (llm_input or llm_output):
+                if isinstance(text, str) and text:
+                    _apply_text_modification(messages, text, modified_text)
+                return
+            self._write_llm_edit(
+                messages, text, payload, modified_text, llm_output=llm_output
+            )
+
+    def _write_llm_edit(
+        self,
+        messages: list[BaseMessage],
+        text: Payload,
+        payload: Payload,
+        modified_text: str | dict[str, Any] | None,
+        *,
+        llm_output: bool,
+    ) -> None:
+        """Write an action's edit of an LLM check's payload back, or end the run."""
+        if modified_text is None or modified_text == payload:
+            return
+        if llm_output:
+            raise self._unapplied_edit(_MODEL_ANSWER)
+        review = _review.get()
+        verdict = review.verdict if review is not None else None
+        saved = verdict.get("payload", _UNSAVED) if verdict is not None else payload
+        if saved != payload:
+            # Only a verdict saved by an earlier version, in its own format, may be
+            # approved as it was shown; one that saved no payload showed the
+            # messages' text. A verdict for other content always ends the run.
+            if saved is _UNSAVED:
+                saved = extract_text_from_messages(messages)
+            elif not (
+                isinstance(saved, str)
+                and saved != NO_TEXT_PLACEHOLDER
+                and isinstance(payload, dict)
+            ):
+                raise self._unapplied_edit(_MODEL_INPUT)
+            if modified_text == saved:
+                return
+            raise self._unapplied_edit(_MODEL_INPUT)
+        if not text or not apply_input_edit(messages, modified_text):
+            raise self._unapplied_edit(_MODEL_INPUT)
+
+    def _unapplied_edit(self, what: str) -> AgentRuntimeError:
+        """The run's end when an edit can't be written back to what was checked."""
+        code = (
+            AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR
+            if self._pauses
+            else AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        return AgentRuntimeError(
+            code=code,
+            title="The guardrail's edit could not be applied",
+            detail=(
+                f"Guardrail '{self._name}': the edit of the {what} doesn't map back "
+                "onto what was checked, so the run stops rather than go on with "
+                "the unedited content."
+            ),
+            category=UiPathErrorCategory.USER,
+        )

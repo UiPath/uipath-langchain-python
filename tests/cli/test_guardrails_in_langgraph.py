@@ -946,7 +946,7 @@ class TestMiddlewareEscalation:
         assert cre.data["Outputs"] == json.dumps(
             "here is your joke — reach me at a@b.com"
         )
-        assert cre.data["Inputs"] == json.dumps("tell a joke")
+        assert cre.data["Inputs"] == json.dumps({"User prompt": "tell a joke"})
         assert cre.data["GuardrailName"] == "PII escalation guardrail"
 
     @pytest.mark.asyncio

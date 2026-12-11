@@ -10,7 +10,6 @@ from typing import (
     NoReturn,
     Sequence,
     TypeGuard,
-    TypeVar,
 )
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
@@ -243,13 +242,10 @@ def _resolve_argument_properties(
     return static_args
 
 
-ToolT = TypeVar("ToolT", bound=StructuredTool)
-
-
 def _apply_static_arguments_to_schema(
-    tool: ToolT,
+    tool: StructuredToolWithArgumentProperties,
     static_args: dict[str, ToolStaticArgument],
-) -> tuple[ToolT, set[str]]:
+) -> tuple[StructuredToolWithArgumentProperties, set[str]]:
     """Modify tool schema based on pre-resolved static arguments.
 
     Args:
@@ -278,6 +274,13 @@ def _apply_static_arguments_to_schema(
                 json_path,
                 static_arg.display_value,
                 static_arg.is_sensitive,
+                pin_literal_choices=(
+                    (tool.metadata or {}).get("tool_type") == "integration"
+                    and isinstance(
+                        tool.argument_properties.get(json_path),
+                        AgentToolStaticArgumentProperties,
+                    )
+                ),
             )
             applied_paths.add(json_path)
         except InvalidStaticArgError as e:

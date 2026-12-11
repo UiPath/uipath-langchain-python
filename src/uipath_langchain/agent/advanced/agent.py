@@ -3,9 +3,12 @@
 import dataclasses
 import operator
 import threading
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal, NotRequired, cast
+from uuid import uuid4
 
 from deepagents import (
     AsyncSubAgent,
@@ -28,17 +31,27 @@ from langchain.agents.middleware import (
     ToolCallRequest,
     ToolErrorMiddleware,
 )
-from langchain.agents.middleware.types import PrivateStateAttr
-from langchain.agents.structured_output import ResponseFormat
+from langchain.agents.middleware.types import ExtendedModelResponse, PrivateStateAttr
+from langchain.agents.structured_output import (
+    ResponseFormat,
+    StructuredOutputValidationError,
+    ToolStrategy,
+)
+from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.config import get_config
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.graph import END, START
 from langgraph.graph.state import CompiledStateGraph, StateGraph
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from typing_extensions import TypeIs
+from uipath.agent.react import RAISE_ERROR_TOOL
 from uipath.core.chat import UiPathConversationMessageData
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -57,11 +70,17 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
     AgentStartupErrorCode,
+    llm_raised_error,
     max_iterations_error,
 )
+from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
+from uipath_langchain.agent.messages.message_utils import replace_tool_calls
 from uipath_langchain.agent.react.conversational_output_node import (
     create_conversational_output_extractor,
 )
+from uipath_langchain.agent.react.llm_node import filter_control_flow_tool_calls
+from uipath_langchain.agent.react.memory_node import recall_memory_injection
+from uipath_langchain.agent.react.types import MemoryConfig
 from uipath_langchain.agent.react.utils import (
     has_custom_conversational_output_fields,
 )
@@ -89,6 +108,7 @@ from .types import (
     ConversationalAdvancedAgentGraphState,
     _ConversationalAdvancedAgentGraphInput,
 )
+from .unknown_tool_middleware import UnknownToolMiddleware
 from .utils import (
     MEMORY_INDEX_VIRTUAL_PATH,
     create_state_with_input,
@@ -97,34 +117,38 @@ from .utils import (
 )
 
 
-class _RuntimeSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
-    """Attach a once-resolved invocation prompt to every model request."""
+def _add_to_system_message(
+    request: ModelRequest[Any], text: str, *, prepend: bool
+) -> ModelRequest[Any]:
+    """Return ``request`` with ``text`` added before or after its system message."""
+    if request.system_message is None:
+        return request.override(system_message=SystemMessage(content=text))
+    existing = request.system_message.content_blocks
+    if prepend:
+        content = [{"type": "text", "text": f"{text}\n\n"}, *existing]
+    else:
+        content = [*existing, {"type": "text", "text": text}]
+    return request.override(
+        system_message=request.system_message.model_copy(update={"content": content})
+    )
+
+
+class _StateSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Add text kept in a graph state key to the system message of every call."""
+
+    _schema_name: str
+    _annotation: Any
 
     def __init__(self, state_key: str) -> None:
         self.state_key = state_key
         self.state_schema = type(
-            "RuntimeSystemPromptState",
+            self._schema_name,
             (AgentState,),
-            {"__annotations__": {state_key: NotRequired[str | None]}},
+            {"__annotations__": {state_key: self._annotation}},
         )
 
     def _prepare_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
-        runtime_prompt = cast("str | None", request.state.get(self.state_key))
-        if runtime_prompt is None:
-            return request
-
-        if request.system_message is None:
-            system_message = SystemMessage(content=runtime_prompt)
-        else:
-            system_message = request.system_message.model_copy(
-                update={
-                    "content": [
-                        {"type": "text", "text": f"{runtime_prompt}\n\n"},
-                        *request.system_message.content_blocks,
-                    ]
-                }
-            )
-        return request.override(system_message=system_message)
+        raise NotImplementedError
 
     def wrap_model_call(
         self,
@@ -141,64 +165,183 @@ class _RuntimeSystemPromptMiddleware(AgentMiddleware[AgentState[Any], Any]):
         return await handler(self._prepare_request(request))
 
 
+class _RuntimeSystemPromptMiddleware(_StateSystemPromptMiddleware):
+    """Attach a once-resolved invocation prompt to every model request."""
+
+    _schema_name = "RuntimeSystemPromptState"
+    _annotation = NotRequired[str | None]
+
+    def _prepare_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        runtime_prompt = cast("str | None", request.state.get(self.state_key))
+        if runtime_prompt is None:
+            return request
+        return _add_to_system_message(request, runtime_prompt, prepend=True)
+
+
+class _RecalledMemoryMiddleware(_StateSystemPromptMiddleware):
+    """Append the examples recalled from the memory space to every model request.
+
+    The standard agent appends the same ``systemPromptInjection`` to its system
+    prompt. Only the main agent gets it, as only the main agent fills the output.
+    """
+
+    _schema_name = "RecalledMemoryState"
+    _annotation = NotRequired[str]
+
+    def _prepare_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        injection = cast("str | None", request.state.get(self.state_key))
+        if not injection:
+            return request
+        return _add_to_system_message(request, injection, prepend=False)
+
+
 _SUBAGENT_ITERATIONS_KEY = "uipath__subagent_iterations"
 _ITERATION_BUDGET_MIDDLEWARE_NAME = "UiPathIterationBudgetMiddleware"
+_SUBAGENT_CALLS_KEY = "uipath__subagent_model_calls"
 _TASK_TOOL_NAME = "task"
 
 
 @dataclass
-class _RunningSubagents:
+class _TaskCall:
+    calls: int = 0
+
+
+@dataclass
+class _Step:
     spent: int
-    subagents: int = 0
-    tasks: int = 0
+    tasks: dict[str, _TaskCall] = field(default_factory=dict)
+    open: int = 0
+
+
+@dataclass(frozen=True)
+class _TaskScope:
+    step_key: tuple[Any, str | None]
+    task_key: str
+    saver: BaseCheckpointSaver[Any] | None = None
+    checkpoint_config: RunnableConfig | None = None
+
+
+def _task_scope() -> _TaskScope:
+    """Locate the running task call and the main agent checkpoint it belongs to."""
+    configurable = get_config().get("configurable", {})
+    thread_id = configurable.get("thread_id")
+    namespace = configurable.get("checkpoint_ns")
+    if not namespace:
+        return _TaskScope((thread_id, None), uuid4().hex)
+    parent_ns, _, segment = namespace.rpartition("|")
+    task_key = segment.partition(":")[2] or segment
+    checkpoint_id = (configurable.get("checkpoint_map") or {}).get(parent_ns)
+    saver = configurable.get(CONFIG_KEY_CHECKPOINTER)
+    if saver is None or checkpoint_id is None:
+        return _TaskScope((thread_id, parent_ns), task_key)
+    return _TaskScope(
+        (thread_id, parent_ns),
+        task_key,
+        saver,
+        {
+            "configurable": {
+                "thread_id": str(thread_id),
+                "checkpoint_ns": parent_ns,
+                "checkpoint_id": checkpoint_id,
+            }
+        },
+    )
+
+
+def _finished_siblings(
+    checkpoint: CheckpointTuple | None, task_key: str
+) -> dict[str, int]:
+    """Subagent spend that sibling task calls of this step already wrote."""
+    if checkpoint is None or not checkpoint.pending_writes:
+        return {}
+    return {
+        task_id: value
+        for task_id, channel, value in checkpoint.pending_writes
+        if channel == _SUBAGENT_ITERATIONS_KEY and task_id != task_key
+    }
 
 
 class _IterationBudget:
-    """Model calls of subagents that are still running, per thread.
+    """Subagent model calls of the task calls in a step, shared by siblings.
 
-    A subagent's calls reach the main agent's state only when its task call
-    returns, so while it runs they are counted here, against what the turn had
-    spent when it was delegated. Entries live only while a task call runs.
+    Siblings that already finished are read from the pending writes of the
+    main agent's checkpoint when a task call opens.
     """
 
     def __init__(self, max_iterations: int) -> None:
         self.max_iterations = max_iterations
-        self._running: dict[Any, _RunningSubagents] = {}
+        self._running: dict[tuple[Any, str | None], _Step] = {}
         self._lock = threading.Lock()
-
-    def _thread_id(self) -> Any:
-        return get_config().get("configurable", {}).get("thread_id")
+        self._current: ContextVar[tuple[_Step, _TaskCall] | None] = ContextVar(
+            "uipath_iteration_budget_task", default=None
+        )
 
     def check(self, spent: int) -> None:
         if spent >= self.max_iterations:
             raise max_iterations_error(self.max_iterations)
 
-    def start_task(self, spent: int) -> None:
-        with self._lock:
-            running = self._running.setdefault(
-                self._thread_id(), _RunningSubagents(spent)
-            )
-            running.tasks += 1
+    @contextmanager
+    def task_call(self, spent: int) -> Iterator[_TaskCall]:
+        scope = _task_scope()
+        checkpoint = (
+            scope.saver.get_tuple(scope.checkpoint_config)
+            if scope.saver is not None and scope.checkpoint_config is not None
+            else None
+        )
+        with self._enter(spent, scope, checkpoint) as task:
+            yield task
 
-    def finish_task(self) -> int:
-        """End a task call and hand back the subagent calls not yet in state."""
-        with self._lock:
-            thread_id = self._thread_id()
-            running = self._running[thread_id]
-            drained, running.subagents = running.subagents, 0
-            running.spent += drained
-            running.tasks -= 1
-            if not running.tasks:
-                del self._running[thread_id]
-            return drained
+    @asynccontextmanager
+    async def atask_call(self, spent: int) -> AsyncIterator[_TaskCall]:
+        scope = _task_scope()
+        checkpoint = (
+            await scope.saver.aget_tuple(scope.checkpoint_config)
+            if scope.saver is not None and scope.checkpoint_config is not None
+            else None
+        )
+        with self._enter(spent, scope, checkpoint) as task:
+            yield task
 
-    def spend_subagent(self) -> None:
+    @contextmanager
+    def _enter(
+        self, spent: int, scope: _TaskScope, checkpoint: CheckpointTuple | None
+    ) -> Iterator[_TaskCall]:
+        finished = _finished_siblings(checkpoint, scope.task_key)
         with self._lock:
-            running = self._running.get(self._thread_id())
-            if running is None:
-                return
-            self.check(running.spent + running.subagents)
-            running.subagents += 1
+            step = self._running.setdefault(scope.step_key, _Step(spent))
+            for key, calls in finished.items():
+                sibling = step.tasks.setdefault(key, _TaskCall())
+                sibling.calls = max(sibling.calls, calls)
+            task = step.tasks.setdefault(scope.task_key, _TaskCall())
+            step.open += 1
+        token = self._current.set((step, task))
+        try:
+            yield task
+        finally:
+            self._current.reset(token)
+            with self._lock:
+                step.open -= 1
+                if not step.open:
+                    del self._running[scope.step_key]
+
+    def record_subagent_calls(self, calls: int) -> None:
+        current = self._current.get()
+        if current is None:
+            return
+        with self._lock:
+            current[1].calls = max(current[1].calls, calls)
+
+    def spend_subagent(self, calls: int) -> int:
+        """Charge one subagent model call and return the subagent's new count."""
+        current = self._current.get()
+        if current is None:
+            return calls + 1
+        step, task = current
+        with self._lock:
+            task.calls = max(task.calls, calls)
+            self.check(step.spent + sum(t.calls for t in step.tasks.values()))
+            task.calls += 1
+            return task.calls
 
 
 def _with_subagent_spend(result: ToolMessage | Command[Any], spent: int) -> Any:
@@ -280,12 +423,9 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     ) -> ToolMessage | Command[Any]:
         if request.tool_call["name"] != _TASK_TOOL_NAME:
             return handler(request)
-        self.budget.start_task(self._spent(request.state))
-        try:
+        with self.budget.task_call(self._spent(request.state)) as task:
             result = handler(request)
-        finally:
-            spent = self.budget.finish_task()
-        return _with_subagent_spend(result, spent)
+        return _with_subagent_spend(result, task.calls)
 
     async def awrap_tool_call(
         self,
@@ -294,16 +434,23 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     ) -> ToolMessage | Command[Any]:
         if request.tool_call["name"] != _TASK_TOOL_NAME:
             return await handler(request)
-        self.budget.start_task(self._spent(request.state))
-        try:
+        async with self.budget.atask_call(self._spent(request.state)) as task:
             result = await handler(request)
-        finally:
-            spent = self.budget.finish_task()
-        return _with_subagent_spend(result, spent)
+        return _with_subagent_spend(result, task.calls)
 
 
 class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
-    """Charge a subagent's model calls to the turn's iteration budget."""
+    """Charge a subagent's model calls, counted in its own state, to the turn's budget."""
+
+    state_schema = type(
+        "SubagentIterationsState",
+        (AgentState,),
+        {
+            "__annotations__": {
+                _SUBAGENT_CALLS_KEY: NotRequired[Annotated[int, PrivateStateAttr]]
+            }
+        },
+    )
 
     def __init__(self, budget: _IterationBudget) -> None:
         self.budget = budget
@@ -312,21 +459,70 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     def name(self) -> str:
         return _ITERATION_BUDGET_MIDDLEWARE_NAME
 
+    def _spend(self, state: Any) -> int:
+        return self.budget.spend_subagent(state.get(_SUBAGENT_CALLS_KEY) or 0)
+
+    def _record(self, state: Any) -> None:
+        self.budget.record_subagent_calls(state.get(_SUBAGENT_CALLS_KEY) or 0)
+
+    def _charge_retries(self, calls: int, response: ModelResponse[Any]) -> int:
+        """Charge the model calls a retry inside this one made, one per AI message."""
+        replies = sum(isinstance(m, AIMessage) for m in response.result)
+        if replies <= 1:
+            return calls
+        calls += replies - 1
+        self.budget.record_subagent_calls(calls)
+        return calls
+
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
-    ) -> ModelResponse[Any]:
-        self.budget.spend_subagent()
-        return handler(request)
+    ) -> ExtendedModelResponse[Any]:
+        calls = self._spend(request.state)
+        response = handler(request)
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(
+                update={_SUBAGENT_CALLS_KEY: self._charge_retries(calls, response)}
+            ),
+        )
 
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
-    ) -> ModelResponse[Any]:
-        self.budget.spend_subagent()
+    ) -> ExtendedModelResponse[Any]:
+        calls = self._spend(request.state)
+        response = await handler(request)
+        return ExtendedModelResponse(
+            model_response=response,
+            command=Command(
+                update={_SUBAGENT_CALLS_KEY: self._charge_retries(calls, response)}
+            ),
+        )
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        self._record(request.state)
+        return handler(request)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        self._record(request.state)
         return await handler(request)
+
+    def after_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
+        self._record(state)
+
+    async def aafter_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
+        self._record(state)
 
 
 @dataclass(frozen=True)
@@ -369,6 +565,57 @@ def _resolve_runtime_system_prompt(
     return _RuntimeSystemPrompt(None, system_prompt, state_key)
 
 
+@dataclass(frozen=True)
+class _EpisodicMemory:
+    """Recall from the agent's memory space, kept in graph state.
+
+    The examples are searched once per run or exchange and stored under
+    ``state_key``, so a resumed run, which does not search again, still sends them.
+    """
+
+    config: MemoryConfig | None
+    state_key: str | None
+    input_schema: type[BaseModel] | None
+    model: BaseChatModel
+
+    @property
+    def middleware(self) -> list[AgentMiddleware[Any, Any]]:
+        if self.state_key is None:
+            return []
+        return [_RecalledMemoryMiddleware(self.state_key)]
+
+    @property
+    def state_fields(self) -> dict[str, Any]:
+        if self.state_key is None:
+            return {}
+        return {self.state_key: (str, "")}
+
+    async def recall(self, input_args: dict[str, Any]) -> dict[str, Any]:
+        """Build the state update carrying the examples for this invocation."""
+        if self.config is None or self.state_key is None:
+            return {}
+        injection = await recall_memory_injection(
+            self.config, input_args, input_schema=self.input_schema, model=self.model
+        )
+        return {self.state_key: injection}
+
+
+def _resolve_episodic_memory(
+    config: MemoryConfig | None,
+    base_state: type[BaseModel],
+    input_schema: type[BaseModel] | None,
+    model: BaseChatModel,
+) -> _EpisodicMemory:
+    state_key = (
+        get_unique_model_field_name(
+            "uipath__memory_injection", base_state, input_schema
+        )
+        if config is not None
+        else None
+    )
+    return _EpisodicMemory(config, state_key, input_schema, model)
+
+
 def _iteration_budget_middleware(
     max_iterations: int | None, initial_message_count_key: str | None
 ) -> tuple[list[AgentMiddleware[Any, Any]], list[AgentMiddleware[Any, Any]]]:
@@ -393,9 +640,90 @@ def _tool_error_content(exc: Exception, request: ToolCallRequest) -> str | None:
     return str(exc)
 
 
+class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Map a failed model call the way the standard agent's llm node maps it.
+
+    A provider 400 becomes a user error with actionable detail instead of the
+    gateway's raw body, and a centralized guardrail block ends the run, in a
+    subagent too. Errors with no mapping propagate unchanged.
+    """
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        try:
+            return handler(request)
+        except Exception as error:
+            raise_for_llm_call_error(error)
+            raise
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        try:
+            return await handler(request)
+        except Exception as error:
+            raise_for_llm_call_error(error)
+            raise
+
+
+def _raise_error_tool() -> StructuredTool:
+    def raise_error(message: str, details: str | None = None) -> None:
+        raise llm_raised_error(message, details or "")
+
+    return StructuredTool(
+        name=RAISE_ERROR_TOOL.name,
+        description=RAISE_ERROR_TOOL.description,
+        args_schema=RAISE_ERROR_TOOL.args_schema,
+        func=raise_error,
+    )
+
+
+class _RaiseErrorFilterMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Drop the raise_error calls the standard agent's llm node drops.
+
+    A reply with a regular tool call keeps none, so the tools run and the model
+    takes another turn. A reply with only control flow calls keeps the first.
+    """
+
+    def after_model(
+        self, state: AgentState[Any], runtime: Runtime[Any]
+    ) -> dict[str, Any] | None:
+        reply = next(
+            (m for m in reversed(state["messages"]) if isinstance(m, AIMessage)), None
+        )
+        if reply is None:
+            return None
+        kept = filter_control_flow_tool_calls(reply.tool_calls, {RAISE_ERROR_TOOL.name})
+        tool_calls = [
+            call
+            for call in reply.tool_calls
+            if call["name"] != RAISE_ERROR_TOOL.name or call in kept
+        ]
+        if len(tool_calls) == len(reply.tool_calls):
+            return None
+        return {"messages": [replace_tool_calls(reply, tool_calls)]}
+
+
 _OUTPUT_TOOL_NUDGE = (
     "Call a tool to continue. Terminal tool calls must contain the final output."
 )
+_NAMED_OUTPUT_TOOL_NUDGE = (
+    "If the task is done, call {names} now with the final output. "
+    "If not, call the tool for the next step."
+)
+
+
+def _output_tool_nudge(request: ModelRequest[Any]) -> str:
+    strategy = request.response_format
+    if not isinstance(strategy, ToolStrategy):
+        return _OUTPUT_TOOL_NUDGE
+    names = " or ".join(spec.name for spec in strategy.schema_specs)
+    return _NAMED_OUTPUT_TOOL_NUDGE.format(names=names)
 
 
 # A subagent returns only a text report, so a reference it produces never reaches
@@ -457,8 +785,9 @@ class _PayloadHandlerMiddleware(AgentMiddleware[AgentState[Any], Any]):
     @staticmethod
     def _retry_request(request: ModelRequest[Any]) -> ModelRequest[Any]:
         # The stalled turn is not replayed: a reasoning-only turn can't be sent alone.
+        nudge = _output_tool_nudge(request)
         return request.override(
-            messages=[*request.messages, HumanMessage(content=_OUTPUT_TOOL_NUDGE)]
+            messages=[*request.messages, HumanMessage(content=nudge)]
         )
 
     @staticmethod
@@ -569,6 +898,48 @@ def _reject_unfiltered_subagents(
     )
 
 
+class _RefusalResponseMiddleware(AgentMiddleware[AgentState[Any], Any]):
+    """Return a refused main-agent turn as a response instead of ``ModelRefusalError``.
+
+    Sits outside the caller's middleware, so a ``ModelFallbackMiddleware`` there
+    still sees the refusal, and applies the provider's stop-reason check itself.
+    A structured-output turn has no answer to return, so its refusal propagates.
+    """
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        try:
+            return handler(request)
+        except ModelRefusalError as error:
+            return _refused_response(request, error)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        try:
+            return await handler(request)
+        except ModelRefusalError as error:
+            return _refused_response(request, error)
+
+
+def _refused_response(
+    request: ModelRequest[Any], error: ModelRefusalError
+) -> ModelResponse[Any]:
+    if isinstance(error.__context__, StructuredOutputValidationError):
+        raise error.__context__
+    if not isinstance(error.raw_message, AIMessage):
+        raise error
+    get_payload_handler(request.model).check_stop_reason(error.raw_message)
+    if request.response_format is not None:
+        raise error
+    return ModelResponse(result=[error.raw_message])
+
+
 def _harness_profile_key(model: BaseChatModel) -> str | None:
     """Return the key deepagents resolves a pre-built model's profile under.
 
@@ -648,8 +1019,9 @@ def _resolve_subagent_specs(
     goes ahead of a spec's own middleware, so a code interpreter the spec brings
     sees only what it lets through. ``isolated_middleware`` follows the spec's own,
     on every subagent but a fork: a fork already inherits the main agent's
-    middleware. A compiled (``runnable``) or remote (``graph_id``) subagent takes
-    none of these lists.
+    middleware. Each subagent gets its own outermost ``UnknownToolMiddleware``.
+    A compiled (``runnable``) or remote (``graph_id``) subagent takes none of
+    these.
     """
     resolved: list[SubAgent | CompiledSubAgent | AsyncSubAgent] = []
     for spec in subagents or ():
@@ -662,6 +1034,7 @@ def _resolve_subagent_specs(
                 **spec,
                 "tools": list(spec["tools"] if "tools" in spec else shared_tools),
                 "middleware": [
+                    UnknownToolMiddleware(),
                     *leading_middleware,
                     *spec.get("middleware", []),
                     *(isolated_middleware if spec.get("mode") != "fork" else ()),
@@ -676,7 +1049,12 @@ def _resolve_subagent_specs(
         gp: dict[str, Any] = {
             **GENERAL_PURPOSE_SUBAGENT,
             "tools": list(shared_tools),
-            "middleware": [*leading_middleware, *isolated_middleware, *middleware],
+            "middleware": [
+                UnknownToolMiddleware(),
+                *leading_middleware,
+                *isolated_middleware,
+                *middleware,
+            ],
         }
         if skills:
             gp["skills"] = list(skills)
@@ -700,6 +1078,9 @@ def create_advanced_agent(
     built_in_tools: ResolvedBuiltInTools | None = None,
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    thinking_tool_choice: bool = False,
+    map_provider_errors: bool = False,
+    main_agent_tools: Sequence[BaseTool] = (),
 ) -> CompiledStateGraph[Any, Any, Any, Any]:
     """Create a deepagents agent with planning, filesystem, and sub-agent tools.
 
@@ -711,15 +1092,27 @@ def create_advanced_agent(
     ``skills`` is a list of skill source paths for deepagents' ``SkillsMiddleware``;
     ``None`` or empty disables it (mirroring ``_create_deep_agent``'s contract).
 
-    ``max_iterations`` caps the model calls of a turn, subagent calls included;
-    ``None`` leaves it uncapped. ``initial_message_count_key`` names the state field
-    holding the message count at the start of the turn, for agents whose input
-    carries earlier turns.
+    ``max_iterations`` caps the model calls of a turn, declarative subagent calls
+    included, checked before each model call the loop makes. The main agent counts
+    the AI messages its turn keeps in its history, and a subagent charges each AI
+    message a model call returns. A retry whose message a later retry replaces is
+    not counted (``_PayloadHandlerMiddleware``'s nudge replaces
+    ``ToolChoiceMiddleware``'s calls), so a loop step can make up to four model
+    calls under one check and count two of them. ``None`` leaves it uncapped.
+    ``initial_message_count_key`` names the state field holding the message count
+    at the start of the turn, for agents whose input carries earlier turns.
 
     ``unforced_tool_choice`` adds ``ToolChoiceMiddleware``, which sends the main
     agent's structured-output calls unforced on models that reject a forced tool
     choice. It must stay after ``shared_middleware`` so that
     ``_PayloadHandlerMiddleware`` sees the original ``response_format``.
+    ``thinking_tool_choice`` adds it for models with thinking on, whose text replies
+    get a thinking-off forced retry, on the main agent and on every declarative
+    subagent, whose structured-output calls it unforces the same way.
+
+    ``map_provider_errors`` maps a failed model call the way the standard agent
+    maps it (see ``_ProviderErrorMiddleware``), on the main agent and every
+    subagent. Off, the error reaches the runtime unchanged.
 
     ``built_in_tools`` applies the agent's built-in tool settings (see
     ``resolve_built_in_tools``) to the main agent and every subagent; ``None``
@@ -741,6 +1134,11 @@ def create_advanced_agent(
 
     ``middleware`` runs on the main agent only. ``isolated_subagent_middleware``
     runs on every declarative subagent except a fork, which inherits ``middleware``.
+
+    ``UnknownToolMiddleware`` is the outermost user middleware of the main agent
+    and of each declarative subagent.
+
+    ``main_agent_tools`` go to the main agent only, after ``tools``.
     """
     check_static_args_order(middleware)
     tools = [
@@ -753,6 +1151,7 @@ def create_advanced_agent(
     ]
     shared_middleware: list[AgentMiddleware[Any, Any]] = [
         ToolErrorMiddleware(_tool_error_content),
+        *([_ProviderErrorMiddleware()] if map_provider_errors else []),
         _PayloadHandlerMiddleware(),
         JobAttachmentsMiddleware(),
     ]
@@ -771,7 +1170,14 @@ def create_advanced_agent(
         subagents,
         tools,
         skills,
-        shared_middleware,
+        [
+            *shared_middleware,
+            *(
+                [ToolChoiceMiddleware(skip_forced=False, thinking=True)]
+                if thinking_tool_choice
+                else []
+            ),
+        ],
         leading_middleware=[*subagent_budget, *tool_filter, *subagent_middleware],
         isolated_middleware=isolated_subagent_middleware,
     )
@@ -781,17 +1187,28 @@ def create_advanced_agent(
     return _create_deep_agent(
         model=model,
         system_prompt=system_prompt,
-        tools=list(tools),
+        tools=[*tools, *main_agent_tools],
         subagents=resolved_subagents,
         backend=backend,
         response_format=response_format,
         memory=list(memory) or None,
         middleware=[
+            UnknownToolMiddleware(),
+            _RefusalResponseMiddleware(),
             *main_budget,
             *tool_filter,
             *middleware,
             *shared_middleware,
-            *([ToolChoiceMiddleware()] if unforced_tool_choice else []),
+            *(
+                [
+                    ToolChoiceMiddleware(
+                        skip_forced=unforced_tool_choice,
+                        thinking=thinking_tool_choice,
+                    )
+                ]
+                if unforced_tool_choice or thinking_tool_choice
+                else []
+            ),
         ],
         skills=list(skills) if skills else None,
     )
@@ -833,6 +1250,9 @@ def create_advanced_agent_graph(
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    episodic_memory: MemoryConfig | None = None,
+    thinking_tool_choice: bool = False,
+    map_provider_errors: bool = False,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that maps typed I/O to/from messages.
 
@@ -847,8 +1267,9 @@ def create_advanced_agent_graph(
     reference to an attachment that is not linked to this job, sends the agent
     back for another turn instead of emitting an output it cannot honor.
 
-    ``max_iterations`` caps the model calls the agent loop may make, subagent calls
-    included; ``None`` leaves it uncapped. ``unforced_tool_choice`` is passed to
+    ``max_iterations`` is ``create_advanced_agent``'s iteration budget, subagent
+    calls included; ``None`` leaves it uncapped. ``unforced_tool_choice``,
+    ``thinking_tool_choice`` and ``map_provider_errors`` are passed to
     ``create_advanced_agent``.
 
     ``built_in_tools`` is passed to ``create_advanced_agent``, which can also
@@ -859,6 +1280,14 @@ def create_advanced_agent_graph(
     static-args middleware, or a tool binds an argument to an agent input, the
     invocation's input is kept in the agent's state, which deepagents also hands to
     every subagent.
+
+    ``episodic_memory`` enables recall from the agent's memory space. Before the
+    agent starts, the raw input is searched the way the standard agent's recall
+    node searches it, and the examples are appended to the system prompt of every
+    model call of the run, as the standard agent appends them.
+
+    The main agent can end the run with an error by calling ``raise_error``, in a
+    reply with no regular tool call, as the standard agent can.
     """
     middleware = _declaring_agent_input(middleware, tools)
     subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
@@ -867,6 +1296,9 @@ def create_advanced_agent_graph(
     )
     runtime_prompt = _resolve_runtime_system_prompt(
         system_prompt, AdvancedAgentGraphState, input_schema
+    )
+    recalled = _resolve_episodic_memory(
+        episodic_memory, AdvancedAgentGraphState, input_schema, model
     )
     output_file_fields = (
         get_output_file_fields(output_schema) if output_files_enabled else []
@@ -880,19 +1312,30 @@ def create_advanced_agent_graph(
         backend=backend,
         response_format=response_format,
         memory=memory_sources,
-        middleware=[*runtime_prompt.middleware, *middleware],
+        middleware=[
+            *runtime_prompt.middleware,
+            *recalled.middleware,
+            *middleware,
+            _RaiseErrorFilterMiddleware(),
+        ],
         skills=skills,
         max_iterations=max_iterations,
         unforced_tool_choice=unforced_tool_choice,
         built_in_tools=built_in_tools,
         subagent_middleware=subagent_middleware,
         isolated_subagent_middleware=isolated_subagent_middleware,
+        thinking_tool_choice=thinking_tool_choice,
+        map_provider_errors=map_provider_errors,
+        main_agent_tools=[_raise_error_tool()],
     )
 
     output_file_retries_key = get_unique_model_field_name(
         "uipath__output_file_retries", AdvancedAgentGraphState, input_schema
     )
-    state_fields: dict[str, Any] = dict(runtime_prompt.state_fields)
+    state_fields: dict[str, Any] = {
+        **runtime_prompt.state_fields,
+        **recalled.state_fields,
+    }
     if output_file_fields:
         state_fields[output_file_retries_key] = (int, 0)
     attachment_paths = (
@@ -923,6 +1366,9 @@ def create_advanced_agent_graph(
         update: dict[str, Any] = {}
         if keeps_agent_input:
             update[AGENT_INPUT_STATE_KEY] = dict(input_args)
+        # Searched before attachments are downloaded: the memory key holds the
+        # attachment reference the standard agent searches on, not a FilePath.
+        update.update(await recalled.recall(input_args))
         if attachment_paths and input_schema is not None:
             update[JOB_ATTACHMENTS_STATE_KEY] = dump_attachments(
                 {
@@ -1011,6 +1457,8 @@ def create_conversational_advanced_agent_graph(
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None = None,
     isolated_subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    episodic_memory: MemoryConfig | None = None,
+    map_provider_errors: bool = False,
 ) -> StateGraph[Any, Any, Any, Any]:
     """Wrap the advanced agent in a parent graph that speaks the conversational contract.
 
@@ -1029,13 +1477,17 @@ def create_conversational_advanced_agent_graph(
     subagent calls included; ``None`` leaves it uncapped.
 
     ``built_in_tools`` is passed to ``create_advanced_agent``, which can also
-    drop memory (see there). ``subagent_middleware`` goes on every declarative
-    subagent.
+    drop memory (see there), and so is ``map_provider_errors``.
+    ``subagent_middleware`` goes on every declarative subagent.
 
     When ``middleware`` holds an ``AgentInputStateMiddleware``, such as the
     static-args middleware, or a tool binds an argument to an agent input, the
     exchange's input is kept in the agent's state, which deepagents also hands to
     every subagent.
+
+    ``episodic_memory`` enables recall from the agent's memory space at the start
+    of every exchange, searched on the exchange's declared input (see
+    ``create_advanced_agent_graph``).
     """
     middleware = _declaring_agent_input(middleware, tools)
     subagent_middleware = _declaring_agent_input(subagent_middleware, tools)
@@ -1044,6 +1496,9 @@ def create_conversational_advanced_agent_graph(
     )
     runtime_prompt = _resolve_runtime_system_prompt(
         system_prompt, _ConversationalAdvancedAgentGraphInput, input_schema
+    )
+    recalled = _resolve_episodic_memory(
+        episodic_memory, _ConversationalAdvancedAgentGraphInput, input_schema, model
     )
     initial_message_count_key = get_unique_model_field_name(
         "initial_message_count",
@@ -1058,13 +1513,14 @@ def create_conversational_advanced_agent_graph(
         system_prompt=runtime_prompt.static_prompt,
         backend=backend,
         memory=memory_sources,
-        middleware=[*runtime_prompt.middleware, *middleware],
+        middleware=[*runtime_prompt.middleware, *recalled.middleware, *middleware],
         skills=skills,
         max_iterations=max_iterations,
         initial_message_count_key=initial_message_count_key,
         built_in_tools=built_in_tools,
         subagent_middleware=subagent_middleware,
         isolated_subagent_middleware=isolated_subagent_middleware,
+        map_provider_errors=map_provider_errors,
     )
 
     class ConversationalAdvancedAgentOutput(BaseModel):
@@ -1110,6 +1566,7 @@ def create_conversational_advanced_agent_graph(
     state_fields: dict[str, Any] = {
         initial_message_count_key: (int | None, None),
         **runtime_prompt.state_fields,
+        **recalled.state_fields,
     }
     if with_output_extraction:
         state_fields[conversational_output_key] = (dict[str, Any] | None, None)
@@ -1152,6 +1609,7 @@ def create_conversational_advanced_agent_graph(
             update[AGENT_INPUT_STATE_KEY] = declared_input(state)
         if runtime_prompt.build_prompt is not None:
             update.update(runtime_prompt.resolve(declared_input(state)))
+        update.update(await recalled.recall(declared_input(state)))
         return update
 
     def _new_messages(state: BaseModel) -> list[Any]:

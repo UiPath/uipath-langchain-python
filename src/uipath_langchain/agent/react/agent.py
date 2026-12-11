@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Callable, Sequence, Type, TypeVar
 
 from langchain_core.language_models import BaseChatModel
@@ -8,6 +9,7 @@ from langgraph.graph import StateGraph
 from pydantic import BaseModel
 from uipath.platform.context_grounding import DeepRagContent
 from uipath.platform.guardrails import BaseGuardrail
+from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.tools.client_side_tool import ClientSideToolInfo
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
@@ -17,6 +19,7 @@ from ..attachments.output_files import (
     DEFAULT_MAX_OUTPUT_FILE_RETRIES,
     get_output_file_fields,
 )
+from ..exceptions import AgentStartupError, AgentStartupErrorCode
 from ..guardrails.actions import GuardrailAction
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
 from ..tools.structured_tool_with_output_type import StructuredToolWithOutputType
@@ -51,6 +54,7 @@ from .types import (
     AgentGraphState,
     MemoryConfig,
 )
+from .unknown_tool_node import unknown_tool_node
 from .utils import (
     create_state_with_input,
     has_custom_conversational_output_fields,
@@ -98,6 +102,16 @@ def create_agent(
         [] if config.is_conversational else create_flow_control_tools(output_schema)
     )
     llm_tools: list[BaseTool] = [*agent_tools, *flow_control_tools]
+    if any(tool.name == AgentGraphNode.UNKNOWN_TOOL.value for tool in llm_tools):
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
+            title="Reserved tool name",
+            detail=(
+                f"A tool cannot be named '{AgentGraphNode.UNKNOWN_TOOL.value}'. "
+                "The name is reserved for the node that answers calls to unknown tools."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
 
     # Derive client-side tool schemas from tools for input validation in the init node.
     conversational_client_side_tools: dict[str, ClientSideToolInfo] | None = None
@@ -220,11 +234,18 @@ def create_agent(
     builder.add_node(AgentGraphNode.AGENT, llm_with_guardrails_subgraph)
     builder.add_edge(AgentGraphNode.INIT, AgentGraphNode.AGENT)
 
+    llm_tool_names = [tool.name for tool in llm_tools]
+    builder.add_node(
+        AgentGraphNode.UNKNOWN_TOOL,
+        partial(unknown_tool_node, tool_names=frozenset(llm_tool_names)),
+    )
+
     tool_node_names = list(tool_nodes_with_guardrails.keys())
 
     if config.is_conversational:
         target_node_names: list[str] = [
             *tool_node_names,
+            AgentGraphNode.UNKNOWN_TOOL,
             AgentGraphNode.TERMINATE,
         ]
         if with_conversational_output_node:
@@ -232,11 +253,13 @@ def create_agent(
         route_agent = create_route_agent_conversational(
             valid_targets=target_node_names,
             with_generate_output_node=with_conversational_output_node,
+            tool_names=llm_tool_names,
         )
     else:
         target_node_names = [
             AgentGraphNode.AGENT,
             *tool_node_names,
+            AgentGraphNode.UNKNOWN_TOOL,
             AgentGraphNode.TERMINATE,
         ]
         if output_file_fields:
@@ -244,6 +267,7 @@ def create_agent(
         route_agent = create_route_agent(
             valid_targets=target_node_names,
             verify_output_files=bool(output_file_fields),
+            tool_names=llm_tool_names,
         )
 
     builder.add_conditional_edges(
@@ -255,8 +279,8 @@ def create_agent(
     if config.is_conversational:
         target_node_names.append(AgentGraphNode.AGENT)
 
-    for tool_name in tool_node_names:
-        builder.add_conditional_edges(tool_name, route_agent, target_node_names)
+    for node_name in [*tool_node_names, AgentGraphNode.UNKNOWN_TOOL]:
+        builder.add_conditional_edges(node_name, route_agent, target_node_names)
     builder.add_edge(AgentGraphNode.TERMINATE, END)
 
     return builder

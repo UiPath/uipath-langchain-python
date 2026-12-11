@@ -567,7 +567,7 @@ def test_prompt_injection_checks_the_user_message_once(
 ) -> None:
     _run([_pi()], [_lookup("a"), _lookup("b")], _lookup_tool([]), user="hello")
 
-    assert [t for _, t in evaluated].count("hello") == 1
+    assert [t for _, t in evaluated].count(json.dumps({"User prompt": "hello"})) == 1
 
 
 def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
@@ -681,6 +681,38 @@ def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) ->
         ),
     )
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}))
+
+
+def test_llm_checks_read_a_delegation_a_tool_call_and_their_results(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        [_task("brief for the subagent"), _lookup("weather")],
+        _lookup_tool(calls),
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    delegation = {
+        "description": "brief for the subagent",
+        "subagent_type": "general-purpose",
+    }
+    assert json.dumps({"task": delegation}) in llm
+    assert (
+        json.dumps({"User prompt": "brief for the subagent"}) in llm
+    )  # the subagent's
+    assert json.dumps({"lookup": {"query": "weather"}}) in llm
+    assert json.dumps({"lookup": "result for weather"}) in llm
+    assert llm.count(json.dumps({"User prompt": "hi"})) == 1  # not read again
+
+
+def test_llm_output_checks_the_structured_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    _run_structured([_guardrail("llm", ["Llm"], _LOG)], {"reply": f"mail {_FLAG}"})
+
+    assert ("Llm", json.dumps({"answer": {"reply": f"mail {_FLAG}"}})) in evaluated
 
 
 def test_agent_post_checks_a_structured_answer(
@@ -882,7 +914,7 @@ def _no_verdict_at(
         (GuardrailScope.LLM, _PRE, 0),
         (GuardrailScope.TOOL, _PRE, 0),
         (GuardrailScope.TOOL, _POST, 1),
-        (GuardrailScope.LLM, _POST, 1),
+        (GuardrailScope.LLM, _POST, 0),
         (GuardrailScope.AGENT, _POST, 1),
     ],
     ids=lambda value: getattr(value, "value", value),
@@ -928,7 +960,7 @@ def test_a_guardrail_service_error_inside_a_subagent_ends_the_run(
         _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
-    assert hit == ["brief for the subagent"]
+    assert hit == [json.dumps({"User prompt": "brief for the subagent"})]
     assert calls == []
 
 

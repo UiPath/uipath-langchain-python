@@ -180,6 +180,21 @@ class TestReplaceToolCalls:
         assert len(tool_call_blocks) == 1
         assert tool_call_blocks[0]["name"] == "new_tool"
 
+    def test_replace_tool_calls_preserves_usage_metadata(self) -> None:
+        original_message = AIMessage(
+            content="",
+            tool_calls=[ToolCall(name="lookup", args={}, id="call_1")],
+            usage_metadata={
+                "input_tokens": 800,
+                "output_tokens": 20,
+                "total_tokens": 820,
+            },
+        )
+
+        result = replace_tool_calls(original_message, [])
+
+        assert result.usage_metadata == original_message.usage_metadata
+
     def test_replace_tool_calls_no_original_metadata(self):
         """Test behavior when original message has no response metadata."""
         original_tool_calls = [ToolCall(name="old_tool", args={}, id="old_id")]
