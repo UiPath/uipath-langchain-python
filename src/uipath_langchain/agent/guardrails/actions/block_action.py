@@ -9,6 +9,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.guardrails.types import ExecutionStage
 
+from ...attachments.escalation_files import printable_file_name
 from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from ...react.types import AgentGuardrailsGraphState
 from .base_action import GuardrailAction, GuardrailActionNode
@@ -18,14 +19,9 @@ def _flagged_files_note(state: AgentGuardrailsGraphState) -> str:
     names = [
         printable
         for name in state.inner_state.guardrail_flagged_file_names or []
-        if (printable := _printable(name))
+        if (printable := printable_file_name(name))
     ]
     return f"\nFlagged files: {', '.join(names)}" if names else ""
-
-
-def _printable(name: str) -> str:
-    # File names are user-supplied; a line break or bidi control would forge lines in the error.
-    return "".join(ch if ch.isprintable() else " " for ch in name).strip()
 
 
 class BlockAction(GuardrailAction):

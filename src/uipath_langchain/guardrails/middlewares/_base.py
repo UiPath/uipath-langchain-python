@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from enum import Enum
 from functools import partial
 from typing import Any, Literal, Sequence, cast
@@ -44,6 +45,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.platform import UiPath
+from uipath.platform.attachments import Attachment
 from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import (
     DETECTION_SCOPE_PARAMETER_ID,
@@ -60,7 +62,10 @@ from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockExce
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.attachments.job_attachments import (
+    files_read,
+    files_sent_key,
     referenced_guardrail_attachments,
+    unsent_attachments,
 )
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
@@ -68,12 +73,14 @@ from uipath_langchain.agent.exceptions import (
     centralized_guardrail_error,
 )
 from uipath_langchain.agent.messages.guardrail_payloads import (
+    ForkTask,
     Payload,
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
     input_payload,
     payload_text,
+    read_fork_task,
 )
 
 from .._action_context import (
@@ -157,6 +164,7 @@ from ._utils import (
     sanitize_tool_name,
 )
 from ._verdicts import (
+    _FILES_SENT_KEY,
     _OUTPUT_ACTIONS_KEY,
     _acting_on,
     _checked_at,
@@ -174,9 +182,61 @@ from ._verdicts import (
     _verdict_for_node,
     _with_container,
     _with_output_action,
+    _with_update,
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class _FilesSent:
+    attachments: list[GuardrailAttachment] | None
+
+
+_files_sent: ContextVar[_FilesSent | None] = ContextVar(
+    "uipath_guardrail_files_sent", default=None
+)
+
+
+def _files_not_sent() -> None:
+    """Record that the evaluation in flight read the text only."""
+    record = _files_sent.get()
+    if record is not None:
+        record.attachments = None
+
+
+def _saved_attachments(
+    verdict: Mapping[str, Any],
+) -> list[GuardrailAttachment] | None:
+    """The files a saved verdict was given with; none for one saved without them."""
+    saved = verdict.get("attachments")
+    if not saved:
+        return None
+    return [GuardrailAttachment.model_validate(item) for item in saved]
+
+
+def _output_attachments(
+    scope: GuardrailScope,
+    state: Mapping[str, Any] | None,
+    registry: Mapping[str, Attachment],
+) -> list[GuardrailAttachment] | None:
+    """The held files an output check forwards: those its output names."""
+    state = state or {}
+    output = next(
+        (
+            message
+            for message in reversed(state.get("messages") or [])
+            if isinstance(message, AIMessage)
+        ),
+        None,
+    )
+    if scope == GuardrailScope.AGENT:
+        return output_references(
+            output,
+            registry,
+            structured_response=state.get("structured_response"),
+        )
+    return output_references(output, registry)
 
 
 #: ``$guardrailType`` discriminator for built-in validator guardrails. Typed as
@@ -245,9 +305,11 @@ def _apply_text_modification(
             return
 
 
-def _model_input_text(messages: Sequence[BaseMessage]) -> dict[str, str] | None:
+def _model_input_text(
+    messages: Sequence[BaseMessage], task: ForkTask | None = None
+) -> dict[str, str] | None:
     """The input the model answered, from the messages before its answer."""
-    return input_payload(messages) or None
+    return input_payload(messages, task) or None
 
 
 def _structured_text(answer: AIMessage) -> str:
@@ -256,11 +318,15 @@ def _structured_text(answer: AIMessage) -> str:
 
 
 def _checked_text(
-    messages: list[BaseMessage], *, llm_input: bool, llm_output: bool
+    messages: list[BaseMessage],
+    *,
+    llm_input: bool,
+    llm_output: bool,
+    task: ForkTask | None = None,
 ) -> Payload:
     """What a check reads: at LLM scope its payload, else the messages' text."""
     if llm_input:
-        return input_payload(messages)
+        return input_payload(messages, task)
     if llm_output:
         answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
         return answer_payload(answer) if answer is not None else ""
@@ -564,6 +630,30 @@ class BuiltInGuardrailMiddlewareMixin:
             payload, attachments, enforcement=self._enforcement(scope, stage)
         )
 
+    def _evaluated_with_files(
+        self,
+        payload: str | dict[str, Any],
+        attachments: list[GuardrailAttachment] | None,
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        tool_args: dict[str, Any] | None = None,
+    ) -> tuple[GuardrailValidationResult, list[GuardrailAttachment] | None]:
+        """The verdict on ``payload``, and the files sent with it.
+
+        No files after a retry with the text alone. In an action's node, the
+        files saved with its verdict.
+        """
+        record = _FilesSent(attachments)
+        token = _files_sent.set(record)
+        try:
+            result = self._evaluated(payload, attachments, scope, stage, tool_args)
+        finally:
+            _files_sent.reset(token)
+        review = _review.get()
+        if review is not None and review.verdict is not None:
+            return result, _saved_attachments(review.verdict)
+        return result, record.attachments
+
     def _evaluate_guardrail(
         self,
         input_data: str | dict[str, Any],
@@ -614,6 +704,8 @@ class BuiltInGuardrailMiddlewareMixin:
             self.detection_scope in (DetectionScope.FILES, DetectionScope.BOTH)
             or _declares_detection_scope(guardrail)
         )
+        if not files_apply:
+            _files_not_sent()
         if not files_apply or attachments is None:
             return evaluate()
         if not attachments:
@@ -629,6 +721,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 "re-evaluating without attachments.",
                 self._name,
             )
+            _files_not_sent()
             return evaluate()
 
     def _send_for_evaluation(
@@ -725,7 +818,8 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> list[GuardrailAttachment] | None:
         """Return the attachment references one evaluation forwards.
 
-        An agent or LLM input check forwards every file the run holds; an output
+        An agent input check forwards every file the run holds; an LLM input check
+        those it has not sent yet (see :meth:`_llm_input_attachments`); an output
         check only the held files the output names. A tool call forwards the held
         files its arguments name, and its result also the files the tool returned.
         ``None`` says nothing about files: the guardrail is scoped to text, by
@@ -745,31 +839,17 @@ class BuiltInGuardrailMiddlewareMixin:
             run_starts = (
                 scope == GuardrailScope.AGENT and stage == GuardrailExecutionStage.PRE
             )
-            registry = build_registry(
-                state if run_starts else _with_held_results(state)
-            )
+            viewed = state if run_starts else _with_held_results(state)
+            registry = build_registry(viewed)
             if scope == GuardrailScope.TOOL:
                 if stage == GuardrailExecutionStage.PRE:
                     return referenced_guardrail_attachments(tool_args, registry)
                 return tool_result_references(tool_result, registry)
             if stage == GuardrailExecutionStage.PRE:
+                if scope == GuardrailScope.LLM:
+                    return self._llm_input_attachments(state, registry)
                 return registry_references(registry)
-            state = state or {}
-            output = next(
-                (
-                    message
-                    for message in reversed(state.get("messages") or [])
-                    if isinstance(message, AIMessage)
-                ),
-                None,
-            )
-            if scope == GuardrailScope.AGENT:
-                return output_references(
-                    output,
-                    registry,
-                    structured_response=state.get("structured_response"),
-                )
-            return output_references(output, registry)
+            return _output_attachments(scope, state, registry)
         except Exception:
             logger.debug(
                 "Could not collect attachments for guardrail '%s'; evaluating "
@@ -778,6 +858,34 @@ class BuiltInGuardrailMiddlewareMixin:
                 exc_info=True,
             )
             return None
+
+    _files_sent_key: str = ""
+
+    def _llm_input_attachments(
+        self, state: Mapping[str, Any] | None, registry: Mapping[str, Attachment]
+    ) -> list[GuardrailAttachment]:
+        """The held files this LLM input check has not sent yet.
+
+        The state records the files each LLM input check sent, by its hook and
+        settings; an action's node is given the files its verdict was saved with.
+        """
+        review = _review.get()
+        if review is not None and review.verdict is not None:
+            saved = _saved_attachments(review.verdict)
+            if saved is not None:
+                return saved
+        record = (state or {}).get(_FILES_SENT_KEY)
+        return registry_references(
+            unsent_attachments(registry, record, self._files_sent_key)
+        )
+
+    def _files_sent_update(
+        self, sent: list[GuardrailAttachment] | None
+    ) -> dict[str, Any]:
+        """The state update recording the files this LLM input check sent."""
+        if not sent:
+            return {}
+        return {_FILES_SENT_KEY: {self._files_sent_key: [a.id.lower() for a in sent]}}
 
     def _handle_validation_result(
         self,
@@ -788,17 +896,20 @@ class BuiltInGuardrailMiddlewareMixin:
         stage: GuardrailExecutionStage | None = None,
         component: str | None = None,
         input_payload: str | None = None,
+        attachments: list[GuardrailAttachment] | None = None,
     ) -> str | dict[str, Any] | None:
         """Delegate to the action when a violation is detected.
 
         Publishes the guardrail context (scope / stage / component / the
         guardrail's description, plus the original ``input_payload`` on a POST
-        output check) for the duration of the action call so context-aware
-        actions (e.g. ``EscalateAction``) can read it instead of requiring it to
-        be hardcoded. A result without a verdict ends the run.
+        output check, and the ``attachments`` the evaluation was sent) for the
+        duration of the action call so context-aware actions (e.g.
+        ``EscalateAction``) can read it instead of requiring it to be hardcoded.
+        A result without a verdict ends the run.
 
         In a check node for an action that may pause the run, the failed verdict
-        is saved for the action's node instead.
+        is saved for the action's node instead, with its files; the action's
+        node publishes the files saved with the verdict.
         """
         _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
@@ -810,8 +921,12 @@ class BuiltInGuardrailMiddlewareMixin:
                 "checked_at": _checked_at(),
             }
             saved["payload"] = input_data
+            if attachments:
+                saved["attachments"] = [a.model_dump(mode="json") for a in attachments]
             review.saved.append(_with_container(saved))
             return None
+        if review is not None and review.verdict is not None:
+            attachments = _saved_attachments(review.verdict)
         token = _action_context.set(
             GuardrailActionContext(
                 scope=scope,
@@ -819,6 +934,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 component=component,
                 description=getattr(self._guardrail, "description", None),
                 input_payload=input_payload,
+                attachments=tuple(attachments or ()),
             )
         )
         # A copy, so an action that edits an object in place still returns an edit.
@@ -968,8 +1084,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 call_id=tool_call.get("id"),
             ),
         ):
-            result = await asyncio.to_thread(
-                self._evaluated,
+            result, sent = await asyncio.to_thread(
+                self._evaluated_with_files,
                 input_data,
                 attachments,
                 GuardrailScope.TOOL,
@@ -981,6 +1097,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 scope=GuardrailScope.TOOL,
                 stage=GuardrailExecutionStage.PRE,
                 component=tool_name,
+                attachments=sent,
             )
 
     async def _check_tool_output(
@@ -1014,8 +1131,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 call_id=call_id,
             ),
         ):
-            result = await asyncio.to_thread(
-                self._evaluated,
+            result, sent = await asyncio.to_thread(
+                self._evaluated_with_files,
                 output_data,
                 attachments,
                 GuardrailScope.TOOL,
@@ -1029,6 +1146,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 stage=GuardrailExecutionStage.POST,
                 component=tool_name,
                 input_payload=input_payload,
+                attachments=sent,
             )
 
     def _checks_tool(self, tool_name: str) -> bool:
@@ -1713,10 +1831,16 @@ class BuiltInGuardrailMiddlewareMixin:
     def _save_input_verdict(
         self, action_name: str, state: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """Check the model's input; leave a failed verdict for the action's node."""
+        """Check the model's input; leave a failed verdict for the action's node.
+
+        The files a passed check sent are recorded here; those of a failed one by
+        the action's node, once the action lets them through.
+        """
         with _saving_verdicts() as saved:
-            self._run_input_check(state)
-        return _pending(action_name, saved[0] if saved else None)
+            update = self._run_input_check(state) or {}
+        if saved:
+            return _pending(action_name, saved[0])
+        return {**update, **_pending(action_name, None)}
 
     def _save_output_verdict(
         self, state: Mapping[str, Any], hook_name: str
@@ -1748,7 +1872,9 @@ class BuiltInGuardrailMiddlewareMixin:
         if violation is not None:
             violation.update(
                 message_id=answer.id,
-                input_text=_model_input_text(messages[:position]),
+                input_text=_model_input_text(
+                    messages[:position], read_fork_task(state)
+                ),
                 checked_at=_checked_at(),
             )
         return _pending(hook_name, violation)
@@ -1769,6 +1895,7 @@ class BuiltInGuardrailMiddlewareMixin:
         # The stage keeps same-named PRE and POST guardrails distinct.
         stage = _HOOK_STAGES[(include_pre, include_post)]
         hook_name = f"{guardrail_name}_{stage}_wrap_model_call"
+        self._files_sent_key = files_sent_key(hook_name, self._guardrail)
         # Exactly LogAction: a subclass may pause the run.
         outside_model = type(self.action) is not LogAction
         check_before_model = include_pre and outside_model
@@ -1777,18 +1904,18 @@ class BuiltInGuardrailMiddlewareMixin:
         check_in_call = include_post and not self._pauses
 
         async def _wrap_model_call_func(request: ModelRequest, handler: Any) -> Any:
+            recorded: dict[str, Any] = {}
             if include_pre and not check_before_model:
-                mw._check_model_input(request)
+                recorded = mw._check_model_input(request)
             response = await handler(request)
-            if not include_post:
-                return response
-            if not check_in_call:
+            if include_post and not check_in_call:
                 # Checked after the model: outer checks wait for its action.
                 _mark_pending(response)
-                return response
-            return mw._check_model_output(
-                request, response, hook_name, act_after_model=act_after_model
-            )
+            elif include_post:
+                response = mw._check_model_output(
+                    request, response, hook_name, act_after_model=act_after_model
+                )
+            return _with_update(response, recorded) if recorded else response
 
         before: StateHook | None = None
         after: StateHook | None = None
@@ -1798,11 +1925,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 GuardrailScope.LLM,
                 GuardrailExecutionStage.PRE,
             )
-            before = (
-                partial(mw._save_input_verdict, f"{hook_name}_input_action")
-                if self._pauses
-                else mw._run_input_check
-            )
+            before = mw._input_check_hook(hook_name)
         if include_post:
             register_guardrail_node(
                 f"{hook_name}.after_model",
@@ -1821,9 +1944,18 @@ class BuiltInGuardrailMiddlewareMixin:
         }[(before is not None, after is not None)]
         return hook_class(hook_name, _wrap_model_call_func, before, after)
 
-    def _check_model_input(self, request: ModelRequest) -> None:
-        """Check the messages the model gets (Log only: no edits, no raise)."""
-        self._check_messages(
+    def _input_check_hook(self, hook_name: str) -> StateHook:
+        """The ``before_model`` hook that checks the model's input."""
+        if self._pauses:
+            return partial(self._save_input_verdict, f"{hook_name}_input_action")
+        return self._run_input_check
+
+    def _check_model_input(self, request: ModelRequest) -> dict[str, Any]:
+        """Check the messages the model gets (Log only: no edits, no raise).
+
+        Returns the state update recording the files the check sent.
+        """
+        sent = self._check_messages(
             cast(list[BaseMessage], request.messages),
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
@@ -1832,10 +1964,13 @@ class BuiltInGuardrailMiddlewareMixin:
                 stage=GuardrailExecutionStage.PRE,
                 state=request.state,
             ),
+            fork_task=read_fork_task(request.state),
         )
+        return self._files_sent_update(sent)
 
     def _run_input_check(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Check the saved messages before the model; return the edited ones.
+        """Check the saved messages before the model; return the edited ones and
+        the record of the files the check sent.
 
         A tool result held for review is checked as the model will read it once
         released, with what else the tool returned: a guardrail listed before
@@ -1844,7 +1979,7 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         viewed = _as_released(state)
         checked = [view.message.model_copy() for view in viewed]
-        self._check_messages(
+        sent = self._check_messages(
             checked,
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
@@ -1854,13 +1989,14 @@ class BuiltInGuardrailMiddlewareMixin:
                 state=state,
             ),
             beside_node=True,
+            fork_task=read_fork_task(state),
         )
         changed = [
             (view, copy)
             for copy, view in zip(checked, viewed, strict=True)
             if copy.content != view.message.content
         ]
-        update: dict[str, Any] = {}
+        update = self._files_sent_update(sent)
         edited = [copy for view, copy in changed if not view.held]
         if edited:
             update["messages"] = edited
@@ -1887,8 +2023,9 @@ class BuiltInGuardrailMiddlewareMixin:
         if answer is None:
             return _with_output_action(response, hook_name, None) if stale else response
         # The input from the state if an earlier middleware trimmed the request.
-        input_text = _model_input_text(request.messages) or _model_input_text(
-            state.get("messages", [])
+        task = read_fork_task(state)
+        input_text = _model_input_text(request.messages, task) or _model_input_text(
+            state.get("messages", []), task
         )
         attachments = self._attachments_for(
             scope=GuardrailScope.LLM,
@@ -1946,7 +2083,7 @@ class BuiltInGuardrailMiddlewareMixin:
         scope, stage = GuardrailScope.LLM, GuardrailExecutionStage.POST
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(
+                result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
                 )
                 failed = _with_container(
@@ -1956,6 +2093,8 @@ class BuiltInGuardrailMiddlewareMixin:
                         "has_text": isinstance(checked, str) and bool(checked),
                     }
                 )
+                if sent:
+                    failed["attachments"] = [a.model_dump(mode="json") for a in sent]
             _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
                 return failed
@@ -2005,6 +2144,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 stage=stage,
                 component=component_label(scope),
                 input_payload=json.dumps(input_text) if input_text else None,
+                attachments=_saved_attachments(violation),
             )
         return self._answer_edit_update(state, answer, payload, modified_text, done)
 
@@ -2054,7 +2194,10 @@ class BuiltInGuardrailMiddlewareMixin:
             ),
             beside_node=True,
         )
-        return None if rechecked is None else {**violation, **rechecked}
+        if rechecked is None:
+            return None
+        earlier = {k: v for k, v in violation.items() if k != "attachments"}
+        return {**earlier, **rechecked}
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:
         """Check the agent's output at Agent POST; return any state update."""
@@ -2111,7 +2254,8 @@ class BuiltInGuardrailMiddlewareMixin:
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
-    ) -> None:
+        fork_task: ForkTask | None = None,
+    ) -> list[GuardrailAttachment] | None:
         """Evaluate guardrail against message text; apply action on violation.
 
         At LLM scope the input check reads only what is new since the model's last
@@ -2123,20 +2267,23 @@ class BuiltInGuardrailMiddlewareMixin:
         message that produced the flagged output — so an escalation can show it
         as ``Inputs`` alongside the flagged ``Outputs``. ``attachments`` are the
         file references sent with the text; with files but no text, the
-        placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead.
+        placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead. Returns the files
+        the service read (see :func:`files_read`).
         """
         llm_input = scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE
         llm_output = (
             scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.POST
         )
-        text = _checked_text(messages, llm_input=llm_input, llm_output=llm_output)
+        text = _checked_text(
+            messages, llm_input=llm_input, llm_output=llm_output, task=fork_task
+        )
         if not text and not attachments:
-            return
+            return None
         payload = text or NO_TEXT_PLACEHOLDER
 
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
-                result = self._evaluated(
+                result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
                 )
                 modified_text = self._handle_validation_result(
@@ -2146,14 +2293,22 @@ class BuiltInGuardrailMiddlewareMixin:
                     stage=stage,
                     component=component_label(scope),
                     input_payload=json.dumps(input_text) if input_text else None,
+                    attachments=sent,
                 )
+            read = files_read(result, sent) if sent else None
             if not (llm_input or llm_output):
                 if isinstance(text, str) and text:
                     _apply_text_modification(messages, text, modified_text)
-                return
+                return read
             self._write_llm_edit(
-                messages, text, payload, modified_text, llm_output=llm_output
+                messages,
+                text,
+                payload,
+                modified_text,
+                llm_output=llm_output,
+                fork_task=fork_task,
             )
+        return read
 
     def _write_llm_edit(
         self,
@@ -2163,6 +2318,7 @@ class BuiltInGuardrailMiddlewareMixin:
         modified_text: str | dict[str, Any] | None,
         *,
         llm_output: bool,
+        fork_task: ForkTask | None = None,
     ) -> None:
         """Write an action's edit of an LLM check's payload back, or end the run."""
         if modified_text is None or modified_text == payload:
@@ -2187,7 +2343,7 @@ class BuiltInGuardrailMiddlewareMixin:
             if modified_text == saved:
                 return
             raise self._unapplied_edit(_MODEL_INPUT)
-        if not text or not apply_input_edit(messages, modified_text):
+        if not text or not apply_input_edit(messages, modified_text, fork_task):
             raise self._unapplied_edit(_MODEL_INPUT)
 
     def _unapplied_edit(self, what: str) -> AgentRuntimeError:

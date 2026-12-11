@@ -37,7 +37,10 @@ Lifecycle:
 The flagged content is mapped onto the action app's schema using the guardrail
 context the middleware publishes (scope / stage / component / description): a PRE
 violation fills ``Inputs``; a POST violation fills ``Outputs`` and carries the
-original input in ``Inputs``, so the reviewer sees both.
+original input in ``Inputs``, so the reviewer sees both. When files were sent with
+the evaluation, the flagged field lists them as low-code agents do:
+``{"Files": {name: download link}, "Input"|"Output": content}``. The reviewed
+field comes back in that shape and is unwrapped; an edit of ``Files`` is ignored.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from langgraph.types import interrupt
 from uipath.core.guardrails import (
@@ -60,7 +63,16 @@ from uipath.platform.guardrails.decorators import (
     GuardrailBlockException,
 )
 
+from uipath_langchain.agent.attachments.escalation_files import (
+    FILES_KEY,
+    INPUT_KEY,
+    OUTPUT_KEY,
+    files_wrapped,
+    with_files,
+)
+
 from ._action_context import GuardrailActionContext, current_action_context
+from ._configured_reason import ConfiguredReason
 from ._reviews import GuardrailReviewOutcome, note_review_outcome
 from .enums import GuardrailExecutionStage
 
@@ -115,6 +127,7 @@ class EscalateAction(GuardrailAction):
         # EscalateAction via json.dumps), so a raw string leaves the app's
         # input box empty.
         content = json.dumps(data)
+        shown = _with_checked_files(content, ctx)
 
         logger.warning(
             "[GUARDRAIL] [%s] violation detected — escalating to app '%s'.",
@@ -127,13 +140,15 @@ class EscalateAction(GuardrailAction):
                 app_name=self.app_name,
                 app_folder_path=self.app_folder_path,
                 title=self.title or f"Guardrail '{guardrail_name}': review required",
-                data=self._build_app_inputs(guardrail_name, result, content, ctx),
+                data=self._build_app_inputs(guardrail_name, result, shown, ctx),
                 assignee=self.assignee,
                 recipient=self.recipient,
             )
         )
 
         outcome, response = _normalize_escalation_result(raw)
+        if shown is not content:
+            response = _without_files(response, ctx)
         logger.info(
             "[GUARDRAIL] [%s] escalation resolved with outcome '%s'.",
             guardrail_name,
@@ -157,7 +172,8 @@ class EscalateAction(GuardrailAction):
                 return None
             return _coerce_reviewed(reviewed, data_is_dict)
 
-        reason = response.get("Reason") or result.reason or "No reason provided."
+        check_reason = None if isinstance(self, ConfiguredReason) else result.reason
+        reason = response.get("Reason") or check_reason or "No reason provided."
         raise GuardrailBlockException(
             title=f"Guardrail [{guardrail_name}] escalation rejected",
             detail=reason,
@@ -179,6 +195,8 @@ class EscalateAction(GuardrailAction):
         - PRE  → flagged content fills ``Inputs`` (``Outputs`` empty).
         - POST → flagged content fills ``Outputs``; the original input
           (``ctx.input_payload``) fills ``Inputs`` so the reviewer sees both.
+
+        ``content`` already lists the evaluated files, if any.
         """
         is_post = bool(ctx and ctx.execution_stage == GuardrailExecutionStage.POST)
         data: dict[str, Any] = {
@@ -277,6 +295,47 @@ def _coerce_reviewed(reviewed: Any, want_dict: bool) -> str | dict[str, Any]:
         if isinstance(parsed, str) or (want_dict and isinstance(parsed, dict)):
             return parsed
     return reviewed
+
+
+def _payload_key(ctx: GuardrailActionContext | None) -> str:
+    """The key the flagged content goes under beside the files."""
+    if ctx and ctx.execution_stage == GuardrailExecutionStage.POST:
+        return OUTPUT_KEY
+    return INPUT_KEY
+
+
+def _with_checked_files(content: str, ctx: GuardrailActionContext | None) -> str:
+    """``content`` beside the files the evaluation was sent; ``content`` without any."""
+    if not (ctx and ctx.attachments):
+        return content
+    attachments = [attachment.model_dump() for attachment in ctx.attachments]
+    return cast(str, with_files(content, attachments, _payload_key(ctx)))
+
+
+def _without_files(
+    response: dict[str, Any], ctx: GuardrailActionContext | None
+) -> dict[str, Any]:
+    """Undo ``_with_checked_files`` on the reviewed field; the returned Files are ignored."""
+    field = _reviewed_field_name(ctx)
+    reviewed = response.get(field)
+    if not reviewed:
+        return response
+    payload_key = _payload_key(ctx)
+    parsed: Any = reviewed
+    if isinstance(reviewed, str):
+        try:
+            parsed = json.loads(reviewed)
+        except json.JSONDecodeError:
+            parsed = None
+    if not files_wrapped(parsed, payload_key):
+        logger.warning(
+            "%s does not have the expected %s/%s shape; using it as is",
+            field,
+            FILES_KEY,
+            payload_key,
+        )
+        return response
+    return {**response, field: json.dumps(parsed[payload_key])}
 
 
 def _execution_stage_label(stage: GuardrailExecutionStage | None) -> str | None:

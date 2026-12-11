@@ -30,6 +30,8 @@ StateHook = Callable[[Mapping[str, Any]], dict[str, Any] | None]
 class _ModelGuardrailHook(AgentMiddleware):
     """One guardrail's checks around the model call."""
 
+    state_schema = _OutputActionState
+
     def __init__(
         self,
         name: str,
@@ -66,8 +68,6 @@ class _WithInputCheck(_ModelGuardrailHook):
 
 class _WithOutputAction(_ModelGuardrailHook):
     """Output actions that may pause the run, in the node after the model."""
-
-    state_schema = _OutputActionState
 
     async def aafter_model(
         self, state: AgentState[Any], runtime: Runtime

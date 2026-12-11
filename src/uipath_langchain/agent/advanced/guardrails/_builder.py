@@ -20,7 +20,7 @@ from uipath.agent.models.agent import (
 )
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
-from uipath.platform.guardrails.decorators import BlockAction, GuardrailAction
+from uipath.platform.guardrails.decorators import GuardrailAction
 
 from uipath_langchain.agent.guardrails.guardrails_factory import (
     _convert_agent_custom_guardrail_to_deterministic,
@@ -30,18 +30,34 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.escalate_action import EscalateAction
 
+from ._block import AgentJsonBlockAction
 from ._custom import AgentJsonCustomGuardrailMiddleware
 from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
 from ._log import AgentJsonLogAction
 from ._middleware import AgentJsonGuardrailMiddleware
-from ._sandbox import SandboxGuardrailLatch, guarded_sandbox_tool
+from ._sandbox import (
+    SandboxGuardrailLatch,
+    guarded_sandbox_tool,
+    latched_sandbox_tool,
+)
 
 logger = logging.getLogger(__name__)
 
 _SUBAGENT_SCOPES = (GuardrailScope.LLM, GuardrailScope.TOOL)
 
 Middleware = AgentMiddleware[Any, Any]
+
+
+class _NotInForks(AgentMiddleware[Any, Any]):
+    """Takes the name of a main-agent-only hook, so a fork doesn't inherit it."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        return self._name
 
 
 class AdvancedAgentGuardrails(NamedTuple):
@@ -60,10 +76,13 @@ class AdvancedAgentGuardrails(NamedTuple):
     subagents_escalate: bool = False
 
     def sandbox_tool(self, tool: BaseTool) -> BaseTool:
-        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it."""
-        if sanitize_tool_name(tool.name) not in self.checked_tools:
-            return tool
-        return guarded_sandbox_tool(tool, self.main)
+        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it,
+        else, with any guardrail, a copy that is refused after a Block."""
+        if sanitize_tool_name(tool.name) in self.checked_tools:
+            return guarded_sandbox_tool(tool, self.main)
+        if self.sandbox_middleware:
+            return latched_sandbox_tool(tool)
+        return tool
 
     @property
     def sandbox_middleware(self) -> list[Middleware]:
@@ -110,6 +129,12 @@ def build_advanced_agent_guardrails(
         main.append(AgentInputStateMiddleware())
         if subagents:
             subagents.append(AgentInputStateMiddleware())
+    shared = {m.name for m in subagents}
+    subagents.extend(
+        _NotInForks(m.name)
+        for m in main
+        if m.name not in shared and not isinstance(m, AgentInputStateMiddleware)
+    )
     return AdvancedAgentGuardrails(
         main=main,
         subagents=subagents,
@@ -172,9 +197,10 @@ def _convert_action(
 ) -> GuardrailAction | None:
     action = guardrail.action
     if isinstance(action, AgentGuardrailBlockAction):
-        return BlockAction(
+        return AgentJsonBlockAction(
             title="Guardrail violation",
             detail=f"Execution was blocked by guardrail [{guardrail.name}], with reason: {action.reason}",
+            configured_reason=action.reason,
         )
     if isinstance(action, AgentGuardrailEscalateAction):
         return _convert_escalate_action(guardrail.name, action)

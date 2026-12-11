@@ -22,6 +22,11 @@ from uipath.platform.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.job_attachments import (
+    files_read,
+    files_sent_key,
+    unsent_attachments,
+)
 from uipath_langchain.agent.guardrails.attachment_refs import (
     resolve_guardrail_attachments,
     resolve_referenced_attachments,
@@ -181,11 +186,38 @@ def _flagged_file_names(
     return names or None
 
 
+def _files_read(
+    guardrail_result: GuardrailValidationResult,
+    attachments: list[GuardrailAttachment] | None,
+    files_check: str | None,
+) -> dict[str, list[str]] | None:
+    """The record of the files ``files_check`` sent that the service read."""
+    if not (files_check and attachments):
+        return None
+    read = files_read(guardrail_result, attachments)
+    return {files_check: [a.id.lower() for a in read]} if read else None
+
+
+def _failure_details(guardrail_result: GuardrailValidationResult) -> str:
+    """The details of a failed verdict.
+
+    A guardrail that could not be evaluated (fail-closed) says so instead of
+    reporting the provider error as a violation.
+    """
+    if guardrail_result.error_type is None:
+        return guardrail_result.reason
+    return (
+        f"Guardrail could not be evaluated "
+        f"({guardrail_result.error_type.value}): {guardrail_result.reason}"
+    )
+
+
 def _create_validation_command(
     guardrail_result: GuardrailValidationResult,
     success_node: str,
     failure_node: str,
     attachments: list[GuardrailAttachment] | None = None,
+    files_check: str | None = None,
 ) -> Command[Any]:
     """Create command based on validation result.
 
@@ -199,6 +231,8 @@ def _create_validation_command(
         success_node: Node to route to on validation pass.
         failure_node: Node to route to on validation fail.
         attachments: Attachment references sent with the evaluation.
+        files_check: The LLM input check whose record of sent files gets them: on a
+            pass at once, on a failure once an action lets the run continue.
 
     Returns:
         Command to update state and route to appropriate node.
@@ -209,6 +243,7 @@ def _create_validation_command(
     span_id = getattr(guardrail_result, "span_id", None)
     flagged_file_names = _flagged_file_names(guardrail_result, attachments)
     sent_attachments = [a.model_dump() for a in attachments] if attachments else None
+    files_read = _files_read(guardrail_result, attachments, files_check)
 
     if guardrail_result.result == GuardrailValidationResultType.PASSED:
         inner_state: dict[str, Any] = {
@@ -218,6 +253,8 @@ def _create_validation_command(
             "guardrail_flagged_file_names": flagged_file_names,
             "guardrail_attachments": sent_attachments,
         }
+        if files_read:
+            inner_state["guardrail_files_sent"] = files_read
         if span_id:
             inner_state["guardrail_span_id"] = span_id
         return Command(
@@ -226,17 +263,9 @@ def _create_validation_command(
         )
 
     if guardrail_result.result == GuardrailValidationResultType.VALIDATION_FAILED:
-        details = guardrail_result.reason
-        # The guardrail could not be evaluated (fail-closed); say so instead of
-        # reporting the provider error as a violation.
-        if guardrail_result.error_type is not None:
-            details = (
-                f"Guardrail could not be evaluated "
-                f"({guardrail_result.error_type.value}): {guardrail_result.reason}"
-            )
         inner_state = {
             "guardrail_validation_result": False,
-            "guardrail_validation_details": details,
+            "guardrail_validation_details": _failure_details(guardrail_result),
             "guardrail_validation_error_type": (
                 guardrail_result.error_type.value
                 if guardrail_result.error_type is not None
@@ -245,6 +274,8 @@ def _create_validation_command(
             "guardrail_flagged_file_names": flagged_file_names,
             "guardrail_attachments": sent_attachments,
         }
+        if files_read:
+            inner_state["guardrail_files_sent_pending"] = files_read
         if span_id:
             inner_state["guardrail_span_id"] = span_id
         return Command(
@@ -270,16 +301,23 @@ async def _resolve_attachments(
     state: AgentGuardrailsGraphState,
     guardrail: BuiltInValidatorGuardrail,
     attachment_source: AttachmentSource | None,
+    files_check: str | None = None,
 ) -> list[GuardrailAttachment] | None:
     """Attachment references for one built-in guardrail evaluation.
 
     Without a source the guardrail judges the conversation so far, so it reads the run's
-    whole attachment registry. With one it judges a single payload, so it reads only the
-    files that payload mentions. ``None`` lets the backend fall back to the text; a
-    source that raises gets that too. Never raises.
+    whole attachment registry; an LLM input check (``files_check``) only the files it
+    has not sent yet (see :func:`unsent_attachments`). With a source it judges a
+    single payload, so it reads only the files that payload mentions. ``None`` lets
+    the backend fall back to the text; a source that raises gets that too. Never
+    raises.
     """
     registry = state.inner_state.job_attachments
     if attachment_source is None:
+        if files_check is not None:
+            registry = unsent_attachments(
+                registry, state.inner_state.guardrail_files_sent, files_check
+            )
         return await resolve_guardrail_attachments(registry, guardrail)
     try:
         source = attachment_source(state)
@@ -310,7 +348,6 @@ def _create_guardrail_node(
     termination_mode: GuardrailTerminationMode | None = None,
     attachment_source: AttachmentSource | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
-    skip_without_content: bool = False,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
     """Private factory for guardrail evaluation nodes.
 
@@ -319,13 +356,22 @@ def _create_guardrail_node(
     - goto failure_node on validation fail
 
     ``attachment_source`` picks the files a built-in guardrail inspects; see
-    :func:`_resolve_attachments`. ``enforcement_context`` is sent with a built-in
-    check for the service's evaluation span. With ``skip_without_content`` a
-    built-in check with neither text nor files passes without an evaluation, and
-    one with files but no text evaluates ``NO_TEXT_PLACEHOLDER``.
+    :func:`_resolve_attachments`. An LLM input check records the files the service
+    read under its node's name and settings, so it sends each held file once; a
+    failed check leaves them in ``guardrail_files_sent_pending`` for an action that
+    lets the run continue. ``enforcement_context`` is sent with a built-in check for
+    the service's evaluation span. On the LLM scope a built-in check with neither
+    text nor files passes without an evaluation, and one with files but no text
+    evaluates ``NO_TEXT_PLACEHOLDER``.
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
+    files_check = (
+        files_sent_key(node_name, guardrail)
+        if scope == GuardrailScope.LLM
+        and execution_stage == ExecutionStage.PRE_EXECUTION
+        else None
+    )
 
     metadata: dict[str, Any] = {
         "tool_name": tool_name,
@@ -368,9 +414,9 @@ def _create_guardrail_node(
                 # Generate and store payload for observability
                 payload = payload_generator(state)
                 attachments = await _resolve_attachments(
-                    state, guardrail, attachment_source
+                    state, guardrail, attachment_source, files_check
                 )
-                if skip_without_content and not payload:
+                if scope == GuardrailScope.LLM and not payload:
                     if not attachments:
                         return _create_validation_command(
                             _NOTHING_TO_CHECK, success_node, failure_node
@@ -409,7 +455,7 @@ def _create_guardrail_node(
                     )
 
             return _create_validation_command(
-                result, success_node, failure_node, attachments
+                result, success_node, failure_node, attachments, files_check
             )
 
         except Exception as exc:
@@ -457,7 +503,6 @@ def create_llm_guardrail_node(
             else None
         ),
         enforcement_context=enforcement_context,
-        skip_without_content=True,
     )
 
 

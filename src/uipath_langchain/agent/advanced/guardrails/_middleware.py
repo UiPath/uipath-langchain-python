@@ -22,7 +22,7 @@ from uipath.platform.guardrails.decorators import (
 )
 
 from uipath_langchain.agent.guardrails.types import ExecutionStage
-from uipath_langchain.agent.messages.guardrail_payloads import Payload
+from uipath_langchain.agent.messages.guardrail_payloads import ForkTask, Payload
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     _VALIDATOR_ALLOWED_STAGES,
 )
@@ -117,21 +117,23 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
-    ) -> None:
+        fork_task: ForkTask | None = None,
+    ) -> list[GuardrailAttachment] | None:
         """Check messages; Agent input only on the first pass of a run."""
         if (
             scope == GuardrailScope.AGENT
             and stage == GuardrailExecutionStage.PRE
             and any(isinstance(m, AIMessage) for m in messages)
         ):
-            return
-        super()._check_messages(
+            return None
+        return super()._check_messages(
             messages,
             scope=scope,
             stage=stage,
             input_text=input_text,
             attachments=attachments,
             beside_node=beside_node,
+            fork_task=fork_task,
         )
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:

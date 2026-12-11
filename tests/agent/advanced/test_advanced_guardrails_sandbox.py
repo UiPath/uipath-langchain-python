@@ -41,8 +41,11 @@ from uipath_langchain.agent.advanced.guardrails._sandbox import (
     _SCOPE_KEY,
     _chain,
     _EvalScope,
+    _GuardedSandboxTool,
+    _LatchedSandboxTool,
     _tool_hooks,
     guarded_sandbox_tool,
+    latched_sandbox_tool,
 )
 from uipath_langchain.agent.advanced.static_args import check_static_args_order
 from uipath_langchain.agent.exceptions import (
@@ -115,6 +118,31 @@ class _ToolRuns(BaseCallbackHandler):
 
     def named(self, name: str) -> list[str | None]:
         return [call_id for n, call_id in self.started.values() if n == name]
+
+
+class _EvalRunEnd(BaseCallbackHandler):
+    """Records how each ``eval`` tool run closed: its output or its error."""
+
+    def __init__(self) -> None:
+        self.evals: set[UUID] = set()
+        self.ended: list[Any] = []
+        self.failed: list[BaseException] = []
+
+    def on_tool_start(
+        self, serialized: dict[str, Any], input_str: str, *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        if serialized["name"] == "eval":
+            self.evals.add(run_id)
+
+    def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        if run_id in self.evals:
+            self.ended.append(output)
+
+    def on_tool_error(
+        self, error: BaseException, *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        if run_id in self.evals:
+            self.failed.append(error)
 
 
 class _SeenCallIds(AgentMiddleware[Any, Any]):
@@ -321,11 +349,14 @@ async def test_every_checked_tool_is_wrapped_or_kept_out(
         evaluated.clear()
         await _direct_call(converted.main, tool)
         checked = any(scope == "Tool" for scope, _ in evaluated)
-        wrapped = converted.sandbox_tool(tool) is not tool
+        copy = converted.sandbox_tool(tool)
+        wrapped = isinstance(copy, _GuardedSandboxTool)
         kept_out = sanitize_tool_name(tool.name) in converted.escalated_tools
         assert checked == (wrapped or kept_out), tool.name
         assert not (wrapped and kept_out), tool.name
         assert checked == (tool.name != "other"), tool.name
+        if not wrapped:
+            assert isinstance(copy, _LatchedSandboxTool), tool.name
 
 
 async def test_escalated_tool_cannot_be_called_from_eval(
@@ -411,6 +442,46 @@ async def test_block_caught_in_js_still_ends_the_run(
 
     assert raised.value.error_info.code == _violation()
     assert calls == []
+
+
+async def test_a_caught_block_fails_the_eval_tool_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    runs = _EvalRunEnd()
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block('"next"'))],
+        [_lookup_tool([])],
+        tmp_path,
+        callbacks=[runs],
+    )
+    with pytest.raises(AgentRuntimeError) as raised:
+        await pending
+
+    assert runs.ended == []
+    assert runs.failed == [raised.value]
+
+
+async def test_a_block_in_a_subagent_from_eval_fails_the_eval_tool_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    runs = _EvalRunEnd()
+    subagent_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "lookup", "args": {"query": f"mail {_FLAG}"}, "id": "s1"}],
+    )
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(f"try {{ {_TASK}; }} catch (e) {{}} 'swallowed'"), subagent_call],
+        [_lookup_tool([])],
+        tmp_path,
+        callbacks=[runs],
+    )
+    with pytest.raises(AgentRuntimeError) as raised:
+        await pending
+
+    assert runs.ended == []
+    assert runs.failed == [raised.value]
 
 
 async def test_unguarded_tool_is_refused_after_a_block(
@@ -638,6 +709,60 @@ async def test_tool_runtime_reaches_the_tool_through_the_copy(
     assert _SCOPE_KEY in seen[0].config["configurable"]
 
 
+async def test_tool_runtime_reaches_an_unchecked_tool_through_its_copy(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    seen: list[ToolRuntime] = []
+
+    async def other(query: str, runtime: ToolRuntime) -> str:
+        seen.append(runtime)
+        return "ok"
+
+    tool = StructuredTool.from_function(
+        coroutine=other, name="other", description="Something else."
+    )
+    await _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.other({ query: "weather" })')],
+        [_lookup_tool([]), tool],
+        tmp_path,
+    )
+
+    assert len(seen) == 1
+    assert (seen[0].tool_call_id or "").startswith("ptc_other")
+    assert seen[0].state["messages"]
+
+
+class _OtherTool(BaseTool):
+    """A tool that declares its arguments in ``_run``, with no ``args_schema``."""
+
+    name: str = "other"
+    description: str = "Something else."
+    seen: list[tuple[str, ToolRuntime]] = []
+
+    def _run(self, query: str, runtime: ToolRuntime) -> str:
+        raise NotImplementedError
+
+    async def _arun(self, query: str, runtime: ToolRuntime) -> str:
+        self.seen.append((query, runtime))
+        return "ok"
+
+
+async def test_an_unchecked_tool_without_args_schema_keeps_its_arguments(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    tool = _OtherTool(seen=[])
+    await _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.other({ query: "weather" })')],
+        [_lookup_tool([]), tool],
+        tmp_path,
+    )
+
+    assert [query for query, _ in tool.seen] == ["weather"]
+    assert tool.seen[0][1].state["messages"]
+
+
 async def test_copy_outside_an_eval_refuses_to_run() -> None:
     calls: list[str] = []
     copy = guarded_sandbox_tool(_lookup_tool(calls), [])
@@ -843,15 +968,12 @@ async def test_latched_guardrail_error_keeps_its_cause(
 
 
 def test_private_upstream_bridge_helpers_still_resolve() -> None:
-    """Pins the private ``langchain_quickjs._repl`` helpers the guarded copy calls."""
-    from langchain_quickjs._repl import (
-        _inject_tool_args_for_ptc,
-        _tool_uses_injected_tool_call_id,
-    )
+    """Pins the private ``langchain_quickjs._ptc`` helpers the guarded copy calls."""
+    from langchain_quickjs._ptc import inject_tool_args, uses_injected_tool_call_id
 
     tool = _lookup_tool([])
-    assert _inject_tool_args_for_ptc(tool, {"query": "q"}, None, "c1") == {"query": "q"}
-    assert not _tool_uses_injected_tool_call_id(tool)
+    assert inject_tool_args(tool, {"query": "q"}, None, "c1") == {"query": "q"}
+    assert not uses_injected_tool_call_id(tool)
 
 
 def test_static_args_between_the_copies_and_the_interpreter_is_rejected() -> None:
@@ -896,3 +1018,103 @@ def test_sync_run_with_a_checked_tool_fails_before_eval(
         graph.invoke(message)
     assert calls == []
     assert evaluated == []
+
+
+class _Parents(BaseCallbackHandler):
+    """Records each run's parent and the kind of run it is."""
+
+    def __init__(self) -> None:
+        self.runs: dict[UUID, tuple[str, UUID | None]] = {}
+
+    def on_tool_start(
+        self, serialized: dict[str, Any], input_str: str, *, run_id: UUID, **kw: Any
+    ) -> None:
+        self.runs[run_id] = (f"tool:{serialized['name']}", kw.get("parent_run_id"))
+
+    def on_chat_model_start(
+        self, serialized: dict[str, Any], messages: Any, *, run_id: UUID, **kw: Any
+    ) -> None:
+        self.runs[run_id] = ("model", kw.get("parent_run_id"))
+
+    def on_chain_start(
+        self, serialized: Any, inputs: Any, *, run_id: UUID, **kw: Any
+    ) -> None:
+        self.runs[run_id] = ("chain", kw.get("parent_run_id"))
+
+    def ancestors(self, run_id: UUID) -> list[str]:
+        kinds: list[str] = []
+        parent = self.runs[run_id][1]
+        while parent is not None and parent in self.runs:
+            kinds.append(self.runs[parent][0])
+            parent = self.runs[parent][1]
+        return kinds
+
+
+async def test_a_subagent_from_eval_runs_under_the_eval_call(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    parents = _Parents()
+    subagent_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "lookup", "args": {"query": "q"}, "id": "s1"}],
+    )
+
+    await _arun_eval(
+        [_tool_guardrail("log", _LOG)],
+        [_eval(_TASK), subagent_call],
+        [_lookup_tool([])],
+        tmp_path,
+        callbacks=[parents],
+    )
+
+    subagent_lookups = [
+        run_id
+        for run_id, (kind, _) in parents.runs.items()
+        if kind == "tool:lookup" and "tool:task" in parents.ancestors(run_id)
+    ]
+    assert subagent_lookups
+    assert all("tool:eval" in parents.ancestors(run_id) for run_id in subagent_lookups)
+
+
+def _sync_lookup(calls: list[str]) -> BaseTool:
+    def lookup(query: str) -> str:
+        calls.append(query)
+        return f"result for {query}"
+
+    return StructuredTool.from_function(
+        func=lookup, name="lookup", description="Look something up."
+    )
+
+
+def test_a_latched_copy_runs_its_tool_when_called_sync() -> None:
+    calls: list[str] = []
+
+    result = latched_sandbox_tool(_sync_lookup(calls)).run({"query": "q"})
+
+    assert result == "result for q"
+    assert calls == ["q"]
+
+
+def test_a_latched_copy_called_sync_is_refused_after_a_block() -> None:
+    calls: list[str] = []
+    scope = _EvalScope(state={}, runtime=cast(Any, None))
+    blocked = AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title="blocked",
+        detail="blocked",
+    )
+    scope.latch(blocked)
+    config: Any = {"configurable": {_SCOPE_KEY: scope}}
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        latched_sandbox_tool(_sync_lookup(calls)).run({"query": "q"}, config=config)
+
+    assert raised.value.__cause__ is blocked
+    assert calls == []
+
+
+def test_a_latched_copy_does_not_run_on_its_own() -> None:
+    copy = latched_sandbox_tool(_sync_lookup([]))
+
+    with pytest.raises(AgentRuntimeError, match="sandbox bridge"):
+        copy._run(query="q")

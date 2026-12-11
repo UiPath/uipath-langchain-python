@@ -12,6 +12,7 @@ from uipath.agent.react import (
 from uipath.platform.attachments import Attachment
 from uipath.platform.memory import FieldMatching, SearchMode
 
+from uipath_langchain.agent.attachments.job_attachments import merge_files_sent
 from uipath_langchain.agent.react.reducers import (
     merge_dicts,
     merge_objects,
@@ -26,6 +27,7 @@ FLOW_CONTROL_TOOLS = [
 
 class InnerAgentGraphState(BaseModel):
     job_attachments: Annotated[dict[str, Attachment], merge_dicts] = {}
+    guardrail_files_sent: Annotated[dict[str, list[str]], merge_files_sent] = {}
     initial_message_count: int | None = None
     tools_storage: Annotated[dict[Hashable, Any], merge_dicts] = {}
     memory_injection: str = ""
@@ -42,6 +44,7 @@ class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     guardrail_span_id: Optional[str] = None
     guardrail_flagged_file_names: Optional[list[str]] = None
     guardrail_attachments: Optional[list[dict[str, str]]] = None
+    guardrail_files_sent_pending: Optional[dict[str, list[str]]] = None
     escalation_files_listed: Optional[bool] = None
     agent_result: Optional[dict[str, Any]] = None
     hitl_task_info: Optional[Any] = {}

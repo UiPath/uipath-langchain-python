@@ -1,6 +1,7 @@
 """Job attachment utilities shared by agent implementations."""
 
 import copy
+import hashlib
 import json
 import logging
 import uuid
@@ -371,6 +372,95 @@ def parse_attachments_from_conversation_messages(
                 )
 
     return attachments
+
+
+def unsent_attachments(
+    registry: Mapping[str, Attachment], files_sent: Any, check: str
+) -> dict[str, Attachment]:
+    """The held attachments ``check`` has not sent yet, in the registry's order.
+
+    ``files_sent`` is the run's record of the attachment ids each LLM input check
+    sent, by check. On any error, all of them.
+    """
+    try:
+        sent = {str(key).lower() for key in (files_sent or {}).get(check) or ()}
+        return {key: a for key, a in registry.items() if key.lower() not in sent}
+    except Exception:
+        logger.warning(
+            "Could not read the files the LLM input check sent; it sends every "
+            "file the run holds.",
+            exc_info=True,
+        )
+        return dict(registry)
+
+
+def merge_files_sent(
+    left: Mapping[str, Any] | None, right: Mapping[str, Any] | None
+) -> dict[str, list[str]]:
+    """The union, per check, of the attachment ids the LLM input checks sent."""
+    merged = dict(left or {})
+    for check, ids in (right or {}).items():
+        earlier = merged.get(check)
+        known = earlier if isinstance(earlier, list) else []
+        merged[check] = list(dict.fromkeys([*known, *ids]))
+    return merged
+
+
+# Fallback for an Agents backend that does not return inspectedAttachmentIds yet (before
+# UiPath/Agents#7413): its validate API answers PASSED when it skipped the check, or read
+# none or only some of the files it was sent, and says so only in the details text. Remove
+# the markers once every supported backend sends the field. The wording is the Agents
+# backend's, in UiPath/Agents
+# backend/Execution.Shared/Guardrails: Attachments/GuardrailUninspectedFiles.cs
+# (NotEvaluatedDetails, AppendUninspected) and Models/GuardrailValidationModels.cs
+# (SkippedByPolicyDetails).
+_UNREAD_FILES_MARKERS = (
+    "Not evaluated: ",
+    "Not inspected: ",
+    "Skipped: this guardrail is disabled by ",
+)
+
+
+def files_read(
+    result: Any, sent: Sequence[GuardrailAttachment]
+) -> list[GuardrailAttachment]:
+    """The sent files a verdict shows the guardrail service read.
+
+    An empty list when it could not complete the check (``error_type``) or says it
+    read no file (``not_evaluated_reason``). Otherwise the files it names as inspected
+    when it lists them (``inspected_attachment_ids``); with a service that does not, all
+    of them unless its reason says it skipped the check or left a file unread.
+    """
+    if getattr(result, "error_type", None) is not None:
+        return []
+    if getattr(result, "not_evaluated_reason", None):
+        return []
+    inspected = getattr(result, "inspected_attachment_ids", None)
+    if inspected is not None:
+        read = {str(attachment_id).lower() for attachment_id in inspected}
+        return [a for a in sent if a.id.lower() in read]
+    reason = getattr(result, "reason", None) or ""
+    if any(marker in reason for marker in _UNREAD_FILES_MARKERS):
+        return []
+    return list(sent)
+
+
+def files_sent_key(check: str, guardrail: Any) -> str:
+    """The record key of an LLM input check: its name and a digest of what it evaluates.
+
+    A guardrail evaluated with other settings under the same name starts a new record.
+    """
+    parameters = [
+        p.model_dump(by_alias=True, mode="json")
+        for p in getattr(guardrail, "validator_parameters", None) or []
+    ]
+    settings = {
+        "validator": getattr(guardrail, "validator_type", None),
+        "byo": getattr(guardrail, "byo_validator_name", None),
+        "parameters": sorted(parameters, key=lambda p: str(p.get("id"))),
+    }
+    encoded = json.dumps(settings, sort_keys=True, default=str).encode()
+    return f"{check}_{hashlib.sha256(encoded).hexdigest()[:12]}"
 
 
 def guardrail_references(*groups: Iterable[Any]) -> list[GuardrailAttachment]:
