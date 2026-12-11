@@ -576,13 +576,19 @@ def _wait_on_watch(watch: TaskWatch) -> list[Any]:
     trigger among a job's. The timer is set to when the watch ends: a watch
     that could not deliver, or whose credentials ran out, never strands the
     run. Either way the run then reads the task itself.
+
+    The timer comes first because of how the run is resumed: the runtime reads
+    the triggers in this order and takes the first that answers. Reading the
+    timer is local and always answers. Reading an API trigger nobody delivered
+    to is an error from Orchestrator, which would fail the resume in exactly
+    the case the timer is there for.
     """
     # Bounded here as well as where a reply is read, so that no caller can set
     # a timer that is years away or past what a date can hold.
     seconds = min(watch.expires_in, MAX_WATCH_SECONDS)
     return [
-        {UIPATH_TASK_META_KEY: {WATCH_ID_KEY: watch.watch_id}},
         WaitUntil(resume_time=datetime.now(timezone.utc) + timedelta(seconds=seconds)),
+        {UIPATH_TASK_META_KEY: {WATCH_ID_KEY: watch.watch_id}},
     ]
 
 

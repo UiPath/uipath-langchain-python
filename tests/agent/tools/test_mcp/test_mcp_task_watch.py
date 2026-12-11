@@ -146,7 +146,7 @@ def test_the_timer_is_bounded_whatever_lifetime_the_watch_was_given() -> None:
 
     before = datetime.now(timezone.utc)
 
-    _, timer = suspension._wait_on_watch(TaskWatch(WATCH_ID, 1e15))
+    timer, _ = suspension._wait_on_watch(TaskWatch(WATCH_ID, 1e15))
 
     assert timer.resume_time - before < timedelta(seconds=MAX_WATCH_SECONDS + 10)
 
@@ -286,7 +286,8 @@ def suspended_on(result: dict[str, Any]) -> tuple[str, dict[str, Any], WaitUntil
     """The one interrupt of a suspended run: an API request and a timer."""
     interrupts = result["__interrupt__"]
     assert len(interrupts) == 1
-    api_request, timer = interrupts[0].value
+    # Timer first: see ``_wait_on_watch``.
+    timer, api_request = interrupts[0].value
     assert isinstance(timer, WaitUntil)
     return interrupts[0].id, api_request, timer
 
@@ -601,8 +602,8 @@ async def test_a_failed_task_is_raised_like_any_poll() -> None:
 # --- the interrupt, through the real trigger handler ----------------------------
 
 
-async def test_the_suspend_becomes_an_api_trigger_and_a_timer() -> None:
-    """Two sibling triggers; the first to fire resumes the run."""
+async def test_the_suspend_becomes_a_timer_and_an_api_trigger() -> None:
+    """Two sibling triggers, the timer first; the first to fire resumes the run."""
     from uipath.core.triggers import UiPathResumeTriggerType
     from uipath.platform.resume_triggers import UiPathResumeTriggerHandler
 
@@ -612,7 +613,7 @@ async def test_the_suspend_becomes_an_api_trigger_and_a_timer() -> None:
 
     triggers = await UiPathResumeTriggerHandler().create_triggers(wait)
 
-    api, timer = triggers
+    timer, api = triggers
     assert api.trigger_type == UiPathResumeTriggerType.API
     # The runtime mints the inbox id; the request is what the server reads to
     # find this run's trigger, so the watch id has to be in it.
@@ -620,6 +621,92 @@ async def test_the_suspend_becomes_an_api_trigger_and_a_timer() -> None:
     assert api.api_resume.request == {"com.uipath/task": {"watchId": WATCH_ID}}
     assert timer.trigger_type == UiPathResumeTriggerType.TIMER
     assert timer.resume_time is not None
+
+
+class _TriggerStorage:
+    """The resume triggers of one run, as the runtime's storage keeps them."""
+
+    def __init__(self) -> None:
+        self.triggers: list[Any] = []
+
+    async def save_triggers(self, runtime_id: str, triggers: list[Any]) -> None:
+        self.triggers = list(triggers)
+
+    async def get_triggers(self, runtime_id: str) -> list[Any] | None:
+        return list(self.triggers)
+
+    async def delete_triggers(self, runtime_id: str, triggers: list[Any]) -> None:
+        self.triggers = [t for t in self.triggers if t not in triggers]
+
+
+async def _resume_a_run_suspended_on_a_watch(
+    monkeypatch: pytest.MonkeyPatch, inbox: Any
+) -> tuple[dict[str, Any], _TriggerStorage, list[str]]:
+    """Resume, as the runtime does with no input, a run suspended on a watch.
+
+    ``inbox`` is Orchestrator's answer for the API trigger's inbox: the payload
+    delivered to it, or the exception it raises when nothing was.
+    """
+    from types import SimpleNamespace
+
+    from uipath.platform.resume_triggers import UiPathResumeTriggerHandler
+    from uipath.runtime.resumable.runtime import UiPathResumableRuntime
+
+    from uipath_langchain.agent.tools.mcp import mcp_task_suspension as suspension
+
+    read: list[str] = []
+
+    async def retrieve_api_payload_async(inbox_id: str) -> Any:
+        read.append(inbox_id)
+        if isinstance(inbox, Exception):
+            raise inbox
+        return inbox
+
+    sdk = SimpleNamespace(
+        jobs=SimpleNamespace(retrieve_api_payload_async=retrieve_api_payload_async)
+    )
+    monkeypatch.setattr("uipath.platform.resume_triggers._protocol.UiPath", lambda: sdk)
+
+    handler = UiPathResumeTriggerHandler()
+    triggers = await handler.create_triggers(
+        suspension._wait_on_watch(TaskWatch(WATCH_ID, 600.0))
+    )
+    for trigger in triggers:
+        trigger.interrupt_id = "interrupt-1"
+    storage = _TriggerStorage()
+    await storage.save_triggers("run-1", triggers)
+    runtime = UiPathResumableRuntime(
+        delegate=None,  # type: ignore[arg-type]
+        storage=storage,  # type: ignore[arg-type]
+        trigger_manager=handler,
+        runtime_id="run-1",
+    )
+    resume = await runtime._restore_resume_input(None)
+    assert resume is not None
+    return resume, storage, read
+
+
+async def test_a_timer_wake_resumes_the_run_though_nothing_was_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watch ended without delivering: the inbox is empty and its read fails."""
+    resume, storage, read = await _resume_a_run_suspended_on_a_watch(
+        monkeypatch, RuntimeError("404 PayloadNotDelivered")
+    )
+
+    assert list(resume) == ["interrupt-1"]
+    assert read == []
+    # Both siblings are gone: the next round suspends on triggers of its own.
+    assert storage.triggers == []
+
+
+async def test_a_watch_wake_resumes_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    resume, storage, _ = await _resume_a_run_suspended_on_a_watch(
+        monkeypatch, {"com.uipath/task": {"watchId": WATCH_ID, "status": "completed"}}
+    )
+
+    assert list(resume) == ["interrupt-1"]
+    assert storage.triggers == []
 
 
 # --- a coded agent: call_mcp_tool over the platform SDK ---------------------------
