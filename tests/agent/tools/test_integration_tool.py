@@ -1586,11 +1586,18 @@ class TestIntegrationToolErrorHandling:
         )
 
     @pytest.mark.parametrize(
-        "status, code, message",
+        "status, code, message, activity_suffix",
         [
-            (400, "BAD_REQUEST", "The query parameter is invalid."),
-            (404, "NOT_FOUND", "The specified item does not exist."),
-            (422, "INVALID_DATA", "Choose a valid value for /contactId."),
+            (400, "BAD_REQUEST", "The query parameter is invalid.", "/test"),
+            (404, "NOT_FOUND", "The specified item does not exist.", "/test"),
+            (422, "INVALID_DATA", "Choose a valid value for /contactId.", "/test"),
+            pytest.param(
+                400,
+                "BAD_REQUEST",
+                "An item ID is required.",
+                "",
+                id="empty-id-normalizes-to-instance-endpoint",
+            ),
         ],
     )
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
@@ -1604,14 +1611,12 @@ class TestIntegrationToolErrorHandling:
         status: int,
         code: str,
         message: str,
+        activity_suffix: str,
     ) -> None:
         resource.name = "Test Tool"
         body = json.dumps({"providerErrorCode": code, "providerMessage": message})
-        error = make_enriched_exception(
-            status,
-            body,
-            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/test",
-        )
+        url = f"https://cloud.uipath.com/test/elements_/v3/element/instances/1{activity_suffix}"
+        error = make_enriched_exception(status, body, url)
         mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
             side_effect=error
         )
@@ -1719,7 +1724,11 @@ class TestIntegrationToolErrorHandling:
         make_enriched_exception,
         tool_call: ToolCall,
     ) -> None:
-        original = make_enriched_exception(400, '{"message":"Invalid connection"}')
+        original = make_enriched_exception(
+            400,
+            '{"message":"Invalid connection"}',
+            "https://cloud.uipath.com/test/connections_/api/v1/Connections/1",
+        )
         mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
             side_effect=original
         )
