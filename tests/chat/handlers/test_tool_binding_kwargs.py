@@ -417,16 +417,49 @@ class TestToolChoiceNone:
 
         assert result["tool_config"]["function_calling_config"]["mode"] == "NONE"
 
-    def test_bedrock_invoke_passes_the_string_through(self):
-        """ChatBedrock types tool_choice as Literal["auto", "none"] and treats
-        "none" as non-forcing, so it is safe even with thinking on."""
+    def test_bedrock_invoke_sends_the_dict_form(self):
+        """ChatBedrock.bind_tools has the same trap as langchain_anthropic: any
+        string other than any/auto is sent as {"type": "tool", "name": ...},
+        which 400s with "Tool 'none' not found in provided tools"."""
         handler = BedrockInvokePayloadHandler(Mock(spec=BaseChatModel))
 
         result = handler.get_tool_binding_kwargs(
             tools=self._tools(), tool_choice="none"
         )
 
-        assert result["tool_choice"] == "none"
+        assert result["tool_choice"] == {"type": "none"}
+
+    def test_bedrock_invoke_drops_disable_parallel_tool_use_for_none(self):
+        """Meaningless when no tool can be called."""
+        handler = BedrockInvokePayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none", parallel_tool_calls=False
+        )
+
+        assert "disable_parallel_tool_use" not in result
+
+    def test_anthropic_omits_parallel_tool_calls_for_none(self):
+        """langchain_anthropic folds it into the tool_choice dict as
+        disable_parallel_tool_use, which the "none" variant rejects:
+        "tool_choice.none.disable_parallel_tool_use: Extra inputs are not
+        permitted". LLMNode always passes it, so every call would 400."""
+        handler = AnthropicPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none", parallel_tool_calls=True
+        )
+
+        assert "parallel_tool_calls" not in result
+
+    def test_anthropic_still_sends_parallel_tool_calls_otherwise(self):
+        handler = AnthropicPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="auto", parallel_tool_calls=True
+        )
+
+        assert result["parallel_tool_calls"] is True
 
     def test_bedrock_converse_sends_no_tool_choice(self):
         """Converse's toolChoice is auto/any/tool, so the key is left out and

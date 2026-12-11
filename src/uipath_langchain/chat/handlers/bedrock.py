@@ -94,8 +94,11 @@ class BedrockInvokePayloadHandler(ModelPayloadHandler):
                 "downgrading tool_choice 'any' -> 'auto'."
             )
             tool_choice = "auto"
-        kwargs: dict[str, Any] = {"tool_choice": tool_choice}
-        if parallel_tool_calls is False:
+        # ChatBedrock sends any string other than any/auto as a named tool,
+        # so "none" has to go over as the dict, as it does for Anthropic.
+        choice: Any = {"type": "none"} if tool_choice == "none" else tool_choice
+        kwargs: dict[str, Any] = {"tool_choice": choice}
+        if parallel_tool_calls is False and tool_choice != "none":
             kwargs["disable_parallel_tool_use"] = True
         return kwargs
 

@@ -80,7 +80,9 @@ class AnthropicPayloadHandler(ModelPayloadHandler):
         # tool, so "none" has to go over as the dict the API expects.
         choice: Any = {"type": "none"} if tool_choice == "none" else tool_choice
         kwargs: dict[str, Any] = {"tool_choice": choice}
-        if parallel_tool_calls is not None:
+        # parallel_tool_calls is folded into the tool_choice dict as
+        # disable_parallel_tool_use, which the "none" variant rejects.
+        if parallel_tool_calls is not None and tool_choice != "none":
             kwargs["parallel_tool_calls"] = parallel_tool_calls
         if strict_mode is True:
             kwargs["strict"] = True
