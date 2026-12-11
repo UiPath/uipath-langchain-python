@@ -23,6 +23,7 @@ from langgraph.graph import START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 from uipath.agent.models.agent import AdvancedAgentBuiltInToolSettings
+from uipath.agent.react import get_forced_answer_prompt
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.advanced.agent import (
@@ -39,7 +40,7 @@ from uipath_langchain.agent.advanced.built_in_tools import (
     ResolvedBuiltInTools,
     resolve_built_in_tools,
 )
-from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 
 
 class _Input(BaseModel):
@@ -691,3 +692,157 @@ async def test_resume_after_a_subagent_answer_still_charges_its_call() -> None:
 
     assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
     assert model.calls == ["delegate"]
+
+
+class _RecordRequests(AgentMiddleware[AgentState[Any], Any]):
+    """Captures each model request as the stack inside the budget sees it.
+
+    The fake model's bind_tools returns self, so it never notices the binding.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        self.requests.append(request)
+        return await handler(request)
+
+
+class _AnswersWhenAsked(_ToolCallingFakeModel):
+    """Loops on tool calls, and replies in text once the instruction arrives."""
+
+    calls: list[int] = []
+    answer: str = "Here is where I got to."
+
+    def _generate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        self.calls.append(1)
+        if messages[-1].text == get_forced_answer_prompt():
+            return ChatResult(
+                generations=[ChatGeneration(message=AIMessage(self.answer))]
+            )
+        message = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "ping", "args": {"value": "x"}, "id": f"c{len(self.calls)}"}
+            ],
+        )
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def _conversational_graph(model: BaseChatModel, max_iterations: int, **kwargs: Any):
+    return create_conversational_advanced_agent_graph(
+        model=model,
+        tools=[ping],
+        system_prompt="sys",
+        backend=None,
+        max_iterations=max_iterations,
+        **kwargs,
+    ).compile()
+
+
+@pytest.mark.asyncio
+async def test_the_last_conversational_call_asks_for_an_answer() -> None:
+    """The turn's last call keeps its tools but carries the instruction."""
+    probe = _RecordRequests()
+    model = _AnswersWhenAsked(messages=iter([]), calls=[])
+    graph = _conversational_graph(model, max_iterations=3, middleware=[probe])
+
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="hi", id="u1")]},
+        {"recursion_limit": 100},
+    )
+
+    assert len(model.calls) == 3
+    assert probe.requests[-1].messages[-1].text == get_forced_answer_prompt()
+    # The tools are still declared: the prefix is unchanged for the cache, and
+    # the agent can still see what it has. The list also carries deepagents'
+    # built-ins, so compare it against the previous call rather than a literal.
+    assert [tool.name for tool in probe.requests[-1].tools] == [
+        tool.name for tool in probe.requests[-2].tools
+    ]
+    assert "ping" in [tool.name for tool in probe.requests[-1].tools]
+    assert get_forced_answer_prompt() not in [
+        message.text for message in probe.requests[-2].messages
+    ]
+    assert result["uipath__agent_response_messages"][-1].content_parts[
+        0
+    ].data.inline == (model.answer)
+
+
+@pytest.mark.asyncio
+async def test_the_instruction_is_not_persisted() -> None:
+    """A persisted instruction would reach the user as a turn nobody sent."""
+    model = _AnswersWhenAsked(messages=iter([]), calls=[])
+    graph = _conversational_graph(model, max_iterations=2)
+
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="hi", id="u1")]},
+        {"recursion_limit": 100},
+    )
+
+    for message in result["uipath__agent_response_messages"]:
+        for part in message.content_parts or []:
+            assert get_forced_answer_prompt() not in (part.data.inline or "")
+
+
+@pytest.mark.asyncio
+async def test_autonomous_turns_never_reach_the_answer_call() -> None:
+    """An autonomous agent has no one to reply to."""
+    probe = _RecordRequests()
+    calls: list[int] = []
+    graph = _autonomous_graph(_never_stops(calls), max_iterations=3)
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await graph.ainvoke({"task": "go"}, {"recursion_limit": 100})
+
+    assert error.value.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS
+    )
+    assert len(calls) == 3
+    assert probe.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_single_iteration_answers_on_its_only_call() -> None:
+    model = _AnswersWhenAsked(messages=iter([]), calls=[])
+    graph = _conversational_graph(model, max_iterations=1)
+
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="hi", id="u1")]},
+        {"recursion_limit": 100},
+    )
+
+    assert len(model.calls) == 1
+    assert result["uipath__agent_response_messages"][-1].content_parts[
+        0
+    ].data.inline == (model.answer)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_nothing_to_say_reports_the_spent_budget() -> None:
+    """An empty reply would otherwise raise a SYSTEM LLM_INVALID_RESPONSE."""
+
+    class _AnswersEmpty(_AnswersWhenAsked):
+        def _generate(
+            self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+        ) -> ChatResult:
+            if messages[-1].text == get_forced_answer_prompt():
+                self.calls.append(1)
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(""))])
+            return super()._generate(messages, *args, **kwargs)
+
+    graph = _conversational_graph(
+        _AnswersEmpty(messages=iter([]), calls=[]), max_iterations=2
+    )
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await graph.ainvoke(
+            {"messages": [HumanMessage(content="hi", id="u1")]},
+            {"recursion_limit": 100},
+        )
+
+    assert error.value.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS
+    )
