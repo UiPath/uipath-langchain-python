@@ -619,7 +619,7 @@ Rules to keep:
   off while suspended.
 - **`watch` and `watch_terms` are optional on a `TaskCall`.** `_SessionTaskCall`
   has them. So does `_ServiceTaskCall`, through `McpService.watch_task_async`,
-  which is in `uipath-platform` from 0.3.33: with an older one it does not
+  which is in `uipath-platform` from 0.3.35: with an older one it does not
   declare `Api`, reports no watch terms, and `call_mcp_tool` polls a Remote
   server's task. The check is `hasattr`, so the floor need not move.
 - **Not in a conversational or a debug run.** Those runtimes treat an API
