@@ -179,7 +179,8 @@ async def build_file_content_blocks_for(
     labeled ``application/vnd.ms-excel`` by a Windows uploader is sent as
     ``text/csv`` instead of being parsed by the provider as a corrupt binary
     workbook, and for a file declared with no useful type, the PDF or image
-    type its bytes name. One whose type is still unknown (``client.ovpn``) is
+    type its bytes name, as for an image declared as another image type. One
+    whose type is still unknown (``client.ovpn``) is
     sent as ``text/plain`` if its bytes are text.
     Images then become image blocks, TIFFs are split into per-page PNG blocks
     (a file whose type after extension normalization is TIFF is streamed; a
@@ -201,9 +202,10 @@ async def build_file_content_blocks_for(
         pdf_only_documents: The model accepts base64 documents only as PDF,
             as Claude does (see :func:`accepts_only_pdf_documents`).
         content_typing: Read an image or TIFF signature from a file declared
-            with no useful type. Without it the file is typed from its declared
-            type and name, plus the PDF and text checks, as PII masking expects
-            (see :func:`~uipath_langchain.agent.tools.internal_tools.analyze_files_tool.add_files_to_message`).
+            with no useful type or as another image type. Without it the file is
+            typed from its declared type and name, plus the PDF and text checks,
+            as PII masking expects (see
+            :func:`~uipath_langchain.agent.tools.internal_tools.analyze_files_tool.add_files_to_message`).
 
     Returns:
         A list of DataContentBlock instances for the file.
@@ -303,6 +305,7 @@ def _content_type(
         file_info.name,
         base64_head(base64_file),
         images=content_typing,
+        relabel_images=content_typing,
     )
     if content_type == mime_type and is_unlabeled_text(mime_type, base64_file):
         content_type = "text/plain"
