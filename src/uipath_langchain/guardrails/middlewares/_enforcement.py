@@ -55,9 +55,12 @@ def hook(
 
 
 def action_type(action: Any) -> str | None:
-    """``BlockAction`` -> ``Block``; ``None`` for an action outside the contract."""
-    name = type(action).__name__.removesuffix("Action")
-    return name if name in _ACTIONS_APPLIED else None
+    """``BlockAction`` or a subclass of it -> ``Block``; ``None`` outside the contract."""
+    for cls in type(action).__mro__:
+        name = cls.__name__.removesuffix("Action")
+        if name in _ACTIONS_APPLIED:
+            return name
+    return None
 
 
 def container_attributes(

@@ -20,7 +20,7 @@ from uipath.agent.models.agent import (
 )
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
-from uipath.platform.guardrails.decorators import BlockAction, GuardrailAction
+from uipath.platform.guardrails.decorators import GuardrailAction
 
 from uipath_langchain.agent.guardrails.guardrails_factory import (
     _convert_agent_custom_guardrail_to_deterministic,
@@ -30,6 +30,7 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.escalate_action import EscalateAction
 
+from ._block import AgentJsonBlockAction
 from ._custom import AgentJsonCustomGuardrailMiddleware
 from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
@@ -196,9 +197,10 @@ def _convert_action(
 ) -> GuardrailAction | None:
     action = guardrail.action
     if isinstance(action, AgentGuardrailBlockAction):
-        return BlockAction(
+        return AgentJsonBlockAction(
             title="Guardrail violation",
             detail=f"Execution was blocked by guardrail [{guardrail.name}], with reason: {action.reason}",
+            configured_reason=action.reason,
         )
     if isinstance(action, AgentGuardrailEscalateAction):
         return _convert_escalate_action(guardrail.name, action)
