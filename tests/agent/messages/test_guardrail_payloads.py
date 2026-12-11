@@ -14,6 +14,7 @@ from langchain_core.messages import (
 )
 
 from uipath_langchain.agent.messages.guardrail_payloads import (
+    FORK_TASK_START,
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
@@ -637,3 +638,51 @@ class TestWithToolCalls:
 
         assert rebuilt.content == answer.content
         assert rebuilt.additional_kwargs == answer.additional_kwargs
+
+
+_FORK_PREFIX = "[preamble]\n\nAct as a reviewer.\n\n"
+
+
+def _fork_first_call(description: str = "check the facts") -> list[BaseMessage]:
+    """A fork's messages before its first answer: the parent's turn, then its task."""
+    return [
+        *_turn("the parent's result"),
+        HumanMessage(
+            _FORK_PREFIX + description,
+            additional_kwargs={FORK_TASK_START: len(_FORK_PREFIX)},
+        ),
+    ]
+
+
+def test_a_forks_first_input_is_only_its_task_description() -> None:
+    messages = _fork_first_call()
+
+    assert new_input(messages) == [messages[-1]]
+    assert input_payload(messages) == {"User prompt": "check the facts"}
+
+
+def test_a_forks_later_input_is_its_own_tool_results() -> None:
+    messages = [
+        *_fork_first_call(),
+        AIMessage("", tool_calls=_calls({"query": "q"})),
+        ToolMessage("found it", tool_call_id="c0", name="lookup"),
+    ]
+
+    assert input_payload(messages) == {"lookup": "found it"}
+
+
+def test_an_edit_of_a_forks_task_keeps_its_preamble_and_instructions() -> None:
+    messages = _fork_first_call()
+
+    assert apply_input_edit(messages, {"User prompt": "check [REDACTED]"})
+
+    assert messages[-1].content == _FORK_PREFIX + "check [REDACTED]"
+
+
+def test_an_unmarked_task_message_is_read_whole() -> None:
+    messages = [*_turn("the parent's result"), HumanMessage(_FORK_PREFIX + "task")]
+
+    assert input_payload(messages) == {
+        "lookup": "the parent's result",
+        "User prompt": _FORK_PREFIX + "task",
+    }

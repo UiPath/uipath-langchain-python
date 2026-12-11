@@ -142,7 +142,7 @@ def _lookup_tool(calls: list[str]) -> BaseTool:
     )
 
 
-def _task(description: str) -> AIMessage:
+def _task(description: str, subagent_type: str = "general-purpose") -> AIMessage:
     return AIMessage(
         content="",
         tool_calls=[
@@ -150,7 +150,7 @@ def _task(description: str) -> AIMessage:
                 "name": "task",
                 "args": {
                     "description": description,
-                    "subagent_type": "general-purpose",
+                    "subagent_type": subagent_type,
                 },
                 "id": "t1",
             }
@@ -170,6 +170,7 @@ def _run(
     script: list[AIMessage],
     tool: BaseTool,
     user: str = "hi",
+    subagents: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     converted = build_advanced_agent_guardrails(guardrails, [tool])
     model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
@@ -178,6 +179,7 @@ def _run(
         tools=[tool],
         middleware=converted.main,
         subagent_middleware=converted.subagents,
+        subagents=cast(Any, subagents),
     )
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": user}]}))
 
@@ -1124,3 +1126,36 @@ def test_a_custom_rule_checks_an_edited_tool_result_with_the_call_arguments(
     (second,) = pending()
     assert second.value.data["GuardrailName"] == "secret_project"
     assert calls == ["apollo"]
+
+
+_REVIEWER = [
+    {
+        "name": "reviewer",
+        "description": "reviews",
+        "mode": "fork",
+        "system_prompt": "Act as a reviewer.",
+    }
+]
+
+
+def test_a_forks_first_llm_input_check_reads_only_its_task(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _lookup("q"),
+        _task("check the result", "reviewer"),
+        AIMessage(content="looks right"),
+    ]
+
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        script,
+        _lookup_tool([]),
+        subagents=_REVIEWER,
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    assert json.dumps({"User prompt": "check the result"}) in llm
+    assert sum("result for q" in text for text in llm) == 1
+    assert all("Act as a reviewer." not in text for text in llm)
+    assert all("prior conversation" not in text for text in llm)

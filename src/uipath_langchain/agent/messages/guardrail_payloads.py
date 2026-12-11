@@ -35,6 +35,10 @@ Payload = str | dict[str, Any]
 ANSWER_TEXT_NODE = "Answer"
 USER_INPUT_NODE = "User prompt"
 
+FORK_TASK_START = "uipath_fork_task_start"
+"""Where a fork's task message holds the parent's description, after deepagents'
+preamble and the fork's own instructions."""
+
 # Files and media go to the guardrail as attachments.
 _MEDIA = frozenset(
     {
@@ -76,6 +80,7 @@ class _Part(NamedTuple):
     text: str
     editable: bool
     key: str | None = None  # the part's key that holds the text
+    prefix: str = ""  # kept ahead of the text: a fork's preamble and instructions
 
 
 def _kind(part: dict[str, Any]) -> Any:
@@ -98,15 +103,29 @@ def _text_key(part: dict[str, Any], answer: bool) -> str | None:
     return None
 
 
+def _task_start(message: BaseMessage) -> int | None:
+    """Where a fork's task message holds the parent's description, if it is one."""
+    if not isinstance(message, HumanMessage) or not isinstance(message.content, str):
+        return None
+    start = message.additional_kwargs.get(FORK_TASK_START)
+    if isinstance(start, int) and 0 <= start <= len(message.content):
+        return start
+    return None
+
+
 def _parts(message: BaseMessage) -> list[_Part]:
     """The parts of the message a check reads, in order.
 
     A text part is read and can take an edit, and media is skipped. In the model's
     answer only text and refusals are read. In any other message, a part that is
-    neither text nor media is read as its JSON and can't take an edit.
+    neither text nor media is read as its JSON and can't take an edit. In a fork's
+    task message only the parent's description is read.
     """
     content = message.content
     if isinstance(content, str):
+        start = _task_start(message)
+        if start is not None:
+            return [_Part(message, None, content[start:], True, prefix=content[:start])]
         return [_Part(message, None, content, True)]
     answer = isinstance(message, AIMessage)
     parts: list[_Part] = []
@@ -233,12 +252,16 @@ def new_input(messages: Sequence[MessageT]) -> list[MessageT]:
     """The messages after the model's last answer, without system messages.
 
     Before the model's first answer that is the user's input; after it, the results
-    of the tool calls the model made.
+    of the tool calls the model made. Before a fork's first answer it is the fork's
+    task message: the parent's conversation before it was the parent's to check.
     """
     start = 0
     for index in range(len(messages) - 1, -1, -1):
         if isinstance(messages[index], AIMessage):
             start = index + 1
+            break
+        if _task_start(messages[index]) is not None:
+            start = index
             break
     return [m for m in messages[start:] if not isinstance(m, SystemMessage)]
 
@@ -322,7 +345,7 @@ def _write(parts: Sequence[_Part], texts: Sequence[str]) -> None:
             continue
         message = part.message
         if part.position is None:
-            message.content = text
+            message.content = part.prefix + text
             continue
         if not text:
             emptied.setdefault(id(message), (message, set()))[1].add(part.position)

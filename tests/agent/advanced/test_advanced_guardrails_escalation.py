@@ -1104,3 +1104,65 @@ def test_a_log_listed_after_an_escalation_leaves_its_review_alone(
         run.resume(_REJECT)
 
     assert [n for n, s, _ in seen if s == "post"].count("escalator") == 1
+
+
+class _PromptModel(_CountingModel):
+    """Scripted model that records the whole last message of every call."""
+
+    prompts: list[str] = []
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
+        self.prompts.append(str(messages[-1].content))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def test_an_edit_of_a_forks_task_reaches_the_fork_after_its_instructions() -> None:
+    middleware = _escalate(["Llm"], subagents=True)
+    run = _Run([], middleware)
+    run.model = _PromptModel(
+        messages=iter(
+            [
+                _ai(
+                    {
+                        "name": "task",
+                        "args": {
+                            "description": f"check {_FLAG}",
+                            "subagent_type": "reviewer",
+                        },
+                        "id": "task_1",
+                    }
+                ),
+                *[AIMessage(content="done")] * 10,
+            ]
+        )
+    )
+    run.model.prompts = []
+    run.graph = create_advanced_agent(
+        model=run.model,
+        tools=_tools(run.calls),
+        middleware=middleware[0],
+        subagent_middleware=middleware[1],
+        subagents=cast(
+            Any,
+            [
+                {
+                    "name": "reviewer",
+                    "description": "reviews",
+                    "mode": "fork",
+                    "system_prompt": "Act as a reviewer.",
+                }
+            ],
+        ),
+    )
+    run.graph.checkpointer = InMemorySaver()
+
+    run.start()
+    run.resume(_APPROVE)  # the main agent's call to the fork, as it wrote it
+    (review,) = run.interrupts()
+    shown = json.loads(review.value.data["Inputs"])
+    run.resume(_edit_object({"User prompt": "check redacted"}))
+
+    assert shown == {"User prompt": f"check {_FLAG}"}
+    fork_prompt = run.model.prompts[1]
+    assert fork_prompt.endswith("Act as a reviewer.\n\ncheck redacted")
+    assert "prior conversation" in fork_prompt
