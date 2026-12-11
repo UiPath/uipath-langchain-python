@@ -1,14 +1,14 @@
 """Vertex Gemini payload handler."""
 
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any
 
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ..exceptions import ChatModelError, ChatModelErrorCode
-from .base import ModelPayloadHandler
+from .base import ModelPayloadHandler, ToolChoice
 
 FAULTY_FINISH_REASONS: set[str] = {
     "FINISH_REASON_UNSPECIFIED",
@@ -119,12 +119,14 @@ class GeminiPayloadHandler(ModelPayloadHandler):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
         mode = tool_choice.upper()
-        if strict_mode:
+        # VALIDATED permits a call, so it must not override NONE -- though
+        # Gemini does not reliably honor NONE either.
+        if strict_mode and mode != "NONE":
             mode = "VALIDATED"
         return {
             "tool_config": {

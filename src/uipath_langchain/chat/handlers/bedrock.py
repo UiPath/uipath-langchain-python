@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Sequence
 from functools import cached_property
-from typing import Any, Literal
+from typing import Any
 
 from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
@@ -11,7 +11,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from ..exceptions import ChatModelError, ChatModelErrorCode
 from ..thinking import thinking_rejects_forced_tool_choice
-from .base import ModelPayloadHandler, is_byo_model
+from .base import ModelPayloadHandler, ToolChoice, is_byo_model
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class BedrockInvokePayloadHandler(ModelPayloadHandler):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
@@ -135,7 +135,7 @@ class BedrockConversePayloadHandler(ModelPayloadHandler):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
@@ -145,7 +145,10 @@ class BedrockConversePayloadHandler(ModelPayloadHandler):
                 "downgrading tool_choice 'any' -> 'auto'."
             )
             tool_choice = "auto"
-        kwargs: dict[str, Any] = {"tool_choice": tool_choice}
+        kwargs: dict[str, Any] = {}
+        # Converse's toolChoice is auto/any/tool only, so "none" is left unsent.
+        if tool_choice != "none":
+            kwargs["tool_choice"] = tool_choice
         if strict_mode is True:
             kwargs["strict"] = True
         return kwargs

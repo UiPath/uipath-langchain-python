@@ -349,3 +349,101 @@ class TestBedrockConverseGetToolBindingKwargs:
             strict_mode=False,
         )
         assert list(result.keys()) == ["tool_choice"]
+
+
+# ---------------------------------------------------------------------------
+# tool_choice="none"
+# ---------------------------------------------------------------------------
+
+
+class TestToolChoiceNone:
+    """Each provider spells "no tool call" differently, and two cannot say it.
+
+    Verified against the gateway: a bare "none" 400s on Anthropic, the dict form
+    400s on OpenAI and is rejected by Gemini, and Bedrock Converse has no such
+    value at all.
+    """
+
+    def _tools(self) -> list[Mock]:
+        return _make_tools("tool_a")
+
+    def test_default_passes_the_string_through(self):
+        handler = DefaultModelPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none"
+        )
+
+        assert result == {"tool_choice": "none"}
+
+    def test_openai_passes_the_string_through(self):
+        handler = OpenAIPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none"
+        )
+
+        assert result["tool_choice"] == "none"
+
+    def test_anthropic_sends_the_dict_form(self):
+        """A bare string reaches langchain_anthropic's catch-all and becomes
+        {"type": "tool", "name": "none"}, forcing a tool that does not exist."""
+        handler = AnthropicPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none"
+        )
+
+        assert result["tool_choice"] == {"type": "none"}
+
+    def test_gemini_sends_mode_none(self):
+        """The documented mapping, though Gemini does not reliably honor it:
+        mode ANY forces a call on the same path, so the config does arrive."""
+        handler = GeminiPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none"
+        )
+
+        assert result["tool_config"]["function_calling_config"]["mode"] == "NONE"
+
+    def test_gemini_strict_mode_does_not_override_none(self):
+        """VALIDATED still permits a call, so it must not win over NONE."""
+        handler = GeminiPayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none", strict_mode=True
+        )
+
+        assert result["tool_config"]["function_calling_config"]["mode"] == "NONE"
+
+    def test_bedrock_invoke_passes_the_string_through(self):
+        """ChatBedrock types tool_choice as Literal["auto", "none"] and treats
+        "none" as non-forcing, so it is safe even with thinking on."""
+        handler = BedrockInvokePayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none"
+        )
+
+        assert result["tool_choice"] == "none"
+
+    def test_bedrock_converse_sends_no_tool_choice(self):
+        """Converse's toolChoice is auto/any/tool, so the key is left out and
+        the model is merely free to answer rather than told not to call."""
+        handler = BedrockConversePayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none"
+        )
+
+        assert "tool_choice" not in result
+
+    def test_bedrock_converse_still_carries_strict_mode(self):
+        handler = BedrockConversePayloadHandler(Mock(spec=BaseChatModel))
+
+        result = handler.get_tool_binding_kwargs(
+            tools=self._tools(), tool_choice="none", strict_mode=True
+        )
+
+        assert result == {"strict": True}

@@ -7,6 +7,10 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
 
+# "none" is honored where the provider can express it; handlers that cannot
+# send no tool_choice at all, leaving the model free to call a tool.
+ToolChoice = Literal["auto", "any", "none"]
+
 
 def is_byo_model(model: Any) -> bool:
     settings = getattr(model, "client_settings", None)
@@ -35,7 +39,7 @@ class ModelPayloadHandler(ABC):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]: ...
@@ -65,7 +69,7 @@ class DefaultModelPayloadHandler(ModelPayloadHandler):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
