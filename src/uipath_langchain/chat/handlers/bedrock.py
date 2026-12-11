@@ -148,7 +148,7 @@ class BedrockConversePayloadHandler(ModelPayloadHandler):
             )
             tool_choice = "auto"
         kwargs: dict[str, Any] = {}
-        # Converse's does not support "none" value
+        # Converse does not support a "none" value
         if tool_choice != "none":
             kwargs["tool_choice"] = tool_choice
         if strict_mode is True:
