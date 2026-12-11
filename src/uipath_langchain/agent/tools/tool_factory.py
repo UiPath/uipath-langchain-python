@@ -104,7 +104,11 @@ async def _build_tool_for_resource(
     run_as_me: bool = False,
 ) -> BaseTool | list[BaseTool] | None:
     if isinstance(resource, AgentProcessToolResourceConfig):
-        return create_process_tool(resource, run_as_me=run_as_me)
+        return create_process_tool(
+            resource,
+            run_as_me=run_as_me,
+            is_conversational=bool(agent and agent.is_conversational),
+        )
 
     elif isinstance(resource, AgentContextResourceConfig):
         return create_context_tool(resource, llm=llm, agent=agent)

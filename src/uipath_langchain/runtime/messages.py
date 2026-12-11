@@ -42,6 +42,10 @@ from uipath.runtime import UiPathRuntimeStorageProtocol
 
 from uipath_langchain._utils._attachments import render_attachments_block
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
+from uipath_langchain.agent.tools.local_robot import (
+    LocalRobotProcess,
+    local_execution_metadata,
+)
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
 from ._citations import (
@@ -54,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 STORAGE_NAMESPACE_EVENT_MAPPER = "chat-event-mapper"
 STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP = "tool_call_map"
+STORAGE_KEY_LOCAL_ROBOT_PROCESSES = "local_robot_processes"
 
 
 class UiPathChatMessagesMapper:
@@ -70,6 +75,8 @@ class UiPathChatMessagesMapper:
         self.current_message: AIMessageChunk | AIMessage
         self.tools_requiring_confirmation: dict[str, Any] = {}
         self.client_side_tools: dict[str, ClientSideToolInfo] = {}
+        # Process tools the client runs on the user's local robot this exchange, by tool name.
+        self.local_robot_processes: dict[str, LocalRobotProcess] = {}
         self.registered_tool_names: frozenset[str] = frozenset()
         self.seen_message_ids: set[str] = set()
         self._attachment_metadata: dict[str, dict[str, str]] = {}
@@ -507,12 +514,23 @@ class UiPathChatMessagesMapper:
                             tool_name in self.tools_requiring_confirmation
                         )
                         input_schema = self.tools_requiring_confirmation.get(tool_name)
-                        is_client_side = tool_name in self.client_side_tools
+                        local_process = self.local_robot_processes.get(tool_name)
+                        is_client_side = (
+                            tool_name in self.client_side_tools
+                            or local_process is not None
+                        )
                         output_schema = (
                             self.client_side_tools[tool_name].get("output_schema")
-                            if is_client_side
+                            if tool_name in self.client_side_tools
                             else None
                         )
+                        if local_process is not None:
+                            logger.info(
+                                "[local-robot] Marking tool call %s (%s) client-side for the local robot, release %s",
+                                tool_call_id,
+                                tool_name,
+                                local_process["releaseKey"],
+                            )
                         events.append(
                             self.map_tool_call_to_tool_call_start_event(
                                 self.current_message.id,
@@ -521,13 +539,17 @@ class UiPathChatMessagesMapper:
                                 input_schema=input_schema,
                                 is_client_side_tool=is_client_side or None,
                                 output_schema=output_schema,
+                                metadata=local_execution_metadata(local_process)
+                                if local_process is not None
+                                else None,
                             )
                         )
 
-                        # Emit executingToolCall for tools without confirmation.
-                        # Confirmed tools get executingToolCall from the runtime
-                        # loop after the confirmation resumes.
-                        if not require_confirmation:
+                        # Emit executingToolCall for tools that don't need a deferred execution signal.
+                        # Confirmed tools get executingToolCall from the runtime loop after confirmation resumes.
+                        # Local robot tools get executingToolCall from the runtime when the graph suspends at
+                        # wait_for_local_robot (after guardrails).
+                        if not require_confirmation and local_process is None:
                             events.append(
                                 UiPathConversationMessageEvent(
                                     message_id=self.current_message.id,
@@ -597,6 +619,50 @@ class UiPathChatMessagesMapper:
 
         return events
 
+    async def set_local_robot_processes(
+        self, processes: dict[str, LocalRobotProcess]
+    ) -> None:
+        """Record this exchange's local robot tools, and keep them across job resumes."""
+        self.local_robot_processes = processes
+        if self.storage is not None:
+            await self.storage.set_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_LOCAL_ROBOT_PROCESSES,
+                processes,
+            )
+
+    async def load_local_robot_processes(self) -> None:
+        """Restore the exchange's local robot tools after the job resumes."""
+        if self.storage is None:
+            return
+        processes = await self.storage.get_value(
+            self.runtime_id,
+            STORAGE_NAMESPACE_EVENT_MAPPER,
+            STORAGE_KEY_LOCAL_ROBOT_PROCESSES,
+        )
+        self.local_robot_processes = processes if isinstance(processes, dict) else {}
+
+    async def peek_message_id_for_tool_call(self, tool_call_id: str) -> str | None:
+        """Look up the message ID for a tool call without removing it from storage.
+
+        Used by _emit_local_robot_executing_events, which needs the message ID to emit
+        executingToolCall but must leave the mapping intact for the final tool completion.
+        """
+        if self.storage is None:
+            return None
+        async with self._storage_lock:
+            tool_call_id_to_message_id_map: dict[
+                str, str
+            ] = await self.storage.get_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP,
+            )
+            if tool_call_id_to_message_id_map is None:
+                return None
+            return tool_call_id_to_message_id_map.get(tool_call_id)
+
     async def get_message_id_for_tool_call(
         self, tool_call_id: str
     ) -> tuple[str | None, bool]:
@@ -650,6 +716,7 @@ class UiPathChatMessagesMapper:
         input_schema: Any | None = None,
         is_client_side_tool: bool | None = None,
         output_schema: Any | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> UiPathConversationMessageEvent:
         return UiPathConversationMessageEvent(
             message_id=message_id,
@@ -663,6 +730,7 @@ class UiPathChatMessagesMapper:
                     input_schema=input_schema,
                     is_client_side_tool=is_client_side_tool,
                     output_schema=output_schema,
+                    metadata=metadata,
                 ),
             ),
         )
