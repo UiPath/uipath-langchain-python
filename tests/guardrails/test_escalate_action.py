@@ -13,7 +13,7 @@ import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Iterator
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from uipath.core.guardrails import (
@@ -23,9 +23,12 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.action_center.tasks import TaskRecipient, TaskRecipientType
 from uipath.platform.common import CreateEscalation
+from uipath.platform.guardrails import GuardrailAttachment
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
+import uipath_langchain.agent.attachments.escalation_files as files_module
 import uipath_langchain.guardrails.escalate_action as escalate_module
+from uipath_langchain.agent.messages.guardrail_payloads import NO_TEXT_PLACEHOLDER
 from uipath_langchain.guardrails import EscalateAction, GuardrailExecutionStage
 from uipath_langchain.guardrails._action_context import (
     GuardrailActionContext,
@@ -69,6 +72,7 @@ def _published_context(
     component: str | None = None,
     description: str | None = None,
     input_payload: str | None = None,
+    attachments: tuple[GuardrailAttachment, ...] = (),
 ) -> Iterator[None]:
     """Publish a guardrail action context for the duration of the block."""
     token = _action_context.set(
@@ -78,6 +82,7 @@ def _published_context(
             component=component,
             description=description,
             input_payload=input_payload,
+            attachments=attachments,
         )
     )
     try:
@@ -388,6 +393,185 @@ class TestResponseHandling:
             with _published_context(stage=GuardrailExecutionStage.POST):
                 result = _action().handle_validation_result(_failed(), "orig", "g")
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Files the guardrail evaluated
+# ---------------------------------------------------------------------------
+
+_CV_ID = "7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10"
+_OTHER_ID = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
+
+
+def _file(
+    file_name: str = "cv.pdf", attachment_id: str = _CV_ID
+) -> GuardrailAttachment:
+    return GuardrailAttachment(
+        id=attachment_id, file_name=file_name, mime_type="application/pdf"
+    )
+
+
+def _link(file_name: str = "cv%2Epdf", attachment_id: str = _CV_ID) -> str:
+    return (
+        "https://alpha.uipath.com/org-id/agents_/attachments/tenant-id/"
+        f"{attachment_id}?name={file_name}"
+    )
+
+
+@contextmanager
+def _cloud_links() -> Iterator[None]:
+    config = SimpleNamespace(
+        base_url="https://alpha.uipath.com/org-id/tenant-id",
+        organization_id="org-id",
+        tenant_id="tenant-id",
+    )
+    with patch.object(files_module, "UiPathConfig", config):
+        yield
+
+
+def _escalated(
+    data: str | dict[str, Any],
+    *,
+    stage: GuardrailExecutionStage | None = GuardrailExecutionStage.PRE,
+    attachments: tuple[GuardrailAttachment, ...] = (_file(),),
+    reviewed: dict[str, Any] | None = None,
+    input_payload: str | None = None,
+) -> tuple[dict[str, Any], str | dict[str, Any] | None]:
+    """The task's data and what the action returned for ``reviewed``."""
+    resume = {"action": "Approve", "data": reviewed or {}}
+    with _patched(resume=resume) as mi, _cloud_links():
+        with _published_context(
+            scope=GuardrailScope.AGENT,
+            stage=stage,
+            input_payload=input_payload,
+            attachments=attachments,
+        ):
+            returned = _action().handle_validation_result(_failed(), data, "g")
+    return mi.call_args[0][0].data, returned
+
+
+class TestEvaluatedFiles:
+    def test_pre_lists_the_files_beside_the_input(self) -> None:
+        data, _ = _escalated("mail a@b.com")
+
+        assert json.loads(data["Inputs"]) == {
+            "Files": {"cv.pdf": _link()},
+            "Input": "mail a@b.com",
+        }
+        assert data["ToolInputs"] == data["Inputs"]
+        assert data["Outputs"] == data["ToolOutputs"] == ""
+
+    def test_post_lists_the_files_beside_the_output(self) -> None:
+        data, _ = _escalated(
+            {"answer": "a@b.com"},
+            stage=GuardrailExecutionStage.POST,
+            input_payload=json.dumps("the question"),
+        )
+
+        assert json.loads(data["Outputs"]) == {
+            "Files": {"cv.pdf": _link()},
+            "Output": {"answer": "a@b.com"},
+        }
+        assert data["ToolOutputs"] == data["Outputs"]
+        assert data["Inputs"] == data["ToolInputs"] == json.dumps("the question")
+
+    @pytest.mark.parametrize("stage", [GuardrailExecutionStage.PRE, None])
+    def test_without_files_the_format_is_unchanged(
+        self, stage: GuardrailExecutionStage | None
+    ) -> None:
+        data, _ = _escalated("mail a@b.com", stage=stage, attachments=())
+
+        assert data["Inputs"] == data["ToolInputs"] == json.dumps("mail a@b.com")
+        assert "Files" not in data
+
+    def test_files_with_the_same_name_keep_their_own_rows(self) -> None:
+        files = (_file(), _file(attachment_id=_OTHER_ID))
+
+        data, _ = _escalated("x", attachments=files)
+
+        assert json.loads(data["Inputs"])["Files"] == {
+            "cv.pdf": _link(),
+            "cv.pdf (2)": _link(attachment_id=_OTHER_ID),
+        }
+
+    def test_files_without_text_list_the_files_beside_the_placeholder(self) -> None:
+        data, _ = _escalated(NO_TEXT_PLACEHOLDER)
+
+        assert json.loads(data["Inputs"]) == {
+            "Files": {"cv.pdf": _link()},
+            "Input": NO_TEXT_PLACEHOLDER,
+        }
+
+    def test_an_approval_as_shown_is_no_edit(self) -> None:
+        shown, _ = _escalated({"query": "a@b.com"})
+
+        _, returned = _escalated(
+            {"query": "a@b.com"}, reviewed={"ReviewedInputs": shown["Inputs"]}
+        )
+
+        assert returned == {"query": "a@b.com"}
+
+    @pytest.mark.parametrize(
+        ("data", "edited"),
+        [("mail a@b.com", "mail someone"), ({"query": "a@b.com"}, {"query": "x"})],
+    )
+    def test_an_edit_of_the_input_is_unwrapped(
+        self, data: str | dict[str, Any], edited: str | dict[str, Any]
+    ) -> None:
+        reviewed = json.dumps({"Files": {"cv.pdf": _link()}, "Input": edited})
+
+        _, returned = _escalated(data, reviewed={"ReviewedInputs": reviewed})
+
+        assert returned == edited
+
+    def test_an_edit_of_the_output_is_unwrapped(self) -> None:
+        reviewed = json.dumps({"Files": {"cv.pdf": _link()}, "Output": "redacted"})
+
+        _, returned = _escalated(
+            "a@b.com",
+            stage=GuardrailExecutionStage.POST,
+            reviewed={"ReviewedOutputs": reviewed},
+        )
+
+        assert returned == "redacted"
+
+    @pytest.mark.parametrize(
+        "files",
+        [{"cv.pdf": "https://elsewhere.example.com/x"}, {"other.pdf": ""}, None],
+        ids=["changed-link", "renamed-row", "deleted-row"],
+    )
+    def test_an_edit_of_the_files_is_ignored(self, files: Any) -> None:
+        reviewed: dict[str, Any] = {"Input": {"query": "a@b.com"}}
+        if files is not None:
+            reviewed["Files"] = files
+
+        _, returned = _escalated(
+            {"query": "a@b.com"}, reviewed={"ReviewedInputs": json.dumps(reviewed)}
+        )
+
+        assert returned == {"query": "a@b.com"}
+
+    def test_a_reviewed_value_of_another_shape_is_used_as_it_is(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        reviewed = json.dumps({"query": "x"})
+
+        with caplog.at_level("WARNING", logger=escalate_module.__name__):
+            _, returned = _escalated(
+                {"query": "a@b.com"}, reviewed={"ReviewedInputs": reviewed}
+            )
+
+        assert returned == {"query": "x"}
+        assert "expected Files/Input shape" in caplog.text
+
+    def test_the_review_outcome_records_the_unwrapped_edit(self) -> None:
+        reviewed = json.dumps({"Files": {"cv.pdf": _link()}, "Input": "clean"})
+        noted = MagicMock()
+
+        with patch.object(escalate_module, "note_review_outcome", noted):
+            _escalated("dirty", reviewed={"ReviewedInputs": reviewed})
+
+        assert noted.call_args[0][0].reviewed_inputs == json.dumps("clean")
 
 
 # ---------------------------------------------------------------------------
