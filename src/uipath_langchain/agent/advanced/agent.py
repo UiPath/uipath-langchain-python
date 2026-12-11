@@ -95,6 +95,7 @@ from .built_in_tools import (
     BuiltInToolFilterMiddleware,
     ResolvedBuiltInTools,
 )
+from .fork_task_middleware import ForkTaskMiddleware
 from .guardrails._escalate import AGENT_INPUT_STATE_KEY, AgentInputStateMiddleware
 from .job_attachments_middleware import (
     JOB_ATTACHMENTS_STATE_KEY,
@@ -987,6 +988,13 @@ def _disable_implicit_general_purpose(
     )
 
 
+def _fork_task_marker(spec: SubAgent) -> list[AgentMiddleware[Any, Any]]:
+    """A fork's own marker of its task message; nothing for any other subagent."""
+    if spec.get("mode") != "fork":
+        return []
+    return [ForkTaskMiddleware(spec.get("system_prompt"))]
+
+
 def _resolve_subagent_specs(
     subagents: Sequence[SubAgent | CompiledSubAgent | AsyncSubAgent] | None,
     shared_tools: Sequence[BaseTool],
@@ -1019,7 +1027,8 @@ def _resolve_subagent_specs(
     goes ahead of a spec's own middleware, so a code interpreter the spec brings
     sees only what it lets through. ``isolated_middleware`` follows the spec's own,
     on every subagent but a fork: a fork already inherits the main agent's
-    middleware. Each subagent gets its own outermost ``UnknownToolMiddleware``.
+    middleware. Each subagent gets its own outermost ``UnknownToolMiddleware``, and a
+    fork a ``ForkTaskMiddleware`` for its instructions.
     A compiled (``runnable``) or remote (``graph_id``) subagent takes none of
     these.
     """
@@ -1035,6 +1044,7 @@ def _resolve_subagent_specs(
                 "tools": list(spec["tools"] if "tools" in spec else shared_tools),
                 "middleware": [
                     UnknownToolMiddleware(),
+                    *_fork_task_marker(spec),
                     *leading_middleware,
                     *spec.get("middleware", []),
                     *(isolated_middleware if spec.get("mode") != "fork" else ()),

@@ -36,7 +36,10 @@ from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
     create_advanced_agent,
 )
-from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
+from uipath_langchain.agent.advanced.guardrails._builder import (
+    _convert_action,
+    _NotInForks,
+)
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
 from uipath_langchain.agent.advanced.job_attachments_middleware import (
     JOB_ATTACHMENTS_STATE_KEY,
@@ -155,7 +158,7 @@ def _lookup_tool(calls: list[str]) -> BaseTool:
     )
 
 
-def _task(description: str) -> AIMessage:
+def _task(description: str, subagent_type: str = "general-purpose") -> AIMessage:
     return AIMessage(
         content="",
         tool_calls=[
@@ -163,7 +166,7 @@ def _task(description: str) -> AIMessage:
                 "name": "task",
                 "args": {
                     "description": description,
-                    "subagent_type": "general-purpose",
+                    "subagent_type": subagent_type,
                 },
                 "id": "t1",
             }
@@ -183,6 +186,7 @@ def _run(
     script: list[AIMessage],
     tool: BaseTool,
     user: str = "hi",
+    subagents: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     converted = build_advanced_agent_guardrails(guardrails, [tool])
     model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
@@ -191,6 +195,7 @@ def _run(
         tools=[tool],
         middleware=converted.main,
         subagent_middleware=converted.subagents,
+        subagents=cast(Any, subagents),
     )
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": user}]}))
 
@@ -205,10 +210,12 @@ def test_subagents_get_llm_and_tool_scope_only() -> None:
     )
 
     main = sorted(m.name for m in converted.main)
-    subagents = sorted(m.name for m in converted.subagents)
+    hooks = [m for m in converted.subagents if not isinstance(m, _NotInForks)]
+    stand_ins = [m.name for m in converted.subagents if isinstance(m, _NotInForks)]
     assert len(main) == 4
-    assert all(not n.startswith("agent_only") for n in subagents)
-    assert len(subagents) == 2
+    assert all(not m.name.startswith("agent_only") for m in hooks)
+    assert len(hooks) == 2
+    assert sorted(stand_ins) == [n for n in main if n.startswith("agent_only")]
 
 
 def test_duplicate_names_get_distinct_hooks() -> None:
@@ -386,6 +393,47 @@ def test_tool_block_inside_subagent_ends_the_run(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
     )
     assert calls == []
+
+
+_FORK = [{"name": "forked", "description": "forks", "mode": "fork"}]
+
+
+def test_agent_scope_does_not_check_a_forks_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [_task("brief", "forked"), AIMessage(content=f"fork found {_FLAG}")]
+
+    result = _run(
+        [_guardrail("agent", ["Agent"], _BLOCK)],
+        script,
+        _lookup_tool([]),
+        subagents=_FORK,
+    )
+
+    assert result["messages"][-1].content == "done"
+    agent = [text for scope, text in evaluated if scope == "Agent"]
+    assert len(agent) == 2  # the main agent's input and its answer
+    assert all("fork found" not in text for text in agent)
+
+
+def test_agent_scope_still_checks_the_main_agents_answer_after_a_fork(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _task("brief", "forked"),
+        AIMessage(content="clean"),
+        AIMessage(content=f"main says {_FLAG}"),
+    ]
+
+    with pytest.raises(AgentRuntimeError):
+        _run(
+            [_guardrail("agent", ["Agent"], _BLOCK)],
+            script,
+            _lookup_tool([]),
+            subagents=_FORK,
+        )
+
+    assert ("Agent", f"main says {_FLAG}") in evaluated
 
 
 def _word_rule(source: str, path: str, value: str) -> dict[str, Any]:
@@ -1179,3 +1227,36 @@ def test_an_llm_input_check_sends_a_file_a_lookup_holds_though_the_user_named_it
     assert received[0]["FullName"] == "rpa.md"
     assert CHILD_ID in result[JOB_ATTACHMENTS_STATE_KEY]
     assert sent == [[], [CHILD_ID]]
+
+
+_REVIEWER = [
+    {
+        "name": "reviewer",
+        "description": "reviews",
+        "mode": "fork",
+        "system_prompt": "Act as a reviewer.",
+    }
+]
+
+
+def test_a_forks_first_llm_input_check_reads_only_its_task(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _lookup("q"),
+        _task("check the result", "reviewer"),
+        AIMessage(content="looks right"),
+    ]
+
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        script,
+        _lookup_tool([]),
+        subagents=_REVIEWER,
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    assert json.dumps({"User prompt": "check the result"}) in llm
+    assert sum("result for q" in text for text in llm) == 1
+    assert all("Act as a reviewer." not in text for text in llm)
+    assert all("prior conversation" not in text for text in llm)
