@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.content import create_tool_call
+from langchain_core.tools import BaseTool, StructuredTool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import BaseModel
 from pytest_httpx import HTTPXMock
@@ -25,7 +26,11 @@ from uipath.platform.connections import Connection
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.guardrails import build_guardrails_with_actions
 from uipath_langchain.agent.react.agent import create_agent
+from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
+    create_tools_guardrails_subgraph,
+)
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
+from uipath_langchain.agent.tools.tool_node import create_tool_node
 
 _DISPLAY_NAME = "2nd Salesforce Lookup"
 _TOOL_NAME = "_2nd_Salesforce_Lookup"
@@ -38,6 +43,22 @@ class _LookupOutput(BaseModel):
 class _StubChatGemini(ChatGoogleGenerativeAI):
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
+
+
+def _lookup_guardrail(match_name: str) -> AgentBuiltInValidatorGuardrail:
+    return AgentBuiltInValidatorGuardrail.model_validate(
+        {
+            "$guardrailType": "builtInValidator",
+            "id": "lookup-guardrail",
+            "name": "Check Salesforce lookup",
+            "enabledForEvals": True,
+            "validatorType": "byo",
+            "byoValidatorName": "lookup_validator",
+            "validatorParameters": [],
+            "selector": {"scopes": ["Tool"], "matchNames": [match_name]},
+            "action": {"$actionType": "block", "reason": "Blocked lookup"},
+        }
+    )
 
 
 @pytest.fixture
@@ -126,19 +147,7 @@ async def test_renamed_connector_round_trip_through_graph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tool = create_integration_tool(resource)
-    guardrail = AgentBuiltInValidatorGuardrail.model_validate(
-        {
-            "$guardrailType": "builtInValidator",
-            "id": "lookup-guardrail",
-            "name": "Check Salesforce lookup",
-            "enabledForEvals": True,
-            "validatorType": "byo",
-            "byoValidatorName": "lookup_validator",
-            "validatorParameters": [],
-            "selector": {"scopes": ["Tool"], "matchNames": [_DISPLAY_NAME]},
-            "action": {"$actionType": "block", "reason": "Blocked lookup"},
-        }
-    )
+    guardrail = _lookup_guardrail(_DISPLAY_NAME)
     guardrails = build_guardrails_with_actions([guardrail], [tool])
     evaluate_guardrail = Mock(
         return_value=GuardrailValidationResult(
@@ -225,3 +234,21 @@ def test_renamed_connector_collision_is_rejected_at_startup(
     )
     assert _TOOL_NAME in exc_info.value.error_info.detail
     invoke_activity.assert_not_awaited()
+
+
+def test_exact_guardrail_selector_only_wraps_the_registered_tool() -> None:
+    def lookup(query: str) -> str:
+        """Return the query."""
+        return query
+
+    names = ("2nd_lookup", "_2nd_lookup")
+    tools: list[BaseTool] = [
+        StructuredTool.from_function(lookup, name=name) for name in names
+    ]
+    nodes = create_tool_node(tools)
+    guardrails = build_guardrails_with_actions([_lookup_guardrail("2nd_lookup")], tools)
+
+    guarded = create_tools_guardrails_subgraph(nodes, guardrails)
+
+    assert guarded["2nd_lookup"] is not nodes["2nd_lookup"]
+    assert guarded["_2nd_lookup"] is nodes["_2nd_lookup"]
