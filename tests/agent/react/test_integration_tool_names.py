@@ -236,19 +236,27 @@ def test_renamed_connector_collision_is_rejected_at_startup(
     invoke_activity.assert_not_awaited()
 
 
-def test_exact_guardrail_selector_only_wraps_the_registered_tool() -> None:
+@pytest.mark.parametrize(
+    "names,selector,expected",
+    [
+        (("2nd_lookup", "_2nd_lookup"), "2nd_lookup", {"2nd_lookup"}),
+        (("2nd_lookup", "other_lookup"), "2nd lookup", {"2nd_lookup"}),
+        (("-lookup_tool", "other_lookup"), "-lookup tool", {"-lookup_tool"}),
+    ],
+)
+def test_tool_guardrail_selector_wraps_matching_tools(
+    names: tuple[str, str], selector: str, expected: set[str]
+) -> None:
     def lookup(query: str) -> str:
         """Return the query."""
         return query
 
-    names = ("2nd_lookup", "_2nd_lookup")
     tools: list[BaseTool] = [
         StructuredTool.from_function(lookup, name=name) for name in names
     ]
     nodes = create_tool_node(tools)
-    guardrails = build_guardrails_with_actions([_lookup_guardrail("2nd_lookup")], tools)
+    guardrails = build_guardrails_with_actions([_lookup_guardrail(selector)], tools)
 
     guarded = create_tools_guardrails_subgraph(nodes, guardrails)
 
-    assert guarded["2nd_lookup"] is not nodes["2nd_lookup"]
-    assert guarded["_2nd_lookup"] is nodes["_2nd_lookup"]
+    assert {name for name in nodes if guarded[name] is not nodes[name]} == expected
