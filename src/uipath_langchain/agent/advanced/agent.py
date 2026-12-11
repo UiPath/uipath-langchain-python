@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequen
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal, NotRequired, cast
+from typing import Annotated, Any, Literal, NoReturn, NotRequired, cast
 from uuid import uuid4
 
 from deepagents import (
@@ -75,6 +75,7 @@ from uipath_langchain.agent.exceptions import (
 )
 from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
 from uipath_langchain.agent.messages.message_utils import replace_tool_calls
+from uipath_langchain.agent.react.call_limit import with_answer_request
 from uipath_langchain.agent.react.conversational_output_node import (
     create_conversational_output_extractor,
 )
@@ -268,8 +269,13 @@ class _IterationBudget:
     main agent's checkpoint when a task call opens.
     """
 
-    def __init__(self, max_iterations: int) -> None:
+    def __init__(
+        self, max_iterations: int, *, forced_answer_turn: bool = False
+    ) -> None:
         self.max_iterations = max_iterations
+        # The loop and its subagents work one call less, so the parent lands
+        # exactly on the turn's reserved answer call.
+        self.work_limit = max_iterations - 1 if forced_answer_turn else max_iterations
         self._running: dict[tuple[Any, str | None], _Step] = {}
         self._lock = threading.Lock()
         self._current: ContextVar[tuple[_Step, _TaskCall] | None] = ContextVar(
@@ -277,8 +283,18 @@ class _IterationBudget:
         )
 
     def check(self, spent: int) -> None:
+        if spent >= self.work_limit:
+            raise max_iterations_error(self.max_iterations)
+
+    def forces_answer_now(self, spent: int) -> bool:
+        """Whether this call is the turn's reserved answer call.
+
+        Raises once the answer call itself is spent, so a reply that came back
+        with a tool call still ends the way it did before.
+        """
         if spent >= self.max_iterations:
             raise max_iterations_error(self.max_iterations)
+        return spent >= self.work_limit
 
     @contextmanager
     def task_call(self, spent: int) -> Iterator[_TaskCall]:
@@ -356,6 +372,25 @@ def _with_subagent_spend(result: ToolMessage | Command[Any], spent: int) -> Any:
     return result
 
 
+_SUBAGENT_BUDGET_SPENT = (
+    "The subagent stopped before it reported back: this turn has no model calls "
+    "left for it. Continue from what you already have."
+)
+
+
+def _answer_call_failed(error: AgentRuntimeError, max_iterations: int) -> NoReturn:
+    """The reserved answer call produced nothing: report the spent budget.
+
+    An empty reply would otherwise raise a SYSTEM-category LLM_INVALID_RESPONSE,
+    pointing support at the model deployment. Everything else propagates.
+    """
+    if not error.error_info.code.endswith(
+        AgentRuntimeErrorCode.LLM_INVALID_RESPONSE.value
+    ):
+        raise error
+    raise max_iterations_error(max_iterations) from error
+
+
 class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     """Stop the main loop once the turn has spent its iteration budget.
 
@@ -370,9 +405,12 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         self,
         budget: _IterationBudget,
         initial_message_count_key: str | None = None,
+        *,
+        forced_answer_turn: bool = False,
     ) -> None:
         self.budget = budget
         self.initial_message_count_key = initial_message_count_key
+        self.forced_answer_turn = forced_answer_turn
         annotations: dict[str, Any] = {
             _SUBAGENT_ITERATIONS_KEY: NotRequired[
                 Annotated[int, PrivateStateAttr, operator.add]
@@ -400,21 +438,65 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         )
         return produced + (state.get(_SUBAGENT_ITERATIONS_KEY) or 0)
 
+    def _answer_request(self, request: ModelRequest[Any]) -> ModelRequest[Any] | None:
+        """The answer call's request, or None when this is a normal call.
+
+        Tools stay bound so the prefix is unchanged for the cache. The
+        instruction lives only in the request: transform_output emits the
+        exchange's messages, so a persisted one would reach the user.
+        """
+        spent = self._spent(request.state)
+        if not self.forced_answer_turn:
+            self.budget.check(spent)
+            return None
+        if not self.budget.forces_answer_now(spent):
+            return None
+        return request.override(messages=with_answer_request(request.messages))
+
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ModelResponse[Any]:
-        self.budget.check(self._spent(request.state))
-        return handler(request)
+        answer = self._answer_request(request)
+        if answer is None:
+            return handler(request)
+        try:
+            return handler(answer)
+        except AgentRuntimeError as error:
+            _answer_call_failed(error, self.budget.max_iterations)
 
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ModelResponse[Any]:
-        self.budget.check(self._spent(request.state))
-        return await handler(request)
+        answer = self._answer_request(request)
+        if answer is None:
+            return await handler(request)
+        try:
+            return await handler(answer)
+        except AgentRuntimeError as error:
+            _answer_call_failed(error, self.budget.max_iterations)
+
+    def _budget_report(
+        self, request: ToolCallRequest, error: AgentRuntimeError
+    ) -> ToolMessage | None:
+        """A spent budget inside a task call, as a result the turn can answer from.
+
+        Without this the reserve just faults one call earlier:
+        _tool_error_content lets TERMINATION_* propagate to the run.
+        """
+        if not self.forced_answer_turn or not error.error_info.code.endswith(
+            AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS.value
+        ):
+            return None
+        return ToolMessage(
+            content=_SUBAGENT_BUDGET_SPENT,
+            tool_call_id=cast("str", request.tool_call["id"]),
+            name=_TASK_TOOL_NAME,
+            status="error",
+        )
 
     def wrap_tool_call(
         self,
@@ -424,7 +506,13 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         if request.tool_call["name"] != _TASK_TOOL_NAME:
             return handler(request)
         with self.budget.task_call(self._spent(request.state)) as task:
-            result = handler(request)
+            try:
+                result = handler(request)
+            except AgentRuntimeError as error:
+                reported = self._budget_report(request, error)
+                if reported is None:
+                    raise
+                result = reported
         return _with_subagent_spend(result, task.calls)
 
     async def awrap_tool_call(
@@ -435,7 +523,13 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         if request.tool_call["name"] != _TASK_TOOL_NAME:
             return await handler(request)
         async with self.budget.atask_call(self._spent(request.state)) as task:
-            result = await handler(request)
+            try:
+                result = await handler(request)
+            except AgentRuntimeError as error:
+                reported = self._budget_report(request, error)
+                if reported is None:
+                    raise
+                result = reported
         return _with_subagent_spend(result, task.calls)
 
 
@@ -617,14 +711,23 @@ def _resolve_episodic_memory(
 
 
 def _iteration_budget_middleware(
-    max_iterations: int | None, initial_message_count_key: str | None
+    max_iterations: int | None,
+    initial_message_count_key: str | None,
+    *,
+    forced_answer_turn: bool = False,
 ) -> tuple[list[AgentMiddleware[Any, Any]], list[AgentMiddleware[Any, Any]]]:
     """Middleware for the main agent and for its subagents, sharing one budget."""
     if max_iterations is None:
         return [], []
-    budget = _IterationBudget(max_iterations)
+    budget = _IterationBudget(max_iterations, forced_answer_turn=forced_answer_turn)
     return (
-        [_MaxIterationsMiddleware(budget, initial_message_count_key)],
+        [
+            _MaxIterationsMiddleware(
+                budget,
+                initial_message_count_key,
+                forced_answer_turn=forced_answer_turn,
+            )
+        ],
         [_SubagentIterationsMiddleware(budget)],
     )
 
@@ -1074,6 +1177,7 @@ def create_advanced_agent(
     skills: Sequence[str] | None = None,
     max_iterations: int | None = None,
     initial_message_count_key: str | None = None,
+    forced_answer_turn: bool = False,
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
@@ -1164,7 +1268,9 @@ def create_advanced_agent(
     if subagents is not None:
         _disable_implicit_general_purpose(model, subagents)
     main_budget, subagent_budget = _iteration_budget_middleware(
-        max_iterations, initial_message_count_key
+        max_iterations,
+        initial_message_count_key,
+        forced_answer_turn=forced_answer_turn,
     )
     resolved_subagents = _resolve_subagent_specs(
         subagents,
@@ -1517,6 +1623,8 @@ def create_conversational_advanced_agent_graph(
         skills=skills,
         max_iterations=max_iterations,
         initial_message_count_key=initial_message_count_key,
+        # Conversational turns have a user to reply to; autonomous runs do not.
+        forced_answer_turn=True,
         built_in_tools=built_in_tools,
         subagent_middleware=subagent_middleware,
         isolated_subagent_middleware=isolated_subagent_middleware,
