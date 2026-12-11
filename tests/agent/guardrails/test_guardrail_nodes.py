@@ -20,8 +20,9 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
-from uipath.platform.guardrails import BuiltInValidatorGuardrail
+from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailAttachment
 
+from uipath_langchain.agent.attachments.job_attachments import files_sent_key
 from uipath_langchain.agent.guardrails.guardrail_nodes import (
     _create_guardrail_node,
     create_agent_init_guardrail_node,
@@ -1856,6 +1857,288 @@ class TestGuardrailNodeAttachments:
 
         assert fake.guardrails.last_attachments == []
 
+    _NEW = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+    _CHECK = files_sent_key(
+        "llm_pre_execution_protected_code", _scoped_guardrail("Files")
+    )
+
+    def _llm_pre_state(
+        self,
+        *new: AnyMessage,
+        analyzed: str = _IN,
+        held_since: bool = False,
+        sent: tuple[str, ...] = (),
+        prompt: str = "Screen the CV.",
+    ) -> AgentGuardrailsGraphState:
+        """Before the next model call; with ``new``, after the model's first answer.
+
+        The user prompt embeds the input files as JSON, as a low-code agent's does.
+        With ``held_since`` the run has held a third file since that answer; with
+        ``sent`` an earlier input check sent those files."""
+        from uipath.platform.attachments import Attachment
+
+        prompt = (
+            f"{prompt} CV: {json.dumps(self._reference(self._IN.upper(), 'in'))} "
+            f"Code: {json.dumps(self._reference(self._OUT, 'out.py'))}"
+        )
+        call = {"name": "analyze", "args": {"f": {"ID": analyzed}}, "id": "c1"}
+        answered = [AIMessage(content="", tool_calls=[call]), *new] if new else []
+        registry = self._registry_with_input_and_output()
+        if held_since:
+            registry[self._NEW] = Attachment(
+                id=uuid.UUID(self._NEW),
+                full_name="new.pdf",
+                mime_type="application/pdf",
+            )
+        return AgentGuardrailsGraphState(
+            messages=[SystemMessage("system"), HumanMessage(prompt), *answered],
+            inner_state=InnerAgentGuardrailsGraphState(
+                job_attachments=registry,
+                guardrail_files_sent={self._CHECK: list(sent)} if sent else {},
+            ),
+        )
+
+    async def _llm_pre_check(
+        self,
+        monkeypatch: MonkeyPatch,
+        state: AgentGuardrailsGraphState,
+        guardrail: Any = None,
+    ) -> tuple[str, list[GuardrailAttachment], Any]:
+        """The text and the files the LLM input check sent, and its command."""
+        fake = _patch_uipath(monkeypatch, reason="ok")
+        _, node = create_llm_guardrail_node(
+            guardrail=guardrail or self._scoped_guardrail("Files"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+        command = await node(state)
+        text, attachments = fake.guardrails.last_text, fake.guardrails.last_attachments
+        assert text is not None
+        assert attachments is not None
+        return text, attachments, command
+
+    @staticmethod
+    def _recorded(command: Any) -> Any:
+        return command.update["inner_state"].get("guardrail_files_sent")
+
+    @staticmethod
+    def _text_result() -> ToolMessage:
+        return ToolMessage("It is a CV.", name="analyze", tool_call_id="c1")
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_every_held_file_first_and_records_them(
+        self, monkeypatch
+    ):
+        _, sent, command = await self._llm_pre_check(monkeypatch, self._llm_pre_state())
+
+        assert [a.id for a in sent] == [self._IN, self._OUT]
+        assert self._recorded(command) == {self._CHECK: [self._IN, self._OUT]}
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_does_not_resend_the_files_it_sent(self, monkeypatch):
+        state = self._llm_pre_state(self._text_result(), sent=(self._IN, self._OUT))
+
+        text, sent, command = await self._llm_pre_check(monkeypatch, state)
+
+        assert json.loads(text) == {"analyze": "It is a CV."}
+        assert sent == []
+        assert self._recorded(command) is None
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_the_file_a_tool_result_brings_once(
+        self, monkeypatch
+    ):
+        from uipath_langchain.agent.react.reducers import merge_objects
+
+        content = json.dumps({"report": self._reference(self._NEW, "new.pdf")})
+        result = ToolMessage(content, name="analyze", tool_call_id="c1")
+        state = self._llm_pre_state(result, held_since=True, sent=(self._IN, self._OUT))
+
+        _, sent, command = await self._llm_pre_check(monkeypatch, state)
+        state.inner_state = merge_objects(
+            state.inner_state, command.update["inner_state"]
+        )
+        _, again, _ = await self._llm_pre_check(monkeypatch, state)
+
+        assert [a.file_name for a in sent] == ["new.pdf"]
+        assert self._recorded(command) == {self._CHECK: [self._NEW]}
+        assert again == []
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_a_file_held_after_a_message_named_it(
+        self, monkeypatch
+    ):
+        """A user names a file the run doesn't hold, and the run holds it later. Its id
+        in an earlier message is no check of the file."""
+        state = self._llm_pre_state(
+            self._text_result(),
+            analyzed=self._NEW,
+            held_since=True,
+            sent=(self._IN, self._OUT),
+            prompt=f"Screen the CV, then read {self._NEW}.",
+        )
+
+        _, sent, _ = await self._llm_pre_check(monkeypatch, state)
+
+        assert [a.file_name for a in sent] == ["new.pdf"]
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_the_files_of_a_history_on_its_first_check(
+        self, monkeypatch
+    ):
+        state = self._llm_pre_state(
+            self._text_result(),
+            AIMessage("The CV is fine."),
+            HumanMessage("And the next one?"),
+        )
+
+        text, sent, _ = await self._llm_pre_check(monkeypatch, state)
+
+        assert json.loads(text) == {"User prompt": "And the next one?"}
+        assert [a.id for a in sent] == [self._IN, self._OUT]
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_the_files_a_new_user_message_carries(
+        self, monkeypatch
+    ):
+        attached = {"id": self._NEW, "full_name": "new.pdf", "mime_type": "text/csv"}
+        state = self._llm_pre_state(
+            self._text_result(),
+            AIMessage("The CV is fine."),
+            HumanMessage(
+                "And this one?", additional_kwargs={"attachments": [attached]}
+            ),
+            held_since=True,
+            sent=(self._IN, self._OUT),
+        )
+
+        _, sent, _ = await self._llm_pre_check(monkeypatch, state)
+
+        assert [a.file_name for a in sent] == ["new.pdf"]
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_five_files_then_the_rest(self, monkeypatch):
+        from uipath.platform.attachments import Attachment
+
+        ids = [str(uuid.uuid4()) for _ in range(7)]
+        state = self._llm_pre_state(self._text_result())
+        state.inner_state.job_attachments = {
+            key: Attachment(
+                id=uuid.UUID(key), full_name=f"{i}.pdf", mime_type="application/pdf"
+            )
+            for i, key in enumerate(ids)
+        }
+
+        _, first, command = await self._llm_pre_check(monkeypatch, state)
+        state.inner_state.guardrail_files_sent = self._recorded(command)
+        _, second, _ = await self._llm_pre_check(monkeypatch, state)
+
+        assert [a.id for a in first] == ids[:5]
+        assert [a.id for a in second] == ids[5:]
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_keeps_a_record_per_guardrail(self, monkeypatch):
+        """A guardrail added later checks every held file, whatever another sent."""
+        added = self._scoped_guardrail("Files")
+        added.name = "Added"
+        state = self._llm_pre_state(self._text_result(), sent=(self._IN, self._OUT))
+
+        _, sent, command = await self._llm_pre_check(monkeypatch, state, added)
+
+        assert [a.id for a in sent] == [self._IN, self._OUT]
+        assert self._recorded(command) == {
+            files_sent_key("llm_pre_execution_added", added): [self._IN, self._OUT]
+        }
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_the_files_again_once_a_guardrail_checks_otherwise(
+        self, monkeypatch
+    ):
+        """Same name, files and text now: the files were never checked that way."""
+        state = self._llm_pre_state(self._text_result(), sent=(self._IN, self._OUT))
+
+        _, sent, command = await self._llm_pre_check(
+            monkeypatch, state, self._scoped_guardrail("Both")
+        )
+
+        assert [a.id for a in sent] == [self._IN, self._OUT]
+        assert self._CHECK not in self._recorded(command)
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_leaves_a_failed_checks_files_to_its_action(
+        self, monkeypatch
+    ):
+        fake = _patch_uipath(
+            monkeypatch, result=GuardrailValidationResultType.VALIDATION_FAILED
+        )
+        _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail("Files"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        command = await node(self._llm_pre_state())
+
+        assert command.goto == "nope"
+        assert fake.guardrails.last_attachments
+        assert self._recorded(command) is None
+        assert command.update["inner_state"]["guardrail_files_sent_pending"] == {
+            self._CHECK: [self._IN, self._OUT]
+        }
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_sends_every_held_file_when_its_record_cannot_be_read(
+        self, monkeypatch
+    ):
+        state = self._llm_pre_state(self._text_result())
+        state.inner_state.guardrail_files_sent = {self._CHECK: 5}  # type: ignore[dict-item]
+
+        _, sent, _ = await self._llm_pre_check(monkeypatch, state)
+
+        assert [a.id for a in sent] == [self._IN, self._OUT]
+
+    @pytest.mark.asyncio
+    async def test_llm_pre_node_retried_on_the_text_records_no_file(self, monkeypatch):
+        import httpx
+        from uipath.platform.errors import EnrichedException
+
+        response = httpx.Response(
+            400, request=httpx.Request("POST", "https://x/validate"), text="bad"
+        )
+        rejection = EnrichedException(
+            httpx.HTTPStatusError("400", request=response.request, response=response)
+        )
+        passed = GuardrailValidationResult(
+            result=GuardrailValidationResultType.PASSED, reason=""
+        )
+
+        class RejectingFiles:
+            def evaluate_guardrail(self, text, guardrail, *, attachments=None, **_):
+                if attachments:
+                    raise rejection
+                return passed
+
+        class FakeUiPath:
+            guardrails = RejectingFiles()
+
+        monkeypatch.setattr(
+            "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath",
+            lambda: FakeUiPath(),
+        )
+        _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail("Both"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        command = await node(self._llm_pre_state())
+
+        assert command.goto == "ok"
+        assert self._recorded(command) is None
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "factory,stage",
@@ -1926,11 +2209,8 @@ class TestGuardrailNodeAttachments:
     ):
         fake = _patch_uipath(monkeypatch, reason="ok")
         state = AgentGuardrailsGraphState(
-            messages=[
-                HumanMessage("go"),
-                AIMessage("", tool_calls=[{"name": "read", "args": {}, "id": "r1"}]),
-                ToolMessage("", tool_call_id="r1"),
-            ],
+            # The first model call, on an input of files only.
+            messages=[HumanMessage("")],
             inner_state=InnerAgentGuardrailsGraphState(
                 job_attachments=self._registry_with_input_and_output()
             ),
@@ -1979,11 +2259,8 @@ class TestGuardrailNodeAttachments:
             lambda: RejectingUiPath(),
         )
         state = AgentGuardrailsGraphState(
-            messages=[
-                HumanMessage("go"),
-                AIMessage("", tool_calls=[{"name": "read", "args": {}, "id": "r1"}]),
-                ToolMessage("", tool_call_id="r1"),
-            ],
+            # The first model call, on an input of files only.
+            messages=[HumanMessage("")],
             inner_state=InnerAgentGuardrailsGraphState(
                 job_attachments=self._registry_with_input_and_output()
             ),
