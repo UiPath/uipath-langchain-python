@@ -113,6 +113,18 @@ def span_guid(span: Span) -> str:
     return f"00000000-0000-0000-{span_id[:4]}-{span_id[4:]}"
 
 
+class ConfiguredReason:
+    """An action whose span records the reason it was configured with, not the check's."""
+
+    configured_reason: str | None = None
+
+
+def _action_reason(action: Any, result: GuardrailValidationResult) -> str | None:
+    if isinstance(action, ConfiguredReason):
+        return action.configured_reason
+    return result.reason or None
+
+
 def action_name(action: Any) -> str:
     """``BlockAction`` -> ``Block``."""
     name = type(action).__name__
@@ -139,7 +151,7 @@ def _action_span(
             "guardrailName": guardrail_name,
             "action": action_name(action),
             "guardrailSpanId": evaluation_span_id or result.span_id,
-            "reason": result.reason or None,
+            "reason": _action_reason(action, result),
             "severityLevel": (
                 severity.name.title()
                 if isinstance(severity, LoggingSeverityLevel)

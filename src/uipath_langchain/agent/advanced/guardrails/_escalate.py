@@ -36,6 +36,7 @@ from uipath_langchain.agent.tools.utils import (
     SOLUTION_LOCAL_FOLDER_PLACEHOLDERS,
 )
 from uipath_langchain.guardrails.escalate_action import EscalateAction
+from uipath_langchain.guardrails.middlewares._spans import ConfiguredReason
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ def _publish_agent_input(state: Mapping[str, Any] | None) -> None:
 
 
 @dataclass
-class AgentJsonEscalateAction(EscalateAction):
+class AgentJsonEscalateAction(EscalateAction, ConfiguredReason):
     """``EscalateAction`` that resolves asset and argument recipients when it fires."""
 
     agent_recipient: Any = None

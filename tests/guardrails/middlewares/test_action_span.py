@@ -26,6 +26,8 @@ from uipath.platform.guardrails.decorators import (
     LoggingSeverityLevel,
 )
 
+from uipath_langchain.agent.advanced.guardrails._block import AgentJsonBlockAction
+from uipath_langchain.agent.advanced.guardrails._log import AgentJsonLogAction
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.guardrails import GuardrailAction, GuardrailExecutionStage
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
@@ -129,6 +131,26 @@ class TestGuardrailActionSpan:
         assert attributes["severityLevel"] == "Error"
         assert attributes["reason"] == "PII detected"
         assert span.status.status_code == StatusCode.OK
+
+    def test_an_agent_json_block_records_its_configured_reason(
+        self, recorded_spans: InMemorySpanExporter
+    ) -> None:
+        block = AgentJsonBlockAction(configured_reason="Email in the input")
+        with pytest.raises(AgentRuntimeError):
+            _check(block, _FAILED)
+
+        [span] = _action_spans(recorded_spans)
+        assert span.name == "Block"
+        assert dict(span.attributes or {})["reason"] == "Email in the input"
+
+    def test_an_agent_json_log_records_no_reason(
+        self, recorded_spans: InMemorySpanExporter
+    ) -> None:
+        _check(AgentJsonLogAction(), _FAILED)
+
+        [span] = _action_spans(recorded_spans)
+        assert span.name == "Log"
+        assert "reason" not in (span.attributes or {})
 
     def test_passed_result_records_no_action_span(
         self, recorded_spans: InMemorySpanExporter

@@ -21,6 +21,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
 )
 from uipath_langchain.guardrails._action_context import current_action_context
+from uipath_langchain.guardrails.middlewares._spans import ConfiguredReason
 
 # Whether the tool output being checked is a JSON object, not wrapped text.
 tool_output_is_object: ContextVar[bool] = ContextVar(
@@ -28,7 +29,7 @@ tool_output_is_object: ContextVar[bool] = ContextVar(
 )
 
 
-class FilterAction(GuardrailAction):
+class FilterAction(GuardrailAction, ConfiguredReason):
     """Remove top-level fields from a tool call's arguments or result."""
 
     def __init__(self, fields: list[FieldReference] | None = None) -> None:
