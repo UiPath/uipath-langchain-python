@@ -406,11 +406,11 @@ def merge_files_sent(
     return merged
 
 
-# Fallback for an SDK or backend that does not return not_evaluated_reason and
-# inspected_attachment_ids yet (UiPath/uipath-python#2079, UiPath/Agents#7413): the
-# validate API answers PASSED when it skipped the check, or read none or only some of the
-# files it was sent, and says so only in the details text. Remove the markers once both
-# are released. The wording is the Agents backend's, in UiPath/Agents
+# Fallback for an Agents backend that does not return inspectedAttachmentIds yet (before
+# UiPath/Agents#7413): its validate API answers PASSED when it skipped the check, or read
+# none or only some of the files it was sent, and says so only in the details text. Remove
+# the markers once every supported backend sends the field. The wording is the Agents
+# backend's, in UiPath/Agents
 # backend/Execution.Shared/Guardrails: Attachments/GuardrailUninspectedFiles.cs
 # (NotEvaluatedDetails, AppendUninspected) and Models/GuardrailValidationModels.cs
 # (SkippedByPolicyDetails).
@@ -428,8 +428,8 @@ def files_read(
 
     An empty list when it could not complete the check (``error_type``) or says it
     read no file (``not_evaluated_reason``). Otherwise the files it names as inspected
-    when it lists them (``inspected_attachment_ids``); with a service or SDK that does
-    not, all of them unless its reason says it skipped the check or left a file unread.
+    when it lists them (``inspected_attachment_ids``); with a service that does not, all
+    of them unless its reason says it skipped the check or left a file unread.
     """
     if getattr(result, "error_type", None) is not None:
         return []
