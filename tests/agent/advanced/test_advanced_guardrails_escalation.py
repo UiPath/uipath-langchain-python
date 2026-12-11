@@ -19,6 +19,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.platform.action_center.tasks import TaskRecipientType
+from uipath.platform.guardrails import GuardrailAttachment
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
@@ -603,6 +604,51 @@ def test_escalation_task_carries_the_mapped_app_and_recipient() -> None:
     assert task.app_folder_path == "Shared"
     assert task.title == "Agents Guardrail Task"
     assert task.recipient.value == "reviewer@example.com"
+
+
+_CV = GuardrailAttachment(
+    id="7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10",
+    file_name="cv.pdf",
+    mime_type="application/pdf",
+)
+
+
+@pytest.fixture
+def sent_cv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin,
+        "_attachments_for",
+        lambda self, **kwargs: [_CV],
+    )
+
+
+@pytest.mark.usefixtures("sent_cv")
+@pytest.mark.parametrize(
+    ("scopes", "script", "edited"),
+    [
+        (["Agent"], [], "mail someone"),
+        (["Tool"], [_ai(_call("lookup", f"mail {_FLAG}", "c1"))], {"query": "x"}),
+    ],
+    ids=["agent", "tool"],
+)
+def test_escalation_task_lists_the_files_and_unwraps_the_edit(
+    scopes: list[str], script: list[AIMessage], edited: Any
+) -> None:
+    run = _Run(script, _escalate(scopes, subagents=False))
+    run.start(user=f"mail {_FLAG}")
+    task = run.interrupts()[0].value
+
+    inputs = json.loads(task.data["Inputs"])
+    assert inputs["Files"] == {"cv.pdf": ""}
+    assert task.data["ToolInputs"] == task.data["Inputs"]
+
+    reviewed = json.dumps({**inputs, "Input": edited})
+    run.resume({"action": "Approve", "data": {"ReviewedInputs": reviewed}})
+
+    if scopes == ["Tool"]:
+        assert run.calls == {"lookup": ["x"]}
+    else:
+        assert run.model.seen[0] == "mail someone"
 
 
 def _named(name: str, action: dict[str, Any]) -> Any:

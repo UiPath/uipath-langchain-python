@@ -40,32 +40,44 @@ def _has(hook: Any, method: str) -> bool:
     return getattr(type(hook), method) is not getattr(AgentMiddleware, method)
 
 
-async def run_model_hook(hook: Any, state: Mapping[str, Any], handler: Any) -> Any:
-    """Run the hook's nodes as the agent does: before the model, around, after."""
+async def run_model_hook(
+    hook: Any, state: Mapping[str, Any], handler: Any
+) -> list[dict[str, Any]]:
+    """Run the hook's nodes as the agent does: before the model, around, after.
+
+    Returns the state updates they made, in order.
+    """
     state = dict(state)
+    updates: list[dict[str, Any]] = []
     if _has(hook, "abefore_model"):
         update = await hook.abefore_model(state, None) or {}
+        updates.append(update)
         edited = {m.id: m for m in update.get("messages", [])}
         state["messages"] = [edited.get(m.id, m) for m in state["messages"]]
     result = await hook.awrap_model_call(
         model_request(list(state["messages"]), state), handler
     )
+    command = getattr(result, "command", None)
+    update = command.update if command is not None else {}
+    updates.append(update)
     if _has(hook, "aafter_model"):
-        command = getattr(result, "command", None)
-        update = command.update if command is not None else {}
         reply = _verdicts._last_ai_message(getattr(result, "model_response", result))
-        await hook.aafter_model(
+        after = await hook.aafter_model(
             {**state, **update, "messages": [*state["messages"], reply]}, None
         )
-    return result
+        updates.append(after or {})
+    return updates
 
 
 async def call_model_hook(
     middleware: Iterable[Any],
     state: Mapping[str, Any],
     reply: AIMessage | None = None,
-) -> Any:
-    """Run the LLM hook on ``state``'s messages; the model answers ``reply``."""
+) -> list[dict[str, Any]]:
+    """Run the LLM hook on ``state``'s messages; the model answers ``reply``.
+
+    Returns the state updates the hook's nodes made.
+    """
 
     async def handler(request: Any) -> AIMessage:
         return reply if reply is not None else AIMessage("output")

@@ -920,8 +920,10 @@ class TestEscalateAction:
             ExecutionStage.POST_EXECUTION,
         )
 
+        state = _make_state_with_task_info(messages, create_task_name)
+
         with pytest.raises(AgentRuntimeError) as excinfo:
-            await interrupt_fn(_make_state_with_task_info(messages, create_task_name))
+            await interrupt_fn(state)
 
         assert _ended_unedited(excinfo.value)
 
@@ -2371,6 +2373,7 @@ class TestAppFolderPathNormalization:
 _FILE_ID = "7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10"
 _FILE_ID_2 = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
 _ESCALATE_MODULE = "uipath_langchain.agent.guardrails.actions.escalate_action"
+_FILES_MODULE = "uipath_langchain.agent.attachments.escalation_files"
 
 
 def _attachment(file_name="cv.pdf", attachment_id=_FILE_ID):
@@ -2422,6 +2425,7 @@ async def _create_task(
 ):
     with (
         patch(f"{_ESCALATE_MODULE}.UiPathConfig") as mock_config,
+        patch(f"{_FILES_MODULE}.UiPathConfig", mock_config),
         patch(f"{_ESCALATE_MODULE}.UiPath") as mock_uipath_class,
         patch(f"{_ESCALATE_MODULE}.resolve_recipient_value") as mock_resolve,
     ):
@@ -2741,7 +2745,7 @@ class TestEscalationTaskFilesMarker:
     async def test_a_failed_listing_is_recorded_as_not_listed(self):
         state = _pre_state(GuardrailScope.AGENT, [_attachment()])
 
-        with patch(f"{_ESCALATE_MODULE}._file_entries", side_effect=ValueError):
+        with patch(f"{_FILES_MODULE}.file_entries", side_effect=ValueError):
             data, update = await _create_task(
                 GuardrailScope.AGENT, ExecutionStage.PRE_EXECUTION, state
             )
@@ -2752,47 +2756,47 @@ class TestEscalationTaskFilesMarker:
 
 class TestEscalationFilesHelpers:
     def test_download_url_follows_the_agents_page_template(self):
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _attachment_download_url,
+        from uipath_langchain.agent.attachments.escalation_files import (
+            attachment_download_url,
         )
 
-        with patch(f"{_ESCALATE_MODULE}.UiPathConfig") as mock_config:
+        with patch(f"{_FILES_MODULE}.UiPathConfig") as mock_config:
             mock_config.base_url = "https://alpha.uipath.com/org-id/tenant-id"
             mock_config.organization_id = "org-id"
             mock_config.tenant_id = "tenant-id"
 
-            url = _attachment_download_url(_FILE_ID, "a~b.c.pdf")
+            url = attachment_download_url(_FILE_ID, "a~b.c.pdf")
 
         assert url == _link("a%7Eb%2Ec%2Epdf")
 
     def test_download_url_encodes_the_id_and_tenant(self):
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _attachment_download_url,
+        from uipath_langchain.agent.attachments.escalation_files import (
+            attachment_download_url,
         )
 
-        with patch(f"{_ESCALATE_MODULE}.UiPathConfig") as mock_config:
+        with patch(f"{_FILES_MODULE}.UiPathConfig") as mock_config:
             mock_config.base_url = "https://alpha.uipath.com/org-id/tenant-id"
             mock_config.organization_id = "org-id"
             mock_config.tenant_id = "ten/ant"
 
-            url = _attachment_download_url("a/b", "x.pdf")
+            url = attachment_download_url("a/b", "x.pdf")
 
         assert url is not None
         assert "/attachments/ten%2Fant/a%2Fb?name=x%2Epdf" in url
 
     @pytest.mark.parametrize("missing", ["base_url", "organization_id", "tenant_id"])
     def test_download_url_is_none_when_config_is_missing(self, missing):
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _attachment_download_url,
+        from uipath_langchain.agent.attachments.escalation_files import (
+            attachment_download_url,
         )
 
-        with patch(f"{_ESCALATE_MODULE}.UiPathConfig") as mock_config:
+        with patch(f"{_FILES_MODULE}.UiPathConfig") as mock_config:
             mock_config.base_url = "https://alpha.uipath.com/org-id/tenant-id"
             mock_config.organization_id = "org-id"
             mock_config.tenant_id = "tenant-id"
             setattr(mock_config, missing, None)
 
-            assert _attachment_download_url(_FILE_ID, "x.pdf") is None
+            assert attachment_download_url(_FILE_ID, "x.pdf") is None
 
     def test_unwrap_passes_malformed_json_through_with_a_warning(self, caplog):
         from uipath_langchain.agent.guardrails.actions.escalate_action import (
@@ -2881,14 +2885,12 @@ class TestEscalationFilesHelpers:
         )
 
     def test_with_files_survives_an_unserialisable_payload(self, caplog):
-        from uipath_langchain.agent.guardrails.actions.escalate_action import (
-            _with_files,
-        )
+        from uipath_langchain.agent.attachments.escalation_files import with_files
 
         content: list[str | dict[str, Any]] = [{"not": {1, 2}}]
 
-        with caplog.at_level("WARNING", logger=_ESCALATE_MODULE):
-            assert _with_files(content, [_attachment()], "Input") is content
+        with caplog.at_level("WARNING", logger=_FILES_MODULE):
+            assert with_files(content, [_attachment()], "Input") is content
 
         assert caplog.records
 
@@ -3658,12 +3660,11 @@ class TestLlmEscalationPayloads:
     ) -> None:
         messages = _parallel_results()
 
+        data = {"ReviewedInputs": json.dumps(reviewed)}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                messages,
-                ExecutionStage.PRE_EXECUTION,
-                {"ReviewedInputs": json.dumps(reviewed)},
+                monkeypatch, messages, ExecutionStage.PRE_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
@@ -3770,12 +3771,12 @@ class TestLlmEscalationPayloads:
             ],
         )
 
+        messages: list[AnyMessage] = [HumanMessage("save it"), answer]
+        data = {"ReviewedOutputs": json.dumps(reviewed)}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("save it"), answer],
-                ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps(reviewed)},
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
@@ -3936,12 +3937,15 @@ class TestLlmEscalationPayloads:
     async def test_post_execution_edit_that_empties_the_answer_ends_the_run(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        messages: list[AnyMessage] = [
+            HumanMessage("Hi"),
+            AIMessage(content=_answer_text()),
+        ]
+        data = {"ReviewedOutputs": json.dumps("")}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("Hi"), AIMessage(content=_answer_text())],
-                ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps("")},
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert excinfo.value.error_info.code == AgentRuntimeError.full_code(
@@ -3953,15 +3957,15 @@ class TestLlmEscalationPayloads:
     async def test_post_execution_files_only_answer_takes_no_text(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        messages: list[AnyMessage] = [HumanMessage("Hi"), AIMessage(content="")]
+        data = {
+            "Outputs": json.dumps(NO_TEXT_PLACEHOLDER),
+            "ReviewedOutputs": json.dumps("Here is the file."),
+        }
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("Hi"), AIMessage(content="")],
-                ExecutionStage.POST_EXECUTION,
-                {
-                    "Outputs": json.dumps(NO_TEXT_PLACEHOLDER),
-                    "ReviewedOutputs": json.dumps("Here is the file."),
-                },
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
@@ -3975,12 +3979,12 @@ class TestLlmEscalationPayloads:
             tool_calls=[{"name": "create_file", "args": {"name": "a.txt"}, "id": "c3"}],
         )
 
+        messages: list[AnyMessage] = [HumanMessage("save it"), answer]
+        data = {"ReviewedOutputs": json.dumps({"Answer": "Saving."})}
+
         with pytest.raises(AgentRuntimeError) as excinfo:
             await self._approve(
-                monkeypatch,
-                [HumanMessage("save it"), answer],
-                ExecutionStage.POST_EXECUTION,
-                {"ReviewedOutputs": json.dumps({"Answer": "Saving."})},
+                monkeypatch, messages, ExecutionStage.POST_EXECUTION, data
             )
 
         assert _ended_unedited(excinfo.value)
