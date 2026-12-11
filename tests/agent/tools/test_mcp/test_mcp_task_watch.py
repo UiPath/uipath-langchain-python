@@ -574,6 +574,47 @@ async def test_a_task_kept_too_briefly_to_suspend_on_is_polled(as_a_job: None) -
     assert call.waits[-1] == (None, False)
 
 
+async def test_a_retry_timer_wakes_the_run_before_the_server_drops_the_task(
+    as_a_job: None,
+) -> None:
+    """An ask that failed sleeps no further than a watch would have.
+
+    Nothing is watching the task while the run sleeps on this timer, so waking
+    after the server dropped the task would leave nothing to read.
+    """
+    # Kept for 100s, so the headroom leaves 40: shorter than the retry span,
+    # and still long enough to be worth a suspend.
+    kept_for = 100.0
+    call = KeptCall([WATCH_UNAVAILABLE], kept_for=kept_for)
+    before = datetime.now(timezone.utc)
+
+    suspended = await flow_graph(call).ainvoke({"result": None}, thread("retry-kept"))
+
+    interrupts = suspended["__interrupt__"]
+    timer = interrupts[0].value
+    assert isinstance(timer, WaitUntil), "a failed ask sleeps on a timer alone"
+    wait = (timer.resume_time - before).total_seconds()
+    expected = kept_for - RETENTION_HEADROOM_SECONDS
+    assert expected - 5 < wait <= expected + 5
+    assert wait < WATCH_RETRY_SECONDS, "the plain retry span would outlive the task"
+
+
+async def test_a_failed_ask_on_a_task_kept_too_briefly_is_polled(
+    as_a_job: None,
+) -> None:
+    """With too little retention left to sleep on, the task is polled instead."""
+    call = KeptCall(
+        [WATCH_UNAVAILABLE],
+        kept_for=RETENTION_HEADROOM_SECONDS + MIN_WATCH_SUSPEND_SECONDS - 5,
+    )
+
+    result = await flow_graph(call).ainvoke({"result": None}, thread("retry-brief"))
+
+    assert "__interrupt__" not in result
+    assert result["result"] == "the task's result"
+    assert call.waits[-1] == (None, False)
+
+
 async def test_a_task_kept_without_limit_is_suspended_on_for_the_whole_watch(
     as_a_job: None,
 ) -> None:
@@ -919,6 +960,24 @@ class WatchingMcp:
             raise self.watched
         return self.watched
 
+    @staticmethod
+    def poll_failure_is_transient(failure: Exception) -> bool:
+        """What ``McpService.poll_failure_is_transient`` answers, from 0.3.35.
+
+        Spelled out here because the suite resolves the published SDK, which
+        does not have the method yet; the rule itself is covered by the SDK's
+        own tests. A transport error, a 5xx and a JSON-RPC internal error are
+        mishaps; every other answer is the server's.
+        """
+        import httpx
+
+        if isinstance(failure, httpx.TransportError):
+            return True
+        status = getattr(failure, "status_code", None)
+        if getattr(failure, "code", None) == -32603:
+            return True
+        return status is not None and (status in (408, 429) or 500 <= status < 600)
+
     async def wait_for_task_async(
         self, task: Any, *, timeout: float | None = None
     ) -> Any:
@@ -984,6 +1043,78 @@ async def test_a_coded_call_whose_ask_fails_is_not_the_server_declining(
     answer = await call.watch(handle, job_key=JOB_KEY, folder_key=FOLDER_KEY)
 
     assert answer is WATCH_UNAVAILABLE
+
+
+async def test_a_coded_call_whose_ask_is_refused_raises_rather_than_retrying(
+    as_a_job: None,
+) -> None:
+    """An unknown or expired task is an answer, not a mishap.
+
+    Reading it as a mishap would sleep and ask again once a minute for the
+    whole watch budget before the failure surfaced on a poll.
+    """
+    from uipath.platform.orchestrator.mcp_tasks import McpToolCallError
+
+    refusal = McpToolCallError(-32602, "unknown task", status_code=404)
+    call = service_call(WatchingMcp(refusal))
+    handle = service_task("working", api_annotation())
+
+    with pytest.raises(McpToolCallError) as raised:
+        await call.watch(handle, job_key=JOB_KEY, folder_key=FOLDER_KEY)
+
+    assert raised.value is refusal
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(
+            lambda: __import__("httpx").ConnectError("no route"), id="transport"
+        ),
+        pytest.param(
+            lambda: __import__(
+                "uipath.platform.orchestrator.mcp_tasks", fromlist=["McpToolCallError"]
+            ).McpToolCallError(-32603, "internal", status_code=200),
+            id="jsonrpc-internal",
+        ),
+        pytest.param(
+            lambda: __import__(
+                "uipath.platform.orchestrator.mcp_tasks", fromlist=["McpToolCallError"]
+            ).McpToolCallError(-32000, "bad gateway", status_code=502),
+            id="gateway",
+        ),
+    ],
+)
+async def test_a_coded_call_whose_ask_hits_a_mishap_asks_again(
+    as_a_job: None, failure: Any
+) -> None:
+    call = service_call(WatchingMcp(failure()))
+    handle = service_task("working", api_annotation())
+
+    assert (
+        await call.watch(handle, job_key=JOB_KEY, folder_key=FOLDER_KEY)
+        is WATCH_UNAVAILABLE
+    )
+
+
+async def test_an_sdk_without_the_classification_cannot_watch(as_a_job: None) -> None:
+    """Asking without it would read a refusal as a mishap to re-ask after.
+
+    An SDK that has ``watch_task_async`` but not the classification is not one
+    this adapter asks for a watch; both arrived in uipath-platform 0.3.35.
+    """
+
+    class HalfAnSdk:
+        """``watch_task_async`` without ``poll_failure_is_transient``."""
+
+        async def watch_task_async(
+            self, task: Any, *, job_key: str, folder_key: str
+        ) -> Any:
+            raise AssertionError("must not be asked")
+
+    call = service_call(HalfAnSdk())
+
+    assert call.watch_terms(service_task("working", api_annotation())) is None
 
 
 def test_a_coded_calls_task_is_kept_until_its_ttl_after_it_was_created() -> None:

@@ -71,10 +71,15 @@ class _ServiceTaskCall:
         folder_path: str | None,
     ) -> None:
         self._mcp = sdk.mcp
-        # ``watch_task_async`` is in uipath-platform from 0.3.35. With an older
-        # one the Api kind is not declared, so the server never annotates a
-        # Remote server's task and it is polled.
-        self._can_watch = hasattr(self._mcp, "watch_task_async")
+        # ``watch_task_async`` and ``poll_failure_is_transient`` are in
+        # uipath-platform from 0.3.35. With an older one the Api kind is not
+        # declared, so the server never annotates a Remote server's task and it
+        # is polled. Both are required: asking for a watch without the SDK's
+        # classification would read a final answer as a mishap to re-ask after.
+        self._can_watch = all(
+            hasattr(self._mcp, name)
+            for name in ("watch_task_async", "poll_failure_is_transient")
+        )
         self._slug = slug
         self._tool_name = tool_name
         self._arguments = arguments
@@ -176,10 +181,18 @@ class _ServiceTaskCall:
             snapshot = await self._mcp.watch_task_async(
                 handle, job_key=job_key, folder_key=folder_key
             )
-        except _POLL_FAILURES:
-            # A look that failed says nothing about the task, and is not the
-            # server declining a watch: the run asks again later. A failure
-            # that is final shows on that later ask, or when the task is read.
+        except _POLL_FAILURES as failure:
+            # Only a passing failure -- a transport error, a 5xx, a JSON-RPC
+            # internal error -- says nothing about the task and is worth
+            # re-asking after; that is the SDK waiter's own classification, so
+            # this path and the poller agree on what is a mishap.
+            #
+            # Anything else is an answer: the task id is unknown or expired,
+            # the method is not there, the caller is not allowed. Re-asking
+            # after one of those only defers it, once a minute for the whole
+            # watch budget, so it is raised here for the call to end on.
+            if not self._mcp.poll_failure_is_transient(failure):
+                raise
             logger.warning(
                 f"Could not ask for a watch on the MCP task for tool "
                 f"'{self._tool_name}'; asking again later",

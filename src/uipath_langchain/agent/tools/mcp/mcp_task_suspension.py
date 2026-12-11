@@ -138,7 +138,9 @@ RETENTION_HEADROOM_SECONDS = 60.0
 MIN_WATCH_SUSPEND_SECONDS = 30.0
 
 #: How long the run sleeps, suspended on a timer alone, after an ask for a
-#: watch that failed to get an answer, before it asks again.
+#: watch that failed to get an answer, before it asks again. Capped by the
+#: task's retention deadline the same way a suspend on a watch is, and the
+#: task is polled instead when what is left is too short to sleep on.
 WATCH_RETRY_SECONDS = 60.0
 
 #: Kill switch; set it to ``true`` to keep polling and never suspend.
@@ -853,7 +855,18 @@ async def call_with_suspension(
                     # The ask got no answer. That is not a refusal: the run
                     # sleeps on a timer and asks again, rather than polling a
                     # long task in the job until its budget runs out.
-                    return _Saved({"kind": "retry"})
+                    #
+                    # That sleep is bounded like a suspend on a watch: nothing
+                    # is watching the task meanwhile, so waking after the
+                    # server dropped it would leave nothing to read.
+                    retry_in = _safe_suspend_seconds(call, handle, WATCH_RETRY_SECONDS)
+                    if retry_in is None:
+                        logger.info(
+                            f"MCP task for tool '{tool_name}' is too close to the "
+                            f"end of its retention to sleep on again; polling it"
+                        )
+                        return _Saved({"kind": "unwatched"})
+                    return _Saved({"kind": "retry", "retry_in": retry_in})
                 if outcome is None:
                     # Still working and the server started no watch (it cannot
                     # for this server, or this job): polled to its end.
@@ -888,12 +901,17 @@ async def call_with_suspension(
             if kind == "unwatched":
                 break
             if kind == "retry":
+                # Taken from the step that was saved, so a replay sleeps for
+                # what that step decided and not for a freshly computed span.
+                retry_seconds = float(found.get("retry_in", WATCH_RETRY_SECONDS))
 
                 @durable_interrupt
-                async def sleep_before_asking_again() -> WaitUntil:
+                async def sleep_before_asking_again(
+                    seconds: float = retry_seconds,
+                ) -> WaitUntil:
                     return WaitUntil(
                         resume_time=datetime.now(timezone.utc)
-                        + timedelta(seconds=WATCH_RETRY_SECONDS)
+                        + timedelta(seconds=seconds)
                     )
 
                 await sleep_before_asking_again()
