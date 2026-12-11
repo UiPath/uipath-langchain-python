@@ -43,7 +43,7 @@ from .no_forced_tool_choice import (
     should_skip_forced_tool_choice,
 )
 from .types import FLOW_CONTROL_TOOLS, AgentGraphState
-from .utils import count_consecutive_tool_less_turns
+from .utils import count_consecutive_tool_less_turns, has_premature_end_execution
 
 
 def filter_control_flow_tool_calls(
@@ -148,6 +148,8 @@ class LLMCall(NamedTuple):
 class LLMNode(ABC, Generic[StateT]):
     """One LLM turn. Subclasses decide the tool_choice."""
 
+    defer_control_calls = True
+
     def __init__(
         self,
         model: BaseChatModel,
@@ -183,8 +185,10 @@ class LLMNode(ABC, Generic[StateT]):
 
         response = await self.get_response(messages, static_args.pin(self.tools))
 
-        # filter out flow control tools when multiple tool calls exist
-        if response.tool_calls:
+        defer_control_calls = self.defer_control_calls and has_premature_end_execution(
+            response.tool_calls
+        )
+        if response.tool_calls and not defer_control_calls:
             filtered_tool_calls = filter_control_flow_tool_calls(
                 response.tool_calls, {tool.name for tool in self.tools}
             )
@@ -235,6 +239,8 @@ class LLMNode(ABC, Generic[StateT]):
 
 class ConversationalLLMNode(LLMNode[StateT]):
     """Never forces a tool call. For conversational agents and agents without tools."""
+
+    defer_control_calls = False
 
     def __init__(
         self,
