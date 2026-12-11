@@ -35,7 +35,11 @@ from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
 from ._log import AgentJsonLogAction
 from ._middleware import AgentJsonGuardrailMiddleware
-from ._sandbox import SandboxGuardrailLatch, guarded_sandbox_tool
+from ._sandbox import (
+    SandboxGuardrailLatch,
+    guarded_sandbox_tool,
+    latched_sandbox_tool,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,10 +75,13 @@ class AdvancedAgentGuardrails(NamedTuple):
     subagents_escalate: bool = False
 
     def sandbox_tool(self, tool: BaseTool) -> BaseTool:
-        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it."""
-        if sanitize_tool_name(tool.name) not in self.checked_tools:
-            return tool
-        return guarded_sandbox_tool(tool, self.main)
+        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it,
+        else, with any guardrail, a copy that is refused after a Block."""
+        if sanitize_tool_name(tool.name) in self.checked_tools:
+            return guarded_sandbox_tool(tool, self.main)
+        if self.sandbox_middleware:
+            return latched_sandbox_tool(tool)
+        return tool
 
     @property
     def sandbox_middleware(self) -> list[Middleware]:
