@@ -7,7 +7,7 @@ import uuid
 from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage
 from pydantic import BaseModel, ValidationError
 from uipath.platform import UiPath
 from uipath.platform.attachments import Attachment
@@ -373,41 +373,36 @@ def parse_attachments_from_conversation_messages(
     return attachments
 
 
-def unread_attachments(
-    messages: Sequence[Any], registry: Mapping[str, Attachment]
+def unsent_attachments(
+    registry: Mapping[str, Attachment], files_sent: Any, check: str
 ) -> dict[str, Attachment]:
-    """The held attachments an LLM input check sends, in the registry's order.
+    """The held attachments ``check`` has not sent yet, in the registry's order.
 
-    Before the model's first answer, all of them. After it, all but those an
-    earlier input check read: the ones whose id appears in a message before the
-    last answer, other than a system message. The last answer does not count: its
-    tool calls may name a file the run only gets during the call. On any error,
-    all of them.
+    ``files_sent`` is the run's record of the attachment ids each LLM input check
+    sent, by check. On any error, all of them.
     """
     try:
-        answers = [i for i, m in enumerate(messages) if isinstance(m, AIMessage)]
-        if not answers:
-            return dict(registry)
-        read = "\n".join(
-            _searchable(message)
-            for message in messages[: answers[-1]]
-            if not isinstance(message, SystemMessage)
-        ).lower()
-        return {key: a for key, a in registry.items() if key.lower() not in read}
+        sent = {str(key).lower() for key in (files_sent or {}).get(check) or ()}
+        return {key: a for key, a in registry.items() if key.lower() not in sent}
     except Exception:
         logger.warning(
-            "Could not tell which files the model has read; the LLM input check "
-            "sends every file the run holds.",
+            "Could not read the files the LLM input check sent; it sends every "
+            "file the run holds.",
             exc_info=True,
         )
         return dict(registry)
 
 
-def _searchable(message: BaseMessage) -> str:
-    tool_calls = getattr(message, "tool_calls", None)
-    return json.dumps(
-        [message.content, tool_calls, message.additional_kwargs], default=str
-    )
+def merge_files_sent(
+    left: Mapping[str, Any] | None, right: Mapping[str, Any] | None
+) -> dict[str, list[str]]:
+    """The union, per check, of the attachment ids the LLM input checks sent."""
+    merged = dict(left or {})
+    for check, ids in (right or {}).items():
+        earlier = merged.get(check)
+        known = earlier if isinstance(earlier, list) else []
+        merged[check] = list(dict.fromkeys([*known, *ids]))
+    return merged
 
 
 def guardrail_references(*groups: Iterable[Any]) -> list[GuardrailAttachment]:

@@ -38,7 +38,7 @@ agent = create_agent(
 
 | Check | What it reads |
 |---|---|
-| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `User prompt`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. On the first call it sends every file the run holds. On later calls it sends every held file except those an earlier input check read: a file named in a message before the model's last answer isn't sent again. |
+| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `User prompt`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. Each input check sends the held files this guardrail has not sent yet: every file the run holds on the first call, then each file the run holds since, such as one a tool returned. A file counts as sent once its check let it through, so one a reviewer approved isn't checked again. |
 | LLM output, after each model call | An answer with tool calls is an object: its text under `Answer`, when it has any, then each call's arguments under its tool's name. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
 
 A tool that is called twice gets a numbered node (`lookup`, `lookup (2)`), and so does a tool named `Answer`. The guardrail evaluates the object as its JSON, and an escalation shows it as nodes the reviewer edits. For example, before the model's second call, after two parallel calls:
@@ -62,7 +62,7 @@ And the answer that made them:
 
 Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files. In the model's answer only text and refusals are read; tool calls, reasoning and a provider's own parts, such as web search results, are skipped. In any other message, a part that is neither text nor media is read as its JSON.
 
-Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail. The same holds for files: a file the history names before its last answer isn't sent to the input check.
+Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail. Files are different: the first input check sends every file the run holds, those of the history included.
 
 A reviewer's edit (an approved escalation, or what a custom action returns, an object like the one checked) goes back onto what was checked, node by node. A null node leaves its message, the answer's text or its call as it was:
 
@@ -332,7 +332,7 @@ Which files each hook forwards:
 | Hook | Forwards |
 |---|---|
 | `before_agent` | Every file the run holds |
-| `wrap_model_call`, PRE | On the first model call, every file the run holds. Later, every held file not named in a message before the model's last answer |
+| `wrap_model_call`, PRE | The held files this guardrail has not sent yet: on the first model call every file the run holds, then the files held since. Past the limit of 5, the rest go to the next check |
 | `wrap_tool_call`, PRE | The files the tool arguments name, if the run holds them |
 | `wrap_tool_call`, POST | The files the tool result names: held ones, and new ones it describes with a name and a type |
 | `wrap_model_call`, POST | The held files the model's message names, in its content or its tool calls |

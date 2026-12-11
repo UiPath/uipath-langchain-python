@@ -1,11 +1,26 @@
 """Tests for LLM guardrails subgraph construction."""
 
 import types
-from typing import Sequence
+import uuid
+from types import SimpleNamespace
+from typing import Any, Sequence
 from unittest.mock import MagicMock
 
-from uipath.core.guardrails import BaseGuardrail, GuardrailSelector
-from uipath.platform.guardrails import GuardrailScope
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.constants import END, START
+from langgraph.graph import StateGraph
+from langgraph.types import Command, interrupt
+from uipath.core.guardrails import (
+    BaseGuardrail,
+    GuardrailSelector,
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
+from uipath.platform.attachments import Attachment
+from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
+from uipath.platform.guardrails.guardrails import EnumParameterValue
 
 import uipath_langchain.agent.react.guardrails.guardrails_subgraph as mod
 from tests.agent.guardrails.test_guardrail_utils import (
@@ -14,6 +29,9 @@ from tests.agent.guardrails.test_guardrail_utils import (
     fake_factory,
 )
 from uipath_langchain.agent.guardrails.actions import GuardrailAction
+from uipath_langchain.agent.guardrails.actions.base_action import GuardrailActionNode
+from uipath_langchain.agent.guardrails.types import ExecutionStage
+from uipath_langchain.agent.react.types import AgentGraphState, InnerAgentGraphState
 
 
 class TestLlmGuardrailsSubgraph:
@@ -111,3 +129,110 @@ class TestLlmGuardrailsSubgraph:
             "inner",
         ]:
             assert name in node_names
+
+
+class _Review(GuardrailAction):
+    """Pauses the run for a review, as an escalation does; a rejection ends it."""
+
+    @property
+    def action_type(self) -> str:
+        return "Escalate"
+
+    def action_node(
+        self,
+        *,
+        guardrail: BaseGuardrail,
+        scope: GuardrailScope,
+        execution_stage: ExecutionStage,
+        guarded_component_name: str,
+    ) -> GuardrailActionNode:
+        def review(state: Any) -> dict[str, Any]:
+            if interrupt("review") == "rejected":
+                raise RuntimeError("rejected")
+            return {}
+
+        return f"review_{execution_stage.name.lower()}", review
+
+
+class TestLlmInputFilesAcrossModelCalls:
+    """The files an LLM input check sent are kept in the agent's state."""
+
+    _CV = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
+    _RECORD = {"llm_pre_execution_attacks": [_CV]}
+
+    @staticmethod
+    def _graph(monkeypatch: pytest.MonkeyPatch, sent: list[list[str]]) -> Any:
+        """An agent whose LLM input check fails once, then passes."""
+
+        class Guardrails:
+            def evaluate_guardrail(self, text, guardrail, *, attachments=None, **_):
+                sent.append([a.id for a in attachments or []])
+                return GuardrailValidationResult(
+                    result=GuardrailValidationResultType.VALIDATION_FAILED
+                    if len(sent) == 1
+                    else GuardrailValidationResultType.PASSED,
+                    reason="",
+                )
+
+        monkeypatch.setattr(
+            "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath",
+            lambda: SimpleNamespace(guardrails=Guardrails()),
+        )
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "attacks"
+        guardrail.validator_type = "user_prompt_attacks"
+        guardrail.selector = GuardrailSelector(scopes=[GuardrailScope.LLM])
+        guardrail.validator_parameters = [
+            EnumParameterValue.model_validate(
+                {"$parameterType": "enum", "id": "detectionScope", "value": "Both"}
+            )
+        ]
+        llm = ("llm", lambda state: {"messages": [AIMessage("ok")]})
+        builder = StateGraph(AgentGraphState)
+        builder.add_node(
+            "agent", mod.create_llm_guardrails_subgraph(llm, [(guardrail, _Review())])
+        )
+        builder.add_edge(START, "agent")
+        builder.add_edge("agent", END)
+        return builder.compile(checkpointer=InMemorySaver())
+
+    def _first_run(self) -> dict[str, Any]:
+        cv = Attachment(
+            id=uuid.UUID(self._CV), full_name="cv.pdf", mime_type="application/pdf"
+        )
+        return {
+            "messages": [HumanMessage("Screen the CV.")],
+            "inner_state": InnerAgentGraphState(job_attachments={self._CV: cv}),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_held_file_is_sent_once_across_a_paused_review(self, monkeypatch):
+        sent: list[list[str]] = []
+        graph = self._graph(monkeypatch, sent)
+        config: Any = {"configurable": {"thread_id": "t"}}
+
+        await graph.ainvoke(self._first_run(), config)
+        (task,) = graph.get_state(config, subgraphs=True).tasks
+        paused = task.state.values["inner_state"].guardrail_files_sent
+        await graph.ainvoke(Command(resume="approved"), config)
+        await graph.ainvoke({"messages": [HumanMessage("And again.")]}, config)
+
+        assert paused == self._RECORD
+        assert sent == [[self._CV], []]
+        state = graph.get_state(config).values
+        assert state["inner_state"].guardrail_files_sent == self._RECORD
+
+    @pytest.mark.asyncio
+    async def test_a_file_a_reviewer_rejected_is_sent_again_on_the_next_run(
+        self, monkeypatch
+    ):
+        sent: list[list[str]] = []
+        graph = self._graph(monkeypatch, sent)
+        config: Any = {"configurable": {"thread_id": "t"}}
+        await graph.ainvoke(self._first_run(), config)
+        with pytest.raises(RuntimeError):
+            await graph.ainvoke(Command(resume="rejected"), config)
+
+        await graph.ainvoke({"messages": [HumanMessage("Again.")]}, config)
+
+        assert sent == [[self._CV], [self._CV]]

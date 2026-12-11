@@ -43,6 +43,12 @@ from uipath.platform.common import CreateTask
 from uipath.platform.guardrails import DetectionScope, GuardrailAttachment
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
+from uipath_langchain._utils._attachments import (
+    ATTACHMENT_ID_EXTRA,
+    ATTACHMENT_MIME_TYPE_EXTRA,
+    ATTACHMENT_NAME_EXTRA,
+    render_attachments_block,
+)
 from uipath_langchain._utils.durable_interrupt import durable_interrupt
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.guardrails import (
@@ -50,11 +56,13 @@ from uipath_langchain.guardrails import (
     EscalateAction,
     GuardrailAction,
     GuardrailExecutionStage,
+    LogAction,
 )
 from uipath_langchain.guardrails import escalate_action as escalate_module
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
 from uipath_langchain.guardrails.middlewares import (
     UiPathPIIDetectionMiddleware,
+    _base,
     _grouping,
     _held_results,
     _review_spans,
@@ -462,6 +470,153 @@ def test_an_edited_agent_input_listed_with_files_is_what_the_model_reads(
     run.answer(Task(action="Approve", data={"ReviewedInputs": json.dumps(edited)}))
 
     assert run.model.seen[0][0].content == "mail someone"
+
+
+def _files(count: int) -> list[str]:
+    return [str(uuid4()) for _ in range(count)]
+
+
+def _holding(text: str, ids: list[str]) -> str:
+    """``text`` with the files ``ids`` attached."""
+    files = [
+        {"id": key, "full_name": f"{i}.pdf", "mime_type": "application/pdf"}
+        for i, key in enumerate(ids)
+    ]
+    return f"{text} {render_attachments_block(files)}"
+
+
+def _llm_input_check(action: GuardrailAction) -> list[Any]:
+    return list(
+        UiPathPIIDetectionMiddleware(
+            name="pii",
+            scopes=[_LLM],
+            action=action,
+            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            stage=_PRE,
+            detection_scope=DetectionScope.BOTH,
+        )
+    )
+
+
+_INPUT_ACTIONS = {
+    "log": LogAction(),
+    "block": BlockAction(),
+    "escalate": EscalateAction(app_name="app", app_folder_path="Shared"),
+}
+
+
+@pytest.mark.parametrize("action", list(_INPUT_ACTIONS))
+def test_an_llm_input_check_sends_each_held_file_once(
+    service: _Service, action: str
+) -> None:
+    """The check records what it sent in the state, on every path: in the model
+    call (Log), in the node before it (Block) and, once approved, in the node of
+    its review (Escalate)."""
+    service.failing = set() if action == "block" else {"pii"}
+    middleware = _llm_input_check(_INPUT_ACTIONS[action])
+    hook = next(h.name for h in middleware if h.name.endswith("_wrap_model_call"))
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [_lookup([])],
+        middleware,
+    )
+    (cv,) = _files(1)
+
+    run.start(_holding("mail a@b.com", [cv]))
+    if action == "escalate":
+        assert not run.values().get(_verdicts._FILES_SENT_KEY)
+        run.answer(_APPROVE)
+
+    assert run.messages()[-1].content == "all done"
+    assert service.files["pii"] == [[cv], []]
+    assert run.values()[_verdicts._FILES_SENT_KEY] == {hook: [cv]}
+
+
+def test_a_file_a_reviewer_rejected_is_sent_again_on_the_next_run(
+    service: _Service,
+) -> None:
+    """Only a file its check let through counts as sent."""
+    service.failing = {"pii"}
+    run = _Run(_model(), [], _llm_input_check(_INPUT_ACTIONS["escalate"]))
+    (cv,) = _files(1)
+    run.start(_holding("mail a@b.com", [cv]))
+    with pytest.raises(AgentRuntimeError):
+        run.answer(_REJECT)
+
+    run.start("again")
+
+    assert service.files["pii"] == [[cv], [cv]]
+
+
+def test_an_approved_llm_input_check_sends_the_files_past_five_next(
+    service: _Service,
+) -> None:
+    """The action's node records no file its check didn't send."""
+    service.failing = {"pii"}
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [_lookup([])],
+        _llm_input_check(_INPUT_ACTIONS["escalate"]),
+    )
+    held = _files(7)
+
+    run.start(_holding("mail a@b.com", held))
+    run.answer(_APPROVE)
+
+    assert service.files["pii"] == [held[:5], held[5:]]
+
+
+def test_a_review_of_a_text_only_retry_records_no_file(
+    service: _Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service rejected the files, so the check read the text alone."""
+    service.failing = {"pii"}
+    evaluate = BuiltInGuardrailMiddlewareMixin._verdict_for
+
+    def text_only(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        _base._files_not_sent()
+        return evaluate(self, input_data, None, enforcement=enforcement)
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_verdict_for", text_only)
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [_lookup([])],
+        _llm_input_check(_INPUT_ACTIONS["escalate"]),
+    )
+
+    run.start(_holding("mail a@b.com", _files(1)))
+    run.answer(_APPROVE)
+
+    assert len(service.texts("pii")) == 2
+    assert not run.values().get(_verdicts._FILES_SENT_KEY)
+
+
+def test_a_review_of_files_alone_runs_its_action(service: _Service) -> None:
+    """The action's node acts on the files its check sent, which the record holds."""
+    service.failing = {"pii"}
+    run = _Run(_model(), [], _llm_input_check(_INPUT_ACTIONS["escalate"]))
+    (cv,) = _files(1)
+    extras = {
+        ATTACHMENT_ID_EXTRA: cv,
+        ATTACHMENT_NAME_EXTRA: "cv.pdf",
+        ATTACHMENT_MIME_TYPE_EXTRA: "application/pdf",
+    }
+    block = {"type": "file", "base64": "JVBERi0=", "mime_type": "application/pdf"}
+    message = HumanMessage(content=[{**block, "extras": extras}])
+
+    asyncio.run(run.graph.ainvoke({"messages": [message]}, run.config))
+    (pending,) = run.pending()
+    done = run.answer(_APPROVE)
+
+    assert json.loads(pending.value.data["Inputs"])["Files"] == {"cv.pdf": ""}
+    assert done["messages"][-1].content == "all done"
+    assert service.files["pii"] == [[cv]]
 
 
 def test_parallel_tool_results_are_reviewed_in_turn_and_each_tool_runs_once(
