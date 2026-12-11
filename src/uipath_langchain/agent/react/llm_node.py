@@ -34,6 +34,7 @@ from ..exceptions.llm import (
 )
 from ..messages.message_utils import replace_tool_calls
 from ..tools.static_args import StaticArgsHandler
+from .call_limit import is_forced_answer_turn, with_answer_request
 from .constants import DEFAULT_MAX_LLM_MESSAGES
 from .forced_extraction import build_extraction_call
 from .no_forced_tool_choice import (
@@ -157,6 +158,7 @@ class LLMNode(ABC, Generic[StateT]):
         parallel_tool_calls: bool = True,
         strict_mode: bool = False,
         prompt_caching: bool = False,
+        is_conversational: bool = False,
     ):
         self.model = model
         self.tools = list(tools) if tools else []
@@ -165,6 +167,8 @@ class LLMNode(ABC, Generic[StateT]):
         self.parallel_tool_calls = parallel_tool_calls
         self.strict_mode = strict_mode
         self.prompt_caching = prompt_caching
+        # Explicit: ConversationalLLMNode also serves tool-less autonomous agents.
+        self.is_conversational = is_conversational
         self.payload_handler = get_payload_handler(model)
         self.static_args_handler = StaticArgsHandler()
 
@@ -176,6 +180,11 @@ class LLMNode(ABC, Generic[StateT]):
         )
         if agent_ai_messages >= self.llm_messages_limit:
             raise max_iterations_error(self.llm_messages_limit)
+
+        if self.is_conversational and is_forced_answer_turn(
+            agent_ai_messages, self.llm_messages_limit
+        ):
+            return {"messages": [await self._forced_answer(messages)]}
 
         static_args = self.static_args_handler.resolution_from_state(
             state, self.input_schema or type(state)
@@ -199,6 +208,31 @@ class LLMNode(ABC, Generic[StateT]):
     ) -> AIMessage:
         """The model's response for this turn."""
         return await self._invoke_model(self.prepare_call(messages), tools)
+
+    async def _forced_answer(self, messages: list[AnyMessage]) -> AIMessage:
+        """The turn's last call: same tools, but a reply instead of a tool call.
+
+        The tools stay bound so the request prefix is unchanged for the cache.
+        The appended instruction is what stops the call, and is never persisted.
+        Built directly rather than through `prepare_call`, whose sibling
+        implementations raise on a history this shape.
+        """
+        call = LLMCall(
+            self.model,
+            with_answer_request(messages),
+            self.payload_handler,
+            tool_choice="auto",
+        )
+        response = await self._invoke_model(call, self.tools)
+
+        if response.tool_calls:
+            # A surviving call would route to a tool node and return to a spent loop.
+            response = replace_tool_calls(response, [])
+
+        if not response.text.strip():
+            # Nothing left to say: report the budget, not an empty turn.
+            raise max_iterations_error(self.llm_messages_limit)
+        return response
 
     async def _invoke_model(
         self, call: LLMCall, tools: Sequence[BaseTool]
@@ -246,6 +280,7 @@ class ConversationalLLMNode(LLMNode[StateT]):
         strict_mode: bool = False,
         tool_choice: Literal["auto", "any"] = "auto",
         prompt_caching: bool = False,
+        is_conversational: bool = False,
     ):
         super().__init__(
             model,
@@ -255,6 +290,7 @@ class ConversationalLLMNode(LLMNode[StateT]):
             parallel_tool_calls=parallel_tool_calls,
             strict_mode=strict_mode,
             prompt_caching=prompt_caching,
+            is_conversational=is_conversational,
         )
         self.tool_choice: Literal["auto", "any"] = tool_choice
 
@@ -383,6 +419,7 @@ def create_llm_node(
             strict_mode=strict_mode,
             tool_choice=tool_choice,
             prompt_caching=prompt_caching,
+            is_conversational=is_conversational,
         )
     if should_skip_forced_tool_choice(model):
         return AutoToolChoiceLLMNode(
