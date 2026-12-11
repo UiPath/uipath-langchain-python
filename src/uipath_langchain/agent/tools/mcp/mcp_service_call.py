@@ -72,7 +72,7 @@ class _ServiceTaskCall:
     ) -> None:
         self._mcp = sdk.mcp
         # ``watch_task_async`` and ``poll_failure_is_transient`` are in
-        # uipath-platform from 0.3.35. With an older one the Api kind is not
+        # uipath-platform from 0.3.36. With an older one the Api kind is not
         # declared, so the server never annotates a Remote server's task and it
         # is polled. Both are required: asking for a watch without the SDK's
         # classification would read a final answer as a mishap to re-ask after.

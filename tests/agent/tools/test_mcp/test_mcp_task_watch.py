@@ -962,7 +962,7 @@ class WatchingMcp:
 
     @staticmethod
     def poll_failure_is_transient(failure: Exception) -> bool:
-        """What ``McpService.poll_failure_is_transient`` answers, from 0.3.35.
+        """What ``McpService.poll_failure_is_transient`` answers, from 0.3.36.
 
         Spelled out here because the suite resolves the published SDK, which
         does not have the method yet; the rule itself is covered by the SDK's
@@ -1101,7 +1101,7 @@ async def test_an_sdk_without_the_classification_cannot_watch(as_a_job: None) ->
     """Asking without it would read a refusal as a mishap to re-ask after.
 
     An SDK that has ``watch_task_async`` but not the classification is not one
-    this adapter asks for a watch; both arrived in uipath-platform 0.3.35.
+    this adapter asks for a watch; both arrived in uipath-platform 0.3.36.
     """
 
     class HalfAnSdk:
@@ -1140,7 +1140,7 @@ async def test_a_coded_call_without_the_opt_in_declares_nothing_new() -> None:
 async def test_with_an_sdk_that_cannot_watch_a_coded_call_is_polled(
     as_a_job: None,
 ) -> None:
-    """uipath-platform before 0.3.35: no ``watch_task_async``."""
+    """uipath-platform before 0.3.36: no ``watch_task_async``."""
 
     class OlderMcp:
         def __init__(self) -> None:
