@@ -318,7 +318,7 @@ def latched_sandbox_tool(tool: BaseTool) -> BaseTool:
     return _LatchedSandboxTool(
         name=tool.name,
         description=tool.description,
-        args_schema=tool.args_schema,
+        args_schema=tool.args_schema or tool.get_input_schema(),
         return_direct=tool.return_direct,
         response_format=tool.response_format,
         metadata=tool.metadata,

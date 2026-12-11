@@ -299,7 +299,8 @@ class _PtcCopies:
 
     A tool with argument bindings is offered as a wrapper that applies them; the
     copy goes inside it, so the copy sees the bound values the tool receives. The
-    file tools, which the agent adds on its own, are wrapped when first offered.
+    file tools, which the agent adds on its own, are wrapped when offered; only the
+    copies of the ones last offered are kept.
     """
 
     def __init__(
@@ -314,19 +315,21 @@ class _PtcCopies:
             f"uipath_ptc_replaced_{id(self)}", default=None
         )
 
-    def _file_copy_of(self, tool: Any) -> Any:
+    def _file_copy_of(
+        self, tool: Any, kept: dict[int, tuple[BaseTool, BaseTool]]
+    ) -> Any:
         if not isinstance(tool, BaseTool) or tool.name not in PTC_FILESYSTEM_TOOLS:
             return tool
         cached = self._file_copies.get(id(tool))
         if cached is None or cached[0] is not tool:
             cached = (tool, self._wrapper(tool))
-            self._file_copies[id(tool)] = cached
+        kept[id(tool)] = cached
         return cached[1]
 
-    def _copy_of(self, tool: Any) -> Any:
+    def _copy_of(self, tool: Any, kept: dict[int, tuple[BaseTool, BaseTool]]) -> Any:
         copy = self._copies.get(getattr(tool, "name", ""))
         if copy is None:
-            return self._file_copy_of(tool)
+            return self._file_copy_of(tool, kept)
         if isinstance(tool, ToolWithBoundArguments):
             return tool.with_original(copy)
         return copy
@@ -335,12 +338,14 @@ class _PtcCopies:
         self, request: ModelRequest[Any]
     ) -> tuple[ModelRequest[Any], Token[Any]]:
         replaced: dict[int, tuple[BaseTool, Any]] = {}
+        kept: dict[int, tuple[BaseTool, BaseTool]] = {}
         tools = []
         for tool in request.tools:
-            copy = self._copy_of(tool)
+            copy = self._copy_of(tool, kept)
             if copy is not tool:
                 replaced[id(copy)] = (copy, tool)
             tools.append(copy)
+        self._file_copies = kept
         return request.override(tools=tools), self._replaced.set(replaced)
 
     def reset(self, token: Token[Any]) -> None:

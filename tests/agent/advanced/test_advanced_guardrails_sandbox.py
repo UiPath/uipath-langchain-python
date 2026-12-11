@@ -667,6 +667,36 @@ async def test_tool_runtime_reaches_an_unchecked_tool_through_its_copy(
     assert seen[0].state["messages"]
 
 
+class _OtherTool(BaseTool):
+    """A tool that declares its arguments in ``_run``, with no ``args_schema``."""
+
+    name: str = "other"
+    description: str = "Something else."
+    seen: list[tuple[str, ToolRuntime]] = []
+
+    def _run(self, query: str, runtime: ToolRuntime) -> str:
+        raise NotImplementedError
+
+    async def _arun(self, query: str, runtime: ToolRuntime) -> str:
+        self.seen.append((query, runtime))
+        return "ok"
+
+
+async def test_an_unchecked_tool_without_args_schema_keeps_its_arguments(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    tool = _OtherTool(seen=[])
+    await _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.other({ query: "weather" })')],
+        [_lookup_tool([]), tool],
+        tmp_path,
+    )
+
+    assert [query for query, _ in tool.seen] == ["weather"]
+    assert tool.seen[0][1].state["messages"]
+
+
 async def test_copy_outside_an_eval_refuses_to_run() -> None:
     calls: list[str] = []
     copy = guarded_sandbox_tool(_lookup_tool(calls), [])
