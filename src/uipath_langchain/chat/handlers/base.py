@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
 
 # The tool-choice configuration for the model call.
-# Note: 'none' may not be honored by all providers.
+# Note: 'none' may not be honored by all providers/models.
 ToolChoice = Literal["auto", "any", "none"]
 
 
