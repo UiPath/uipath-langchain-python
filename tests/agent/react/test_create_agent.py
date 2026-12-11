@@ -159,11 +159,62 @@ class TestCreateAgent:
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
                 AgentGraphNode.UNKNOWN_TOOL,
+                AgentGraphNode.DEFER_CONTROL_TOOL,
             ]
         )
         assert set(graph.edges) == set(
             [
                 Edge("__start__", AgentGraphNode.INIT),
+                Edge(
+                    AgentGraphNode.AGENT,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    mock_tool_a_name,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    mock_tool_b_name,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.AGENT,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.TERMINATE,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    mock_tool_a_name,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    mock_tool_b_name,
+                    conditional=True,
+                ),
                 Edge(AgentGraphNode.INIT, AgentGraphNode.AGENT),
                 Edge(AgentGraphNode.TERMINATE, "__end__"),
                 Edge(AgentGraphNode.AGENT, mock_tool_a_name, conditional=True),
@@ -236,11 +287,42 @@ class TestCreateAgent:
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
                 AgentGraphNode.UNKNOWN_TOOL,
+                AgentGraphNode.DEFER_CONTROL_TOOL,
             ]
         )
         assert set(graph.edges) == set(
             [
                 Edge("__start__", AgentGraphNode.INIT),
+                Edge(
+                    AgentGraphNode.AGENT,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.AGENT,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                    conditional=True,
+                ),
+                Edge(
+                    AgentGraphNode.DEFER_CONTROL_TOOL,
+                    AgentGraphNode.TERMINATE,
+                    conditional=True,
+                ),
                 Edge(AgentGraphNode.INIT, AgentGraphNode.AGENT),
                 Edge(AgentGraphNode.TERMINATE, "__end__"),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, conditional=True),

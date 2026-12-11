@@ -2,7 +2,13 @@
 
 from typing import Any, Sequence, TypeVar, cast
 
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    ToolCall,
+    ToolMessage,
+)
 from pydantic import BaseModel
 from pydantic import create_model as pydantic_create_model
 from uipath.agent.react import END_EXECUTION_TOOL
@@ -17,6 +23,7 @@ from uipath_langchain.agent.react.constants import (
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 from uipath_langchain.agent.react.types import (
+    FLOW_CONTROL_TOOLS,
     AgentGraphState,
     AgentGuardrailsGraphState,
 )
@@ -181,6 +188,13 @@ def find_latest_ai_message(messages: list[AnyMessage]) -> AIMessage | None:
         if isinstance(message, AIMessage):
             return message
     return None
+
+
+def has_premature_end_execution(tool_calls: list[ToolCall]) -> bool:
+    """Return whether end_execution arrived alongside a regular tool call."""
+    return any(call["name"] == END_EXECUTION_TOOL.name for call in tool_calls) and any(
+        call["name"] not in FLOW_CONTROL_TOOLS for call in tool_calls
+    )
 
 
 def extract_current_tool_call_index(

@@ -11,6 +11,7 @@ from .types import FLOW_CONTROL_TOOLS, AgentGraphNode, AgentGraphState
 from .utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
+    has_premature_end_execution,
 )
 
 
@@ -40,8 +41,9 @@ def create_route_agent(
         Routing logic:
         1. Get current tool call index from messages
         2. If current tool call index is None (all tools completed), route to AGENT
-        3. If current tool call is a flow control tool, route to TERMINATE
-        4. If the tool was not given to the model, route to UNKNOWN_TOOL
+        3. If the tool was not given to the model, route to UNKNOWN_TOOL
+        4. For flow control calls, defer them in a premature end_execution batch
+           or route them to output verification or termination
         5. Otherwise, route to the specific tool node
 
         A tool-less turn with content always loops back to AGENT: the router can't
@@ -88,15 +90,15 @@ def create_route_agent(
         current_tool_call = last_message.tool_calls[current_index]
         current_tool_name = current_tool_call["name"]
 
-        if current_tool_name in FLOW_CONTROL_TOOLS and (
-            tool_names is None or current_tool_name in tool_names
-        ):
+        if tool_names is not None and current_tool_name not in tool_names:
+            return AgentGraphNode.UNKNOWN_TOOL
+
+        if current_tool_name in FLOW_CONTROL_TOOLS:
+            if has_premature_end_execution(last_message.tool_calls):
+                return AgentGraphNode.DEFER_CONTROL_TOOL
             if verify_output_files and current_tool_name == END_EXECUTION_TOOL.name:
                 return AgentGraphNode.VERIFY_OUTPUT_FILES
             return AgentGraphNode.TERMINATE
-
-        if tool_names is not None and current_tool_name not in tool_names:
-            return AgentGraphNode.UNKNOWN_TOOL
 
         if valid_targets is not None and current_tool_name not in valid_targets:
             raise AgentRuntimeError(

@@ -186,8 +186,8 @@ class TestLLMNodeToolCallFiltering:
         assert response_message.tool_calls[0]["name"] == END_EXECUTION_TOOL.name
 
     @pytest.mark.asyncio
-    async def test_parallel_flow_control_calls_filtered(self):
-        """Flow control calls in parallel should be filtered by LLM node."""
+    async def test_mixed_end_execution_reply_preserves_original_message(self):
+        """The router defers end_execution with the original history intact."""
         # Mock response with parallel calls including flow control
         mock_response = AIMessage(
             content_blocks=[
@@ -212,19 +212,7 @@ class TestLLMNodeToolCallFiltering:
         # Execute node
         result = await llm_node(self.test_state)
 
-        # Verify flow control call was filtered out
-        response_message = result["messages"][0]
-        assert len(response_message.tool_calls) == 1
-        assert response_message.tool_calls[0]["name"] == "regular_tool"
-
-        # Verify content blocks were also updated
-        tool_call_blocks = [
-            block
-            for block in response_message.content_blocks
-            if block["type"] == "tool_call"
-        ]
-        assert len(tool_call_blocks) == 1
-        assert tool_call_blocks[0]["name"] == "regular_tool"
+        assert result["messages"][0] is mock_response
 
     @pytest.mark.asyncio
     async def test_no_flow_control_calls_unchanged(self):
@@ -256,8 +244,8 @@ class TestLLMNodeToolCallFiltering:
         assert response_message.tool_calls[1]["name"] == "another_tool"
 
     @pytest.mark.asyncio
-    async def test_multiple_flow_control_calls_all_filtered(self):
-        """Multiple flow control calls in parallel should all be filtered."""
+    async def test_conversational_node_filters_mixed_control_calls(self):
+        """Conversational agents still filter control calls from mixed replies."""
         # Mock response with regular and multiple flow control calls
         mock_response = AIMessage(
             content_blocks=[
@@ -279,7 +267,9 @@ class TestLLMNodeToolCallFiltering:
         self.mock_model.ainvoke = AsyncMock(return_value=mock_response)
 
         # Create LLM node
-        llm_node = create_llm_node(self.mock_model, [self.regular_tool])
+        llm_node = create_llm_node(
+            self.mock_model, [self.regular_tool], is_conversational=True
+        )
 
         # Execute node
         result = await llm_node(self.test_state)
