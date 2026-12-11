@@ -406,9 +406,11 @@ def merge_files_sent(
     return merged
 
 
-# The validate API answers PASSED when it skipped the check, or read none or only some of
-# the files it was sent, and uipath-platform keeps only the details text of that answer
-# (it drops notEvaluatedReason). The wording is the Agents backend's, in helix
+# Fallback for an SDK or backend that does not return not_evaluated_reason and
+# inspected_attachment_ids yet (UiPath/uipath-python#2079, UiPath/Agents#7413): the
+# validate API answers PASSED when it skipped the check, or read none or only some of the
+# files it was sent, and says so only in the details text. Remove the markers once both
+# are released. The wording is the Agents backend's, in UiPath/Agents
 # backend/Execution.Shared/Guardrails: Attachments/GuardrailUninspectedFiles.cs
 # (NotEvaluatedDetails, AppendUninspected) and Models/GuardrailValidationModels.cs
 # (SkippedByPolicyDetails).
@@ -419,14 +421,28 @@ _UNREAD_FILES_MARKERS = (
 )
 
 
-def read_every_file(reason: str | None, error_type: Any) -> bool:
-    """Whether a verdict shows the guardrail service read the files it was sent.
+def files_read(
+    result: Any, sent: Sequence[GuardrailAttachment]
+) -> list[GuardrailAttachment]:
+    """The sent files a verdict shows the guardrail service read.
 
-    Not when it could not complete the check (``error_type``), nor when its reason
-    says it skipped the check or left a file unread.
+    An empty list when it could not complete the check (``error_type``) or says it
+    read no file (``not_evaluated_reason``). Otherwise the files it names as inspected
+    when it lists them (``inspected_attachment_ids``); with a service or SDK that does
+    not, all of them unless its reason says it skipped the check or left a file unread.
     """
-    text = reason or ""
-    return error_type is None and not any(m in text for m in _UNREAD_FILES_MARKERS)
+    if getattr(result, "error_type", None) is not None:
+        return []
+    if getattr(result, "not_evaluated_reason", None):
+        return []
+    inspected = getattr(result, "inspected_attachment_ids", None)
+    if inspected is not None:
+        read = {str(attachment_id).lower() for attachment_id in inspected}
+        return [a for a in sent if a.id.lower() in read]
+    reason = getattr(result, "reason", None) or ""
+    if any(marker in reason for marker in _UNREAD_FILES_MARKERS):
+        return []
+    return list(sent)
 
 
 def files_sent_key(check: str, guardrail: Any) -> str:
