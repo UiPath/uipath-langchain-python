@@ -9,9 +9,8 @@ from langgraph.runtime import Runtime
 
 from ..messages.guardrail_payloads import FORK_TASK_START
 
-# deepagents' private names; without them a fork's task message isn't marked.
+# deepagents' private preamble; without it a fork's task message isn't marked.
 FORK_TASK_PREAMBLE: str | None = getattr(_subagents, "_FORK_TASK_PREAMBLE", None)
-FORKED_CONTEXT_KEY: str | None = getattr(_subagents, "_FORKED_CONTEXT_KEY", None)
 
 
 class ForkTaskMiddleware(AgentMiddleware[AgentState[Any], Any]):
@@ -20,7 +19,7 @@ class ForkTaskMiddleware(AgentMiddleware[AgentState[Any], Any]):
     deepagents sends a fork the parent's conversation, then one message of its
     preamble, the fork's own instructions and the description the parent wrote.
     LLM input checks read only the description, as an isolated subagent's first
-    check does.
+    check does. Only a fork spec gets this middleware.
 
     Args:
         instructions: The fork's own ``system_prompt``, as its spec declares it.
@@ -28,9 +27,8 @@ class ForkTaskMiddleware(AgentMiddleware[AgentState[Any], Any]):
 
     def __init__(self, instructions: str | None) -> None:
         """Expect the task message deepagents builds for these instructions."""
-        self._forked_key = FORKED_CONTEXT_KEY
         self._prefix: str | None = None
-        if FORK_TASK_PREAMBLE is not None and FORKED_CONTEXT_KEY is not None:
+        if FORK_TASK_PREAMBLE is not None:
             self._prefix = (
                 f"{FORK_TASK_PREAMBLE}{instructions}\n\n"
                 if instructions
@@ -40,10 +38,8 @@ class ForkTaskMiddleware(AgentMiddleware[AgentState[Any], Any]):
     def before_agent(
         self, state: AgentState[Any], runtime: Runtime[Any]
     ) -> dict[str, Any] | None:
-        """Mark the fork's task message, if this is a fork and it has one."""
-        if self._prefix is None or self._forked_key is None:
-            return None
-        if not state.get(self._forked_key):
+        """Mark the fork's task message, if it has one."""
+        if self._prefix is None:
             return None
         messages = state["messages"]
         task = messages[-1] if messages else None
@@ -67,5 +63,5 @@ class ForkTaskMiddleware(AgentMiddleware[AgentState[Any], Any]):
     async def abefore_agent(
         self, state: AgentState[Any], runtime: Runtime[Any]
     ) -> dict[str, Any] | None:
-        """Mark the fork's task message, if this is a fork and it has one."""
+        """Mark the fork's task message, if it has one."""
         return self.before_agent(state, runtime)

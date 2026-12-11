@@ -6,24 +6,22 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from uipath_langchain.agent.advanced import fork_task_middleware
+from uipath_langchain.agent.advanced.agent import _fork_task_marker
 from uipath_langchain.agent.advanced.fork_task_middleware import ForkTaskMiddleware
 from uipath_langchain.agent.messages.guardrail_payloads import FORK_TASK_START
 
 _RUNTIME = cast(Any, None)
 _FORK_TASK_PREAMBLE = cast(str, fork_task_middleware.FORK_TASK_PREAMBLE)
-_FORKED_CONTEXT_KEY = cast(str, fork_task_middleware.FORKED_CONTEXT_KEY)
 
 
-def test_deepagents_still_has_the_private_names_it_reads() -> None:
-    """A deepagents upgrade that renames them turns the marking off: fix it here."""
+def test_deepagents_still_has_the_preamble_it_reads() -> None:
+    """A deepagents upgrade that renames it turns the marking off: fix it here."""
     assert isinstance(fork_task_middleware.FORK_TASK_PREAMBLE, str)
-    assert isinstance(fork_task_middleware.FORKED_CONTEXT_KEY, str)
 
 
-def _state(task: str, *, forked: bool = True) -> Any:
+def _state(task: str) -> Any:
     return {
         "messages": [HumanMessage("hi"), HumanMessage(task, id="task")],
-        **({_FORKED_CONTEXT_KEY: True} if forked else {}),
     }
 
 
@@ -50,10 +48,12 @@ def test_marks_a_fork_without_instructions_after_the_preamble() -> None:
     assert marked.content[marked.additional_kwargs[FORK_TASK_START] :] == "check it"
 
 
-def test_leaves_a_run_that_is_not_a_fork() -> None:
-    state = _state(_FORK_TASK_PREAMBLE + "check it", forked=False)
+def test_only_a_fork_gets_the_marker() -> None:
+    spec: Any = {"name": "r", "description": "r", "system_prompt": "Review."}
 
-    assert ForkTaskMiddleware(None).before_agent(state, _RUNTIME) is None
+    assert _fork_task_marker(spec) == []
+    [marker] = _fork_task_marker({**spec, "mode": "fork"})
+    assert isinstance(marker, ForkTaskMiddleware)
 
 
 def test_leaves_a_task_message_it_does_not_recognise() -> None:
@@ -71,7 +71,7 @@ def test_leaves_a_fork_resumed_after_its_first_answer() -> None:
     assert ForkTaskMiddleware(None).before_agent(state, _RUNTIME) is None
 
 
-def test_marks_nothing_without_deepagents_private_names(
+def test_marks_nothing_without_deepagents_preamble(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state = _state(_FORK_TASK_PREAMBLE + "check it")
