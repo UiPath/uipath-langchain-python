@@ -121,24 +121,21 @@ def create_process_tool(
                 if local_robot_capable
                 else None
             )
-            # Never let job input redirect the call to a process other than the configured one.
-            # processName alone is a display label that a tampered input could match while pointing
-            # releaseKey at a different process. folderPath adds a second check; when both sides are
-            # non-empty they must match exactly.
+            # Fail closed: never let a tampered job input redirect the call to a different process.
+            # Require both processName AND a non-empty folder_path to match the configured values.
             if local_request is not None:
-                local_exec = local_request["local_execution"]
-                input_folder = local_exec.get("folderPath")
-                # When the configured folder_path is set, the input must match exactly.
-                # When both are empty/None, the check is vacuously true (no folder to verify).
-                folder_mismatch = (
-                    (folder_path or input_folder) and input_folder != folder_path
-                )
-                if local_exec["processName"] != process_name or folder_mismatch:
+                job_input = local_request["local_execution"]
+                job_process = job_input["processName"]
+                job_folder = job_input.get("folderPath")
+                name_matches = job_process == process_name
+                folder_matches = bool(folder_path) and job_folder == folder_path
+                if not (name_matches and folder_matches):
                     logger.warning(
-                        "[local-robot] %s: process/folder mismatch (job_input=%r/%r, configured=%r/%r); falling back to server",
+                        "[local-robot] %s: job input does not match configured process; falling back to server "
+                        "(job=%r/%r, configured=%r/%r)",
                         tool_name,
-                        local_exec["processName"],
-                        input_folder,
+                        job_process,
+                        job_folder,
                         process_name,
                         folder_path,
                     )
