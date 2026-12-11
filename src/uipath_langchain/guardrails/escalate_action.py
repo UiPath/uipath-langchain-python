@@ -72,6 +72,7 @@ from uipath_langchain.agent.attachments.escalation_files import (
 )
 
 from ._action_context import GuardrailActionContext, current_action_context
+from ._configured_reason import ConfiguredReason
 from ._reviews import GuardrailReviewOutcome, note_review_outcome
 from .enums import GuardrailExecutionStage
 
@@ -171,7 +172,8 @@ class EscalateAction(GuardrailAction):
                 return None
             return _coerce_reviewed(reviewed, data_is_dict)
 
-        reason = response.get("Reason") or result.reason or "No reason provided."
+        check_reason = None if isinstance(self, ConfiguredReason) else result.reason
+        reason = response.get("Reason") or check_reason or "No reason provided."
         raise GuardrailBlockException(
             title=f"Guardrail [{guardrail_name}] escalation rejected",
             detail=reason,

@@ -11,6 +11,7 @@ from uipath.core.guardrails import (
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage, LogAction
 
 from uipath_langchain.guardrails._action_context import current_action_context
+from uipath_langchain.guardrails._configured_reason import ConfiguredReason
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,7 @@ _STAGE_NAMES = {
 
 
 @dataclass
-class AgentJsonLogAction(LogAction):
+class AgentJsonLogAction(LogAction, ConfiguredReason):
     """Log a violation with the message, or one naming the scope and stage."""
 
     def handle_validation_result(
@@ -46,7 +47,3 @@ class AgentJsonLogAction(LogAction):
         )
         logger.log(self.severity_level, message)
         return None
-
-
-AgentJsonLogAction.__name__ = LogAction.__name__
-AgentJsonLogAction.__qualname__ = LogAction.__qualname__

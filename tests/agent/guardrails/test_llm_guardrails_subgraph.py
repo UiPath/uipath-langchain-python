@@ -139,6 +139,7 @@ class TestLlmGuardrailsSubgraph:
 
 
 _PROVIDER_ERROR = GuardrailValidationErrorType.PROVIDER_ERROR
+_CV = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
 _NOT_READ = "Not evaluated: the supplied file could not be read (text/plain)."
 _SKIPPED = "Skipped: this guardrail is disabled by AI Trust Layer policy: Strict."
 _PASSED = GuardrailValidationResult(
@@ -164,8 +165,6 @@ _ACTIONS = {
 class TestLlmInputFilesAcrossModelCalls:
     """The files an LLM input check sent are kept in the agent's state once the
     service read them and the run went on with them."""
-
-    _CV = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
 
     @staticmethod
     def _graph(
@@ -217,11 +216,11 @@ class TestLlmInputFilesAcrossModelCalls:
         """A run, its review if one pauses it, and a second run; the record after."""
         config: Any = {"configurable": {"thread_id": "t"}}
         cv = Attachment(
-            id=uuid.UUID(self._CV), full_name="cv.pdf", mime_type="application/pdf"
+            id=uuid.UUID(_CV), full_name="cv.pdf", mime_type="application/pdf"
         )
         first = {
             "messages": [HumanMessage("Screen the CV.")],
-            "inner_state": InnerAgentGraphState(job_attachments={self._CV: cv}),
+            "inner_state": InnerAgentGraphState(job_attachments={_CV: cv}),
         }
         try:
             await graph.ainvoke(first, config)
@@ -241,8 +240,18 @@ class TestLlmInputFilesAcrossModelCalls:
             ("log", _PASSED, None),
             ("log", _FAILED, None),
             ("escalate", _FAILED, "Approve"),
+            (
+                "log",
+                _PASSED.model_copy(
+                    update={
+                        "reason": "No attack. Not inspected: 1 of the 2 supplied files.",
+                        "inspected_attachment_ids": [_CV.upper()],
+                    }
+                ),
+                None,
+            ),
         ],
-        ids=["passed", "failed-and-logged", "escalated-and-approved"],
+        ids=["passed", "failed-and-logged", "escalated-and-approved", "inspected"],
     )
     async def test_a_file_the_run_went_on_with_is_sent_once(
         self,
@@ -256,8 +265,8 @@ class TestLlmInputFilesAcrossModelCalls:
 
         record = await self._two_runs(graph, decision)
 
-        assert sent == [[self._CV], []]
-        assert list(record.values()) == [[self._CV]]
+        assert sent == [[_CV], []]
+        assert list(record.values()) == [[_CV]]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -268,8 +277,24 @@ class TestLlmInputFilesAcrossModelCalls:
             ("log", _FAILED.model_copy(update={"error_type": _PROVIDER_ERROR}), None),
             ("log", _PASSED.model_copy(update={"reason": _NOT_READ}), None),
             ("log", _PASSED.model_copy(update={"reason": _SKIPPED}), None),
+            ("log", _FAILED.model_copy(update={"inspected_attachment_ids": []}), None),
+            (
+                "log",
+                _PASSED.model_copy(
+                    update={"not_evaluated_reason": "noReadableFileContent"}
+                ),
+                None,
+            ),
         ],
-        ids=["blocked", "rejected", "not-checked", "file-not-read", "skipped"],
+        ids=[
+            "blocked",
+            "rejected",
+            "not-checked",
+            "file-not-read",
+            "skipped",
+            "failed-without-reading",
+            "not-evaluated",
+        ],
     )
     async def test_a_file_the_service_or_the_run_did_not_let_through_is_sent_again(
         self,
@@ -283,5 +308,5 @@ class TestLlmInputFilesAcrossModelCalls:
 
         record = await self._two_runs(graph, decision)
 
-        assert sent == [[self._CV], [self._CV]]
-        assert list(record.values()) == [[self._CV]]
+        assert sent == [[_CV], [_CV]]
+        assert list(record.values()) == [[_CV]]

@@ -36,6 +36,7 @@ from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
     create_advanced_agent,
 )
+from uipath_langchain.agent.advanced.guardrails._block import AgentJsonBlockAction
 from uipath_langchain.agent.advanced.guardrails._builder import (
     _convert_action,
     _NotInForks,
@@ -232,6 +233,16 @@ def _filter(*fields: tuple[str, str]) -> dict[str, Any]:
         "$actionType": "filter",
         "fields": [{"path": path, "source": source} for path, source in fields],
     }
+
+
+def test_block_keeps_its_configured_reason() -> None:
+    guardrail = _guardrail("block", ["Agent"], _BLOCK)
+    assert isinstance(guardrail, AgentBuiltInValidatorGuardrail)
+
+    action = _convert_action(guardrail)
+
+    assert isinstance(action, AgentJsonBlockAction)
+    assert action.configured_reason == "PII found"
 
 
 def test_filter_converts_to_the_filter_action() -> None:

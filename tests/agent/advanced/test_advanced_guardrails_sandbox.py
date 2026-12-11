@@ -120,6 +120,31 @@ class _ToolRuns(BaseCallbackHandler):
         return [call_id for n, call_id in self.started.values() if n == name]
 
 
+class _EvalRunEnd(BaseCallbackHandler):
+    """Records how each ``eval`` tool run closed: its output or its error."""
+
+    def __init__(self) -> None:
+        self.evals: set[UUID] = set()
+        self.ended: list[Any] = []
+        self.failed: list[BaseException] = []
+
+    def on_tool_start(
+        self, serialized: dict[str, Any], input_str: str, *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        if serialized["name"] == "eval":
+            self.evals.add(run_id)
+
+    def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        if run_id in self.evals:
+            self.ended.append(output)
+
+    def on_tool_error(
+        self, error: BaseException, *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        if run_id in self.evals:
+            self.failed.append(error)
+
+
 class _SeenCallIds(AgentMiddleware[Any, Any]):
     """A tool hook that records the call ids it sees."""
 
@@ -417,6 +442,46 @@ async def test_block_caught_in_js_still_ends_the_run(
 
     assert raised.value.error_info.code == _violation()
     assert calls == []
+
+
+async def test_a_caught_block_fails_the_eval_tool_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    runs = _EvalRunEnd()
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(_after_caught_block('"next"'))],
+        [_lookup_tool([])],
+        tmp_path,
+        callbacks=[runs],
+    )
+    with pytest.raises(AgentRuntimeError) as raised:
+        await pending
+
+    assert runs.ended == []
+    assert runs.failed == [raised.value]
+
+
+async def test_a_block_in_a_subagent_from_eval_fails_the_eval_tool_run(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    runs = _EvalRunEnd()
+    subagent_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "lookup", "args": {"query": f"mail {_FLAG}"}, "id": "s1"}],
+    )
+    pending = _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval(f"try {{ {_TASK}; }} catch (e) {{}} 'swallowed'"), subagent_call],
+        [_lookup_tool([])],
+        tmp_path,
+        callbacks=[runs],
+    )
+    with pytest.raises(AgentRuntimeError) as raised:
+        await pending
+
+    assert runs.ended == []
+    assert runs.failed == [raised.value]
 
 
 async def test_unguarded_tool_is_refused_after_a_block(
