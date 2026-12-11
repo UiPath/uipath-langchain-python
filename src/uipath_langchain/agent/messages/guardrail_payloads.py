@@ -10,8 +10,8 @@ node.
 
 import json
 import logging
-from collections.abc import Sequence
-from typing import Any, NamedTuple, TypeVar
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple, TypedDict, TypeVar
 
 from langchain_core.messages import (
     AIMessage,
@@ -34,6 +34,29 @@ Payload = str | dict[str, Any]
 
 ANSWER_TEXT_NODE = "Answer"
 USER_INPUT_NODE = "User prompt"
+
+FORK_TASK_STATE_KEY = "uipath_fork_task"
+"""The state key of a fork's ``ForkTask``, set only by the fork's own middleware."""
+
+
+class ForkTask(TypedDict):
+    """Where a fork's task message holds the parent's description, after deepagents'
+    preamble and the fork's own instructions."""
+
+    message_id: str
+    start: int
+
+
+def read_fork_task(state: Mapping[str, Any] | None) -> ForkTask | None:
+    """The fork's task in the state, if the run is a fork that marked one."""
+    task = state.get(FORK_TASK_STATE_KEY) if state is not None else None
+    if not isinstance(task, dict):
+        return None
+    message_id, start = task.get("message_id"), task.get("start")
+    if not isinstance(message_id, str) or type(start) is not int:
+        return None
+    return ForkTask(message_id=message_id, start=start)
+
 
 # Files and media go to the guardrail as attachments.
 _MEDIA = frozenset(
@@ -76,6 +99,7 @@ class _Part(NamedTuple):
     text: str
     editable: bool
     key: str | None = None  # the part's key that holds the text
+    prefix: str = ""  # kept ahead of the text: a fork's preamble and instructions
 
 
 def _kind(part: dict[str, Any]) -> Any:
@@ -98,15 +122,29 @@ def _text_key(part: dict[str, Any], answer: bool) -> str | None:
     return None
 
 
-def _parts(message: BaseMessage) -> list[_Part]:
+def _task_start(message: BaseMessage, task: ForkTask | None) -> int | None:
+    """Where the message holds the parent's description, if it is the fork's task."""
+    if task is None or message.id != task["message_id"]:
+        return None
+    if not isinstance(message, HumanMessage) or not isinstance(message.content, str):
+        return None
+    start = task["start"]
+    return start if 0 <= start <= len(message.content) else None
+
+
+def _parts(message: BaseMessage, task_start: int | None = None) -> list[_Part]:
     """The parts of the message a check reads, in order.
 
     A text part is read and can take an edit, and media is skipped. In the model's
     answer only text and refusals are read. In any other message, a part that is
-    neither text nor media is read as its JSON and can't take an edit.
+    neither text nor media is read as its JSON and can't take an edit. In a fork's
+    task message only the parent's description is read.
     """
     content = message.content
     if isinstance(content, str):
+        if task_start is not None:
+            start = task_start
+            return [_Part(message, None, content[start:], True, prefix=content[:start])]
         return [_Part(message, None, content, True)]
     answer = isinstance(message, AIMessage)
     parts: list[_Part] = []
@@ -127,8 +165,10 @@ def _parts(message: BaseMessage) -> list[_Part]:
     return parts
 
 
-def _read(messages: Sequence[BaseMessage]) -> list[_Part]:
-    return [part for m in messages for part in _parts(m) if part.text]
+def _read(messages: Sequence[BaseMessage], task: ForkTask | None = None) -> list[_Part]:
+    return [
+        part for m in messages for part in _parts(m, _task_start(m, task)) if part.text
+    ]
 
 
 def _joined(parts: Sequence[_Part]) -> str:
@@ -229,16 +269,22 @@ def answer_payload(answer: AIMessage) -> Payload:
     return payload
 
 
-def new_input(messages: Sequence[MessageT]) -> list[MessageT]:
+def new_input(
+    messages: Sequence[MessageT], task: ForkTask | None = None
+) -> list[MessageT]:
     """The messages after the model's last answer, without system messages.
 
     Before the model's first answer that is the user's input; after it, the results
-    of the tool calls the model made.
+    of the tool calls the model made. Before a fork's first answer it is the fork's
+    task message: the parent's conversation before it was the parent's to check.
     """
     start = 0
     for index in range(len(messages) - 1, -1, -1):
         if isinstance(messages[index], AIMessage):
             start = index + 1
+            break
+        if _task_start(messages[index], task) is not None:
+            start = index
             break
     return [m for m in messages[start:] if not isinstance(m, SystemMessage)]
 
@@ -256,26 +302,31 @@ def _node_name(message: BaseMessage, calls: dict[str, str]) -> str:
     return message.type
 
 
-def _input_nodes(messages: Sequence[BaseMessage]) -> list[_InputNode]:
+def _input_nodes(
+    messages: Sequence[BaseMessage], task: ForkTask | None = None
+) -> list[_InputNode]:
     """The new messages that hold text, each a node named after its source."""
     last = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
     calls = {
         str(call["id"]): str(call["name"])
         for call in (last.tool_calls if last is not None else [])
     }
-    read = [(m, _read([m])) for m in new_input(messages)]
+    read = [(m, _read([m], task)) for m in new_input(messages, task)]
     read = [(m, parts) for m, parts in read if parts]
     keys = _keyed([_node_name(m, calls) for m, _ in read])
     return [_InputNode(key, parts) for key, (_, parts) in zip(keys, read, strict=True)]
 
 
-def input_payload(messages: Sequence[BaseMessage]) -> dict[str, str]:
+def input_payload(
+    messages: Sequence[BaseMessage], task: ForkTask | None = None
+) -> dict[str, str]:
     """What the LLM input check reads: each new message's text under its source.
 
     A tool result is under the tool's name, the user's message under ``User prompt``.
-    Empty when nothing new holds text.
+    In a fork, ``task`` limits its first check to the parent's description. Empty
+    when nothing new holds text.
     """
-    return {node.key: _joined(node.parts) for node in _input_nodes(messages)}
+    return {node.key: _joined(node.parts) for node in _input_nodes(messages, task)}
 
 
 def _edited_parts(parts: Sequence[_Part], edited: str) -> list[str] | None:
@@ -322,7 +373,7 @@ def _write(parts: Sequence[_Part], texts: Sequence[str]) -> None:
             continue
         message = part.message
         if part.position is None:
-            message.content = text
+            message.content = part.prefix + text
             continue
         if not text:
             emptied.setdefault(id(message), (message, set()))[1].add(part.position)
@@ -342,14 +393,16 @@ def _write(parts: Sequence[_Part], texts: Sequence[str]) -> None:
         message.content = remaining or ""
 
 
-def apply_input_edit(messages: Sequence[BaseMessage], edited: Payload) -> bool:
+def apply_input_edit(
+    messages: Sequence[BaseMessage], edited: Payload, task: ForkTask | None = None
+) -> bool:
     """Write an edit of ``input_payload(messages)`` back into the new messages.
 
     The edit must keep every node; each changed node goes back to its message,
     and a null node leaves it as it was. False, with the messages unchanged, when
     it can't be mapped back.
     """
-    nodes = _input_nodes(messages)
+    nodes = _input_nodes(messages, task)
     current = {node.key: _joined(node.parts) for node in nodes}
     if edited == current:
         return True
