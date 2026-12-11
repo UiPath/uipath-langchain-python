@@ -235,13 +235,15 @@ def _tool_names(
     names = guardrail.selector.match_names if guardrail.selector else None
     if names is None:
         return None
-    wanted = {sanitize_tool_name(name) for name in names}
+    registered = {tool.name for tool in tools}
+    aliases = {sanitize_tool_name(name) for name in names if name not in registered}
+    wanted = (set(names) & registered) | aliases
     by_display_name = {
-        sanitize_tool_name(tool.name)
+        tool.name
         for tool in tools
         if isinstance(tool.metadata, dict)
         and isinstance(tool.metadata.get("display_name"), str)
-        and sanitize_tool_name(tool.metadata["display_name"]) in wanted
+        and sanitize_tool_name(tool.metadata["display_name"]) in aliases
     }
     return sorted(wanted | by_display_name)
 

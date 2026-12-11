@@ -322,18 +322,20 @@ def _compute_field_sources_for_guardrail(
     ):
         match_name = guardrail.selector.match_names[0]
         sanitized_match_name = sanitize_tool_name(match_name)
-        matching_tool = next(
-            (
-                t
-                for t in tools
-                if t.name == sanitized_match_name
-                or (
-                    isinstance(t.metadata, dict)
-                    and t.metadata.get("display_name") == match_name
-                )
-            ),
-            None,
-        )
+        matching_tool = next((t for t in tools if t.name == match_name), None)
+        if matching_tool is None:
+            matching_tool = next(
+                (
+                    t
+                    for t in tools
+                    if t.name == sanitized_match_name
+                    or (
+                        isinstance(t.metadata, dict)
+                        and t.metadata.get("display_name") == match_name
+                    )
+                ),
+                None,
+            )
 
         if matching_tool:
             has_input = _tool_has_input_schema(matching_tool)
@@ -488,7 +490,9 @@ def _convert_agent_custom_guardrail_to_deterministic(
     ]
 
     # Sanitize tool names in selector for Tool scope guardrails
-    sanitized_selector = _sanitize_selector_tool_names(guardrail.selector)
+    sanitized_selector = _sanitize_selector_tool_names(
+        guardrail.selector, {tool.name for tool in tools}
+    )
 
     return DeterministicGuardrail(
         id=guardrail.id,
@@ -562,7 +566,9 @@ def build_guardrails_with_actions(
             _require_tool_scope(converted_guardrail)
         else:
             converted_guardrail = guardrail
-            _sanitize_selector_tool_names(converted_guardrail.selector)
+            _sanitize_selector_tool_names(
+                converted_guardrail.selector, {tool.name for tool in tools}
+            )
 
         action = guardrail.action
 

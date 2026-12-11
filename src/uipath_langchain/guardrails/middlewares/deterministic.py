@@ -20,6 +20,7 @@ from uipath.core.guardrails import (
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 from ..enums import GuardrailExecutionStage
 from ..models import GuardrailAction
@@ -35,7 +36,7 @@ from ._utils import (
     convert_block_exception,
     create_modified_tool_request,
     create_modified_tool_result,
-    sanitize_tool_name,
+    tool_selector_names,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,9 +147,11 @@ class UiPathDeterministicGuardrailMiddleware:
         tool_name_list = []
         for tool_or_name in tools:
             if isinstance(tool_or_name, BaseTool):
-                tool_name_list.append(sanitize_tool_name(tool_or_name.name))
+                tool_name_list.append(
+                    sanitize_tool_name(tool_or_name.name, is_fragment=True)
+                )
             elif isinstance(tool_or_name, str):
-                tool_name_list.append(sanitize_tool_name(tool_or_name))
+                tool_name_list.extend(tool_selector_names(tool_or_name))
             else:
                 raise ValueError(
                     f"tool_names must contain strings or BaseTool objects, got {type(tool_or_name)}"
@@ -177,7 +180,7 @@ class UiPathDeterministicGuardrailMiddleware:
         ) -> ToolMessage | Command[Any]:
             tool_call = request.tool_call
             tool_name = tool_call.get("name", "")
-            sanitized_tool_name = sanitize_tool_name(tool_name)
+            sanitized_tool_name = sanitize_tool_name(tool_name, is_fragment=True)
 
             if sanitized_tool_name not in middleware_instance._tool_names:
                 return await handler(request)

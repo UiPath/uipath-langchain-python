@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Collection
 from typing import Any
 
 from langchain_core.messages import (
@@ -202,7 +203,7 @@ def get_message_content(msg: AnyMessage) -> str:
     return str(getattr(msg, "content", "")) if hasattr(msg, "content") else ""
 
 
-def _sanitize_selector_tool_names(selector):
+def _sanitize_selector_tool_names(selector, tool_names: Collection[str] = ()):
     """Sanitize tool names in the selector's match_names for Tool scope guardrails.
 
     This ensures that the tool names in the selector match the sanitized tool names
@@ -210,6 +211,7 @@ def _sanitize_selector_tool_names(selector):
 
     Args:
         selector: The guardrail selector object.
+        tool_names: Registered tool names that can be selected verbatim.
 
     Returns:
         The selector with sanitized match_names (if applicable).
@@ -219,7 +221,10 @@ def _sanitize_selector_tool_names(selector):
     # Only sanitize for Tool scope guardrails
     if GuardrailScope.TOOL in selector.scopes and selector.match_names is not None:
         # Sanitize each tool name in match_names
-        sanitized_names = [sanitize_tool_name(name) for name in selector.match_names]
+        sanitized_names = [
+            name if name in tool_names else sanitize_tool_name(name)
+            for name in selector.match_names
+        ]
         # Update the selector with sanitized names
         selector.match_names = sanitized_names
 

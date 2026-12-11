@@ -82,6 +82,7 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     payload_text,
     read_fork_task,
 )
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 from .._action_context import (
     GuardrailActionContext,
@@ -161,7 +162,7 @@ from ._utils import (
     convert_block_exception,
     create_modified_tool_request,
     extract_text_from_messages,
-    sanitize_tool_name,
+    tool_selector_names,
 )
 from ._verdicts import (
     _FILES_SENT_KEY,
@@ -531,9 +532,9 @@ class BuiltInGuardrailMiddlewareMixin:
         names: list[str] = []
         for tool_or_name in tools:
             if isinstance(tool_or_name, BaseTool):
-                names.append(sanitize_tool_name(tool_or_name.name))
+                names.append(sanitize_tool_name(tool_or_name.name, is_fragment=True))
             elif isinstance(tool_or_name, str):
-                names.append(sanitize_tool_name(tool_or_name))
+                names.extend(tool_selector_names(tool_or_name))
             else:
                 raise ValueError(
                     f"tools must contain strings or BaseTool objects, got {type(tool_or_name)}"
@@ -1152,7 +1153,7 @@ class BuiltInGuardrailMiddlewareMixin:
     def _checks_tool(self, tool_name: str) -> bool:
         return (
             self._tool_names is not None
-            and sanitize_tool_name(tool_name) in self._tool_names
+            and sanitize_tool_name(tool_name, is_fragment=True) in self._tool_names
         )
 
     def _checks_tool_stage(self, stage: GuardrailExecutionStage) -> bool:

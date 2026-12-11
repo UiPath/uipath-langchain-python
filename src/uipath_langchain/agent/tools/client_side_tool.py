@@ -66,7 +66,8 @@ def create_client_side_tool(
     an executingToolCall event, executes its registered handler, and sends
     endToolCall back through CAS.
     """
-    tool_name = sanitize_tool_name(resource.name)
+    # Keep the existing spelling used by client handler registrations.
+    tool_name = sanitize_tool_name(resource.name, is_fragment=True)
     input_model = create_model_from_schema(resource.input_schema)
 
     async def client_side_tool_fn(
