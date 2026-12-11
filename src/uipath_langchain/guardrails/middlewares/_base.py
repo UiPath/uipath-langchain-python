@@ -73,12 +73,14 @@ from uipath_langchain.agent.exceptions import (
     centralized_guardrail_error,
 )
 from uipath_langchain.agent.messages.guardrail_payloads import (
+    ForkTask,
     Payload,
     answer_payload,
     apply_answer_edit,
     apply_input_edit,
     input_payload,
     payload_text,
+    read_fork_task,
 )
 
 from .._action_context import (
@@ -303,9 +305,11 @@ def _apply_text_modification(
             return
 
 
-def _model_input_text(messages: Sequence[BaseMessage]) -> dict[str, str] | None:
+def _model_input_text(
+    messages: Sequence[BaseMessage], task: ForkTask | None = None
+) -> dict[str, str] | None:
     """The input the model answered, from the messages before its answer."""
-    return input_payload(messages) or None
+    return input_payload(messages, task) or None
 
 
 def _structured_text(answer: AIMessage) -> str:
@@ -314,11 +318,15 @@ def _structured_text(answer: AIMessage) -> str:
 
 
 def _checked_text(
-    messages: list[BaseMessage], *, llm_input: bool, llm_output: bool
+    messages: list[BaseMessage],
+    *,
+    llm_input: bool,
+    llm_output: bool,
+    task: ForkTask | None = None,
 ) -> Payload:
     """What a check reads: at LLM scope its payload, else the messages' text."""
     if llm_input:
-        return input_payload(messages)
+        return input_payload(messages, task)
     if llm_output:
         answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
         return answer_payload(answer) if answer is not None else ""
@@ -1864,7 +1872,9 @@ class BuiltInGuardrailMiddlewareMixin:
         if violation is not None:
             violation.update(
                 message_id=answer.id,
-                input_text=_model_input_text(messages[:position]),
+                input_text=_model_input_text(
+                    messages[:position], read_fork_task(state)
+                ),
                 checked_at=_checked_at(),
             )
         return _pending(hook_name, violation)
@@ -1954,6 +1964,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 stage=GuardrailExecutionStage.PRE,
                 state=request.state,
             ),
+            fork_task=read_fork_task(request.state),
         )
         return self._files_sent_update(sent)
 
@@ -1978,6 +1989,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 state=state,
             ),
             beside_node=True,
+            fork_task=read_fork_task(state),
         )
         changed = [
             (view, copy)
@@ -2011,8 +2023,9 @@ class BuiltInGuardrailMiddlewareMixin:
         if answer is None:
             return _with_output_action(response, hook_name, None) if stale else response
         # The input from the state if an earlier middleware trimmed the request.
-        input_text = _model_input_text(request.messages) or _model_input_text(
-            state.get("messages", [])
+        task = read_fork_task(state)
+        input_text = _model_input_text(request.messages, task) or _model_input_text(
+            state.get("messages", []), task
         )
         attachments = self._attachments_for(
             scope=GuardrailScope.LLM,
@@ -2241,6 +2254,7 @@ class BuiltInGuardrailMiddlewareMixin:
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
+        fork_task: ForkTask | None = None,
     ) -> list[GuardrailAttachment] | None:
         """Evaluate guardrail against message text; apply action on violation.
 
@@ -2261,7 +2275,9 @@ class BuiltInGuardrailMiddlewareMixin:
         llm_output = (
             scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.POST
         )
-        text = _checked_text(messages, llm_input=llm_input, llm_output=llm_output)
+        text = _checked_text(
+            messages, llm_input=llm_input, llm_output=llm_output, task=fork_task
+        )
         if not text and not attachments:
             return None
         payload = text or NO_TEXT_PLACEHOLDER
@@ -2286,7 +2302,12 @@ class BuiltInGuardrailMiddlewareMixin:
                     _apply_text_modification(messages, text, modified_text)
                 return read
             self._write_llm_edit(
-                messages, text, payload, modified_text, llm_output=llm_output
+                messages,
+                text,
+                payload,
+                modified_text,
+                llm_output=llm_output,
+                fork_task=fork_task,
             )
         return read
 
@@ -2298,6 +2319,7 @@ class BuiltInGuardrailMiddlewareMixin:
         modified_text: str | dict[str, Any] | None,
         *,
         llm_output: bool,
+        fork_task: ForkTask | None = None,
     ) -> None:
         """Write an action's edit of an LLM check's payload back, or end the run."""
         if modified_text is None or modified_text == payload:
@@ -2322,7 +2344,7 @@ class BuiltInGuardrailMiddlewareMixin:
             if modified_text == saved:
                 return
             raise self._unapplied_edit(_MODEL_INPUT)
-        if not text or not apply_input_edit(messages, modified_text):
+        if not text or not apply_input_edit(messages, modified_text, fork_task):
             raise self._unapplied_edit(_MODEL_INPUT)
 
     def _unapplied_edit(self, what: str) -> AgentRuntimeError:
