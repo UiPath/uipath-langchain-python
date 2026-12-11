@@ -242,10 +242,16 @@ class _WatchAsk:
         request carries the watch id, which is how AgentHub finds this run's
         trigger among a job's. The timer is the one the poll would have set
         without a watch. Either way the next poll reads the task itself.
+
+        The timer comes first because of how the run is resumed: the runtime
+        reads the triggers in this order and takes the first that answers.
+        Reading the timer is local and always answers. Reading an API trigger
+        nobody delivered to is an error from Orchestrator, which would fail the
+        resume in exactly the case the timer is there for.
         """
         return [
-            {UIPATH_TASK_KEY: {WATCH_ID_KEY: self.watch_id}},
             WaitUntil(resume_time=resume_time),
+            {UIPATH_TASK_KEY: {WATCH_ID_KEY: self.watch_id}},
         ]
 
 
