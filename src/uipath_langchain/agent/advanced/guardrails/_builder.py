@@ -44,6 +44,17 @@ _SUBAGENT_SCOPES = (GuardrailScope.LLM, GuardrailScope.TOOL)
 Middleware = AgentMiddleware[Any, Any]
 
 
+class _NotInForks(AgentMiddleware[Any, Any]):
+    """Takes the name of a main-agent-only hook, so a fork doesn't inherit it."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+
 class AdvancedAgentGuardrails(NamedTuple):
     """Guardrail middleware for the main agent and subagents.
 
@@ -110,6 +121,8 @@ def build_advanced_agent_guardrails(
         main.append(AgentInputStateMiddleware())
         if subagents:
             subagents.append(AgentInputStateMiddleware())
+    shared = {m.name for m in subagents}
+    subagents.extend(_NotInForks(m.name) for m in main if m.name not in shared)
     return AdvancedAgentGuardrails(
         main=main,
         subagents=subagents,
