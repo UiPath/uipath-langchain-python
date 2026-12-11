@@ -22,8 +22,9 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, interrupt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 from uipath.agent.models.agent import (
+    AgentGuardrail,
     AgentIntegrationToolParameter,
     AgentIntegrationToolProperties,
     AgentIntegrationToolResourceConfig,
@@ -35,6 +36,7 @@ from uipath.platform.connections import Connection
 
 from uipath_langchain.agent.advanced import (
     StaticArgsMiddleware,
+    build_advanced_agent_guardrails,
     build_static_args_middleware,
     create_advanced_agent_graph,
     create_conversational_advanced_agent_graph,
@@ -998,3 +1000,42 @@ def test_subagent_middleware_reaches_every_subagent(conversational: bool) -> Non
     assert marker not in kwargs["middleware"]
     assert kwargs["subagents"]
     assert all(marker in spec["middleware"] for spec in kwargs["subagents"])
+
+
+def test_agent_only_argument_escalate_builds_with_an_input_bound_tool(
+    tmp_path: Path,
+) -> None:
+    guardrail = TypeAdapter(cast(Any, AgentGuardrail)).validate_python(
+        {
+            "$guardrailType": "builtInValidator",
+            "id": "id-pii",
+            "name": "pii",
+            "description": "pii",
+            "enabledForEvals": True,
+            "selector": {"scopes": ["Agent"]},
+            "action": {
+                "$actionType": "escalate",
+                "app": {"name": "App", "folderName": "Shared", "version": 1},
+                "recipient": {"type": "ArgumentEmail", "argumentName": "topic"},
+            },
+            "validatorType": "pii_detection",
+            "validatorParameters": [],
+        }
+    )
+    search_tool, _ = _web_search_tool({"$['search_engine']": _argument("topic")})
+    converted = build_advanced_agent_guardrails([guardrail], [search_tool])
+
+    graph = create_advanced_agent_graph(
+        model=_scripted_model({"query": "cats"}),
+        tools=[search_tool],
+        system_prompt="You search the web.",
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+        response_format=None,
+        input_schema=_AgentInput,
+        output_schema=_AgentOutput,
+        build_user_message=lambda args: f"Search for {args['topic']}",
+        middleware=converted.main,
+        subagent_middleware=converted.subagents,
+    )
+
+    assert AGENT_INPUT_STATE_KEY in graph.state_schema.model_fields
