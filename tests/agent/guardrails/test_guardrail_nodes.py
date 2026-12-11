@@ -1898,7 +1898,8 @@ class TestGuardrailNodeAttachments:
         )
         await node(state)
         text, attachments = fake.guardrails.last_text, fake.guardrails.last_attachments
-        assert text is not None and attachments is not None
+        assert text is not None
+        assert attachments is not None
         return text, attachments
 
     @staticmethod

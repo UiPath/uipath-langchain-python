@@ -45,6 +45,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.platform import UiPath
+from uipath.platform.attachments import Attachment
 from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import (
     DETECTION_SCOPE_PARAMETER_ID,
@@ -206,6 +207,30 @@ def _saved_attachments(
     if not saved:
         return None
     return [GuardrailAttachment.model_validate(item) for item in saved]
+
+
+def _output_attachments(
+    scope: GuardrailScope,
+    state: Mapping[str, Any] | None,
+    registry: Mapping[str, Attachment],
+) -> list[GuardrailAttachment] | None:
+    """The held files an output check forwards: those its output names."""
+    state = state or {}
+    output = next(
+        (
+            message
+            for message in reversed(state.get("messages") or [])
+            if isinstance(message, AIMessage)
+        ),
+        None,
+    )
+    if scope == GuardrailScope.AGENT:
+        return output_references(
+            output,
+            registry,
+            structured_response=state.get("structured_response"),
+        )
+    return output_references(output, registry)
 
 
 #: ``$guardrailType`` discriminator for built-in validator guardrails. Typed as
@@ -810,22 +835,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     messages = (viewed or {}).get("messages") or []
                     registry = unread_attachments(messages, registry)
                 return registry_references(registry)
-            state = state or {}
-            output = next(
-                (
-                    message
-                    for message in reversed(state.get("messages") or [])
-                    if isinstance(message, AIMessage)
-                ),
-                None,
-            )
-            if scope == GuardrailScope.AGENT:
-                return output_references(
-                    output,
-                    registry,
-                    structured_response=state.get("structured_response"),
-                )
-            return output_references(output, registry)
+            return _output_attachments(scope, state, registry)
         except Exception:
             logger.debug(
                 "Could not collect attachments for guardrail '%s'; evaluating "
