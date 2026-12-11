@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from langchain_core.language_models import BaseChatModel
 from uipath.agent.models.agent import (
+    AgentBusinessRuleToolProperties,
+    AgentBusinessRuleToolResourceConfig,
     AgentContextQuerySetting,
     AgentContextResourceConfig,
     AgentContextRetrievalMode,
@@ -281,6 +283,23 @@ def ixp_extraction_resource() -> AgentIxpExtractionResourceConfig:
 
 
 @pytest.fixture
+def business_rule_resource() -> AgentBusinessRuleToolResourceConfig:
+    """Create a business rule tool resource config."""
+    return AgentBusinessRuleToolResourceConfig(
+        type=AgentToolType.BUSINESS_RULE,
+        name="test_rule",
+        description="Test rule description",
+        input_schema=EMPTY_SCHEMA,
+        output_schema=EMPTY_SCHEMA,
+        properties=AgentBusinessRuleToolProperties(
+            business_rule_name="Loan Pricing",
+            folder_path="Shared/Finance",
+            decision_names=["Loan Decision"],
+        ),
+    )
+
+
+@pytest.fixture
 def mcp_resource() -> AgentMcpResourceConfig:
     """Create an MCP tool resource config with multiple tools."""
     return AgentMcpResourceConfig(
@@ -405,6 +424,7 @@ class TestCreateToolsFromResources:
             "integration_resource",
             "internal_resource",
             "ixp_extraction_resource",
+            "business_rule_resource",
             # Note: mcp_resource is excluded because MCP tools are created
             # separately via create_mcp_tools_and_clients, not through
             # _build_tool_for_resource
@@ -454,6 +474,22 @@ class TestCreateToolsFromResources:
             tool = await _build_tool_for_resource(flow_resource, mock_llm)
 
         mock_create_process_tool.assert_called_once_with(flow_resource, run_as_me=False)
+        assert tool is not None
+
+    async def test_business_rule_resource_routes_through_business_rule_tool_path(
+        self, business_rule_resource, mock_uipath_sdk
+    ):
+        """A rule is evaluated through the business rule factory, never run as a job."""
+        mock_llm = AsyncMock(spec=BaseChatModel)
+        with patch(
+            "uipath_langchain.agent.tools.tool_factory.create_business_rule_tool"
+        ) as mock_create_business_rule_tool:
+            mock_create_business_rule_tool.return_value = MagicMock(
+                spec=BaseUiPathStructuredTool
+            )
+            tool = await _build_tool_for_resource(business_rule_resource, mock_llm)
+
+        mock_create_business_rule_tool.assert_called_once_with(business_rule_resource)
         assert tool is not None
 
     async def test_quick_form_resource_routes_through_escalation_tool_path(
