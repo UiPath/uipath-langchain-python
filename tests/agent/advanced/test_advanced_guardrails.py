@@ -734,6 +734,25 @@ def test_an_mcp_tool_selected_by_display_name_is_checked(
     assert calls == []
 
 
+def test_legacy_tool_is_checked_when_selected_by_display_name(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    tool = _lookup_tool(calls)
+    tool.name = "2FA_Verify"
+    guardrail = _guardrail("tool", ["Tool"], _BLOCK, match_names=["2FA Verify"])
+    call = AIMessage(
+        content="",
+        tool_calls=[{"name": tool.name, "args": {"query": _FLAG}, "id": "c1"}],
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        _run([guardrail], [call], tool)
+
+    assert evaluated and evaluated[0][0] == GuardrailScope.TOOL
+    assert calls == []
+
+
 def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) -> Any:
     converted = build_advanced_agent_guardrails(guardrails)
     final = AIMessage(
