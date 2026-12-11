@@ -607,7 +607,7 @@ class TestRuntimeLocalRobotScoping:
         runtime.chat = UiPathChatMessagesMapper(
             "test-runtime", create_mock_storage() if storage is _UNSET else storage
         )
-        runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[method-assign]
+        runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[misc, assignment]
         runtime._local_robot_capable_tools = (
             runtime._get_local_robot_capable_tool_names()
         )
