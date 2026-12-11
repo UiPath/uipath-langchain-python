@@ -35,13 +35,28 @@ from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
 from ._log import AgentJsonLogAction
 from ._middleware import AgentJsonGuardrailMiddleware
-from ._sandbox import SandboxGuardrailLatch, guarded_sandbox_tool
+from ._sandbox import (
+    SandboxGuardrailLatch,
+    guarded_sandbox_tool,
+    latched_sandbox_tool,
+)
 
 logger = logging.getLogger(__name__)
 
 _SUBAGENT_SCOPES = (GuardrailScope.LLM, GuardrailScope.TOOL)
 
 Middleware = AgentMiddleware[Any, Any]
+
+
+class _NotInForks(AgentMiddleware[Any, Any]):
+    """Takes the name of a main-agent-only hook, so a fork doesn't inherit it."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    @property
+    def name(self) -> str:
+        return self._name
 
 
 class AdvancedAgentGuardrails(NamedTuple):
@@ -60,10 +75,13 @@ class AdvancedAgentGuardrails(NamedTuple):
     subagents_escalate: bool = False
 
     def sandbox_tool(self, tool: BaseTool) -> BaseTool:
-        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it."""
-        if sanitize_tool_name(tool.name) not in self.checked_tools:
-            return tool
-        return guarded_sandbox_tool(tool, self.main)
+        """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it,
+        else, with any guardrail, a copy that is refused after a Block."""
+        if sanitize_tool_name(tool.name) in self.checked_tools:
+            return guarded_sandbox_tool(tool, self.main)
+        if self.sandbox_middleware:
+            return latched_sandbox_tool(tool)
+        return tool
 
     @property
     def sandbox_middleware(self) -> list[Middleware]:
@@ -110,6 +128,12 @@ def build_advanced_agent_guardrails(
         main.append(AgentInputStateMiddleware())
         if subagents:
             subagents.append(AgentInputStateMiddleware())
+    shared = {m.name for m in subagents}
+    subagents.extend(
+        _NotInForks(m.name)
+        for m in main
+        if m.name not in shared and not isinstance(m, AgentInputStateMiddleware)
+    )
     return AdvancedAgentGuardrails(
         main=main,
         subagents=subagents,

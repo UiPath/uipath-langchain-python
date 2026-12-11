@@ -1,6 +1,6 @@
 [project]
 name = "uipath-langchain"
-version = "0.22.14"
+version = "0.22.18"
 description = "Python SDK that enables developers to build and deploy LangGraph agents to the UiPath Cloud Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -60,7 +60,7 @@ fireworks = [
     "uipath-langchain-client[fireworks]>=1.24.0, <1.25.0",
 ]
 code-interpreter = [
-    "langchain-quickjs>=0.3.12, <0.4.0",
+    "langchain-quickjs>=0.4.0, <0.5.0",
 ]
 video = [
     "deepagents[video]>=0.7.22, <0.8.0",

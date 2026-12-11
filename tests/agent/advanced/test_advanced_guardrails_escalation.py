@@ -19,6 +19,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.platform.action_center.tasks import TaskRecipientType
+from uipath.platform.guardrails import GuardrailAttachment
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
@@ -605,6 +606,51 @@ def test_escalation_task_carries_the_mapped_app_and_recipient() -> None:
     assert task.recipient.value == "reviewer@example.com"
 
 
+_CV = GuardrailAttachment(
+    id="7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10",
+    file_name="cv.pdf",
+    mime_type="application/pdf",
+)
+
+
+@pytest.fixture
+def sent_cv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin,
+        "_attachments_for",
+        lambda self, **kwargs: [_CV],
+    )
+
+
+@pytest.mark.usefixtures("sent_cv")
+@pytest.mark.parametrize(
+    ("scopes", "script", "edited"),
+    [
+        (["Agent"], [], "mail someone"),
+        (["Tool"], [_ai(_call("lookup", f"mail {_FLAG}", "c1"))], {"query": "x"}),
+    ],
+    ids=["agent", "tool"],
+)
+def test_escalation_task_lists_the_files_and_unwraps_the_edit(
+    scopes: list[str], script: list[AIMessage], edited: Any
+) -> None:
+    run = _Run(script, _escalate(scopes, subagents=False))
+    run.start(user=f"mail {_FLAG}")
+    task = run.interrupts()[0].value
+
+    inputs = json.loads(task.data["Inputs"])
+    assert inputs["Files"] == {"cv.pdf": ""}
+    assert task.data["ToolInputs"] == task.data["Inputs"]
+
+    reviewed = json.dumps({**inputs, "Input": edited})
+    run.resume({"action": "Approve", "data": {"ReviewedInputs": reviewed}})
+
+    if scopes == ["Tool"]:
+        assert run.calls == {"lookup": ["x"]}
+    else:
+        assert run.model.seen[0] == "mail someone"
+
+
 def _named(name: str, action: dict[str, Any]) -> Any:
     guardrail = _pii(["Tool"], action)
     guardrail.name = name
@@ -1104,3 +1150,72 @@ def test_a_log_listed_after_an_escalation_leaves_its_review_alone(
         run.resume(_REJECT)
 
     assert [n for n, s, _ in seen if s == "post"].count("escalator") == 1
+
+
+class _PromptModel(_CountingModel):
+    """Scripted model that records the whole last message of every call."""
+
+    prompts: list[str] = []
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
+        self.prompts.append(str(messages[-1].content))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def test_an_edit_of_a_forks_task_reaches_the_fork_after_a_resume() -> None:
+    middleware = _escalate(["Llm"], subagents=True)
+    run = _Run([], middleware)
+    run.model = _PromptModel(
+        messages=iter(
+            [
+                _ai(
+                    {
+                        "name": "task",
+                        "args": {
+                            "description": f"check {_FLAG}",
+                            "subagent_type": "reviewer",
+                        },
+                        "id": "task_1",
+                    }
+                ),
+                *[AIMessage(content="done")] * 10,
+            ]
+        )
+    )
+    run.model.prompts = []
+    saver = InMemorySaver()
+
+    def graph() -> Any:
+        """A new graph on the same checkpoints, as a resumed job builds."""
+        built = create_advanced_agent(
+            model=run.model,
+            tools=_tools(run.calls),
+            middleware=middleware[0],
+            subagent_middleware=middleware[1],
+            subagents=cast(
+                Any,
+                [
+                    {
+                        "name": "reviewer",
+                        "description": "reviews",
+                        "mode": "fork",
+                        "system_prompt": "Act as a reviewer.",
+                    }
+                ],
+            ),
+        )
+        built.checkpointer = saver
+        return built
+
+    run.graph = graph()
+    run.start()
+    run.resume(_APPROVE)  # the main agent's call to the fork, as it wrote it
+    (review,) = run.interrupts()
+    shown = json.loads(review.value.data["Inputs"])
+    run.graph = graph()
+    run.resume(_edit_object({"User prompt": "check redacted"}))
+
+    assert shown == {"User prompt": f"check {_FLAG}"}
+    fork_prompt = run.model.prompts[1]
+    assert fork_prompt.endswith("Act as a reviewer.\n\ncheck redacted")
+    assert "prior conversation" in fork_prompt

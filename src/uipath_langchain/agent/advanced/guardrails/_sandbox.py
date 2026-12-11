@@ -10,7 +10,8 @@ resume replays the whole ``eval``.
 The JavaScript can catch a Block, so :class:`SandboxGuardrailLatch` latches it for
 the rest of the ``eval``: no tool, guarded or not, and no ``task()`` starts after
 it, and the run ends once ``eval`` returns, whatever the code did with the error.
-The latch travels in the ``eval``'s own runtime, which the bridge reads.
+The latch travels in the ``eval``'s own runtime, which the bridge reads; every tool
+the sandbox calls is a copy that checks it.
 """
 
 import json
@@ -21,7 +22,6 @@ from typing import Any, cast
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
-from langchain_core.callbacks import BaseCallbackHandler, BaseCallbackManager
 from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
@@ -133,15 +133,15 @@ def _inject_runtime_args(
     tool: BaseTool, args: dict[str, Any], runtime: ToolRuntime, call_id: str
 ) -> dict[str, Any]:
     """Add the injected arguments (``ToolRuntime``, state, store) the bridge would."""
-    from langchain_quickjs._repl import _inject_tool_args_for_ptc
+    from langchain_quickjs._ptc import inject_tool_args
 
-    return _inject_tool_args_for_ptc(tool, args, runtime, call_id)
+    return inject_tool_args(tool, args, runtime, call_id)
 
 
 def _uses_injected_call_id(tool: BaseTool) -> bool:
-    from langchain_quickjs._repl import _tool_uses_injected_tool_call_id
+    from langchain_quickjs._ptc import uses_injected_tool_call_id
 
-    return _tool_uses_injected_tool_call_id(tool)
+    return uses_injected_tool_call_id(tool)
 
 
 def _as_tool_message(
@@ -288,34 +288,46 @@ class _SandboxTask(BaseTool):
         raise _sandbox_error(self.name, "task() runs only in an async eval.")
 
 
-class _RefuseAfterBlock(BaseCallbackHandler):
-    """Refuses any tool the sandbox starts once the ``eval`` latched a Block.
+class _LatchedSandboxTool(BaseTool):
+    """A tool as the sandbox sees it without a guardrail: refused after a Block.
 
-    Inline and first among the handlers, so it raises before a tracer opens a span
-    for a tool that won't run.
+    It opens no run of its own and passes the bridge's call through as it is. It
+    keeps the tool's schema and function, so the bridge injects the same arguments.
     """
 
-    raise_error: bool = True
-    run_inline: bool = True
+    inner: BaseTool
+    func: Any = None
+    coroutine: Any = None
 
-    def __init__(self, scope: _EvalScope) -> None:
-        self.scope = scope
+    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        if (scope := _scope_of(kwargs.get("config"))) is not None:
+            scope.ensure_open(self.name)
+        return await self.inner.arun(tool_input, *args, **kwargs)
 
-    def on_tool_start(
-        self, serialized: dict[str, Any], input_str: str, **kwargs: Any
-    ) -> None:
-        self.scope.ensure_open(str((serialized or {}).get("name", "tool")))
+    def run(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        if (scope := _scope_of(kwargs.get("config"))) is not None:
+            scope.ensure_open(self.name)
+        return self.inner.run(tool_input, *args, **kwargs)
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        raise _sandbox_error(self.name, "Called outside the sandbox bridge.")
 
 
-def _with_refusal(callbacks: Any, handler: BaseCallbackHandler) -> Any:
-    if callbacks is None:
-        return [handler]
-    if isinstance(callbacks, BaseCallbackManager):
-        manager = callbacks.copy()
-        manager.handlers = [handler, *manager.handlers]
-        manager.inheritable_handlers = [handler, *manager.inheritable_handlers]
-        return manager
-    return [handler, *callbacks]
+def latched_sandbox_tool(tool: BaseTool) -> BaseTool:
+    """A copy of ``tool`` that ``eval`` can't start once it latched a Block."""
+    return _LatchedSandboxTool(
+        name=tool.name,
+        description=tool.description,
+        args_schema=tool.args_schema or tool.get_input_schema(),
+        return_direct=tool.return_direct,
+        response_format=tool.response_format,
+        metadata=tool.metadata,
+        tags=tool.tags,
+        extras=tool.extras,
+        inner=tool,
+        func=getattr(tool, "func", None),
+        coroutine=getattr(tool, "coroutine", None),
+    )
 
 
 def guarded_sandbox_tool(
@@ -339,7 +351,6 @@ def _sandbox_runtime(runtime: ToolRuntime, scope: _EvalScope) -> ToolRuntime:
     sandbox_config: RunnableConfig = {
         **config,
         "configurable": {**(config.get("configurable") or {}), _SCOPE_KEY: scope},
-        "callbacks": _with_refusal(config.get("callbacks"), _RefuseAfterBlock(scope)),
     }
     tools = [
         _SandboxTask(
