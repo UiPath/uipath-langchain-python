@@ -1116,7 +1116,7 @@ class _PromptModel(_CountingModel):
         return super()._generate(messages, *args, **kwargs)
 
 
-def test_an_edit_of_a_forks_task_reaches_the_fork_after_its_instructions() -> None:
+def test_an_edit_of_a_forks_task_reaches_the_fork_after_a_resume() -> None:
     middleware = _escalate(["Llm"], subagents=True)
     run = _Run([], middleware)
     run.model = _PromptModel(
@@ -1137,29 +1137,36 @@ def test_an_edit_of_a_forks_task_reaches_the_fork_after_its_instructions() -> No
         )
     )
     run.model.prompts = []
-    run.graph = create_advanced_agent(
-        model=run.model,
-        tools=_tools(run.calls),
-        middleware=middleware[0],
-        subagent_middleware=middleware[1],
-        subagents=cast(
-            Any,
-            [
-                {
-                    "name": "reviewer",
-                    "description": "reviews",
-                    "mode": "fork",
-                    "system_prompt": "Act as a reviewer.",
-                }
-            ],
-        ),
-    )
-    run.graph.checkpointer = InMemorySaver()
+    saver = InMemorySaver()
 
+    def graph() -> Any:
+        """A new graph on the same checkpoints, as a resumed job builds."""
+        built = create_advanced_agent(
+            model=run.model,
+            tools=_tools(run.calls),
+            middleware=middleware[0],
+            subagent_middleware=middleware[1],
+            subagents=cast(
+                Any,
+                [
+                    {
+                        "name": "reviewer",
+                        "description": "reviews",
+                        "mode": "fork",
+                        "system_prompt": "Act as a reviewer.",
+                    }
+                ],
+            ),
+        )
+        built.checkpointer = saver
+        return built
+
+    run.graph = graph()
     run.start()
     run.resume(_APPROVE)  # the main agent's call to the fork, as it wrote it
     (review,) = run.interrupts()
     shown = json.loads(review.value.data["Inputs"])
+    run.graph = graph()
     run.resume(_edit_object({"User prompt": "check redacted"}))
 
     assert shown == {"User prompt": f"check {_FLAG}"}
