@@ -36,7 +36,10 @@ from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
     create_advanced_agent,
 )
-from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
+from uipath_langchain.agent.advanced.guardrails._builder import (
+    _convert_action,
+    _NotInForks,
+)
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
 from uipath_langchain.agent.advanced.job_attachments_middleware import (
     JOB_ATTACHMENTS_STATE_KEY,
@@ -207,10 +210,12 @@ def test_subagents_get_llm_and_tool_scope_only() -> None:
     )
 
     main = sorted(m.name for m in converted.main)
-    subagents = sorted(m.name for m in converted.subagents)
+    hooks = [m for m in converted.subagents if not isinstance(m, _NotInForks)]
+    stand_ins = [m.name for m in converted.subagents if isinstance(m, _NotInForks)]
     assert len(main) == 4
-    assert all(not n.startswith("agent_only") for n in subagents)
-    assert len(subagents) == 2
+    assert all(not m.name.startswith("agent_only") for m in hooks)
+    assert len(hooks) == 2
+    assert sorted(stand_ins) == [n for n in main if n.startswith("agent_only")]
 
 
 def test_duplicate_names_get_distinct_hooks() -> None:
@@ -388,6 +393,47 @@ def test_tool_block_inside_subagent_ends_the_run(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
     )
     assert calls == []
+
+
+_FORK = [{"name": "forked", "description": "forks", "mode": "fork"}]
+
+
+def test_agent_scope_does_not_check_a_forks_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [_task("brief", "forked"), AIMessage(content=f"fork found {_FLAG}")]
+
+    result = _run(
+        [_guardrail("agent", ["Agent"], _BLOCK)],
+        script,
+        _lookup_tool([]),
+        subagents=_FORK,
+    )
+
+    assert result["messages"][-1].content == "done"
+    agent = [text for scope, text in evaluated if scope == "Agent"]
+    assert len(agent) == 2  # the main agent's input and its answer
+    assert all("fork found" not in text for text in agent)
+
+
+def test_agent_scope_still_checks_the_main_agents_answer_after_a_fork(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _task("brief", "forked"),
+        AIMessage(content="clean"),
+        AIMessage(content=f"main says {_FLAG}"),
+    ]
+
+    with pytest.raises(AgentRuntimeError):
+        _run(
+            [_guardrail("agent", ["Agent"], _BLOCK)],
+            script,
+            _lookup_tool([]),
+            subagents=_FORK,
+        )
+
+    assert ("Agent", f"main says {_FLAG}") in evaluated
 
 
 def _word_rule(source: str, path: str, value: str) -> dict[str, Any]:
