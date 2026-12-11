@@ -24,6 +24,7 @@ from typing import Any, Mapping, Protocol
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ....exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from .ontology_retry import call_with_retry
 from .ontology_service_client import (
     OntologyDetailsLike,
     OntologyServiceClient,
@@ -123,8 +124,10 @@ class FilesGroundingSource:
     ) -> Grounding:
         label = ontology_label(details, ontology_id)
         try:
-            schema = await client.get_artifact_by_type_async(
-                ontology_id, self.artifact_type
+            schema = await call_with_retry(
+                lambda: client.get_artifact_by_type_async(
+                    ontology_id, self.artifact_type
+                )
             )
         except Exception as e:
             if getattr(e, "status_code", None) == 404:
@@ -180,7 +183,7 @@ class GraphGroundingSource:
         ontology_id: str,
         details: OntologyDetailsLike,
     ) -> Grounding:
-        graph = await client.get_graph_async(ontology_id)
+        graph = await call_with_retry(lambda: client.get_graph_async(ontology_id))
         objects = graph.get("objects") or []
         if _lacks_properties(objects):
             # The listing carries property counts, not names; without names the model
