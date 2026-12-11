@@ -122,7 +122,11 @@ def build_advanced_agent_guardrails(
         if subagents:
             subagents.append(AgentInputStateMiddleware())
     shared = {m.name for m in subagents}
-    subagents.extend(_NotInForks(m.name) for m in main if m.name not in shared)
+    subagents.extend(
+        _NotInForks(m.name)
+        for m in main
+        if m.name not in shared and not isinstance(m, AgentInputStateMiddleware)
+    )
     return AdvancedAgentGuardrails(
         main=main,
         subagents=subagents,
