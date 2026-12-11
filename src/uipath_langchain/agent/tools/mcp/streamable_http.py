@@ -26,6 +26,7 @@ import httpx2
 from mcp.client.streamable_http import (
     streamable_http_client as sdk_streamable_http_client,
 )
+from mcp.shared._httpx_utils import redirect_note, request_within_origin
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 
 MCP_SESSION_ID = "mcp-session-id"
@@ -210,7 +211,16 @@ async def streamable_http_client(
         ):
             return
         try:
-            await client.delete(url)
+            # Same redirect rule as the SDK's own session DELETE: follow only
+            # within the endpoint's origin, so the session ID and the client's
+            # credentials never reach another host (CVE-2026-116685).
+            response = await request_within_origin(client, "DELETE", url)
+            if response.status_code not in (200, 204, 405):
+                logger.warning(
+                    "Persisted MCP session termination failed: %s%s",
+                    response.status_code,
+                    redirect_note(response),
+                )
         except Exception as error:  # pragma: no cover - best-effort cleanup
             logger.warning("Persisted MCP session termination failed: %s", error)
 
