@@ -227,7 +227,9 @@ def test_a_tool_that_camels_onto_a_workspace_tool_is_withheld(name: str) -> None
 
 def test_persistence_modes_match_upstream() -> None:
     """Our mirrored literal must stay equal to the one it stands in for."""
-    from langchain_quickjs.middleware import PersistenceMode as UpstreamMode
+    from langchain_quickjs.middleware import (  # type: ignore[attr-defined]
+        PersistenceMode as UpstreamMode,
+    )
 
     assert set(get_args(PersistenceMode)) == set(get_args(UpstreamMode))
 
@@ -1031,3 +1033,30 @@ def test_sandbox_has_no_ambient_capability(tmp_path: Path) -> None:
     """No network, no module loader, no process: the guest starts with nothing."""
     code = "[typeof fetch, typeof require, typeof process].join(',')"
     assert "undefined,undefined,undefined" in _run_js(code, tmp_path)
+
+
+def test_file_tool_copies_are_kept_only_for_the_tools_last_offered() -> None:
+    from uipath_langchain.agent.advanced.code_interpreter import _PtcCopies
+
+    class _Request:
+        def __init__(self, tools: list[Any]) -> None:
+            self.tools = tools
+
+        def override(self, **kw: Any) -> "_Request":
+            return _Request(kw["tools"])
+
+    swap = _PtcCopies({}, lambda tool: tool.model_copy(update={"description": "c"}))
+    grep = StructuredTool.from_function(
+        func=lambda pattern: "", name="grep", description="grep"
+    )
+
+    for turn in range(5):
+        fresh = grep.model_copy(update={"description": f"turn {turn}"})
+        swapped, token = swap.swap_in(cast(Any, _Request([fresh])))
+        swap.reset(token)
+        assert cast(BaseTool, swapped.tools[0]).description == "c"
+    same, _ = swap.swap_in(cast(Any, _Request([grep])))
+    again, _ = swap.swap_in(cast(Any, _Request([grep])))
+
+    assert again.tools[0] is same.tools[0]
+    assert len(swap._file_copies) == 1
