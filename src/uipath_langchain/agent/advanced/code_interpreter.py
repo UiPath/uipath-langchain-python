@@ -244,9 +244,9 @@ def build_code_interpreter_middleware(
         timeout: Per-eval wall clock in seconds.
         exclude_from_ptc: Tool names not to expose in the REPL, though the agent
             has them.
-        ptc_tool_wrapper: Maps each exposed tool to the object the REPL calls,
-            on each turn the tool is offered; a tool returned unchanged is
-            called as it is.
+        ptc_tool_wrapper: Maps each exposed tool, the file tools included, to the
+            object the REPL calls, on each turn the tool is offered; a tool
+            returned unchanged is called as it is.
         subagents_can_suspend: Whether something other than a tool, such as
             subagent middleware, can suspend a subagent; withholds ``task()``.
 
@@ -288,9 +288,9 @@ def build_code_interpreter_middleware(
         timeout=timeout,
     )
     _append_single_in_flight_note(middleware)
-    if not copies:
+    if ptc_tool_wrapper is None:
         return [middleware, EvalWarmUpMiddleware()]
-    swap = _PtcCopies(copies)
+    swap = _PtcCopies(copies, ptc_tool_wrapper)
     return [_SwapIn(swap), middleware, _SwapOut(swap), EvalWarmUpMiddleware()]
 
 
@@ -298,19 +298,35 @@ class _PtcCopies:
     """The copies the REPL calls in place of the offered tools, and what they replaced.
 
     A tool with argument bindings is offered as a wrapper that applies them; the
-    copy goes inside it, so the copy sees the bound values the tool receives.
+    copy goes inside it, so the copy sees the bound values the tool receives. The
+    file tools, which the agent adds on its own, are wrapped when first offered.
     """
 
-    def __init__(self, copies: Mapping[str, BaseTool]) -> None:
+    def __init__(
+        self,
+        copies: Mapping[str, BaseTool],
+        wrapper: Callable[[BaseTool], BaseTool],
+    ) -> None:
         self._copies = dict(copies)
+        self._wrapper = wrapper
+        self._file_copies: dict[int, tuple[BaseTool, BaseTool]] = {}
         self._replaced: ContextVar[dict[int, tuple[BaseTool, Any]] | None] = ContextVar(
             f"uipath_ptc_replaced_{id(self)}", default=None
         )
 
+    def _file_copy_of(self, tool: Any) -> Any:
+        if not isinstance(tool, BaseTool) or tool.name not in PTC_FILESYSTEM_TOOLS:
+            return tool
+        cached = self._file_copies.get(id(tool))
+        if cached is None or cached[0] is not tool:
+            cached = (tool, self._wrapper(tool))
+            self._file_copies[id(tool)] = cached
+        return cached[1]
+
     def _copy_of(self, tool: Any) -> Any:
         copy = self._copies.get(getattr(tool, "name", ""))
         if copy is None:
-            return tool
+            return self._file_copy_of(tool)
         if isinstance(tool, ToolWithBoundArguments):
             return tool.with_original(copy)
         return copy

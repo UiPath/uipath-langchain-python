@@ -227,7 +227,9 @@ def test_a_tool_that_camels_onto_a_workspace_tool_is_withheld(name: str) -> None
 
 def test_persistence_modes_match_upstream() -> None:
     """Our mirrored literal must stay equal to the one it stands in for."""
-    from langchain_quickjs.middleware import PersistenceMode as UpstreamMode
+    from langchain_quickjs.middleware import (  # type: ignore[attr-defined]
+        PersistenceMode as UpstreamMode,
+    )
 
     assert set(get_args(PersistenceMode)) == set(get_args(UpstreamMode))
 

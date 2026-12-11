@@ -41,6 +41,8 @@ from uipath_langchain.agent.advanced.guardrails._sandbox import (
     _SCOPE_KEY,
     _chain,
     _EvalScope,
+    _GuardedSandboxTool,
+    _LatchedSandboxTool,
     _tool_hooks,
     guarded_sandbox_tool,
 )
@@ -321,11 +323,14 @@ async def test_every_checked_tool_is_wrapped_or_kept_out(
         evaluated.clear()
         await _direct_call(converted.main, tool)
         checked = any(scope == "Tool" for scope, _ in evaluated)
-        wrapped = converted.sandbox_tool(tool) is not tool
+        copy = converted.sandbox_tool(tool)
+        wrapped = isinstance(copy, _GuardedSandboxTool)
         kept_out = sanitize_tool_name(tool.name) in converted.escalated_tools
         assert checked == (wrapped or kept_out), tool.name
         assert not (wrapped and kept_out), tool.name
         assert checked == (tool.name != "other"), tool.name
+        if not wrapped:
+            assert isinstance(copy, _LatchedSandboxTool), tool.name
 
 
 async def test_escalated_tool_cannot_be_called_from_eval(
@@ -638,6 +643,30 @@ async def test_tool_runtime_reaches_the_tool_through_the_copy(
     assert _SCOPE_KEY in seen[0].config["configurable"]
 
 
+async def test_tool_runtime_reaches_an_unchecked_tool_through_its_copy(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    seen: list[ToolRuntime] = []
+
+    async def other(query: str, runtime: ToolRuntime) -> str:
+        seen.append(runtime)
+        return "ok"
+
+    tool = StructuredTool.from_function(
+        coroutine=other, name="other", description="Something else."
+    )
+    await _arun_eval(
+        [_tool_guardrail("block", _BLOCK)],
+        [_eval('await tools.other({ query: "weather" })')],
+        [_lookup_tool([]), tool],
+        tmp_path,
+    )
+
+    assert len(seen) == 1
+    assert (seen[0].tool_call_id or "").startswith("ptc_other")
+    assert seen[0].state["messages"]
+
+
 async def test_copy_outside_an_eval_refuses_to_run() -> None:
     calls: list[str] = []
     copy = guarded_sandbox_tool(_lookup_tool(calls), [])
@@ -843,15 +872,12 @@ async def test_latched_guardrail_error_keeps_its_cause(
 
 
 def test_private_upstream_bridge_helpers_still_resolve() -> None:
-    """Pins the private ``langchain_quickjs._repl`` helpers the guarded copy calls."""
-    from langchain_quickjs._repl import (
-        _inject_tool_args_for_ptc,
-        _tool_uses_injected_tool_call_id,
-    )
+    """Pins the private ``langchain_quickjs._ptc`` helpers the guarded copy calls."""
+    from langchain_quickjs._ptc import inject_tool_args, uses_injected_tool_call_id
 
     tool = _lookup_tool([])
-    assert _inject_tool_args_for_ptc(tool, {"query": "q"}, None, "c1") == {"query": "q"}
-    assert not _tool_uses_injected_tool_call_id(tool)
+    assert inject_tool_args(tool, {"query": "q"}, None, "c1") == {"query": "q"}
+    assert not uses_injected_tool_call_id(tool)
 
 
 def test_static_args_between_the_copies_and_the_interpreter_is_rejected() -> None:
@@ -896,3 +922,59 @@ def test_sync_run_with_a_checked_tool_fails_before_eval(
         graph.invoke(message)
     assert calls == []
     assert evaluated == []
+
+
+class _Parents(BaseCallbackHandler):
+    """Records each run's parent and the kind of run it is."""
+
+    def __init__(self) -> None:
+        self.runs: dict[UUID, tuple[str, UUID | None]] = {}
+
+    def on_tool_start(
+        self, serialized: dict[str, Any], input_str: str, *, run_id: UUID, **kw: Any
+    ) -> None:
+        self.runs[run_id] = (f"tool:{serialized['name']}", kw.get("parent_run_id"))
+
+    def on_chat_model_start(
+        self, serialized: dict[str, Any], messages: Any, *, run_id: UUID, **kw: Any
+    ) -> None:
+        self.runs[run_id] = ("model", kw.get("parent_run_id"))
+
+    def on_chain_start(
+        self, serialized: Any, inputs: Any, *, run_id: UUID, **kw: Any
+    ) -> None:
+        self.runs[run_id] = ("chain", kw.get("parent_run_id"))
+
+    def ancestors(self, run_id: UUID) -> list[str]:
+        kinds: list[str] = []
+        parent = self.runs[run_id][1]
+        while parent is not None and parent in self.runs:
+            kinds.append(self.runs[parent][0])
+            parent = self.runs[parent][1]
+        return kinds
+
+
+async def test_a_subagent_from_eval_runs_under_the_eval_call(
+    evaluated: list[tuple[str, str]], tmp_path: Path
+) -> None:
+    parents = _Parents()
+    subagent_call = AIMessage(
+        content="",
+        tool_calls=[{"name": "lookup", "args": {"query": "q"}, "id": "s1"}],
+    )
+
+    await _arun_eval(
+        [_tool_guardrail("log", _LOG)],
+        [_eval(_TASK), subagent_call],
+        [_lookup_tool([])],
+        tmp_path,
+        callbacks=[parents],
+    )
+
+    subagent_lookups = [
+        run_id
+        for run_id, (kind, _) in parents.runs.items()
+        if kind == "tool:lookup" and "tool:task" in parents.ancestors(run_id)
+    ]
+    assert subagent_lookups
+    assert all("tool:eval" in parents.ancestors(run_id) for run_id in subagent_lookups)
