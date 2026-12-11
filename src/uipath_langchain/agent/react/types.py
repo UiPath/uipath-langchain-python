@@ -78,6 +78,7 @@ class AgentGraphNode(StrEnum):
     VERIFY_OUTPUT_FILES = "verify-output-files"
     TERMINATE = "terminate"
     UNKNOWN_TOOL = "unknown tool"
+    DEFER_CONTROL_TOOL = "defer control tool"
     GUARDED_TERMINATE = "guarded-terminate"
     MEMORY_RECALL = "memory_recall"
 

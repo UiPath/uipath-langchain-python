@@ -26,6 +26,7 @@ from ..tools.structured_tool_with_output_type import StructuredToolWithOutputTyp
 from .conversational_output_node import (
     create_conversational_output_node,
 )
+from .defer_control_tool_node import defer_control_tool_node
 from .guardrails.guardrails_subgraph import (
     create_agent_init_guardrails_subgraph,
     create_agent_terminate_guardrails_subgraph,
@@ -102,13 +103,18 @@ def create_agent(
         [] if config.is_conversational else create_flow_control_tools(output_schema)
     )
     llm_tools: list[BaseTool] = [*agent_tools, *flow_control_tools]
-    if any(tool.name == AgentGraphNode.UNKNOWN_TOOL.value for tool in llm_tools):
+    reserved_names = {AgentGraphNode.UNKNOWN_TOOL.value}
+    if not config.is_conversational:
+        reserved_names.add(AgentGraphNode.DEFER_CONTROL_TOOL.value)
+    for tool in llm_tools:
+        if tool.name not in reserved_names:
+            continue
         raise AgentStartupError(
             code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
             title="Reserved tool name",
             detail=(
-                f"A tool cannot be named '{AgentGraphNode.UNKNOWN_TOOL.value}'. "
-                "The name is reserved for the node that answers calls to unknown tools."
+                f"A tool cannot be named '{tool.name}'. "
+                "The name is reserved for an internal agent node."
             ),
             category=UiPathErrorCategory.USER,
         )
@@ -256,8 +262,10 @@ def create_agent(
             tool_names=llm_tool_names,
         )
     else:
+        builder.add_node(AgentGraphNode.DEFER_CONTROL_TOOL, defer_control_tool_node)
         target_node_names = [
             AgentGraphNode.AGENT,
+            AgentGraphNode.DEFER_CONTROL_TOOL,
             *tool_node_names,
             AgentGraphNode.UNKNOWN_TOOL,
             AgentGraphNode.TERMINATE,
@@ -278,6 +286,11 @@ def create_agent(
 
     if config.is_conversational:
         target_node_names.append(AgentGraphNode.AGENT)
+
+    if not config.is_conversational:
+        builder.add_conditional_edges(
+            AgentGraphNode.DEFER_CONTROL_TOOL, route_agent, target_node_names
+        )
 
     for node_name in [*tool_node_names, AgentGraphNode.UNKNOWN_TOOL]:
         builder.add_conditional_edges(node_name, route_agent, target_node_names)
