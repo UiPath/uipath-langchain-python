@@ -205,15 +205,15 @@ def get_message_content(msg: AnyMessage) -> str:
 
 def _tool_selector_candidates(
     name: str, registered_names: Collection[str]
-) -> tuple[str, ...]:
+) -> list[str]:
     """Resolve an exact identity or the normalized forms of a display selector."""
     if name in registered_names:
-        return (name,)
+        return [name]
     model_name = sanitize_tool_name(name)
     legacy_name = sanitize_tool_name(name, is_fragment=True)
     if legacy_name != model_name and legacy_name in registered_names:
-        return legacy_name, model_name
-    return (model_name,)
+        return [legacy_name, model_name]
+    return [model_name]
 
 
 def _sanitize_selector_tool_names(selector, tool_names: Collection[str] = ()):

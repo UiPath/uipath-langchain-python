@@ -749,7 +749,8 @@ def test_legacy_tool_is_checked_when_selected_by_display_name(
     with pytest.raises(AgentRuntimeError):
         _run([guardrail], [call], tool)
 
-    assert evaluated and evaluated[0][0] == GuardrailScope.TOOL
+    assert evaluated
+    assert evaluated[0][0] == GuardrailScope.TOOL
     assert calls == []
 
 

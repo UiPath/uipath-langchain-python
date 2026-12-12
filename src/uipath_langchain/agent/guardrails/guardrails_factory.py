@@ -293,6 +293,26 @@ def _create_boolean_rule_func(
             )
 
 
+def _find_guardrail_tool(match_name: str, tools: list[BaseTool]) -> BaseTool | None:
+    matching_tool = next((tool for tool in tools if tool.name == match_name), None)
+    if matching_tool is not None:
+        return matching_tool
+
+    candidates = _tool_selector_candidates(match_name, {tool.name for tool in tools})
+    return next(
+        (
+            tool
+            for tool in tools
+            if tool.name in candidates
+            or (
+                isinstance(tool.metadata, dict)
+                and tool.metadata.get("display_name") == match_name
+            )
+        ),
+        None,
+    )
+
+
 def _compute_field_sources_for_guardrail(
     guardrail: AgentCustomGuardrail,
     tools: list[BaseTool],
@@ -323,21 +343,7 @@ def _compute_field_sources_for_guardrail(
         and len(guardrail.selector.match_names) > 0
     ):
         match_name = guardrail.selector.match_names[0]
-        matching_tool = next((t for t in tools if t.name == match_name), None)
-        if matching_tool is None:
-            candidates = _tool_selector_candidates(match_name, {t.name for t in tools})
-            matching_tool = next(
-                (
-                    t
-                    for t in tools
-                    if t.name in candidates
-                    or (
-                        isinstance(t.metadata, dict)
-                        and t.metadata.get("display_name") == match_name
-                    )
-                ),
-                None,
-            )
+        matching_tool = _find_guardrail_tool(match_name, tools)
 
         if matching_tool:
             has_input = _tool_has_input_schema(matching_tool)
