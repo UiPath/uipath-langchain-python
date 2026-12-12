@@ -226,8 +226,10 @@ def test_renamed_connector_collision_is_rejected_at_startup(
     ]
     model = _StubChatGemini.model_construct(model="gemini-2.5-flash")
 
+    messages = [SystemMessage(content="Use Salesforce.")]
+
     with pytest.raises(AgentStartupError) as exc_info:
-        create_agent(model, tools, [SystemMessage(content="Use Salesforce.")])
+        create_agent(model, tools, messages)
 
     assert exc_info.value.error_info.code == AgentStartupError.full_code(
         AgentStartupErrorCode.INVALID_TOOL_CONFIG
