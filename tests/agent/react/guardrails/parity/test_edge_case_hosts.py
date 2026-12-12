@@ -1,5 +1,6 @@
-"""Edge cases on both guardrail paths that need their own agent or service setup."""
+"""Edge cases that need their own agent or service setup."""
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -19,7 +20,6 @@ from ._harness import (
     failed,
     finish,
     log,
-    observation_diff,
     passed,
     review,
     run_scenario,
@@ -29,16 +29,11 @@ from ._harness import (
 _ONE = (answer(call(LOOKUP, {"name": "Ada"}, "c1")), finish())
 
 
-async def _both(scenario: Scenario) -> None:
-    legacy = await run_scenario("legacy", scenario)
-    middleware = await run_scenario("middleware", scenario)
-    print("\nLEGACY error:", legacy.error, "\nMW error:", middleware.error)
-    print("LEGACY tasks:", legacy.tasks)
-    assert legacy == middleware, observation_diff(legacy, middleware)
+Golden = Callable[[Any], None]
 
 
 @pytest.mark.parametrize("kind", ["AssetUserEmail", "AssetGroupName"])
-async def test_asset_recipient(monkeypatch: Any, kind: str) -> None:
+async def test_asset_recipient(monkeypatch: Any, kind: str, golden: Golden) -> None:
     calls: list[Any] = []
 
     async def fake(name: str, folder: str | None) -> str:
@@ -48,54 +43,58 @@ async def test_asset_recipient(monkeypatch: Any, kind: str) -> None:
     monkeypatch.setattr(
         "uipath_langchain.agent.tools.escalation_recipient._resolve_asset", fake
     )
-    await _both(
-        Scenario(
-            name="asset",
-            guardrails=(
-                validator(
-                    "PII",
-                    ["Tool"],
-                    escalate(
-                        {"type": kind, "assetName": "Rev", "folderPath": "/Shared"}
+    golden(
+        await run_scenario(
+            Scenario(
+                name="asset",
+                guardrails=(
+                    validator(
+                        "PII",
+                        ["Tool"],
+                        escalate(
+                            {"type": kind, "assetName": "Rev", "folderPath": "/Shared"}
+                        ),
+                        tools=[LOOKUP],
                     ),
-                    tools=[LOOKUP],
                 ),
-            ),
-            answers=_ONE,
-            verdicts={"PII": (failed("Ada"),)},
-            reviews=(review(),),
+                answers=_ONE,
+                verdicts={"PII": (failed("Ada"),)},
+                reviews=(review(),),
+            )
         )
     )
-    print("asset calls", calls)
+    assert calls == [("Rev", None)]
 
 
-async def test_asset_recipient_fails(monkeypatch: Any) -> None:
+async def test_asset_recipient_fails(monkeypatch: Any, golden: Golden) -> None:
     async def fake(name: str, folder: str | None) -> str:
         raise ValueError("Failed to resolve asset 'Rev'")
 
     monkeypatch.setattr(
         "uipath_langchain.agent.tools.escalation_recipient._resolve_asset", fake
     )
-    await _both(
-        Scenario(
-            name="asset_fail",
-            guardrails=(
-                validator(
-                    "PII",
-                    ["Tool"],
-                    escalate(
-                        {
-                            "type": "AssetUserEmail",
-                            "assetName": "Rev",
-                            "folderPath": "/Shared",
-                        }
+    golden(
+        await run_scenario(
+            Scenario(
+                name="asset_fail",
+                guardrails=(
+                    validator(
+                        "PII",
+                        ["Tool"],
+                        escalate(
+                            {
+                                "type": "AssetUserEmail",
+                                "assetName": "Rev",
+                                "folderPath": "/Shared",
+                            }
+                        ),
+                        tools=[LOOKUP],
                     ),
-                    tools=[LOOKUP],
                 ),
-            ),
-            answers=_ONE,
-            verdicts={"PII": (failed("Ada"),)},
-            reviews=(review(),),
+                answers=_ONE,
+                verdicts={"PII": (failed("Ada"),)},
+                reviews=(review(),),
+            )
         )
     )
 
@@ -108,7 +107,9 @@ async def test_asset_recipient_fails(monkeypatch: Any) -> None:
     ],
     ids=["log", "escalate"],
 )
-async def test_no_input_schema(monkeypatch: Any, guardrail: Any) -> None:
+async def test_no_input_schema(
+    monkeypatch: Any, guardrail: Any, golden: Golden
+) -> None:
     original = create_agent
 
     def no_schema(*args: Any, **kwargs: Any) -> Any:
@@ -116,19 +117,21 @@ async def test_no_input_schema(monkeypatch: Any, guardrail: Any) -> None:
         return original(*args, **kwargs)
 
     monkeypatch.setattr(_harness, "create_agent", no_schema)
-    await _both(
-        Scenario(
-            name="no_schema",
-            guardrails=(guardrail,),
-            answers=_ONE,
-            prompt="Find Ada.",
-            verdicts={"PII": (failed("a"), failed("b"), failed("c"), failed("d"))},
-            reviews=tuple(review() for _ in range(8)),
+    golden(
+        await run_scenario(
+            Scenario(
+                name="no_schema",
+                guardrails=(guardrail,),
+                answers=_ONE,
+                prompt="Find Ada.",
+                verdicts={"PII": (failed("a"), failed("b"), failed("c"), failed("d"))},
+                reviews=tuple(review() for _ in range(8)),
+            )
         )
     )
 
 
-async def test_mcp_display_name(monkeypatch: Any) -> None:
+async def test_mcp_display_name(monkeypatch: Any, golden: Golden) -> None:
     original = _harness._tools
 
     def tools(outputs: Any, calls: Any) -> Any:
@@ -139,15 +142,17 @@ async def test_mcp_display_name(monkeypatch: Any) -> None:
         return built
 
     monkeypatch.setattr(_harness, "_tools", tools)
-    await _both(
-        Scenario(
-            name="mcp_display",
-            guardrails=(
-                validator("PII", ["Tool"], escalate(), tools=["Customer Lookup"]),
-            ),
-            answers=_ONE,
-            verdicts={"PII": (failed("Ada"), failed("out"))},
-            reviews=(review(), review()),
+    golden(
+        await run_scenario(
+            Scenario(
+                name="mcp_display",
+                guardrails=(
+                    validator("PII", ["Tool"], escalate(), tools=["Customer Lookup"]),
+                ),
+                answers=_ONE,
+                verdicts={"PII": (failed("Ada"), failed("out"))},
+                reviews=(review(), review()),
+            )
         )
     )
 
@@ -155,7 +160,9 @@ async def test_mcp_display_name(monkeypatch: Any) -> None:
 @pytest.mark.parametrize(
     "action", [log(), block(), escalate()], ids=["log", "block", "esc"]
 )
-async def test_tool_returns_command_with_tool_message(action: Any) -> None:
+async def test_tool_returns_command_with_tool_message(
+    action: Any, golden: Golden
+) -> None:
     out: Command[Any] = Command(
         update={
             "messages": [
@@ -163,14 +170,16 @@ async def test_tool_returns_command_with_tool_message(action: Any) -> None:
             ]
         }
     )
-    await _both(
-        Scenario(
-            name="command_output",
-            guardrails=(validator("PII", ["Tool"], action, tools=[LOOKUP]),),
-            answers=_ONE,
-            tool_outputs={LOOKUP: (out,)},
-            verdicts={"PII": (passed(), failed("Ada"))},
-            reviews=(review(reviewed_outputs='{"name": "Grace"}'),),
+    golden(
+        await run_scenario(
+            Scenario(
+                name="command_output",
+                guardrails=(validator("PII", ["Tool"], action, tools=[LOOKUP]),),
+                answers=_ONE,
+                tool_outputs={LOOKUP: (out,)},
+                verdicts={"PII": (passed(), failed("Ada"))},
+                reviews=(review(reviewed_outputs='{"name": "Grace"}'),),
+            )
         )
     )
 
@@ -227,19 +236,25 @@ _READ_CV = answer(
         ),
     ],
 )
-async def test_files_escalate_edits(name, scopes, tools, verdicts, edit) -> None:
-    await _both(
-        Scenario(
-            name=f"probe_files_esc_{name}",
-            guardrails=(
-                validator(
-                    "Files", scopes, escalate(), tools=tools, detection_scope="Both"
+async def test_files_escalate_edits(
+    name, scopes, tools, verdicts, edit, golden: Golden
+) -> None:
+    golden(
+        await run_scenario(
+            Scenario(
+                name=f"probe_files_esc_{name}",
+                guardrails=(
+                    validator(
+                        "Files", scopes, escalate(), tools=tools, detection_scope="Both"
+                    ),
                 ),
-            ),
-            answers=(_READ_CV, finish(f'{{"ID": "{CV_ID}"}}')),
-            agent_input=_WITH_CV,
-            tool_outputs={FILES: (f'{{"file": {{"ID": "{CV_ID}"}}, "text": "x"}}',)},
-            verdicts={"Files": verdicts},
-            reviews=(review(**edit), review(), review()),
+                answers=(_READ_CV, finish(f'{{"ID": "{CV_ID}"}}')),
+                agent_input=_WITH_CV,
+                tool_outputs={
+                    FILES: (f'{{"file": {{"ID": "{CV_ID}"}}, "text": "x"}}',)
+                },
+                verdicts={"Files": verdicts},
+                reviews=(review(**edit), review(), review()),
+            )
         )
     )

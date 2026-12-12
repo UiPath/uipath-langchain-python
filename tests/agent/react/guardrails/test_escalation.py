@@ -20,8 +20,6 @@ from uipath.platform.common import UiPathConfig, WaitEscalation
 from uipath.platform.guardrails import GuardrailScope
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.guardrails import build_guardrails_with_actions
-from uipath_langchain.agent.guardrails.types import ExecutionStage
 from uipath_langchain.agent.react.guardrails import _host
 from uipath_langchain.agent.react.guardrails._actions import Guard, node_name
 from uipath_langchain.agent.react.guardrails._builder import (
@@ -30,6 +28,7 @@ from uipath_langchain.agent.react.guardrails._builder import (
 from uipath_langchain.agent.react.guardrails._escalation import (
     LowCodeEscalateAction,
 )
+from uipath_langchain.agent.react.guardrails._execution_stage import ExecutionStage
 from uipath_langchain.guardrails._reviews import (
     GuardrailReview,
     GuardrailReviewOutcome,
@@ -200,25 +199,9 @@ def test_the_two_nodes_have_the_old_names(
     scope: GuardrailScope, stage: ExecutionStage
 ) -> None:
     guard, action = _guard(scope, stage)
-    definition = parsed(
-        validator(
-            "PII",
-            [SCOPES[scope]],
-            escalate(),
-            tools=[LOOKUP] if scope == GuardrailScope.TOOL else None,
-        )
-    )
-    ((old_guardrail, old_action),) = build_guardrails_with_actions(definition, tools())
+    wait = f"{scope.name}_{stage.name}_pii_hitl".lower()
 
-    old = old_action.action_node(
-        guardrail=old_guardrail,
-        scope=scope,
-        execution_stage=stage,
-        guarded_component_name=guard.guarded_node,
-    )
-
-    assert isinstance(old, list)
-    assert [name for name, _ in action.nodes(guard)] == [name for name, _ in old]
+    assert [name for name, _ in action.nodes(guard)] == [f"{wait}_create_task", wait]
 
 
 def test_the_action_is_built_from_the_old_fields() -> None:
@@ -442,7 +425,7 @@ async def test_anything_but_approve_ends_the_run_with_the_old_rejection(
 async def test_a_suspended_run_evaluates_once_and_creates_one_task() -> None:
     scenario = next(s for s in SCENARIOS if s.name == "escalate_tool_input_approve")
 
-    observation = await run_scenario("middleware", scenario)
+    observation = await run_scenario(scenario)
 
     assert observation.error is None
     assert [r["input"] for r in observation.requests] == [

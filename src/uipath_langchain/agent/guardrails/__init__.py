@@ -1,5 +1,2 @@
-from .guardrails_factory import build_guardrails_with_actions
-
-__all__ = [
-    "build_guardrails_with_actions",
-]
+"""Import paths kept for code outside this package; the low-code guardrails live in
+``uipath_langchain.agent.react.guardrails``."""

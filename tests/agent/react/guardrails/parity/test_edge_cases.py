@@ -1,4 +1,7 @@
-"""Edge cases on both guardrail paths: errors, reviewer edits, names, order."""
+"""Edge cases: errors, reviewer edits, names, order."""
+
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -16,7 +19,6 @@ from ._harness import (
     finish,
     http_error,
     log,
-    observation_diff,
     passed,
     review,
     run_scenario,
@@ -215,8 +217,5 @@ PROBES = [
 
 
 @pytest.mark.parametrize("scenario", PROBES, ids=str)
-async def test_probe(scenario: Scenario) -> None:
-    legacy = await run_scenario("legacy", scenario)
-    middleware = await run_scenario("middleware", scenario)
-    print("\nLEGACY error:", legacy.error, "\nMW error:", middleware.error)
-    assert legacy == middleware, observation_diff(legacy, middleware)
+async def test_probe(scenario: Scenario, golden: Callable[[Any], None]) -> None:
+    golden(await run_scenario(scenario))

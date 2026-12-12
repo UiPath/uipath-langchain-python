@@ -47,7 +47,7 @@ def observer() -> Iterator[_Observer]:
 
 
 async def test_a_log_is_told_after_its_check(observer: _Observer) -> None:
-    await run_scenario("middleware", _BY_NAME["agent_input_log_violation"])
+    await run_scenario(_BY_NAME["agent_input_log_violation"])
 
     assert observer.told == [
         ("check", "AGENT PRE", "failed"),
@@ -64,7 +64,7 @@ async def test_a_log_is_told_after_its_check(observer: _Observer) -> None:
 
 
 async def test_a_block_is_told_as_raised_with_the_tool(observer: _Observer) -> None:
-    await run_scenario("middleware", _BY_NAME["tool_input_block_violation"])
+    await run_scenario(_BY_NAME["tool_input_block_violation"])
 
     assert observer.told == [
         ("check", "TOOL PRE", "failed"),
@@ -75,7 +75,7 @@ async def test_a_block_is_told_as_raised_with_the_tool(observer: _Observer) -> N
 
 
 async def test_a_custom_rule_with_filter_is_told(observer: _Observer) -> None:
-    await run_scenario("middleware", _BY_NAME["rule_tool_input_filter"])
+    await run_scenario(_BY_NAME["rule_tool_input_filter"])
 
     assert observer.told == [
         ("check", "TOOL PRE", "failed"),
@@ -90,7 +90,7 @@ async def test_a_custom_rule_with_filter_is_told(observer: _Observer) -> None:
 async def test_an_approved_review_is_told_once_with_the_reviewer(
     observer: _Observer,
 ) -> None:
-    await run_scenario("middleware", _BY_NAME["escalate_tool_input_approve_edit"])
+    await run_scenario(_BY_NAME["escalate_tool_input_approve_edit"])
 
     assert observer.told == [
         ("check", "TOOL PRE", "failed"),
@@ -105,7 +105,7 @@ async def test_an_approved_review_is_told_once_with_the_reviewer(
 
 
 async def test_a_rejected_review_is_told_with_its_error(observer: _Observer) -> None:
-    await run_scenario("middleware", _BY_NAME["escalate_agent_input_reject_reason"])
+    await run_scenario(_BY_NAME["escalate_agent_input_reject_reason"])
 
     assert observer.told == [
         ("check", "AGENT PRE", "failed"),
@@ -115,19 +115,13 @@ async def test_a_rejected_review_is_told_with_its_error(observer: _Observer) -> 
     assert observer.actions[1].error is not None
 
 
-async def test_the_old_path_tells_nothing(observer: _Observer) -> None:
-    await run_scenario("legacy", _BY_NAME["agent_input_log_violation"])
-
-    assert observer.told == []
-
-
 @pytest.mark.parametrize(
     "name, where", [("service_http_500", "TOOL PRE"), ("service_timeout", "LLM PRE")]
 )
 async def test_a_check_the_service_fails_is_told_once_as_errored(
     observer: _Observer, name: str, where: str
 ) -> None:
-    await run_scenario("middleware", _BY_NAME[name])
+    await run_scenario(_BY_NAME[name])
 
     assert observer.told == [("check", where, "errored")]
     assert observer.checks[0].error is not None
@@ -141,7 +135,7 @@ async def test_a_create_step_that_raises_is_told_as_the_escalate_raising(
         _BY_NAME["escalate_argument_recipient"], agent_input={"task": "Find Ada."}
     )
 
-    await run_scenario("middleware", scenario)
+    await run_scenario(scenario)
 
     assert observer.told == [
         ("check", "AGENT PRE", "failed"),
@@ -153,7 +147,7 @@ async def test_a_create_step_that_raises_is_told_as_the_escalate_raising(
 async def test_an_approved_edit_that_cannot_be_applied_is_told_as_rejected(
     observer: _Observer,
 ) -> None:
-    await run_scenario("middleware", _BY_NAME["escalate_llm_output_edit_empty"])
+    await run_scenario(_BY_NAME["escalate_llm_output_edit_empty"])
 
     assert observer.told[-2:] == [
         ("Escalate", "LLM POST", "paused"),

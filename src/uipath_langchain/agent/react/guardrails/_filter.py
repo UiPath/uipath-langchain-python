@@ -13,13 +13,10 @@ from uipath.core.guardrails import (
 from uipath.platform.guardrails import GuardrailScope
 
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
-from uipath_langchain.agent.guardrails.actions.filter_action import (
-    FilterResult,
-    _filter_tool_fields,
-)
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
 
 from ._actions import Guard, GuardNode, LowCodeAction
+from ._filter_fields import FilterResult, _filter_tool_fields
 
 
 @dataclass

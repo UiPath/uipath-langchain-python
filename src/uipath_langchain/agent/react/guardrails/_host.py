@@ -1,8 +1,8 @@
 """The low-code agent's guard subgraphs, with the shared guardrail logic in their nodes.
 
-Each function returns what its ``guardrails_subgraph`` counterpart returns: the
-plain node when no guardrail applies, else a subgraph with the same node names,
-order and routes. A check node evaluates and saves a failed verdict; the action
+Each function returns what its counterpart in the removed ``guardrails_subgraph``
+returned: the plain node when no guardrail applies, else a subgraph with the same
+node names, order and routes. A check node evaluates and saves a failed verdict; the action
 nodes act on it, so a resume replays only the node that waits.
 """
 
@@ -23,20 +23,6 @@ from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 
 from uipath_langchain.agent.attachments.job_attachments import files_sent_key
 from uipath_langchain.agent.exceptions import AgentRuntimeError
-from uipath_langchain.agent.guardrails.guardrail_nodes import (
-    _NOTHING_TO_CHECK,
-    AttachmentSource,
-    _resolve_attachments,
-)
-from uipath_langchain.agent.guardrails.types import ExecutionStage
-from uipath_langchain.agent.guardrails.utils import (
-    _extract_tool_output_data,
-    _extract_tools_args_from_message,
-    _tool_call_field,
-    current_tool_call_args,
-    get_message_content,
-    llm_payload,
-)
 from uipath_langchain.agent.messages.guardrail_payloads import (
     NO_TEXT_PLACEHOLDER,
     payload_text,
@@ -58,8 +44,18 @@ from uipath_langchain.guardrails.middlewares._grouping import (
 from uipath_langchain.guardrails.middlewares._verdicts import _merge_output_actions
 
 from ._actions import Guard, node_name
+from ._attachment_refs import AttachmentSource, _resolve_attachments
 from ._builder import EVALUATION_LOGGER, ReactAgentGuardrails, ReactGuardrail
-from .guardrails_subgraph import runs_at_stage
+from ._execution_stage import ExecutionStage, runs_at_stage
+from ._payloads import (
+    _extract_tool_output_data,
+    _extract_tools_args_from_message,
+    _tool_call_field,
+    current_tool_call_args,
+    get_message_content,
+    llm_payload,
+)
+from ._verdict_details import _NOTHING_TO_CHECK
 
 _check_logger = logging.getLogger(EVALUATION_LOGGER)
 
@@ -299,7 +295,7 @@ def _build_chain(
 ) -> str:
     """Add the checks and actions of ``guardrails``, last first; return the first node.
 
-    The same nodes and edges as ``_build_guardrail_node_chain``.
+    The same nodes and edges as the removed ``_build_guardrail_node_chain``.
     """
     if not guardrails:
         return next_node
@@ -345,7 +341,7 @@ def _guarded(
     input_schema: type[BaseModel] | None,
     tool_name: str | None = None,
 ) -> Any:
-    """``inner`` between its checks, as ``_create_guardrails_subgraph`` builds it."""
+    """``inner`` between its checks, as the removed ``_create_guardrails_subgraph``."""
     inner_name, inner_node = inner
     subgraph = StateGraph(guard_state(input_schema))
     subgraph.add_node(inner_name, inner_node)

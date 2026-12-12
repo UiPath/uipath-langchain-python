@@ -9,14 +9,18 @@ import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.messages.content import create_tool_call
+from pydantic import TypeAdapter
+from uipath.agent.models.agent import AgentGuardrail
 from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
-from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailAttachment
+from uipath.platform.guardrails import GuardrailAttachment, GuardrailsService
 
-from uipath_langchain.agent.guardrails.actions import BlockAction
 from uipath_langchain.agent.react.agent import create_agent
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
+)
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 from uipath_langchain.agent.react.types import AgentGraphConfig
 from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
@@ -50,8 +54,8 @@ _OUTPUT_SCHEMA = _schema(
 )
 
 
-def _protected_code_in_files() -> BuiltInValidatorGuardrail:
-    return BuiltInValidatorGuardrail.model_validate(
+def _protected_code_in_files() -> AgentGuardrail:
+    return TypeAdapter(AgentGuardrail).validate_python(
         {
             "$guardrailType": "builtInValidator",
             "id": "ip-code-files",
@@ -64,6 +68,7 @@ def _protected_code_in_files() -> BuiltInValidatorGuardrail:
                 {"$parameterType": "enum-list", "id": "ipEntities", "value": ["Code"]},
                 {"$parameterType": "enum", "id": "detectionScope", "value": "Files"},
             ],
+            "action": {"$actionType": "block", "reason": "protected code"},
         }
     )
 
@@ -74,6 +79,7 @@ class _RecordingGuardrails:
 
     def evaluate_guardrail(
         self,
+        service,
         text,
         guardrail,
         *,
@@ -152,14 +158,13 @@ def recorded(monkeypatch) -> _RecordingGuardrails:
         lambda *args, **kwargs: FakeUiPath(),
     )
 
+    monkeypatch.setenv("UIPATH_URL", "https://cloud.uipath.test/org/tenant")
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "token")
     guardrails = _RecordingGuardrails()
-
-    class GuardrailsUiPath:
-        def __init__(self) -> None:
-            self.guardrails = guardrails
-
     monkeypatch.setattr(
-        "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath", GuardrailsUiPath
+        GuardrailsService,
+        "evaluate_guardrail",
+        lambda *args, **kwargs: guardrails.evaluate_guardrail(*args, **kwargs),
     )
     return guardrails
 
@@ -177,7 +182,7 @@ async def test_each_check_receives_only_the_files_its_payload_references(
         [SystemMessage(content="sys"), HumanMessage(content="Save the code.")],
         input_schema=create_model(_INPUT_SCHEMA),
         output_schema=create_model(_OUTPUT_SCHEMA),
-        guardrails=[(_protected_code_in_files(), BlockAction("protected code"))],
+        guardrails=build_react_agent_guardrails([_protected_code_in_files()], [tool]),
         config=AgentGraphConfig(output_files_enabled=True),
     ).compile()
 

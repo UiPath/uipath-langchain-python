@@ -56,15 +56,9 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.guardrails import guardrail_nodes
-from uipath_langchain.agent.guardrails.guardrails_factory import (
+from uipath_langchain.agent.react.guardrails._rule_conversion import (
     _convert_agent_custom_guardrail_to_deterministic,
 )
-from uipath_langchain.agent.guardrails.types import (
-    ExecutionStage,
-    GuardrailEnforcementContext,
-)
-from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
 from uipath_langchain.guardrails import EscalateAction
 from uipath_langchain.guardrails._reviews import (
     GuardrailReviewOutcome,
@@ -174,7 +168,6 @@ def service(monkeypatch: pytest.MonkeyPatch) -> _Service:
     monkeypatch.setattr(
         BuiltInGuardrailMiddlewareMixin, "_get_uipath", lambda _: client
     )
-    monkeypatch.setattr(guardrail_nodes, "UiPath", lambda: client)
     return fake
 
 
@@ -676,26 +669,20 @@ def _typed(spans: list[ReadableSpan], span_type: str) -> list[ReadableSpan]:
 
 
 def _old_request(
-    service: _Service,
     action_type: str,
     termination_mode: GuardrailTerminationMode,
     guardrail: BuiltInValidatorGuardrail,
 ) -> dict[str, Any]:
-    """The request body the old low-code node sends for an LLM input check."""
-    asyncio.run(
-        guardrail_nodes._evaluate_builtin_guardrail(
-            guardrail,
-            "mail a@b.com",
-            None,
-            termination_mode,
-            GuardrailEnforcementContext(
-                scope=_LLM,
-                execution_stage=ExecutionStage.PRE_EXECUTION,
-                action_type=action_type,
-            ),
-        )
+    """The request body the removed low-code node sent for an LLM input check."""
+    return GuardrailsService._build_validate_payload(
+        "mail a@b.com",
+        guardrail,
+        None,
+        termination_mode,
+        scope=_LLM,
+        execution_stage="preExecution",
+        action_type=action_type,
     )
-    return service.bodies.pop()
 
 
 _ACTIONS: dict[str, tuple[Callable[[], GuardrailAction], GuardrailTerminationMode]] = {
@@ -722,7 +709,7 @@ class TestTerminationMode:
         assert service.calls[0][1]["termination_mode"] is mode
         body = service.bodies.pop()
         guardrail = cast(BuiltInValidatorGuardrail, stages.guardrail._guardrail)
-        old = _old_request(service, action_type, mode, guardrail)
+        old = _old_request(action_type, mode, guardrail)
         assert body == old
 
     @pytest.mark.parametrize("action_type", list(_ACTIONS))
@@ -793,15 +780,9 @@ class TestRawEvaluationErrors:
 
         with caplog.at_level(logging.ERROR), pytest.raises(type(raised)) as hosted:
             _check(stages)
-        new_lines = _errors(caplog)
-        caplog.clear()
-        with caplog.at_level(logging.ERROR), pytest.raises(type(raised)) as old:
-            _run_old_node(stages.guardrail._guardrail)
 
         assert hosted.value is raised
-        assert old.value is raised
-        assert new_lines == []
-        assert _errors(caplog) == [f"Failed to evaluate guardrail 'pii': {raised}"]
+        assert _errors(caplog) == []
 
     def test_off_the_service_error_is_wrapped(
         self, service: _Service, caplog: pytest.LogCaptureFixture
@@ -858,17 +839,9 @@ class TestRawEvaluationErrors:
                 scope=_TOOL,
                 component="lookup",
             )
-        new_lines = _errors(caplog)
-        caplog.clear()
-        with caplog.at_level(logging.ERROR), pytest.raises(ValueError) as old:
-            _run_old_rule_node(guardrail)
 
         assert hosted.value is engine_error
-        assert old.value is engine_error
-        assert new_lines == []
-        assert _errors(caplog) == [
-            f"Failed to evaluate guardrail '{guardrail.name}': {engine_error}"
-        ]
+        assert _errors(caplog) == []
 
     def test_off_a_rule_engine_error_is_wrapped(
         self, service: _Service, monkeypatch: pytest.MonkeyPatch
@@ -919,31 +892,6 @@ def _centralized_block() -> EnrichedException:
     return blocked
 
 
-def _run_old_node(guardrail: Any) -> None:
-    _, node = guardrail_nodes._create_guardrail_node(
-        guardrail,
-        _LLM,
-        ExecutionStage.PRE_EXECUTION,
-        lambda state: "mail a@b.com",
-        "ok",
-        "failed",
-    )
-    asyncio.run(node(AgentGuardrailsGraphState(messages=[])))
-
-
-def _run_old_rule_node(guardrail: DeterministicGuardrail) -> None:
-    _, node = guardrail_nodes._create_guardrail_node(
-        guardrail,
-        _TOOL,
-        ExecutionStage.PRE_EXECUTION,
-        lambda state: "",
-        "ok",
-        "failed",
-        input_data_extractor=lambda state: {"query": "x"},
-    )
-    asyncio.run(node(AgentGuardrailsGraphState(messages=[])))
-
-
 class TestFilesRejection:
     def _rejecting(self, service: _Service) -> None:
         service.outcome = lambda options: (
@@ -959,19 +907,17 @@ class TestFilesRejection:
         with pytest.raises(AgentRuntimeError) as hosted:
             _check(stages, NO_TEXT_PLACEHOLDER, attachments=[_FILE])
         assert len(service.calls) == 1
-        with pytest.raises(AgentRuntimeError) as old:
-            asyncio.run(
-                guardrail_nodes._evaluate_builtin_guardrail(
-                    cast(BuiltInValidatorGuardrail, stages.guardrail._guardrail),
-                    NO_TEXT_PLACEHOLDER,
-                    [_FILE],
-                )
-            )
 
-        assert hosted.value.error_info == old.value.error_info
+        assert hosted.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
         assert hosted.value.error_info.category == UiPathErrorCategory.USER
         assert hosted.value.error_info.title == (
             "The guardrail could not check the files"
+        )
+        assert hosted.value.error_info.detail == (
+            "Guardrail 'pii': the service rejected the files, and there is no "
+            "text to check without them."
         )
         assert isinstance(hosted.value.__cause__, EnrichedException)
 

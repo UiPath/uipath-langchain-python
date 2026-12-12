@@ -2,7 +2,7 @@
 
 A resumed job is a new process: it builds the graph again from the agent
 definition and reads the checkpoint from a SQLite file. These tests run every
-step of a job that way, on the path the job started on and on the other one.
+step of a job that way, and resume jobs suspended on the removed legacy path.
 """
 
 import json
@@ -16,7 +16,6 @@ from langgraph.checkpoint.serde.event_hooks import register_serde_event_listener
 from langgraph.types import Command, interrupt
 from uipath.platform.action_center._tasks_service import TasksService
 
-from uipath_langchain.agent.guardrails.actions import escalate_action
 from uipath_langchain.agent.react.guardrails import _escalation
 
 from ..parity._harness import (
@@ -28,19 +27,13 @@ from ..parity._harness import (
     escalate,
     failed,
     finish,
+    golden_view,
     log,
     run_scenario,
     validator,
 )
 from ..parity._scenarios import BY_NAME
-from ..parity.conftest import GuardrailPath
-from ._jobs import GUARDED_FIELDS, Job, ProcessDied, diff, new_job
-
-PATHS: tuple[GuardrailPath, ...] = ("legacy", "middleware")
-OTHER: dict[GuardrailPath, GuardrailPath] = {
-    "legacy": "middleware",
-    "middleware": "legacy",
-}
+from ._jobs import GUARDED_FIELDS, Job, ProcessDied, diff, legacy_job, new_job
 
 STAGES: dict[str, tuple[str, str, str, str]] = {
     # stage: (guarded node, scope, execution stage, what the reviewer's edit shows)
@@ -61,17 +54,12 @@ CHECK_NODES = {
     "tool_output": "tool_post_execution_pii",
 }
 
-CROSS_PATH_ERRORS: dict[GuardrailPath, tuple[str, str]] = {
-    # the path the job resumes on: (error code, title)
-    "middleware": (
-        "AGENT_RUNTIME.TERMINATION_GUARDRAIL_ERROR",
-        "Guardrail verdict is missing",
-    ),
-    "legacy": (
-        "AGENT_RUNTIME.TERMINATION_ESCALATION_ERROR",
-        "Escalation task not found",
-    ),
+LEGACY_UNREGISTERED_TYPES = {
+    ("uipath.platform.common.interrupt_models", "WaitEscalation"),
+    ("uipath_langchain.agent.react.types", "InnerAgentGraphState"),
+    ("uipath_langchain.agent.react.types", "InnerAgentGuardrailsGraphState"),
 }
+"""The unregistered types resumes read on the legacy path, recorded before its removal."""
 
 
 def _suspend(args: dict[str, Any]) -> str:
@@ -127,33 +115,31 @@ def shown(observation: Observation) -> str:
     )
 
 
-async def drive(job: Job, paths: list[GuardrailPath]) -> Observation:
-    """Start the job on ``paths[0]``; resume it with each review on the next path."""
-    await job.start(paths[0])
-    for index, value in enumerate(job.scenario.reviews, start=1):
+async def drive(job: Job) -> Observation:
+    """Start the job; resume it with each review in a new process."""
+    await job.start()
+    for value in job.scenario.reviews:
         if not job.pending:
             break
-        await job.resume(paths[min(index, len(paths) - 1)], value)
+        await job.resume(value)
     return job.finish()
 
 
 @pytest.mark.parametrize("outcome", ["approve", "approve_edit", "reject_reason"])
 @pytest.mark.parametrize("stage", list(STAGES))
-@pytest.mark.parametrize("path", PATHS)
 async def test_rebuilt_graph_applies_the_review(
-    path: GuardrailPath,
     stage: str,
     outcome: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     scenario = BY_NAME[f"escalate_{stage}_{outcome}"]
-    never_rebuilt = await run_scenario(path, scenario)
+    never_rebuilt = await run_scenario(scenario)
     job = new_job(monkeypatch, scenario, tmp_path)
 
-    await job.start(path)
+    await job.start()
     assert len(job.pending) == 1
-    await job.resume(path, scenario.reviews[0])
+    await job.resume(scenario.reviews[0])
     observed = job.finish()
 
     assert len(reviewed_requests(observed, stage)) == 1
@@ -176,17 +162,15 @@ async def test_rebuilt_graph_applies_the_review(
     [SUSPENDING_TOOL_PASSED, SUSPENDING_TOOL_AFTER_LOG, SUSPENDING_TOOL_AFTER_REVIEW],
     ids=str,
 )
-@pytest.mark.parametrize("path", PATHS)
 async def test_rebuilt_graph_resumes_a_suspending_tool(
-    path: GuardrailPath,
     scenario: Scenario,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    never_rebuilt = await run_scenario(path, scenario)
+    never_rebuilt = await run_scenario(scenario)
     job = new_job(monkeypatch, scenario, tmp_path)
 
-    observed = await drive(job, [path])
+    observed = await drive(job)
 
     assert observed.error is None
     assert observed.output == {"answer": "Done."}
@@ -201,53 +185,49 @@ async def test_rebuilt_graph_resumes_a_suspending_tool(
     [SUSPENDING_TOOL_PASSED, SUSPENDING_TOOL_AFTER_LOG, SUSPENDING_TOOL_AFTER_REVIEW],
     ids=str,
 )
-@pytest.mark.parametrize("started_on", PATHS)
-async def test_suspended_tool_resumes_on_the_other_path(
-    started_on: GuardrailPath,
+async def test_a_tool_suspended_on_the_legacy_path_resumes(
     scenario: Scenario,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A job waiting on a tool, not on a review, finishes on either path."""
-    never_rebuilt = await run_scenario(started_on, scenario)
-    job = new_job(monkeypatch, scenario, tmp_path)
-    paths = [started_on] * len(scenario.reviews) + [OTHER[started_on]]
+    """A legacy job waiting on a tool, not on a review, finishes after the removal."""
+    job, never_rebuilt = legacy_job(monkeypatch, scenario, tmp_path)
 
-    observed = await drive(job, paths)
+    await job.resume(scenario.reviews[-1])
+    observed = job.finish()
 
-    assert job.steps[-1].path == OTHER[started_on]
     assert observed.error is None
     assert observed.output == {"answer": "Done."}
     assert "confirmed: yes" in shown(observed)
-    assert not diff(never_rebuilt, observed, (*GUARDED_FIELDS, "nodes"))
+    view = golden_view(observed)
+    for name in (*GUARDED_FIELDS, "nodes"):
+        assert view[name] == never_rebuilt[name], name
 
 
 @pytest.mark.parametrize("stage", list(STAGES))
-@pytest.mark.parametrize("started_on", PATHS)
-async def test_pending_review_never_continues_on_the_other_path(
-    started_on: GuardrailPath,
+async def test_a_review_pending_on_the_legacy_path_ends_the_run(
     stage: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """An approval answered on the other path ends the run with an error.
+    """An approval of a task the legacy path created ends the run with an error.
 
-    The wait node of the other path finds nothing it saved: the run stops there,
-    before the guarded node, the model or a second task.
+    The wait node finds no verdict saved: the run stops there, before the guarded
+    node, the model or a second task.
     """
     scenario = BY_NAME[f"escalate_{stage}_approve"]
-    resumed_on = OTHER[started_on]
-    job = new_job(monkeypatch, scenario, tmp_path)
-    await job.start(started_on)
+    job, _ = legacy_job(monkeypatch, scenario, tmp_path)
     before = job.finish()
 
-    step = await job.resume(resumed_on, scenario.reviews[0])
+    step = await job.resume(scenario.reviews[0])
     after = job.finish()
 
     guarded, *_ = STAGES[stage]
-    code, title = CROSS_PATH_ERRORS[resumed_on]
     assert step.error is not None
-    assert (step.error["code"], step.error["title"]) == (code, title)
+    assert (step.error["code"], step.error["title"]) == (
+        "AGENT_RUNTIME.TERMINATION_GUARDRAIL_ERROR",
+        "Guardrail verdict is missing",
+    )
     assert step.nodes == [guarded, f"{guarded}/{CHECK_NODES[stage]}_hitl"]
     assert after.output is None
     assert after.requests == before.requests
@@ -256,53 +236,21 @@ async def test_pending_review_never_continues_on_the_other_path(
     assert after.model_inputs == before.model_inputs
 
 
-@pytest.mark.parametrize("stage", ["agent_input", "llm_input", "tool_input"])
-@pytest.mark.parametrize("started_on", PATHS)
-async def test_cross_path_error_repeats_until_resumed_on_the_start_path(
-    started_on: GuardrailPath,
-    stage: str,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """The failed cross-path resume changes nothing: the start path still finishes."""
-    scenario = BY_NAME[f"escalate_{stage}_approve_edit"]
-    never_rebuilt = await run_scenario(started_on, scenario)
-    job = new_job(monkeypatch, scenario, tmp_path)
-    await job.start(started_on)
-    pending = dict(job.pending)
-
-    first = await job.resume(OTHER[started_on], scenario.reviews[0])
-    again = await job.resume(OTHER[started_on], scenario.reviews[0])
-    job.observation.error = None
-    await job.resume_with(
-        started_on, Command(resume={key: scenario.reviews[0] for key in pending})
-    )
-    observed = job.finish()
-
-    assert first.error == again.error
-    assert observed.error is None
-    assert len(observed.tasks) == 1
-    for name in ("output", "requests", "tasks", "tool_calls", "model_inputs"):
-        assert getattr(observed, name) == getattr(never_rebuilt, name), name
-
-
 @pytest.mark.parametrize("stage", list(STAGES))
-@pytest.mark.parametrize("path", PATHS)
 async def test_resuming_twice_with_the_same_answer(
-    path: GuardrailPath,
     stage: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     scenario = BY_NAME[f"escalate_{stage}_approve_edit"]
     job = new_job(monkeypatch, scenario, tmp_path)
-    await job.start(path)
+    await job.start()
     pending = dict(job.pending)
-    await job.resume(path, scenario.reviews[0])
+    await job.resume(scenario.reviews[0])
     once = job.finish()
 
     replay = await job.resume_with(
-        path, Command(resume={key: scenario.reviews[0] for key in pending})
+        Command(resume={key: scenario.reviews[0] for key in pending})
     )
     twice = job.finish()
 
@@ -316,7 +264,7 @@ async def test_resuming_twice_with_the_same_answer(
 def die_on_first_wait(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Kill the process the first time a wait node suspends."""
     calls: list[Any] = []
-    originals = {module: module.interrupt for module in (_escalation, escalate_action)}
+    originals = {module: module.interrupt for module in (_escalation,)}
 
     def make(original: Any) -> Any:
         def wait(value: Any) -> Any:
@@ -333,9 +281,7 @@ def die_on_first_wait(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.mark.parametrize("stage", list(STAGES))
-@pytest.mark.parametrize("path", PATHS)
 async def test_process_died_between_create_and_wait(
-    path: GuardrailPath,
     stage: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -346,9 +292,9 @@ async def test_process_died_between_create_and_wait(
     job = new_job(monkeypatch, scenario, tmp_path)
     check = CHECK_NODES[stage]
 
-    died = await job.start(path)
-    restarted = await job.resume_with(path, None)
-    await job.resume(path, scenario.reviews[0])
+    died = await job.start()
+    restarted = await job.resume_with(None)
+    await job.resume(scenario.reviews[0])
     observed = job.finish()
 
     assert died.died and died.nodes[-1].endswith(f"/{check}_hitl")
@@ -360,15 +306,14 @@ async def test_process_died_between_create_and_wait(
     assert STAGES[stage][3] in shown(observed)
 
 
-@pytest.mark.parametrize("path", PATHS)
 async def test_process_died_after_the_review_was_applied(
-    path: GuardrailPath, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The guarded tool dies after an approval; resuming again runs it once more."""
     scenario = BY_NAME["escalate_tool_input_approve_edit"]
-    never_rebuilt = await run_scenario(path, scenario)
+    never_rebuilt = await run_scenario(scenario)
     job = new_job(monkeypatch, scenario, tmp_path)
-    await job.start(path)
+    await job.start()
     pending = dict(job.pending)
 
     def die(*args: Any, **kwargs: Any) -> Any:
@@ -376,9 +321,9 @@ async def test_process_died_after_the_review_was_applied(
 
     with monkeypatch.context() as patch:
         patch.setattr(StructuredTool, "_run", die)
-        died = await job.resume(path, scenario.reviews[0])
+        died = await job.resume(scenario.reviews[0])
     retried = await job.resume_with(
-        path, Command(resume={key: scenario.reviews[0] for key in pending})
+        Command(resume={key: scenario.reviews[0] for key in pending})
     )
     observed = job.finish()
 
@@ -395,12 +340,11 @@ async def test_process_died_after_the_review_was_applied(
     reason=(
         "The create node calls Action Center, then returns the task for the "
         "checkpoint. A process killed in between runs the node again on restart "
-        "and creates a second task, on both paths."
+        "and creates a second task."
     ),
 )
-@pytest.mark.parametrize("path", PATHS)
 async def test_process_died_inside_the_create_node(
-    path: GuardrailPath, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     scenario = BY_NAME["escalate_tool_input_approve"]
     job = new_job(monkeypatch, scenario, tmp_path)
@@ -411,40 +355,36 @@ async def test_process_died_inside_the_create_node(
 
     with monkeypatch.context() as patch:
         patch.setattr(TasksService, "create_async", create_then_die)
-        await job.start(path)
-    await job.resume_with(path, None)
-    await job.resume(path, scenario.reviews[0])
+        await job.start()
+    await job.resume_with(None)
+    await job.resume(scenario.reviews[0])
     observed = job.finish()
 
     assert observed.output == {"answer": "Done."}
     assert len(observed.tasks) == 1
 
 
-async def test_middleware_checkpoint_adds_no_unregistered_type(
+async def test_a_checkpoint_adds_no_unregistered_type(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A resume reads no type on the middleware path that the legacy path does not.
+    """A resume reads no type that a resume on the legacy path did not.
 
     LangGraph warns that it will refuse unregistered types in checkpoints.
     """
-    seen: dict[GuardrailPath, set[tuple[str, str]]] = {p: set() for p in PATHS}
-    current: list[GuardrailPath] = []
+    seen: set[tuple[str, str]] = set()
 
     def listen(event: Any) -> None:
         if event.get("kind") == "msgpack_unregistered_allowed":
-            seen[current[-1]].add((event["module"], event["name"]))
+            seen.add((event["module"], event["name"]))
 
     unregister = register_serde_event_listener(listen)
     try:
-        for path in PATHS:
-            current.append(path)
-            for stage in STAGES:
-                scenario = BY_NAME[f"escalate_{stage}_approve"]
-                job = new_job(monkeypatch, scenario, tmp_path / path / stage)
-                job.database.parent.mkdir(parents=True)
-                await drive(job, [path])
+        for stage in STAGES:
+            scenario = BY_NAME[f"escalate_{stage}_approve"]
+            job = new_job(monkeypatch, scenario, tmp_path / stage)
+            job.database.parent.mkdir(parents=True)
+            await drive(job)
     finally:
         unregister()
 
-    assert seen["legacy"]
-    assert seen["middleware"] <= seen["legacy"], seen
+    assert seen <= LEGACY_UNREGISTERED_TYPES, seen

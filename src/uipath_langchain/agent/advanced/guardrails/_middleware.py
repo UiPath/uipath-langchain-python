@@ -21,10 +21,10 @@ from uipath.platform.guardrails.decorators import (
     GuardrailExecutionStage,
 )
 
-from uipath_langchain.agent.guardrails.types import ExecutionStage
 from uipath_langchain.agent.messages.guardrail_payloads import ForkTask, Payload
-from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
+from uipath_langchain.agent.react.guardrails._execution_stage import (
     _VALIDATOR_ALLOWED_STAGES,
+    ExecutionStage,
 )
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,

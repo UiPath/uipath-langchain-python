@@ -32,7 +32,7 @@ from uipath.platform.guardrails import GuardrailScope
 from uipath.platform.guardrails.decorators import BlockAction, GuardrailAction
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.guardrails.guardrails_factory import (
+from uipath_langchain.agent.react.guardrails._rule_conversion import (
     _convert_agent_custom_guardrail_to_deterministic,
 )
 from uipath_langchain.guardrails.middlewares import _grouping
