@@ -9,11 +9,8 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from openinference.instrumentation.langchain import LangChainInstrumentor
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-    InMemorySpanExporter,
-)
+from opentelemetry.context import Context
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from uipath.core.errors import ErrorCategory, UiPathPendingTriggerError
 from uipath.core.triggers import (
     UiPathResumeTrigger,
@@ -29,7 +26,7 @@ from uipath.runtime import (
     UiPathStreamOptions,
 )
 
-from uipath_langchain.runtime import UiPathLangGraphRuntime
+from uipath_langchain.runtime import UiPathLangGraphRuntime, trace_root
 from uipath_langchain.runtime.factory import UiPathLangGraphRuntimeFactory
 from uipath_langchain.runtime.storage import SqliteResumableStorage
 from uipath_langchain.runtime.trace_root import (
@@ -87,11 +84,25 @@ class _TaskTriggers:
             return "approved"
 
 
+class _Exported(SpanProcessor):
+    """Exports as the live exporter does: the span filter decides at start and at end."""
+
+    def __init__(self) -> None:
+        self.spans: list[ReadableSpan] = []
+
+    def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+        trace_root.is_exported(span)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        if trace_root.is_exported(span):
+            self.spans.append(span)
+
+
 @pytest.fixture
 def provider() -> Iterator[TracerProvider]:
     provider = TracerProvider()
-    provider.exporter = InMemorySpanExporter()  # type: ignore[attr-defined]
-    provider.add_span_processor(SimpleSpanProcessor(provider.exporter))  # type: ignore[attr-defined]
+    provider.exported = _Exported()  # type: ignore[attr-defined]
+    provider.add_span_processor(provider.exported)  # type: ignore[attr-defined]
     instrumentor = LangChainInstrumentor()
     was_instrumented = instrumentor.is_instrumented_by_opentelemetry
     if was_instrumented:
@@ -105,7 +116,7 @@ def provider() -> Iterator[TracerProvider]:
 
 
 def _spans(provider: TracerProvider) -> list[ReadableSpan]:
-    return list(provider.exporter.get_finished_spans())  # type: ignore[attr-defined]
+    return list(provider.exported.spans)  # type: ignore[attr-defined]
 
 
 async def _run_pass(
@@ -155,7 +166,7 @@ def _parent_id(span: ReadableSpan) -> int | None:
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_resumed_pass_and_task_spans_nest_under_the_first_root(
+async def test_a_resumed_pass_runs_under_the_first_root(
     tmp_path: Path, provider: TracerProvider, stream: bool
 ) -> None:
     db = tmp_path / "state.db"
@@ -166,20 +177,41 @@ async def test_resumed_pass_and_task_spans_nest_under_the_first_root(
     assert first.status == UiPathRuntimeStatus.SUSPENDED
     assert resumed.status == UiPathRuntimeStatus.SUCCESSFUL
     spans = _spans(provider)
+    ids = {span.context.span_id for span in spans}
     roots = [span for span in spans if span.parent is None]
     assert [span.name for span in roots] == ["LangGraph"]
     root = roots[0].context
-    graphs = [span for span in spans if span.name == "LangGraph"]
-    tasks = [span for span in spans if span.name.startswith("tasks_")]
-    assert len(graphs) == 2
-    assert sorted(span.name for span in tasks) == [
+    assert [span.name for span in spans if span.name == "LangGraph"] == ["LangGraph"]
+    under_root = sorted(span.name for span in spans if _parent_id(span) == root.span_id)
+    assert under_root == [
+        "ask",
+        "ask",
+        "finish",
         "tasks_create",
         "tasks_retrieve",
         "tasks_retrieve",
     ]
-    for span in [*tasks, *(g for g in graphs if g.parent is not None)]:
-        assert span.context.trace_id == root.trace_id
-        assert _parent_id(span) == root.span_id
+    assert all(span.context.trace_id == root.trace_id for span in spans)
+    assert all(span.parent is None or span.parent.span_id in ids for span in spans)
+
+
+async def test_a_resumed_pass_keeps_its_own_root_when_openinference_hides_its_spans(
+    tmp_path: Path, provider: TracerProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trace_root, "_openinference_spans", lambda: None)
+    db = tmp_path / "state.db"
+
+    await _run_pass(db, provider, resume=False, approved=False)
+    await _run_pass(db, provider, resume=True, approved=True)
+
+    spans = _spans(provider)
+    roots = [span for span in spans if span.parent is None]
+    assert [span.name for span in roots] == ["LangGraph"]
+    graphs = [span for span in spans if span.name == "LangGraph"]
+    assert len(graphs) == 2
+    assert _parent_id(graphs[1] if graphs[0] is roots[0] else graphs[0]) == (
+        roots[0].context.span_id
+    )
 
 
 async def test_a_run_that_does_not_suspend_saves_no_root(

@@ -48,8 +48,17 @@ from uipath_langchain.runtime.trace_root import (
     RunRootTriggerManager,
     UiPathRunRootRuntime,
 )
+from uipath_langchain.runtime.trace_root import (
+    is_exported as is_exported_outside_resumed_roots,
+)
 
 _AGENT_TYPE_CODED = "uipath_coded"
+
+
+def _is_exported(span: Any) -> bool:
+    return is_exported(span) and is_exported_outside_resumed_roots(span)
+
+
 _AGENT_FRAMEWORK = "langchain"
 
 
@@ -270,7 +279,7 @@ class UiPathLangGraphRuntimeFactory:
         return UiPathRuntimeFactorySettings(
             agent_type=_AGENT_TYPE_CODED,
             agent_framework=_AGENT_FRAMEWORK,
-            trace_settings=UiPathTraceSettings(span_filter=is_exported),
+            trace_settings=UiPathTraceSettings(span_filter=_is_exported),
             managed_workspace=True,
         )
 
