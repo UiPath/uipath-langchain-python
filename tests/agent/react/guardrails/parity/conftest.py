@@ -5,7 +5,7 @@
 guardrail logic. A parity test asserts that both paths observe the same run.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 import pytest
@@ -14,23 +14,37 @@ from uipath.agent.models.agent import AgentGuardrail
 
 GuardrailPath = Literal["legacy", "middleware"]
 
-MIDDLEWARE_PATH_READY = False
-"""Set to True once ``build_react_agent_guardrails`` and the ``_host`` guards exist."""
+_PENDING_ACTIONS = {"filter": "Filter", "escalate": "Escalate"}
 
-middleware_path_pending = pytest.mark.xfail(
-    not MIDDLEWARE_PATH_READY,
-    reason="the middleware guardrail path is not built yet",
-    raises=NotImplementedError,
-    strict=True,
-)
-"""Marks a test that runs the middleware path, until that path exists."""
+
+def missing_piece(guardrails: Iterable[Mapping[str, Any]]) -> str | None:
+    """What the middleware path still lacks to run ``guardrails``, if anything.
+
+    It runs built-in validators with a Block or Log action; an unknown guardrail
+    or action is skipped on both paths.
+    """
+    for guardrail in guardrails:
+        if guardrail.get("$guardrailType") == "custom":
+            return "custom rules"
+        action = guardrail.get("action") or {}
+        pending = _PENDING_ACTIONS.get(str(action.get("$actionType", "")).lower())
+        if pending is not None:
+            return pending
+    return None
+
+
+def middleware_path_pending(missing: str) -> pytest.MarkDecorator:
+    """Marks a test that needs ``missing`` on the middleware path, until it exists."""
+    return pytest.mark.xfail(
+        reason=f"the middleware guardrail path has no {missing} yet",
+        raises=NotImplementedError,
+        strict=True,
+    )
 
 
 @pytest.fixture(params=["legacy", "middleware"])
 def guardrail_path(request: pytest.FixtureRequest) -> GuardrailPath:
     """The guardrail path a test runs on."""
-    if request.param == "middleware":
-        request.applymarker(middleware_path_pending)
     return request.param
 
 

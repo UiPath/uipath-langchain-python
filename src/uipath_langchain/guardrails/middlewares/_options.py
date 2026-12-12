@@ -29,6 +29,8 @@ class GuardrailOptions:
             action ends without asking a reviewer.
         container_execution_id: Copy ``execution.id`` onto a stage container.
         block_cause: Chain a Block's runtime error to the action's exception.
+        evaluation_logger: The logger name of the lines an evaluation writes;
+            the shared module's own when ``None``.
     """
 
     termination_mode: bool = False
@@ -41,3 +43,4 @@ class GuardrailOptions:
     escalate_span_without_review: bool = True
     container_execution_id: bool = True
     block_cause: bool = True
+    evaluation_logger: str | None = None

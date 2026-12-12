@@ -9,14 +9,34 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.tools import BaseTool
-from uipath.agent.models.agent import AgentGuardrail
+from uipath.agent.models.agent import (
+    AgentBuiltInValidatorGuardrail,
+    AgentCustomGuardrail,
+    AgentGuardrail,
+    AgentGuardrailBlockAction,
+    AgentGuardrailEscalateAction,
+    AgentGuardrailFilterAction,
+    AgentGuardrailLogAction,
+    AgentUnknownGuardrail,
+)
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail
 
+from uipath_langchain.agent.guardrails.guardrails_factory import log_severity_level
+from uipath_langchain.agent.guardrails.utils import _sanitize_selector_tool_names
 from uipath_langchain.guardrails.middlewares._stages import (
     GuardrailOptions,
     GuardrailStages,
+    HostedGuardrail,
 )
+
+from ._actions import LowCodeAction, LowCodeBlockAction, LowCodeLogAction
+from ._escalation import escalate_action
+from ._filter import filter_action
+from ._rules import custom_rules
+
+EVALUATION_LOGGER = "uipath_langchain.agent.guardrails.guardrail_nodes"
+"""The old check nodes' logger, which the lines of a low-code check keep."""
 
 LOW_CODE_OPTIONS = GuardrailOptions(
     termination_mode=True,
@@ -29,6 +49,7 @@ LOW_CODE_OPTIONS = GuardrailOptions(
     escalate_span_without_review=False,
     container_execution_id=False,
     block_cause=False,
+    evaluation_logger=EVALUATION_LOGGER,
 )
 
 
@@ -76,4 +97,71 @@ def build_react_agent_guardrails(
     Raises:
         AgentStartupError: A custom guardrail's configuration is invalid.
     """
-    raise NotImplementedError
+    converted = [
+        (definition, react)
+        for definition in guardrails or []
+        if (react := _convert(definition, tools)) is not None
+    ]
+    return ReactAgentGuardrails(
+        guardrails=tuple(
+            react
+            for definition, react in converted
+            if not for_evals or getattr(definition, "enabled_for_evals", True)
+        )
+    )
+
+
+def _convert(
+    definition: AgentGuardrail, tools: Sequence[BaseTool]
+) -> ReactGuardrail | None:
+    """One guardrail as the guard nodes run it; ``None`` when the old builder skips it."""
+    if isinstance(definition, AgentUnknownGuardrail):
+        return None
+    guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail
+    if isinstance(definition, AgentCustomGuardrail):
+        guardrail = custom_rules(definition, tools)
+    else:
+        guardrail = definition
+        _sanitize_selector_tool_names(guardrail.selector)
+    action = _convert_action(definition)
+    if action is None:
+        return None
+    selector = guardrail.selector
+    hosted = HostedGuardrail(
+        guardrail,
+        action,
+        scopes=list(selector.scopes) if selector else [],
+        tool_names=selector.match_names if selector else None,
+        options=LOW_CODE_OPTIONS,
+    )
+    return ReactGuardrail(guardrail, action, GuardrailStages(hosted))
+
+
+def _convert_action(
+    definition: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
+) -> LowCodeAction | None:
+    """The low-code action of ``definition``; ``None`` for an unknown action."""
+    action = definition.action
+    name = definition.name
+    converted: LowCodeAction
+    if isinstance(action, AgentGuardrailBlockAction):
+        converted = LowCodeBlockAction(
+            title="Guardrail violation",
+            detail=(
+                f"Execution was blocked by guardrail [{name}], with reason: "
+                f"{action.reason}"
+            ),
+            configured_reason=action.reason,
+        )
+    elif isinstance(action, AgentGuardrailLogAction):
+        converted = LowCodeLogAction(
+            severity_level=log_severity_level(action.severity_level),
+            message=action.message,
+        )
+    elif isinstance(action, AgentGuardrailEscalateAction):
+        converted = escalate_action(name, action)
+    elif isinstance(action, AgentGuardrailFilterAction):
+        converted = filter_action(name, action)
+    else:
+        return None
+    return converted

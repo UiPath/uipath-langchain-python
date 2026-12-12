@@ -781,7 +781,7 @@ class TestRawEvaluationErrors:
         ],
         ids=["http-503", "http-400", "timeout", "connection"],
     )
-    def test_on_the_service_error_is_raised_and_logged_as_the_old_node(
+    def test_on_the_service_error_is_raised_as_the_old_node_and_left_to_the_host_to_log(
         self,
         service: _Service,
         caplog: pytest.LogCaptureFixture,
@@ -800,8 +800,8 @@ class TestRawEvaluationErrors:
 
         assert hosted.value is raised
         assert old.value is raised
-        assert new_lines == _errors(caplog)
-        assert new_lines == [f"Failed to evaluate guardrail 'pii': {raised}"]
+        assert new_lines == []
+        assert _errors(caplog) == [f"Failed to evaluate guardrail 'pii': {raised}"]
 
     def test_off_the_service_error_is_wrapped(
         self, service: _Service, caplog: pytest.LogCaptureFixture
@@ -833,7 +833,7 @@ class TestRawEvaluationErrors:
             AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
         )
 
-    def test_on_a_rule_engine_error_is_raised_and_logged(
+    def test_on_a_rule_engine_error_is_raised_and_left_to_the_host_to_log(
         self,
         service: _Service,
         caplog: pytest.LogCaptureFixture,
@@ -865,7 +865,10 @@ class TestRawEvaluationErrors:
 
         assert hosted.value is engine_error
         assert old.value is engine_error
-        assert new_lines == _errors(caplog)
+        assert new_lines == []
+        assert _errors(caplog) == [
+            f"Failed to evaluate guardrail '{guardrail.name}': {engine_error}"
+        ]
 
     def test_off_a_rule_engine_error_is_wrapped(
         self, service: _Service, monkeypatch: pytest.MonkeyPatch
@@ -1002,3 +1005,33 @@ class TestFilesRejection:
             [_FILE],
             None,
         ]
+
+    @pytest.mark.parametrize(
+        ("options", "logger_name"),
+        [
+            (None, "uipath_langchain.guardrails.middlewares._base"),
+            (GuardrailOptions(evaluation_logger="a.host.logger"), "a.host.logger"),
+        ],
+        ids=["default", "named"],
+    )
+    def test_the_retry_is_logged_under_the_evaluation_logger(
+        self,
+        service: _Service,
+        caplog: pytest.LogCaptureFixture,
+        options: GuardrailOptions | None,
+        logger_name: str,
+    ) -> None:
+        self._rejecting(service)
+
+        with caplog.at_level(logging.WARNING):
+            _check(
+                _stages(BlockAction(), options, DetectionScope.BOTH),
+                attachments=[_FILE],
+            )
+
+        retries = [
+            record.name
+            for record in caplog.records
+            if "re-evaluating without attachments" in record.getMessage()
+        ]
+        assert retries == [logger_name]

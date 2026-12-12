@@ -62,22 +62,25 @@ _VALIDATOR_ALLOWED_STAGES = {
 }
 
 
+def runs_at_stage(guardrail: BaseGuardrail, stage: ExecutionStage) -> bool:
+    """Whether ``guardrail`` is checked at ``stage``: its validator may allow only some."""
+    return not (
+        isinstance(guardrail, BuiltInValidatorGuardrail)
+        and guardrail.validator_type in _VALIDATOR_ALLOWED_STAGES
+        and stage not in _VALIDATOR_ALLOWED_STAGES[guardrail.validator_type]
+    )
+
+
 def _filter_guardrails_by_stage(
     guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
     stage: ExecutionStage,
 ) -> list[tuple[BaseGuardrail, GuardrailAction]]:
     """Filter guardrails that apply to a specific execution stage."""
-    filtered_guardrails = []
-    for guardrail, action in guardrails or []:
-        # Internal knowledge: Check against configured allowed stages
-        if (
-            isinstance(guardrail, BuiltInValidatorGuardrail)
-            and guardrail.validator_type in _VALIDATOR_ALLOWED_STAGES
-            and stage not in _VALIDATOR_ALLOWED_STAGES[guardrail.validator_type]
-        ):
-            continue
-        filtered_guardrails.append((guardrail, action))
-    return filtered_guardrails
+    return [
+        (guardrail, action)
+        for guardrail, action in guardrails or []
+        if runs_at_stage(guardrail, stage)
+    ]
 
 
 def _create_guardrails_subgraph(

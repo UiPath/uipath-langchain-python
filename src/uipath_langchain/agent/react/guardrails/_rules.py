@@ -1,0 +1,31 @@
+"""The custom-rule guardrails of a low-code agent on the guard nodes."""
+
+from collections.abc import Sequence
+
+from langchain_core.tools import BaseTool
+from uipath.agent.models.agent import AgentCustomGuardrail
+from uipath.core.guardrails import DeterministicGuardrail
+
+
+def custom_rules(
+    guardrail: AgentCustomGuardrail, tools: Sequence[BaseTool]
+) -> DeterministicGuardrail:
+    """The rules an ``agent.json`` custom guardrail checks, run locally.
+
+    Converted as the old builder converts them; Tool scope only.
+
+    Args:
+        guardrail: The ``agent.json`` custom guardrail.
+        tools: The agent's tools, whose schemas the rules' fields refer to.
+
+    Returns:
+        The guardrail the check node evaluates.
+
+    Raises:
+        AgentStartupError: The guardrail's configuration is invalid.
+        NotImplementedError: Not built yet.
+    """
+    raise NotImplementedError(
+        "AL-776: custom-rule guardrails on the shared guardrail logic are not "
+        "built yet (work package L4)."
+    )

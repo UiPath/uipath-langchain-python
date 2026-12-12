@@ -8,12 +8,10 @@ the spans are the ones coded and advanced agents run.
 """
 
 import asyncio
-import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from langgraph.errors import GraphBubbleUp
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     GuardrailScope,
@@ -37,8 +35,6 @@ from ._options import GuardrailOptions
 from ._verdicts import _acting_on, _saving_verdicts
 
 __all__ = ["Check", "GuardrailOptions", "GuardrailStages", "HostedGuardrail"]
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -125,6 +121,11 @@ class GuardrailStages:
         """The guardrail whose check and action run here."""
         return self._guardrail
 
+    @property
+    def name(self) -> str:
+        """The guardrail's name."""
+        return self._guardrail._name
+
     async def check(
         self,
         payload: str | dict[str, Any],
@@ -154,40 +155,33 @@ class GuardrailStages:
             The result, with a verdict to save when the check failed.
         """
         mw = self._guardrail
-        try:
-            with (
-                mw._guardrail_errors(),
-                guardrail_stage(
-                    scope,
-                    stage,
-                    beside_node=True,
-                    component=component,
-                    call_id=call_id,
-                ),
-                _saving_verdicts() as saved,
-            ):
-                result, sent = await asyncio.to_thread(
-                    mw._evaluated_with_files,
-                    payload,
-                    attachments,
-                    scope,
-                    stage,
-                    tool_args,
-                )
-                mw._handle_validation_result(
-                    result,
-                    payload,
-                    scope=scope,
-                    stage=stage,
-                    component=component,
-                    attachments=sent,
-                )
-        except GraphBubbleUp:
-            raise
-        except Exception as exc:
-            if mw.options.raw_evaluation_errors:
-                logger.error("Failed to evaluate guardrail '%s': %s", mw._name, exc)
-            raise
+        with (
+            mw._guardrail_errors(),
+            guardrail_stage(
+                scope,
+                stage,
+                beside_node=True,
+                component=component,
+                call_id=call_id,
+            ),
+            _saving_verdicts() as saved,
+        ):
+            result, sent = await asyncio.to_thread(
+                mw._evaluated_with_files,
+                payload,
+                attachments,
+                scope,
+                stage,
+                tool_args,
+            )
+            mw._handle_validation_result(
+                result,
+                payload,
+                scope=scope,
+                stage=stage,
+                component=component,
+                attachments=sent,
+            )
         return Check(
             result=result,
             verdict=saved[0] if saved else None,

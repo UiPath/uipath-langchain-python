@@ -738,13 +738,18 @@ class BuiltInGuardrailMiddlewareMixin:
                 if self.options.files_rejection_is_user_error:
                     raise _files_rejected(guardrail.name) from exc
                 raise
-            logger.warning(
+            self._evaluation_logger().warning(
                 "Guardrail '%s' rejected the attachment references (HTTP 400); "
                 "re-evaluating without attachments.",
                 self._name,
             )
             _files_not_sent()
             return evaluate()
+
+    def _evaluation_logger(self) -> logging.Logger:
+        """The logger of the lines an evaluation writes."""
+        name = self.options.evaluation_logger
+        return logging.getLogger(name) if name else logger
 
     def _send_for_evaluation(
         self,
