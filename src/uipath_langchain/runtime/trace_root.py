@@ -9,6 +9,7 @@ started under the first pass's root, so the job shows one ``LangGraph`` with a
 child per pass.
 """
 
+import threading
 import weakref
 from collections.abc import AsyncGenerator, Iterator, MutableMapping
 from contextlib import contextmanager
@@ -43,11 +44,17 @@ _NAMESPACE = "tracing"
 _KEY = "root_span"
 
 _roots: "weakref.WeakSet[RunRootSpan]" = weakref.WeakSet()
+_roots_lock = threading.Lock()
 
 
 def is_exported(span: ReadableSpan) -> bool:
-    """Hide the root span of every resumed pass."""
-    return all(root.is_exported(span) for root in _roots)
+    """Hide the root span of every resumed pass.
+
+    Exporters call this from their own threads while new runtimes register roots.
+    """
+    with _roots_lock:
+        roots = [*_roots]
+    return all(root.is_exported(span) for root in roots)
 
 
 def _openinference_spans() -> MutableMapping[UUID, Span] | None:
@@ -74,7 +81,8 @@ class RunRootSpan:
         self._resuming = False
         self._hidden_ids: set[int] = set()
         self._hidden_spans: list[Span] = []
-        _roots.add(self)
+        with _roots_lock:
+            _roots.add(self)
 
     @property
     def context(self) -> SpanContext | None:
