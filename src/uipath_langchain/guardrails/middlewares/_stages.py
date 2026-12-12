@@ -7,53 +7,38 @@ evaluation, the verdict saved for the action's node, the action's dispatch and
 the spans are the ones coded and advanced agents run.
 """
 
-from collections.abc import Mapping
+import asyncio
+import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from uipath.core.guardrails import GuardrailScope, GuardrailValidationResult
-from uipath.platform.guardrails import GuardrailAttachment
-from uipath.platform.guardrails.decorators import GuardrailExecutionStage
+from langgraph.errors import GraphBubbleUp
+from uipath.core.guardrails import (
+    DeterministicGuardrail,
+    GuardrailScope,
+    GuardrailValidationResult,
+)
+from uipath.platform.guardrails import (
+    BuiltInValidatorGuardrail,
+    DetectionScope,
+    GuardrailAttachment,
+)
+from uipath.platform.guardrails.decorators import (
+    GuardrailAction,
+    GuardrailExecutionStage,
+)
 
+from uipath_langchain.agent.attachments.job_attachments import files_read
 
-@dataclass(frozen=True)
-class GuardrailOptions:
-    """Behaviour a harness asks of the shared guardrail logic.
+from ._base import BuiltInGuardrailMiddlewareMixin, _saved_attachments
+from ._grouping import guardrail_stage, guardrails_in_use
+from ._options import GuardrailOptions
+from ._verdicts import _acting_on, _saving_verdicts
 
-    Every default is what coded and advanced agents get today.
+__all__ = ["Check", "GuardrailOptions", "GuardrailStages", "HostedGuardrail"]
 
-    Attributes:
-        termination_mode: Send ``terminationMode`` with an evaluation: fail fast
-            for Block and Log, evaluate all otherwise.
-        raw_evaluation_errors: Log and re-raise the guardrail service's or the
-            rule engine's own error instead of ``TERMINATION_GUARDRAIL_ERROR``.
-        files_rejection_is_user_error: When the service rejects the files of a
-            check that has no text, end the run with the user error "The
-            guardrail could not check the files".
-        rule_span_shows_rules: On a custom rule's evaluation span, write the
-            failure text as ``validationResult``, the rule descriptions as
-            ``details`` and the checked data as ``payload``.
-        action_span_links_rule_check: Give a custom rule's action span the
-            ``guardrailSpanId`` of its evaluation span.
-        filter_span_reason: Write ``reason`` on a Filter action span.
-        formatted_block_error: Write a Block's error on its span and container
-            as the formatted runtime error, not "Guardrail violation: ...".
-        escalate_span_without_review: Record an Escalate action span when the
-            action ends without asking a reviewer.
-        container_execution_id: Copy ``execution.id`` onto a stage container.
-        block_cause: Chain a Block's runtime error to the action's exception.
-    """
-
-    termination_mode: bool = False
-    raw_evaluation_errors: bool = False
-    files_rejection_is_user_error: bool = False
-    rule_span_shows_rules: bool = False
-    action_span_links_rule_check: bool = False
-    filter_span_reason: bool = True
-    formatted_block_error: bool = False
-    escalate_span_without_review: bool = True
-    container_execution_id: bool = True
-    block_cause: bool = True
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -79,6 +64,50 @@ class Check:
         return self.verdict is None
 
 
+class HostedGuardrail(BuiltInGuardrailMiddlewareMixin):
+    """One guardrail on the shared logic, without LangChain hooks.
+
+    It builds no hook: the host calls its check and action through
+    ``GuardrailStages`` from nodes of its own. Building one turns on the
+    grouping of guardrail spans into stage containers.
+
+    Args:
+        guardrail: A built-in validator, or a custom guardrail's rules.
+        action: The action taken on a violation.
+        scopes: The scopes the host checks.
+        tool_names: The tools a Tool scope check guards.
+        tool_stage: The Tool scope stages checked.
+        detection_scope: Which content a built-in validator evaluates.
+        options: What the host changes in the shared logic.
+        files_sent_key: The key under which an LLM input check records the
+            files it sent.
+    """
+
+    def __init__(
+        self,
+        guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
+        action: GuardrailAction,
+        *,
+        scopes: Sequence[GuardrailScope],
+        tool_names: Sequence[str] | None = None,
+        tool_stage: GuardrailExecutionStage = GuardrailExecutionStage.PRE_AND_POST,
+        detection_scope: DetectionScope | None = None,
+        options: GuardrailOptions | None = None,
+        files_sent_key: str = "",
+    ) -> None:
+        """Set what the shared logic reads; build no hook."""
+        self._guardrail = guardrail
+        self._name = guardrail.name
+        self.action = action
+        self.scopes = list(scopes)
+        self._tool_names = self._resolve_tool_names(tool_names)
+        self._tool_stage = tool_stage
+        self.detection_scope = detection_scope
+        self.options = options if options is not None else GuardrailOptions()
+        self._files_sent_key = files_sent_key
+        guardrails_in_use()
+
+
 class GuardrailStages:
     """The check and the action of one guardrail, called from the host's nodes.
 
@@ -87,8 +116,14 @@ class GuardrailStages:
     written back to its state.
     """
 
-    def __init__(self, guardrail: Any) -> None:
+    def __init__(self, guardrail: BuiltInGuardrailMiddlewareMixin) -> None:
+        """Wrap ``guardrail``, typically a ``HostedGuardrail``."""
         self._guardrail = guardrail
+
+    @property
+    def guardrail(self) -> BuiltInGuardrailMiddlewareMixin:
+        """The guardrail whose check and action run here."""
+        return self._guardrail
 
     async def check(
         self,
@@ -118,7 +153,46 @@ class GuardrailStages:
         Returns:
             The result, with a verdict to save when the check failed.
         """
-        raise NotImplementedError
+        mw = self._guardrail
+        try:
+            with (
+                mw._guardrail_errors(),
+                guardrail_stage(
+                    scope,
+                    stage,
+                    beside_node=True,
+                    component=component,
+                    call_id=call_id,
+                ),
+                _saving_verdicts() as saved,
+            ):
+                result, sent = await asyncio.to_thread(
+                    mw._evaluated_with_files,
+                    payload,
+                    attachments,
+                    scope,
+                    stage,
+                    tool_args,
+                )
+                mw._handle_validation_result(
+                    result,
+                    payload,
+                    scope=scope,
+                    stage=stage,
+                    component=component,
+                    attachments=sent,
+                )
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            if mw.options.raw_evaluation_errors:
+                logger.error("Failed to evaluate guardrail '%s': %s", mw._name, exc)
+            raise
+        return Check(
+            result=result,
+            verdict=saved[0] if saved else None,
+            files_read=files_read(result, sent) if sent else None,
+        )
 
     def act(
         self,
@@ -147,5 +221,22 @@ class GuardrailStages:
 
         Returns:
             The content the action changed, or ``None`` when it changed nothing.
+
+        Raises:
+            AgentRuntimeError: The action blocked the content.
         """
-        raise NotImplementedError
+        mw = self._guardrail
+        with (
+            mw._guardrail_errors(),
+            _acting_on(verdict),
+            guardrail_stage(scope, stage, beside_node=True, component=component),
+        ):
+            return mw._handle_validation_result(
+                GuardrailValidationResult.model_validate(verdict["result"]),
+                data,
+                scope=scope,
+                stage=stage,
+                component=component,
+                input_payload=input_payload,
+                attachments=_saved_attachments(verdict),
+            )

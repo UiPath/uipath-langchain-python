@@ -24,7 +24,12 @@ from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 @dataclass(frozen=True)
 class GuardrailReview:
-    """A review that a guardrail's action asked for."""
+    """A review that a guardrail's action asked for.
+
+    ``task_id`` and ``task_url`` are set when the action created its task before
+    the run paused and says so through ``review_details`` (see
+    :func:`action_review_details`).
+    """
 
     guardrail_name: str
     scope: GuardrailScope | None
@@ -34,6 +39,8 @@ class GuardrailReview:
     attributes: Mapping[str, Any] = field(default_factory=dict)
     assigned_to: str | None = None
     checked_at: int | None = None
+    task_id: Any = None
+    task_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -187,3 +194,16 @@ def action_assignee(action: Any) -> str | None:
             return name
     assignee = getattr(action, "assignee", None)
     return assignee if isinstance(assignee, str) and assignee else None
+
+
+def action_review_details(action: Any, verdict: Mapping[str, Any]) -> Mapping[str, Any]:
+    """What the action tells about its review: ``task_id``, ``task_url``, ``assigned_to``.
+
+    Empty unless the action has a ``review_details(verdict)`` method, as an action
+    that creates its task in an earlier node does.
+    """
+    review_details = getattr(action, "review_details", None)
+    if not callable(review_details):
+        return {}
+    details = review_details(verdict)
+    return details if isinstance(details, Mapping) else {}

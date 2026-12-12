@@ -13,6 +13,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
+from uipath.platform.guardrails import GuardrailTerminationMode
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 VERSION = "1"
@@ -45,6 +46,10 @@ _ACTIONS_APPLIED: dict[str, str] = {
     "Log": "AUDIT",
     "Escalate": "HITL",
 }
+
+# Actions that end or only record the check may let the service stop at the
+# first violation; the others need every finding.
+_FAIL_FAST_ACTIONS = frozenset({"Block", "Log"})
 
 
 def hook(
@@ -93,6 +98,12 @@ class EnforcementContext:
         if self.scope is None or stage is None or kind is None:
             return {}
         return {"scope": self.scope, "execution_stage": stage, "action_type": kind}
+
+    def termination_mode(self) -> GuardrailTerminationMode:
+        """When the service may stop scanning: at the first violation for Block and Log."""
+        if action_type(self.action) in _FAIL_FAST_ACTIONS:
+            return GuardrailTerminationMode.FAIL_FAST
+        return GuardrailTerminationMode.EVALUATE_ALL
 
     def attributes(self, result: GuardrailValidationResult) -> dict[str, Any]:
         """The check's decision on ``result``; empty if the hook or action is unknown.

@@ -92,6 +92,7 @@ from .._reviews import (
     GuardrailReview,
     GuardrailReviewTracker,
     action_assignee,
+    action_review_details,
     noting_review_outcomes,
     reading_answers,
     review_outcome,
@@ -141,6 +142,7 @@ from ._nodes import (
     _WithInputCheckAndOutputAction,
     _WithOutputAction,
 )
+from ._options import GuardrailOptions
 from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
     current_span_context,
@@ -237,6 +239,17 @@ def _output_attachments(
             structured_response=state.get("structured_response"),
         )
     return output_references(output, registry)
+
+
+def _files_rejected(guardrail_name: str) -> AgentRuntimeError:
+    """The run's end when the service rejects the files of a check with no text."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title="The guardrail could not check the files",
+        detail=f"Guardrail '{guardrail_name}': the service rejected the "
+        "files, and there is no text to check without them.",
+        category=UiPathErrorCategory.USER,
+    )
 
 
 #: ``$guardrailType`` discriminator for built-in validator guardrails. Typed as
@@ -489,6 +502,8 @@ class BuiltInGuardrailMiddlewareMixin:
         detection_scope (DetectionScope | None): Which content the guardrail
             evaluates, set through ``_resolve_detection_scope``; None sends no
             ``detectionScope`` parameter.
+        options (GuardrailOptions): What a harness changes in the shared logic;
+            the defaults are what coded and advanced agents get.
     """
 
     _guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail
@@ -499,6 +514,7 @@ class BuiltInGuardrailMiddlewareMixin:
     _tool_stage: GuardrailExecutionStage = GuardrailExecutionStage.PRE_AND_POST
     _uipath: UiPath | None = None
     detection_scope: DetectionScope | None = None
+    options: GuardrailOptions = GuardrailOptions()
 
     @staticmethod
     def _resolve_detection_scope(
@@ -682,6 +698,8 @@ class BuiltInGuardrailMiddlewareMixin:
         except (AgentRuntimeError, GraphBubbleUp):
             raise
         except Exception as exc:
+            if self.options.raw_evaluation_errors:
+                raise
             raise _evaluation_error(self._name, exc) from exc
 
     def _verdict_for(
@@ -693,11 +711,11 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> GuardrailValidationResult:
         """Ask the guardrail service for a verdict; any failure raises."""
         guardrail = cast(BuiltInValidatorGuardrail, self._guardrail)
+        options = enforcement.evaluation_options() if enforcement else {}
+        if self.options.termination_mode and enforcement is not None:
+            options["termination_mode"] = enforcement.termination_mode()
         evaluate = partial(
-            self._send_for_evaluation,
-            self._get_uipath(),
-            input_data,
-            enforcement.evaluation_options() if enforcement else {},
+            self._send_for_evaluation, self._get_uipath(), input_data, options
         )
         files_apply = detection_scope_includes_files(guardrail)
         files_requested = files_apply and (
@@ -714,7 +732,11 @@ class BuiltInGuardrailMiddlewareMixin:
             return evaluate(attachments=attachments)
         except EnrichedException as exc:
             # Without the files, a check of the no-text placeholder reads nothing.
-            if exc.status_code != 400 or input_data == NO_TEXT_PLACEHOLDER:
+            if exc.status_code != 400:
+                raise
+            if input_data == NO_TEXT_PLACEHOLDER:
+                if self.options.files_rejection_is_user_error:
+                    raise _files_rejected(guardrail.name) from exc
                 raise
             logger.warning(
                 "Guardrail '%s' rejected the attachment references (HTTP 400); "
@@ -774,6 +796,8 @@ class BuiltInGuardrailMiddlewareMixin:
                         input_data=data, guardrail=guardrail
                     )
             except Exception as exc:
+                if self.options.raw_evaluation_errors:
+                    raise
                 # The engine's message can quote the checked tool data, so only its
                 # type is logged or raised, and the cause is not chained.
                 error_type = type(exc).__name__
@@ -1024,6 +1048,7 @@ class BuiltInGuardrailMiddlewareMixin:
         verdict: Mapping[str, Any],
     ) -> GuardrailReview:
         parent = trace.get_current_span(context).get_span_context()
+        details = action_review_details(self.action, verdict)
         return GuardrailReview(
             guardrail_name=self._name,
             scope=scope,
@@ -1031,8 +1056,10 @@ class BuiltInGuardrailMiddlewareMixin:
             evaluation_span_id=result.span_id,
             parent=parent if parent.is_valid else None,
             attributes=self._enforcement(scope, stage).attributes(result),
-            assigned_to=action_assignee(self.action),
+            assigned_to=details.get("assigned_to") or action_assignee(self.action),
             checked_at=verdict.get("checked_at"),
+            task_id=details.get("task_id"),
+            task_url=details.get("task_url"),
         )
 
     def _extract_tool_output_data(
