@@ -18,13 +18,20 @@ class GuardrailOptions:
             check that has no text, end the run with the user error "The
             guardrail could not check the files".
         rule_span_shows_rules: On a custom rule's evaluation span, write the
-            failure text as ``validationResult``, the rule descriptions as
-            ``details`` and the checked data as ``payload``.
+            failure text as ``validationResult``, the rule descriptions as a
+            JSON list in ``details`` and the checked data as JSON in ``payload``
+            (the input; after the tool, the input and the output).
         action_span_links_rule_check: Give a custom rule's action span the
-            ``guardrailSpanId`` of its evaluation span.
-        filter_span_reason: Write ``reason`` on a Filter action span.
-        formatted_block_error: Write a Block's error on its span and container
-            as the formatted runtime error, not "Guardrail violation: ...".
+            ``guardrailSpanId`` of its evaluation span: the check's result
+            carries it as ``span_id``.
+        filter_span_reason: Write ``reason`` on a Filter action span. When off,
+            the span carries ``excludedFields``, ``updatedInput`` and
+            ``updatedOutput`` instead, each when not empty.
+        formatted_block_error: Write a Block's error on its span as the
+            formatted runtime error (``error`` attribute and status), not
+            "Guardrail violation: ...". An action that raises, a Block or a
+            rejected review, also ends its stage container with that error,
+            when this process holds the container open.
         escalate_span_without_review: Record an Escalate action span when the
             action ends without asking a reviewer.
         container_execution_id: Copy ``execution.id`` onto a stage container.

@@ -163,6 +163,7 @@ class GuardrailStages:
                 beside_node=True,
                 component=component,
                 call_id=call_id,
+                execution_id=mw.options.container_execution_id,
             ),
             _saving_verdicts() as saved,
         ):
@@ -223,7 +224,13 @@ class GuardrailStages:
         with (
             mw._guardrail_errors(),
             _acting_on(verdict),
-            guardrail_stage(scope, stage, beside_node=True, component=component),
+            guardrail_stage(
+                scope,
+                stage,
+                beside_node=True,
+                component=component,
+                execution_id=mw.options.container_execution_id,
+            ),
         ):
             return mw._handle_validation_result(
                 GuardrailValidationResult.model_validate(verdict["result"]),

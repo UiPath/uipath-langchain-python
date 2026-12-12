@@ -1,5 +1,12 @@
 """Hooks a runtime uses to place middleware guardrail checks in its trace."""
 
+from ._observer import (
+    GuardrailActionEvent,
+    GuardrailCheckEvent,
+    GuardrailCheckInfo,
+    GuardrailObserver,
+    register_guardrail_observer,
+)
 from ._reviews import (
     GuardrailReview,
     GuardrailReviewOutcome,
@@ -16,6 +23,10 @@ from .middlewares._grouping import (
 )
 
 __all__ = [
+    "GuardrailActionEvent",
+    "GuardrailCheckEvent",
+    "GuardrailCheckInfo",
+    "GuardrailObserver",
     "GuardrailParentResolver",
     "GuardrailReview",
     "GuardrailReviewOutcome",
@@ -24,6 +35,7 @@ __all__ = [
     "close_guardrail_container_under",
     "enable_guardrail_grouping",
     "last_guardrail_check_end_under",
+    "register_guardrail_observer",
     "register_guardrail_parent_resolver",
     "register_guardrail_review_tracker",
 ]

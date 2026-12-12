@@ -99,6 +99,7 @@ class _Container:
     awaits_model: bool = False
     last_check_end: int = 0  # ns
     ended: bool = False
+    error_written: bool = False
 
     def end(self, end_time: int | None) -> None:
         if self.ended:
@@ -327,6 +328,7 @@ def guardrail_stage(
     beside_node: bool = False,
     component: str | None = None,
     call_id: str | None = None,
+    execution_id: bool = True,
 ) -> Generator[None]:
     """Run one check inside its stage's shared container.
 
@@ -336,6 +338,7 @@ def guardrail_stage(
     the model span when the model starts.
 
     An action acting on a check saved before a pause uses the check's container.
+    ``execution_id`` copies the node's ``execution.id`` onto a new container.
     """
     checked = _checked_container.get()
     if checked is not None:
@@ -346,7 +349,9 @@ def guardrail_stage(
             _current_container.reset(token)
         return
     try:
-        container = _shared_container(scope, stage, beside_node, component, call_id)
+        container = _shared_container(
+            scope, stage, beside_node, component, call_id, execution_id
+        )
     except Exception:
         logger.warning("Could not group a guardrail check", exc_info=True)
         container = None
@@ -359,7 +364,8 @@ def guardrail_stage(
     except GraphBubbleUp:
         raise
     except Exception as exc:
-        container.span.set_status(StatusCode.ERROR, error_text(exc))
+        if not container.error_written:
+            container.span.set_status(StatusCode.ERROR, error_text(exc))
         raise
     finally:
         _current_container.reset(token)
@@ -383,6 +389,7 @@ def _shared_container(
     beside_node: bool = False,
     component: str | None = None,
     call_id: str | None = None,
+    execution_id: bool = True,
 ) -> _Container | None:
     """Get the stage's open container, or start one. ``None`` if not grouped."""
     stage_spans = _STAGES.get((scope, stage))  # type: ignore[arg-type]
@@ -398,7 +405,13 @@ def _shared_container(
         and beside_node
         and (scope, stage) == (GuardrailScope.LLM, _PRE)
     )
-    container = _open_container(stage_spans, parent, node, awaits_model=awaits_model)
+    container = _open_container(
+        stage_spans,
+        parent,
+        node,
+        awaits_model=awaits_model,
+        execution_id=execution_id,
+    )
     grandparent = getattr(node, "parent", None)
     if resolved is not None and not node.is_recording() and grandparent is not None:
         with _state.lock:
@@ -445,7 +458,12 @@ def _container_place(
 
 
 def _open_container(
-    stage: _Stage, parent: SpanContext, node: Span, *, awaits_model: bool = False
+    stage: _Stage,
+    parent: SpanContext,
+    node: Span,
+    *,
+    awaits_model: bool = False,
+    execution_id: bool = True,
 ) -> _Container:
     """Reuse ``stage``'s open container under ``parent``, or start it there.
 
@@ -461,7 +479,7 @@ def _open_container(
         _state.containers.pop(parent.span_id, None)
         token = _held_until_end.set(awaits_model)
         try:
-            container = _start_container(stage, parent, node)
+            container = _start_container(stage, parent, node, execution_id)
             container.awaits_model = awaits_model
         except Exception:
             if previous is not None:
@@ -480,21 +498,57 @@ def _can_group_under(parent: SpanContext | None) -> TypeGuard[SpanContext]:
     return parent is not None and parent.is_valid and parent.trace_flags.sampled
 
 
-def _start_container(stage: _Stage, parent: SpanContext, node: Span) -> _Container:
+def _start_container(
+    stage: _Stage, parent: SpanContext, node: Span, execution_id: bool = True
+) -> _Container:
     """Start ``stage``'s container under ``parent``."""
+    copied = (
+        # Its parent is non-recording, so this isn't inherited.
+        {"execution.id": (getattr(node, "attributes", None) or {}).get("execution.id")}
+        if execution_id
+        else {}
+    )
     span = new_span(
         stage.name,
         stage.span_type,
         context=trace.set_span_in_context(NonRecordingSpan(parent)),
         **stage.attributes,
-        **{
-            # Its parent is non-recording, so this isn't inherited.
-            "execution.id": (getattr(node, "attributes", None) or {}).get(
-                "execution.id"
-            ),
-        },
+        **copied,
     )
     return _Container(span, stage.span_type)
+
+
+def fail_running_container(error: str) -> bool:
+    """End the running check's container as failed with ``error``, when it ends.
+
+    Writes ``error`` and an ERROR status on the container the running check or
+    action is in, also when an action in a later node acts on a check saved
+    there, as long as this process still holds it open. ``False`` when it
+    doesn't.
+    """
+    running = _current_container.get()
+    if running is None:
+        return False
+    span_id = running.get_span_context().span_id
+    with _state.lock:
+        candidates = [
+            *_state.containers.values(),
+            *(c for waiting in _state.deferred.values() for c in waiting),
+        ]
+        container = next(
+            (
+                c
+                for c in candidates
+                if c.span.get_span_context().span_id == span_id and not c.ended
+            ),
+            None,
+        )
+    if container is None:
+        return False
+    container.span.set_attribute("error", error)
+    container.span.set_status(StatusCode.ERROR, error)
+    container.error_written = True
+    return True
 
 
 def _move_inside(container: _Container, model: ReadableSpan) -> bool:
