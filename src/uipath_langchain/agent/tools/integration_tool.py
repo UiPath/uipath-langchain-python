@@ -301,6 +301,39 @@ def convert_to_activity_metadata(
     )
 
 
+def _raise_for_integration_error(e: EnrichedException, tool_name: str) -> None:
+    info = e.error_info
+    if (
+        info
+        and info.message
+        and info.message.strip()
+        and (
+            e.status_code in (400, 404)
+            or (e.status_code == 422 and info.error_code == "INVALID_DATA")
+        )
+        and _ACTIVITY_PATH.search(urlsplit(e.url).path)
+    ):
+        span = UiPathSpanUtils.get_external_current_span()
+        if span is not None:
+            span.set_attributes(
+                {
+                    "uipath.integration.error.tool_name": tool_name,
+                    "uipath.integration.error.http_status": e.status_code,
+                }
+            )
+        raise ToolException(
+            f"Integration service returned an error for tool "
+            f"'{tool_name}': {info.message}"
+        ) from e
+
+    raise_for_enriched(
+        e,
+        _INTEGRATION_ERRORS,
+        title=f"Failed to execute tool '{tool_name}'",
+        tool=tool_name,
+    )
+
+
 def create_integration_tool(
     resource: AgentIntegrationToolResourceConfig,
 ) -> StructuredTool:
@@ -362,36 +395,7 @@ def create_integration_tool(
                 activity_input=sanitize_dict_for_serialization(kwargs),
             )
         except EnrichedException as e:
-            info = e.error_info
-            if (
-                info
-                and info.message
-                and info.message.strip()
-                and (
-                    e.status_code in (400, 404)
-                    or (e.status_code == 422 and info.error_code == "INVALID_DATA")
-                )
-                and _ACTIVITY_PATH.search(urlsplit(e.url).path)
-            ):
-                span = UiPathSpanUtils.get_external_current_span()
-                if span is not None:
-                    span.set_attributes(
-                        {
-                            "uipath.integration.error.tool_name": resource.name,
-                            "uipath.integration.error.http_status": e.status_code,
-                        }
-                    )
-                raise ToolException(
-                    f"Integration service returned an error for tool "
-                    f"'{resource.name}': {info.message}"
-                ) from e
-
-            raise_for_enriched(
-                e,
-                _INTEGRATION_ERRORS,
-                title=f"Failed to execute tool '{resource.name}'",
-                tool=resource.name,
-            )
+            _raise_for_integration_error(e, resource.name)
             raise
         except httpx.TimeoutException as e:
             raise AgentRuntimeError(

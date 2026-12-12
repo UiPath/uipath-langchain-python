@@ -1733,8 +1733,10 @@ class TestIntegrationToolErrorHandling:
             side_effect=original
         )
 
+        tool = create_integration_tool(resource)
+
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await create_integration_tool(resource).ainvoke(tool_call)
+            await tool.ainvoke(tool_call)
         assert exc_info.value.error_info.category == UiPathErrorCategory.USER
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.HTTP_ERROR
