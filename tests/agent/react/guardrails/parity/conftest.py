@@ -14,10 +14,23 @@ from uipath.agent.models.agent import AgentGuardrail
 
 GuardrailPath = Literal["legacy", "middleware"]
 
+MIDDLEWARE_PATH_READY = False
+"""Set to True once ``build_react_agent_guardrails`` and the ``_host`` guards exist."""
+
+middleware_path_pending = pytest.mark.xfail(
+    not MIDDLEWARE_PATH_READY,
+    reason="the middleware guardrail path is not built yet",
+    raises=NotImplementedError,
+    strict=True,
+)
+"""Marks a test that runs the middleware path, until that path exists."""
+
 
 @pytest.fixture(params=["legacy", "middleware"])
 def guardrail_path(request: pytest.FixtureRequest) -> GuardrailPath:
     """The guardrail path a test runs on."""
+    if request.param == "middleware":
+        request.applymarker(middleware_path_pending)
     return request.param
 
 
