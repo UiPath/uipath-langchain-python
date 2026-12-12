@@ -6,6 +6,11 @@ from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import AgentCustomGuardrail
 from uipath.core.guardrails import DeterministicGuardrail
 
+from uipath_langchain.agent.guardrails.guardrails_factory import (
+    _convert_agent_custom_guardrail_to_deterministic,
+    _require_tool_scope,
+)
+
 
 def custom_rules(
     guardrail: AgentCustomGuardrail, tools: Sequence[BaseTool]
@@ -23,9 +28,7 @@ def custom_rules(
 
     Raises:
         AgentStartupError: The guardrail's configuration is invalid.
-        NotImplementedError: Not built yet.
     """
-    raise NotImplementedError(
-        "AL-776: custom-rule guardrails on the shared guardrail logic are not "
-        "built yet (work package L4)."
-    )
+    converted = _convert_agent_custom_guardrail_to_deterministic(guardrail, list(tools))
+    _require_tool_scope(converted)
+    return converted

@@ -14,7 +14,7 @@ from uipath.agent.models.agent import AgentGuardrail
 
 GuardrailPath = Literal["legacy", "middleware"]
 
-_PENDING_ACTIONS = {"filter": "Filter", "escalate": "Escalate"}
+_PENDING_ACTIONS = {"escalate": "Escalate"}
 
 
 def missing_piece(guardrails: Iterable[Mapping[str, Any]]) -> str | None:
@@ -24,8 +24,6 @@ def missing_piece(guardrails: Iterable[Mapping[str, Any]]) -> str | None:
     or action is skipped on both paths.
     """
     for guardrail in guardrails:
-        if guardrail.get("$guardrailType") == "custom":
-            return "custom rules"
         action = guardrail.get("action") or {}
         pending = _PENDING_ACTIONS.get(str(action.get("$actionType", "")).lower())
         if pending is not None:

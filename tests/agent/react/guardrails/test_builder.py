@@ -6,6 +6,8 @@ import pytest
 from uipath.platform.guardrails import GuardrailScope
 from uipath.platform.guardrails.decorators import LoggingSeverityLevel
 
+from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
+from uipath_langchain.agent.exceptions import AgentStartupError
 from uipath_langchain.agent.react.guardrails._actions import (
     LowCodeBlockAction,
     LowCodeLogAction,
@@ -14,6 +16,8 @@ from uipath_langchain.agent.react.guardrails._builder import (
     LOW_CODE_OPTIONS,
     build_react_agent_guardrails,
 )
+from uipath_langchain.agent.react.guardrails._filter import LowCodeFilterAction
+from uipath_langchain.guardrails.middlewares._enforcement import action_type
 from uipath_langchain.guardrails.middlewares._stages import HostedGuardrail
 
 from ._fixtures import (
@@ -104,12 +108,8 @@ def test_no_guardrails_build_none() -> None:
 
 @pytest.mark.parametrize(
     ("definition", "missing"),
-    [
-        (validator("PII", ["Tool"], filter_fields(), tools=[LOOKUP]), "Filter"),
-        (validator("PII", ["Agent"], escalate()), "Escalate"),
-        (custom("Rules", block()), "custom-rule"),
-    ],
-    ids=["filter", "escalate", "custom"],
+    [(validator("PII", ["Agent"], escalate()), "Escalate")],
+    ids=["escalate"],
 )
 def test_what_is_not_built_yet_says_so(
     definition: dict[str, object], missing: str
@@ -136,5 +136,19 @@ def test_a_guardrail_disabled_for_evals_is_dropped_only_in_an_eval() -> None:
 def test_every_guardrail_is_converted_before_the_eval_filter() -> None:
     disabled_custom = custom("Rules", block(), enabled_for_evals=False)
 
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(AgentStartupError):
         build_react_agent_guardrails(parsed(disabled_custom), tools(), for_evals=True)
+
+
+def test_a_filter_action_becomes_the_low_code_filter() -> None:
+    built = build_react_agent_guardrails(
+        parsed(validator("PII", ["Tool"], filter_fields(), tools=[LOOKUP])), tools()
+    )
+
+    (react,) = built.guardrails
+    assert isinstance(react.action, LowCodeFilterAction)
+    assert isinstance(react.action, FilterAction)
+    assert [(f.path, f.source.value) for f in react.action.fields] == [
+        ("note", "input")
+    ]
+    assert action_type(react.action) == "Filter"

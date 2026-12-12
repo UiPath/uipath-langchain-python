@@ -191,6 +191,23 @@ def current_tool_call(
     return selected, answer
 
 
+def _rule_data(
+    state: AgentGuardrailsGraphState, guard: Guard
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """A custom rule's data: the call's arguments before the tool, its output after.
+
+    Returns:
+        The payload, and the call's arguments when the payload is the output.
+    """
+    tool_name = guard.tool_name or ""
+    call_args = current_tool_call_args(state.messages, tool_name, guard.stage)
+    if guard.stage == ExecutionStage.PRE_EXECUTION:
+        return call_args, None
+    # The old node extracts the output twice, so its warning is logged twice.
+    _extract_tool_output_data(state)
+    return _extract_tool_output_data(state), call_args
+
+
 def _check_node(
     guard: Guard,
     guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
@@ -206,19 +223,20 @@ def _check_node(
     )
 
     async def check(state: AgentGuardrailsGraphState) -> Command[Any]:
-        if not isinstance(guardrail, BuiltInValidatorGuardrail):
-            raise NotImplementedError(
-                "AL-776: custom-rule checks on the shared guardrail logic are not "
-                "built yet (work package L4)."
+        payload: str | dict[str, Any]
+        tool_args: dict[str, Any] | None = None
+        attachments = None
+        if isinstance(guardrail, DeterministicGuardrail):
+            payload, tool_args = _rule_data(state, guard)
+        else:
+            payload = reading.payload(state)
+            attachments = await _resolve_attachments(
+                state, guardrail, reading.files, files_check
             )
-        payload = reading.payload(state)
-        attachments = await _resolve_attachments(
-            state, guardrail, reading.files, files_check
-        )
-        if guard.scope == GuardrailScope.LLM and not payload:
-            if not attachments:
-                return Command(goto=success_node)
-            payload = NO_TEXT_PLACEHOLDER
+            if guard.scope == GuardrailScope.LLM and not payload:
+                if not attachments:
+                    return Command(goto=success_node)
+                payload = NO_TEXT_PLACEHOLDER
         call: ToolCall | None = None
         answer: AIMessage | None = None
         if guard.tool_name is not None:
@@ -230,6 +248,7 @@ def _check_node(
             scope=guard.scope,
             stage=guard.shared_stage,
             attachments=attachments,
+            tool_args=tool_args,
             component=guard.tool_name,
             call_id=call["id"] if call else None,
         )

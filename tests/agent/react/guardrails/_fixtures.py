@@ -49,19 +49,46 @@ def validator(
 
 
 def custom(
-    name: str, action: dict[str, Any], *, enabled_for_evals: bool = True
+    name: str,
+    action: dict[str, Any],
+    *,
+    enabled_for_evals: bool = True,
+    scopes: Sequence[str] = ("Tool", "Llm"),
+    rules: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """An ``agent.json`` custom guardrail with one rule on the lookup tool."""
+    """An ``agent.json`` custom guardrail on the lookup tool; one rule by default."""
     return {
         "$guardrailType": "custom",
         "id": f"id-{name}",
         "name": name,
         "description": f"Rules {name}.",
         "enabledForEvals": enabled_for_evals,
-        "selector": {"scopes": ["Tool", "Llm"], "matchNames": [LOOKUP]},
-        "rules": [{"$ruleType": "always", "applyTo": "input"}],
+        "selector": {"scopes": list(scopes), "matchNames": [LOOKUP]},
+        "rules": list(rules or [always_rule("input")]),
         "action": action,
     }
+
+
+def always_rule(source: str) -> dict[str, Any]:
+    """A rule that always fires for the stage of ``source``."""
+    return {"$ruleType": "always", "applyTo": source}
+
+
+def word_rule(
+    path: str, source: str, operator: str, value: str | None
+) -> dict[str, Any]:
+    """A word rule on one field of a tool's input or output."""
+    rule: dict[str, Any] = {
+        "$ruleType": "word",
+        "fieldSelector": {
+            "$selectorType": "specific",
+            "fields": [{"path": path, "source": source}],
+        },
+        "operator": operator,
+    }
+    if value is not None:
+        rule["value"] = value
+    return rule
 
 
 def block(reason: str = "Not allowed.") -> dict[str, Any]:
@@ -75,8 +102,12 @@ def log(severity: str = "Warning", message: str | None = None) -> dict[str, Any]
     return action
 
 
-def filter_fields() -> dict[str, Any]:
-    return {"$actionType": "filter", "fields": [{"path": "note", "source": "input"}]}
+def filter_fields(*fields: tuple[str, str]) -> dict[str, Any]:
+    removed = fields or (("note", "input"),)
+    return {
+        "$actionType": "filter",
+        "fields": [{"path": path, "source": source} for path, source in removed],
+    }
 
 
 def escalate() -> dict[str, Any]:
