@@ -19,6 +19,7 @@ from uipath_langchain.guardrails.middlewares._review_spans import (
     link_review_tasks,
     watching_reviews,
 )
+from uipath_langchain.runtime.trace_root import RunRootSpan
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +31,11 @@ class UiPathReviewTaskRuntime:
     fails instead of waiting, its open reviews end as failed.
     """
 
-    def __init__(self, delegate: UiPathRuntimeProtocol) -> None:
+    def __init__(
+        self, delegate: UiPathRuntimeProtocol, run_root: RunRootSpan | None = None
+    ) -> None:
         self.delegate = delegate
+        self._run_root = run_root
 
     async def execute(
         self,
@@ -44,7 +48,7 @@ class UiPathReviewTaskRuntime:
             except Exception as error:
                 fail_waiting_reviews(waiting, error)
                 raise
-            await _link_tasks(waiting, result)
+            await self._link_tasks(waiting, result)
         return result
 
     async def stream(
@@ -56,11 +60,20 @@ class UiPathReviewTaskRuntime:
             try:
                 async for event in self.delegate.stream(input, options=options):
                     if isinstance(event, UiPathRuntimeResult):
-                        await _link_tasks(waiting, event)
+                        await self._link_tasks(waiting, event)
                     yield event
             except Exception as error:
                 fail_waiting_reviews(waiting, error)
                 raise
+
+    async def _link_tasks(
+        self, waiting: list[Any], result: UiPathRuntimeResult
+    ) -> None:
+        if self._run_root is None:
+            await _link_tasks(waiting, result)
+            return
+        with self._run_root.current():
+            await _link_tasks(waiting, result)
 
     async def get_schema(self) -> UiPathRuntimeSchema:
         return await self.delegate.get_schema()
