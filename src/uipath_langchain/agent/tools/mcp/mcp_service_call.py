@@ -31,13 +31,22 @@ from uipath.platform.orchestrator.mcp_tasks import (
 )
 
 from .mcp_task_suspension import (
+    API_TRIGGER_TYPE,
+    WATCH_UNAVAILABLE,
     PollWindowElapsed,
     Submission,
     SuspensionSettings,
     TaskJob,
+    TaskWatch,
+    TaskWatchTerms,
+    _WatchUnavailable,
     call_with_suspension,
     durable_call_in_play,
+    retention_deadline,
     task_job,
+    task_watch,
+    task_watch_terms,
+    tasks_capability,
 )
 from .mcp_tasks import task_poll_budget_seconds
 
@@ -62,17 +71,31 @@ class _ServiceTaskCall:
         folder_path: str | None,
     ) -> None:
         self._mcp = sdk.mcp
+        # ``watch_task_async`` and ``poll_failure_is_transient`` are in
+        # uipath-platform from 0.3.36. With an older one the Api kind is not
+        # declared, so the server never annotates a Remote server's task and it
+        # is polled. Both are required: asking for a watch without the SDK's
+        # classification would read a final answer as a mishap to re-ask after.
+        self._can_watch = all(
+            hasattr(self._mcp, name)
+            for name in ("watch_task_async", "poll_failure_is_transient")
+        )
         self._slug = slug
         self._tool_name = tool_name
         self._arguments = arguments
         self._folder_path = folder_path
 
     async def submit(self) -> Submission[dict[str, Any], McpTask]:
+        declared: dict[str, Any] = {}
+        kinds = tasks_capability()["resumeTriggerTypes"]
+        if self._can_watch and API_TRIGGER_TYPE in kinds:
+            declared["resume_trigger_types"] = kinds
         outcome = await self._mcp.call_tool_async(
             self._slug,
             self._tool_name,
             self._arguments,
             folder_path=self._folder_path,
+            **declared,
         )
         if outcome.task is None:
             return Submission(result=outcome.result)
@@ -145,6 +168,47 @@ class _ServiceTaskCall:
 
     def job(self, handle: McpTask) -> TaskJob | None:
         return task_job((handle.model_extra or {}).get("_meta"))
+
+    def watch_terms(self, handle: McpTask) -> TaskWatchTerms | None:
+        if not self._can_watch:
+            return None
+        return task_watch_terms((handle.model_extra or {}).get("_meta"))
+
+    async def watch(
+        self, handle: McpTask, *, job_key: str, folder_key: str
+    ) -> dict[str, Any] | TaskWatch | _WatchUnavailable | None:
+        try:
+            snapshot = await self._mcp.watch_task_async(
+                handle, job_key=job_key, folder_key=folder_key
+            )
+        except _POLL_FAILURES as failure:
+            # Only a passing failure -- a transport error, a 5xx, a JSON-RPC
+            # internal error -- says nothing about the task and is worth
+            # re-asking after; that is the SDK waiter's own classification, so
+            # this path and the poller agree on what is a mishap.
+            #
+            # Anything else is an answer: the task id is unknown or expired,
+            # the method is not there, the caller is not allowed. Re-asking
+            # after one of those only defers it, once a minute for the whole
+            # watch budget, so it is raised here for the call to end on.
+            if not self._mcp.poll_failure_is_transient(failure):
+                raise
+            logger.warning(
+                f"Could not ask for a watch on the MCP task for tool "
+                f"'{self._tool_name}'; asking again later",
+                exc_info=True,
+            )
+            return WATCH_UNAVAILABLE
+        if snapshot.status == McpTaskStatus.WORKING or not isinstance(
+            snapshot.status, McpTaskStatus
+        ):
+            return task_watch((snapshot.model_extra or {}).get("_meta"))
+        # Settled: the waiter returns the result, or raises what the task
+        # ended with, without polling again.
+        return await self._mcp.wait_for_task_async(snapshot, timeout=0)
+
+    def retention_ends_at(self, handle: McpTask) -> float | None:
+        return retention_deadline(handle.created_at, handle.ttl_ms)
 
 
 async def call_mcp_tool(

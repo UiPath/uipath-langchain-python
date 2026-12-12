@@ -63,13 +63,14 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Generic, Mapping, Protocol, TypeVar
 
 import anyio
 from langgraph._internal._constants import CONFIG_KEY_SCRATCHPAD
 from langgraph.config import get_config
 from uipath.core.feature_flags import FeatureFlags
-from uipath.platform.common import WaitJobRaw
+from uipath.platform.common import UiPathConfig, WaitJobRaw, WaitUntil
 from uipath.platform.orchestrator.job import Job
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -96,9 +97,51 @@ UIPATH_TASK_ANNOTATION_VERSION = 1
 #: kinds later; a task annotated with one of those is polled.
 JOB_TRIGGER_TYPE = "Job"
 
+#: The resume-trigger kind for a task the server does not run itself: a Remote
+#: MCP server's own task. There is no Orchestrator job to wait on, so the run
+#: suspends on an API trigger, which AgentHub fires when the task has ended.
+API_TRIGGER_TYPE = "Api"
+
+#: Under ``com.uipath/task``: on a ``tasks/get`` request, the ask that the
+#: server watch the task for this run's job; on the reply, the watch it started.
+WATCH_KEY = "watch"
+
+#: Under ``com.uipath/task`` in the API trigger's request: the watch the run is
+#: suspended on. The server delivers only to a trigger that carries it.
+WATCH_ID_KEY = "watchId"
+
 #: The ``com.uipath/tasks`` declaration: the trigger kinds this client handles.
 #: A server names a job only to a client whose list includes ``Job``.
 UIPATH_TASKS_CAPABILITY: dict[str, Any] = {"resumeTriggerTypes": [JOB_TRIGGER_TYPE]}
+
+#: Opt-in; set it to ``true`` to also suspend on a Remote server's task.
+API_SUSPENSION_FLAG = "EnableMcpTasksApiSuspension"
+
+#: How many times one call suspends on a watch. A watch ends when the
+#: credentials it runs on would, so a long task takes several; this bounds a
+#: task that never ends. After the last one the task is polled like any other.
+MAX_WATCHES_PER_CALL = 48
+
+#: The longest one suspend on a watch lasts, in seconds. The lifetime is the
+#: server's word, read off a reply; this bounds the timer set from it, so a
+#: reply cannot park the run for longer than a day. A watch said to run longer
+#: is taken for this long: the run wakes, reads the task and asks again.
+MAX_WATCH_SECONDS = 24 * 60 * 60.0
+
+#: How long before the server drops a task the run must be awake again, in
+#: seconds. The timer of a suspend on a watch is set no later than this far
+#: ahead of the task's retention deadline (``createdAt`` + ``ttlMs``), so that
+#: a watch which fails to deliver never wakes the run to a task that is gone.
+RETENTION_HEADROOM_SECONDS = 60.0
+
+#: A suspend shorter than this is not worth making; the task is polled instead.
+MIN_WATCH_SUSPEND_SECONDS = 30.0
+
+#: How long the run sleeps, suspended on a timer alone, after an ask for a
+#: watch that failed to get an answer, before it asks again. Capped by the
+#: task's retention deadline the same way a suspend on a watch is, and the
+#: task is polled instead when what is left is too short to sleep on.
+WATCH_RETRY_SECONDS = 60.0
 
 #: Kill switch; set it to ``true`` to keep polling and never suspend.
 SUSPENSION_KILL_SWITCH = "DisableMcpTasksSuspension"
@@ -153,6 +196,66 @@ class TaskJob:
     job_key: str
     folder_key: str
     suspend_after: float | None = None
+
+
+@dataclass(frozen=True)
+class TaskWatchTerms:
+    """That a task can be suspended on through a watch, from its annotation.
+
+    Attributes:
+        suspend_after: Seconds. How long the server suggests polling the task
+            before suspending (``suspendAfterMs``), or ``None``.
+    """
+
+    suspend_after: float | None = None
+
+
+@dataclass(frozen=True)
+class TaskWatch:
+    """A watch the server started on a task, from a ``tasks/get`` reply.
+
+    Attributes:
+        watch_id: Names the watch. The run suspends with it, and the server
+            wakes only a run that did.
+        expires_in: Seconds. How long the watch runs. The run wakes itself
+            then, whether or not the server has woken it.
+    """
+
+    watch_id: str
+    expires_in: float
+
+
+class _WatchUnavailable:
+    """An ask for a watch that got no answer: neither a watch nor a refusal."""
+
+    def __repr__(self) -> str:
+        return "WATCH_UNAVAILABLE"
+
+
+#: What ``TaskCall.watch`` returns when the request itself failed in a way a
+#: later one may not (a network error, a timeout, a server error). It is not
+#: ``None``: the server did not decline, so the run asks again later instead
+#: of giving up on watches for the rest of the call.
+WATCH_UNAVAILABLE = _WatchUnavailable()
+
+
+def retention_deadline(created_at: Any, ttl_ms: Any) -> float | None:
+    """Until when the server keeps a task, as epoch seconds.
+
+    ``createdAt`` + ``ttlMs`` of the task. ``None`` when either is missing or
+    not what is expected, or when the task is kept without limit (``ttlMs``
+    null): there is then no deadline to respect.
+    """
+    ttl = _as_seconds(ttl_ms)
+    if ttl is None or not isinstance(created_at, str):
+        return None
+    try:
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return created.timestamp() + ttl
 
 
 def _as_seconds(milliseconds: Any) -> float | None:
@@ -231,6 +334,111 @@ def task_job(meta: Any) -> TaskJob | None:
     return TaskJob(job_key, folder_key, _as_seconds(annotation.get("suspendAfterMs")))
 
 
+def _annotation(meta: Any, trigger_type: str) -> Mapping[str, Any] | None:
+    """The ``com.uipath/task`` annotation, if it is one this client reads."""
+    if not isinstance(meta, Mapping):
+        return None
+    annotation = meta.get(UIPATH_TASK_META_KEY)
+    if not isinstance(annotation, Mapping):
+        return None
+    version = annotation.get("version")
+    if type(version) is not int or version != UIPATH_TASK_ANNOTATION_VERSION:
+        return None
+    trigger = annotation.get("resumeTrigger")
+    if not isinstance(trigger, Mapping) or trigger.get("triggerType") != trigger_type:
+        return None
+    return annotation
+
+
+def task_watch_terms(meta: Any) -> TaskWatchTerms | None:
+    """Read an ``Api`` annotation off a task's ``_meta``.
+
+    The same rule as :func:`task_job`: anything that is not exactly what is
+    expected yields ``None``, and the task is polled.
+    """
+    annotation = _annotation(meta, API_TRIGGER_TYPE)
+    if annotation is None:
+        return None
+    return TaskWatchTerms(_as_seconds(annotation.get("suspendAfterMs")))
+
+
+def task_watch(meta: Any) -> TaskWatch | None:
+    """Read the watch the server started off a ``tasks/get`` reply's ``_meta``.
+
+    ``None`` when the reply names none, or one that cannot be used: an id that
+    is not a GUID, or a lifetime that is not a positive number. The run then
+    keeps polling; it never suspends on a watch it cannot name or time. A
+    lifetime longer than :data:`MAX_WATCH_SECONDS` is read as that long.
+    """
+    annotation = _annotation(meta, API_TRIGGER_TYPE)
+    if annotation is None:
+        return None
+    watch = annotation.get(WATCH_KEY)
+    if not isinstance(watch, Mapping):
+        return None
+    watch_id = _as_key(watch.get("id"))
+    expires_in = _as_seconds(watch.get("expiresInMs"))
+    if watch_id is None or expires_in is None or not expires_in > 0:
+        return None
+    return TaskWatch(watch_id, min(expires_in, MAX_WATCH_SECONDS))
+
+
+def watch_request(job_key: str, folder_key: str) -> dict[str, Any]:
+    """The ``_meta`` of a ``tasks/get`` that asks the server for a watch."""
+    return {
+        UIPATH_TASK_META_KEY: {
+            WATCH_KEY: {"jobKey": job_key, "folderKey": folder_key},
+        }
+    }
+
+
+def api_suspension_enabled() -> bool:
+    """Whether a run may suspend on a Remote server's task (default: no).
+
+    Set the ``EnableMcpTasksApiSuspension`` flag to ``true`` -- programmatically
+    or via ``UIPATH_FEATURE_EnableMcpTasksApiSuspension``. It only has an
+    effect where suspension itself is on (:func:`suspension_enabled`).
+    """
+    return suspension_enabled() and FeatureFlags.is_flag_enabled(
+        API_SUSPENSION_FLAG, default=False
+    )
+
+
+def tasks_capability() -> dict[str, Any]:
+    """The ``com.uipath/tasks`` declaration for this run.
+
+    ``Api`` is listed only when the run could act on it, so a server never
+    holds a reply to annotate it for a caller that would not suspend.
+    """
+    kinds = [JOB_TRIGGER_TYPE]
+    if api_suspension_enabled() and own_job() is not None:
+        kinds.append(API_TRIGGER_TYPE)
+    return {"resumeTriggerTypes": kinds}
+
+
+def is_conversational_run() -> bool:
+    """Whether this run is a conversational one (its config names a conversation)."""
+    return getattr(UiPathConfig, "conversation_id", None) is not None
+
+
+def own_job() -> tuple[str, str] | None:
+    """This run's own Orchestrator job and its folder, as GUID strings.
+
+    The server wakes this job, in this folder. ``None`` outside a job (a local
+    run), where there is nothing to wake and so nothing to suspend. ``None``
+    in a conversational run as well: it is not suspended in Orchestrator (its
+    runtime holds an API trigger open as a tool call waiting on the user), so a
+    delivery to the trigger would never reach it.
+    """
+    if is_conversational_run():
+        return None
+    job_key = _as_key(UiPathConfig.job_key)
+    folder_key = _as_key(UiPathConfig.folder_key)
+    if job_key is None or folder_key is None:
+        return None
+    return job_key, folder_key
+
+
 def suspension_enabled() -> bool:
     """Whether a task call may suspend the run (default: yes).
 
@@ -263,8 +471,10 @@ def suspension_settings() -> SuspensionSettings:
     )
 
 
-def polling_time_before_suspension(settings: SuspensionSettings, job: TaskJob) -> float:
-    """How long to poll a task, in seconds, before suspending on its job.
+def polling_time_before_suspension(
+    settings: SuspensionSettings, job: TaskJob | TaskWatchTerms
+) -> float:
+    """How long to poll a task, in seconds, before suspending on it.
 
     The caller's own setting comes first, so that one run can be tuned without
     the server. Then the server's suggestion for this task, which it knows
@@ -364,6 +574,43 @@ class TaskCall(Protocol[ResultT, HandleT]):
     def job(self, handle: HandleT) -> TaskJob | None:
         """The job behind the task, when the server named one."""
 
+    # Optional, for a client that can suspend on a Remote server's task:
+    #
+    #   def watch_terms(self, handle) -> TaskWatchTerms | None
+    #       That the task can be watched, from its annotation.
+    #   async def watch(self, handle, *, job_key, folder_key) -> ResultT | TaskWatch | None
+    #       One ``tasks/get`` that asks for a watch: the task's result when it
+    #       has ended, the watch the server started, ``None`` when it is still
+    #       working and the server started none, or ``WATCH_UNAVAILABLE`` when
+    #       the request itself failed in a way a later one may not.
+    #   def retention_ends_at(self, handle) -> float | None
+    #       Until when the server keeps the task (see ``retention_deadline``).
+    #
+    # A call without them is never suspended on a watch.
+
+
+def _safe_suspend_seconds(call: Any, handle: Any, expires_in: float) -> float | None:
+    """How long the run may stay suspended on a watch, or ``None`` for not at all.
+
+    No longer than the watch runs, and not past the task's retention deadline
+    less a headroom: the timer is what wakes the run when the watch does not,
+    and a run woken after the server dropped the task has nothing to read.
+    """
+    seconds = min(expires_in, MAX_WATCH_SECONDS)
+    ends_at = getattr(call, "retention_ends_at", None)
+    deadline = ends_at(handle) if ends_at is not None else None
+    if deadline is not None:
+        seconds = min(seconds, deadline - time.time() - RETENTION_HEADROOM_SECONDS)
+    return seconds if seconds >= MIN_WATCH_SUSPEND_SECONDS else None
+
+
+def _watch_terms_of(call: Any, handle: Any) -> TaskWatchTerms | None:
+    """The call's watch terms, for a client that can ask for a watch."""
+    if getattr(call, "watch", None) is None:
+        return None
+    read_terms = getattr(call, "watch_terms", None)
+    return read_terms(handle) if read_terms is not None else None
+
 
 @dataclass
 class _Saved(SkipInterruptValue):
@@ -395,6 +642,30 @@ def _wait_on_job(job: TaskJob) -> WaitJobRaw:
         job=Job(key=job.job_key, folder_key=job.folder_key, id=0),
         process_folder_key=job.folder_key,
     )
+
+
+def _wait_on_watch(watch: TaskWatch) -> list[Any]:
+    """The interrupt that suspends the run until the server's watch wakes it.
+
+    Two triggers, and the first to fire resumes the run. The API trigger's
+    request carries the watch id, which is how the server finds this run's
+    trigger among a job's. The timer is set to when the watch ends: a watch
+    that could not deliver, or whose credentials ran out, never strands the
+    run. Either way the run then reads the task itself.
+
+    The timer comes first because of how the run is resumed: the runtime reads
+    the triggers in this order and takes the first that answers. Reading the
+    timer is local and always answers. Reading an API trigger nobody delivered
+    to is an error from Orchestrator, which would fail the resume in exactly
+    the case the timer is there for.
+    """
+    # Bounded here as well as where a reply is read, so that no caller can set
+    # a timer that is years away or past what a date can hold.
+    seconds = min(watch.expires_in, MAX_WATCH_SECONDS)
+    return [
+        WaitUntil(resume_time=datetime.now(timezone.utc) + timedelta(seconds=seconds)),
+        {UIPATH_TASK_META_KEY: {WATCH_ID_KEY: watch.watch_id}},
+    ]
 
 
 async def call_with_suspension(
@@ -531,6 +802,134 @@ async def call_with_suspension(
         if (_read_payload(parked) or {}).get("kind") == "finished":
             return result_of(parked)
         resumed = True
+
+    # A task the server does not run itself (a Remote server's) names no job.
+    # It is suspended on through a watch instead: the server is asked to watch
+    # the task and wake this run's job. Decided from what ``submit`` saved and
+    # from the run's own identity, so a replay takes the same path.
+    terms = None if job is not None else _watch_terms_of(call, handle)
+    owner = own_job() if terms is not None else None
+    if terms is not None and owner is not None:
+        job_key, folder_key = owner
+        watch_polling_ends_at = float(
+            submitted["submitted_at"]
+        ) + polling_time_before_suspension(settings, terms)
+
+        for round_number in range(MAX_WATCHES_PER_CALL):
+            # Two steps a round. ``look`` reads the task and asks for a watch,
+            # and always saves what it found. ``sleep_on_watch`` is the suspend
+            # itself, and what it returns is whatever was delivered to the API
+            # trigger: a caller's payload, not this module's. Kept apart so
+            # that such a payload is never read as a saved step, where one
+            # shaped like a finished call would be returned as the tool's
+            # result with no ``tasks/get`` behind it.
+
+            @durable_interrupt
+            async def look(first: bool = round_number == 0) -> _Saved:
+                if not api_suspension_enabled():
+                    # Switched off since the call was sent: no new suspend.
+                    return _Saved({"kind": "unwatched"})
+
+                if first:
+                    # Polled first, as for a job. After a resume there is
+                    # nothing to wait out: the watch has just ended.
+                    remaining = watch_polling_ends_at - time.time()
+                    if remaining > 0:
+                        try:
+                            return finished(
+                                await call.wait(
+                                    handle, seconds=remaining, poll_first=False
+                                )
+                            )
+                        except PollWindowElapsed:
+                            remaining = watch_polling_ends_at - time.time()
+                            if remaining > 0:
+                                await anyio.sleep(remaining)
+
+                # One ``tasks/get`` does both: it reads the task, and asks for
+                # a watch if it is still working.
+                outcome = await call.watch(  # type: ignore[attr-defined]
+                    handle, job_key=job_key, folder_key=folder_key
+                )
+                if outcome is WATCH_UNAVAILABLE:
+                    # The ask got no answer. That is not a refusal: the run
+                    # sleeps on a timer and asks again, rather than polling a
+                    # long task in the job until its budget runs out.
+                    #
+                    # That sleep is bounded like a suspend on a watch: nothing
+                    # is watching the task meanwhile, so waking after the
+                    # server dropped it would leave nothing to read.
+                    retry_in = _safe_suspend_seconds(call, handle, WATCH_RETRY_SECONDS)
+                    if retry_in is None:
+                        logger.info(
+                            f"MCP task for tool '{tool_name}' is too close to the "
+                            f"end of its retention to sleep on again; polling it"
+                        )
+                        return _Saved({"kind": "unwatched"})
+                    return _Saved({"kind": "retry", "retry_in": retry_in})
+                if outcome is None:
+                    # Still working and the server started no watch (it cannot
+                    # for this server, or this job): polled to its end.
+                    return _Saved({"kind": "unwatched"})
+                if isinstance(outcome, TaskWatch):
+                    seconds = _safe_suspend_seconds(call, handle, outcome.expires_in)
+                    if seconds is None:
+                        logger.info(
+                            f"MCP task for tool '{tool_name}' is kept by its server "
+                            f"for too short a time to suspend on; polling it"
+                        )
+                        return _Saved({"kind": "unwatched"})
+                    logger.info(
+                        f"MCP task for tool '{tool_name}' is still working; "
+                        f"suspending the run on watch {outcome.watch_id} for up to "
+                        f"{seconds:.0f}s"
+                    )
+                    return _Saved(
+                        {
+                            "kind": "watch",
+                            "watch_id": outcome.watch_id,
+                            "expires_in": seconds,
+                        }
+                    )
+                return finished(outcome)
+
+            looked = await look()
+            found = _read_payload(looked) or {}
+            kind = found.get("kind")
+            if kind == "finished":
+                return result_of(looked)
+            if kind == "unwatched":
+                break
+            if kind == "retry":
+                # Taken from the step that was saved, so a replay sleeps for
+                # what that step decided and not for a freshly computed span.
+                retry_seconds = float(found.get("retry_in", WATCH_RETRY_SECONDS))
+
+                @durable_interrupt
+                async def sleep_before_asking_again(
+                    seconds: float = retry_seconds,
+                ) -> WaitUntil:
+                    return WaitUntil(
+                        resume_time=datetime.now(timezone.utc)
+                        + timedelta(seconds=seconds)
+                    )
+
+                await sleep_before_asking_again()
+                resumed = True
+                continue
+            if kind != "watch":
+                raise not_resumable()
+            watch = TaskWatch(str(found["watch_id"]), float(found["expires_in"]))
+
+            @durable_interrupt
+            async def sleep_on_watch(watch: TaskWatch = watch) -> list[Any]:
+                return _wait_on_watch(watch)
+
+            # Woken by the server or by the timer. Which one does not matter,
+            # and neither does what the wake carried: it is not read. The next
+            # round reads the task and, if it still works, asks again.
+            await sleep_on_watch()
+            resumed = True
 
     @durable_interrupt
     async def collect() -> _Saved:
