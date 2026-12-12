@@ -26,6 +26,7 @@ from uipath_langchain.agent.messages.guardrail_payloads import ForkTask, Payload
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     _VALIDATOR_ALLOWED_STAGES,
 )
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
     _get_tool_message_content,
@@ -45,7 +46,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         action: The middleware action its ``agent.json`` action maps to.
         scopes: The scopes to hook, a subset of the guardrail's own.
         hook_name: Prefix of the hook names, unique within one agent.
-        tool_names: The tools Tool scope checks; the selector's names if omitted.
+        tool_names: Resolved names for Tool scope. Defaults to the selector's names.
     """
 
     def __init__(
@@ -63,9 +64,15 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         self.scopes = list(scopes)
         self.enabled_for_evals = guardrail.enabled_for_evals
         self._tool_stage = _stage_for(getattr(guardrail, "validator_type", ""))
-        if tool_names is None and guardrail.selector:
-            tool_names = guardrail.selector.match_names
-        self._tool_names = self._resolve_tool_names(tool_names)
+        if tool_names is None:
+            selector = guardrail.selector
+            self._tool_names = self._resolve_tool_names(
+                selector.match_names if selector else None
+            )
+        else:
+            self._tool_names = [
+                sanitize_tool_name(name, is_fragment=True) for name in tool_names
+            ]
         if GuardrailScope.TOOL in self.scopes and not self._tool_names:
             logger.warning(
                 "Guardrail '%s' has Tool scope but names no tool; skipping that scope.",
