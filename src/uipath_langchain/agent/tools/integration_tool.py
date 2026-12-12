@@ -64,14 +64,15 @@ def _coerce_static_parameter(
     if parameter.field_variant != "static" or not isinstance(parameter.value, str):
         return parameter
 
+    parameter_type = parameter.type.lower()
     text = parameter.value.strip()
-    if parameter.type == "boolean":
+    if parameter_type == "boolean":
         text = text.casefold()
         if text in ("true", "false"):
             return parameter.model_copy(update={"value": text == "true"})
         return parameter
 
-    if parameter.type not in ("integer", "number") or not _DECIMAL_TEXT.fullmatch(text):
+    if parameter_type not in ("integer", "number") or not _DECIMAL_TEXT.fullmatch(text):
         return parameter
 
     try:
@@ -85,7 +86,7 @@ def _coerce_static_parameter(
     ):
         return parameter.model_copy(update={"value": int(decimal)})
 
-    if parameter.type == "number":
+    if parameter_type == "number":
         number = float(decimal)
         # Preserve text that would round or underflow when serialized as a number.
         if isfinite(number) and Decimal(str(number)) == decimal:

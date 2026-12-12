@@ -335,10 +335,12 @@ class TestConvertToIntegrationServiceMetadata:
     "parameter_type, field_variant, stored, expected",
     [
         ("boolean", "static", "true", True),
+        ("Boolean", "static", "true", True),
         ("boolean", "static", " FaLsE ", False),
         ("boolean", "static", True, True),
         ("boolean", "static", " yes ", " yes "),
         ("integer", "static", " -12 ", -12),
+        ("Integer", "static", "42", 42),
         ("integer", "static", "+2.0", 2),
         ("integer", "static", "1e2", 100),
         ("integer", "static", 2, 2),
@@ -346,6 +348,7 @@ class TestConvertToIntegrationServiceMetadata:
         ("integer", "static", "9007199254740991", 9007199254740991),
         ("integer", "static", "9007199254740992", "9007199254740992"),
         ("number", "static", ".25", 0.25),
+        ("Number", "static", "1.5", 1.5),
         ("number", "static", "+2e2", 200),
         ("number", "static", "1.5e-2", 0.015),
         ("number", "static", "9007199254740992", 9007199254740992.0),
@@ -1032,12 +1035,13 @@ class TestCreateIntegrationToolWithArgumentProperties:
         }
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize("parameter_type", ["boolean", "Boolean"])
     @pytest.mark.parametrize(
         "stored",
         [pytest.param("true", id="legacy-text"), pytest.param(True, id="typed")],
     )
     async def test_fixed_salutation_reaches_activity_as_boolean(
-        self, mock_uipath_cls, resource_factory, stored: str | bool
+        self, mock_uipath_cls, resource_factory, parameter_type: str, stored: str | bool
     ) -> None:
         resource = resource_factory(
             name="Generate Email",
@@ -1058,7 +1062,7 @@ class TestCreateIntegrationToolWithArgumentProperties:
             parameters=[
                 AgentIntegrationToolParameter(
                     name="includeSalutation",
-                    type="boolean",
+                    type=parameter_type,
                     value=stored,
                     field_location="body",
                     field_variant="static",
