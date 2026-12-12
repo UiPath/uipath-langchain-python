@@ -23,13 +23,11 @@ def convert_block_exception(exc: GuardrailBlockException) -> AgentRuntimeError:
     )
 
 
-def tool_selector_names(name: str) -> tuple[str, ...]:
-    """Resolve a display selector while preserving existing exact tool names."""
+def tool_selector_names(name: str) -> list[str]:
+    """Match both spellings of a selector without a registered tool list."""
     cleaned = sanitize_tool_name(name, is_fragment=True)
-    if cleaned == name:
-        return (name,)
     model_name = sanitize_tool_name(name)
-    return (cleaned,) if model_name == cleaned else (cleaned, model_name)
+    return [cleaned] if model_name == cleaned else [cleaned, model_name]
 
 
 def create_modified_tool_request(

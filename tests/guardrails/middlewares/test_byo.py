@@ -251,15 +251,23 @@ class TestByoGuardrailEvaluationPath:
         assert guardrail.byo_validator_name == _VALIDATOR_NAME
 
     @pytest.mark.parametrize(
-        "tool_name", ["_2nd_Salesforce_Lookup", "2nd_Salesforce_Lookup"]
+        "selector,tool_name",
+        [
+            ("2nd Salesforce Lookup", "_2nd_Salesforce_Lookup"),
+            ("2nd Salesforce Lookup", "2nd_Salesforce_Lookup"),
+            ("1Invoice", "_1Invoice"),
+            ("1Invoice", "1Invoice"),
+            ("-lookup", "_-lookup"),
+            ("-lookup", "-lookup"),
+        ],
     )
     async def test_display_name_matches_either_connector_spelling(
-        self, tool_name: str
+        self, selector: str, tool_name: str
     ) -> None:
         middleware = _byo(
             scopes=[GuardrailScope.TOOL],
             stage=GuardrailExecutionStage.PRE,
-            tools=["2nd Salesforce Lookup"],
+            tools=[selector],
         )
         middleware._uipath = MagicMock()
         evaluate = middleware._uipath.guardrails.evaluate_guardrail
