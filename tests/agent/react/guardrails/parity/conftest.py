@@ -5,7 +5,7 @@
 guardrail logic. A parity test asserts that both paths observe the same run.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal
 
 import pytest
@@ -13,31 +13,6 @@ from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import AgentGuardrail
 
 GuardrailPath = Literal["legacy", "middleware"]
-
-_PENDING_ACTIONS = {"escalate": "Escalate"}
-
-
-def missing_piece(guardrails: Iterable[Mapping[str, Any]]) -> str | None:
-    """What the middleware path still lacks to run ``guardrails``, if anything.
-
-    It runs built-in validators with a Block or Log action; an unknown guardrail
-    or action is skipped on both paths.
-    """
-    for guardrail in guardrails:
-        action = guardrail.get("action") or {}
-        pending = _PENDING_ACTIONS.get(str(action.get("$actionType", "")).lower())
-        if pending is not None:
-            return pending
-    return None
-
-
-def middleware_path_pending(missing: str) -> pytest.MarkDecorator:
-    """Marks a test that needs ``missing`` on the middleware path, until it exists."""
-    return pytest.mark.xfail(
-        reason=f"the middleware guardrail path has no {missing} yet",
-        raises=NotImplementedError,
-        strict=True,
-    )
 
 
 @pytest.fixture(params=["legacy", "middleware"])

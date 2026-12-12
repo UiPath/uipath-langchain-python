@@ -24,7 +24,6 @@ from ._fixtures import (
     LOOKUP,
     block,
     custom,
-    escalate,
     filter_fields,
     log,
     parsed,
@@ -104,18 +103,6 @@ def test_an_unknown_guardrail_or_action_is_skipped_silently(
 
 def test_no_guardrails_build_none() -> None:
     assert build_react_agent_guardrails(None).guardrails == ()
-
-
-@pytest.mark.parametrize(
-    ("definition", "missing"),
-    [(validator("PII", ["Agent"], escalate()), "Escalate")],
-    ids=["escalate"],
-)
-def test_what_is_not_built_yet_says_so(
-    definition: dict[str, object], missing: str
-) -> None:
-    with pytest.raises(NotImplementedError, match=f"AL-776.*{missing}"):
-        build_react_agent_guardrails(parsed(definition), tools())
 
 
 def test_a_guardrail_disabled_for_evals_is_dropped_only_in_an_eval() -> None:

@@ -4,16 +4,10 @@ import pytest
 
 from ._harness import Scenario, observation_diff, run_scenario
 from ._scenarios import SCENARIOS
-from .conftest import GuardrailPath, middleware_path_pending, missing_piece
+from .conftest import GuardrailPath
 
 
-def _on_both_paths(scenario: Scenario) -> object:
-    missing = missing_piece(scenario.guardrails)
-    marks = [] if missing is None else [middleware_path_pending(missing)]
-    return pytest.param(scenario, id=str(scenario), marks=marks)
-
-
-@pytest.mark.parametrize("scenario", [_on_both_paths(s) for s in SCENARIOS])
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=str)
 async def test_both_paths_observe_the_same_run(scenario: Scenario) -> None:
     legacy = await run_scenario("legacy", scenario)
     middleware = await run_scenario("middleware", scenario)
