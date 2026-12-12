@@ -1451,9 +1451,20 @@ class TestToolScopeMatchNames:
         assert isinstance(rule.field_selector, AllFieldsSelector)
         assert rule.field_selector.sources == [FieldSource.INPUT, FieldSource.OUTPUT]
 
-    def test_all_fields_rule_resolves_an_mcp_tool_by_its_display_name(self) -> None:
-        """An MCP tool's name is qualified by its resource; the selector names the
-        tool's own name, which the tool keeps as its display name."""
+    @pytest.mark.parametrize(
+        "name,selector,metadata",
+        [
+            (
+                "mcp-sales_mcp-tool-search_tool",
+                "Search Tool!",
+                {"display_name": "Search Tool!"},
+            ),
+            ("2FA_Verify", "2FA Verify", {}),
+        ],
+    )
+    def test_all_fields_rule_resolves_a_tool_by_its_display_name(
+        self, name: str, selector: str, metadata: dict[str, str]
+    ) -> None:
         from unittest.mock import Mock
 
         from pydantic import BaseModel
@@ -1462,9 +1473,9 @@ class TestToolScopeMatchNames:
             query: str
 
         tool = Mock(spec=BaseTool)
-        tool.name = "mcp-sales_mcp-tool-search_tool"
+        tool.name = name
         tool.args_schema = ToolInput
-        tool.metadata = {"tool_type": "mcp", "display_name": "Search Tool!"}
+        tool.metadata = metadata
         guardrail = AgentCustomGuardrail.model_validate(
             {
                 "$guardrailType": "custom",
@@ -1472,7 +1483,7 @@ class TestToolScopeMatchNames:
                 "name": "Guardrail 1",
                 "description": "Test guardrail",
                 "enabledForEvals": True,
-                "selector": {"scopes": ["Tool"], "matchNames": ["Search Tool!"]},
+                "selector": {"scopes": ["Tool"], "matchNames": [selector]},
                 "rules": [
                     {
                         "$ruleType": "word",

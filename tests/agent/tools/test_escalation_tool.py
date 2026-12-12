@@ -115,6 +115,14 @@ class TestEscalationToolMetadata:
             ],
         )
 
+    @pytest.mark.parametrize("name", ["2nd_approval", "-approval"])
+    def test_escalation_name_preserves_suffix(
+        self, escalation_resource: AgentEscalationResourceConfig, name: str
+    ) -> None:
+        resource = escalation_resource.model_copy(update={"name": name})
+
+        assert create_escalation_tool(resource).name == f"escalate_{name}"
+
     @pytest.mark.asyncio
     async def test_escalation_tool_has_metadata(self, escalation_resource):
         """Test that escalation tool has metadata dict."""

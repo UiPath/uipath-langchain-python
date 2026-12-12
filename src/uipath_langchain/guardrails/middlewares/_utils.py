@@ -1,6 +1,5 @@
 """Shared utilities for guardrail middlewares."""
 
-import re
 from copy import deepcopy
 from typing import Any
 
@@ -11,6 +10,7 @@ from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockExce
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 
 def convert_block_exception(exc: GuardrailBlockException) -> AgentRuntimeError:
@@ -23,12 +23,11 @@ def convert_block_exception(exc: GuardrailBlockException) -> AgentRuntimeError:
     )
 
 
-def sanitize_tool_name(name: str) -> str:
-    """Sanitize tool name for LLM compatibility (alphanumeric, underscore, hyphen only, max 64 chars)."""
-    trim_whitespaces = "_".join(name.split())
-    sanitized_tool_name = re.sub(r"[^a-zA-Z0-9_-]", "", trim_whitespaces)
-    sanitized_tool_name = sanitized_tool_name[:64]
-    return sanitized_tool_name
+def tool_selector_names(name: str) -> list[str]:
+    """Match both spellings of a selector without a registered tool list."""
+    cleaned = sanitize_tool_name(name, is_fragment=True)
+    model_name = sanitize_tool_name(name)
+    return [cleaned] if model_name == cleaned else [cleaned, model_name]
 
 
 def create_modified_tool_request(

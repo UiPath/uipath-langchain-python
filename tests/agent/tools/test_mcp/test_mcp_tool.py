@@ -1338,6 +1338,18 @@ class TestMcpToolIdentity:
             == "mcp-case_management-tool-get_case"
         )
 
+    @pytest.mark.parametrize(
+        "resource,tool,expected",
+        [
+            ("2nd CRM", "-lookup", "mcp-2nd_crm-tool--lookup"),
+            ("-CRM", "2nd Lookup", "mcp--crm-tool-2nd_lookup"),
+        ],
+    )
+    def test_qualified_name_preserves_fragments(
+        self, resource: str, tool: str, expected: str
+    ) -> None:
+        assert mcp_tool_identity(resource, tool) == expected
+
     def test_same_tool_name_on_two_servers_stays_distinct(self):
         """Both servers expose ``aggregate_table_data``."""
         first = mcp_tool_identity("Sales MCP", "aggregate_table_data")

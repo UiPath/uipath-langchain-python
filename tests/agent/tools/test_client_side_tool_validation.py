@@ -1,8 +1,11 @@
 """Tests for client-side tool filtering logic."""
 
 import asyncio
+import json
 from collections.abc import Awaitable
 from typing import Any
+
+import pytest
 
 from uipath_langchain.agent.tools.client_side_tool import (
     ClientSideToolInfo,
@@ -125,20 +128,20 @@ class TestToolNotAvailableEnforcement:
         finally:
             available_client_side_tools.reset(token)
 
-    def test_tool_in_allowed_set_proceeds(self):
-        """When tool IS in the allowed set, it should NOT return an error."""
-        token = available_client_side_tools.set({"my_tool"})
+    @pytest.mark.parametrize("name", ["my_tool", "2nd_lookup"])
+    def test_registered_tool_keeps_the_handler_name(self, name: str) -> None:
+        from unittest.mock import patch
+
+        from uipath.agent.models.agent import AgentClientSideToolResourceConfig
+
+        from uipath_langchain.agent.tools.client_side_tool import (
+            create_client_side_tool,
+        )
+
+        token = available_client_side_tools.set(None)
         try:
-            from unittest.mock import patch
-
-            from uipath.agent.models.agent import AgentClientSideToolResourceConfig
-
-            from uipath_langchain.agent.tools.client_side_tool import (
-                create_client_side_tool,
-            )
-
             resource = AgentClientSideToolResourceConfig(
-                name="my_tool",
+                name=name,
                 description="A test tool",
                 input_schema={
                     "type": "object",
@@ -146,22 +149,40 @@ class TestToolNotAvailableEnforcement:
                 },
                 output_schema=None,
             )
-
-            with (
-                patch(
-                    "uipath_langchain.agent.tools.client_side_tool.durable_interrupt",
-                    side_effect=lambda fn: fn,
-                ),
-                patch(
-                    "uipath_langchain.agent.tools.client_side_tool.mockable",
-                    side_effect=lambda **kw: lambda fn: fn,
-                ),
+            with patch(
+                "uipath_langchain.agent.tools.client_side_tool.durable_interrupt",
+                side_effect=lambda fn: fn,
             ):
                 tool = create_client_side_tool(resource)
-                assert tool.coroutine is not None
-                result = _run_sync(tool.coroutine(tool_call_id="tc-1", query="test"))
-                if hasattr(result, "status"):
-                    assert result.status != "error"
+                assert tool.name == name
+                apply_tool_filter(
+                    [{"name": name}],
+                    {
+                        tool.name: {
+                            "input_schema": resource.input_schema,
+                            "output_schema": None,
+                        }
+                    },
+                )
+                assert available_client_side_tools.get() == {name}
+                result = _run_sync(
+                    tool.ainvoke(
+                        {
+                            "type": "tool_call",
+                            "name": name,
+                            "id": "tc-1",
+                            "args": {"query": "test"},
+                        }
+                    )
+                )
+
+            assert result.status == "success"
+            assert result.tool_call_id == "tc-1"
+            assert json.loads(result.content) == {
+                "tool_call_id": "tc-1",
+                "tool_name": name,
+                "input": {"query": "test"},
+            }
         finally:
             available_client_side_tools.reset(token)
 

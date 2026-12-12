@@ -734,6 +734,55 @@ def test_an_mcp_tool_selected_by_display_name_is_checked(
     assert calls == []
 
 
+def test_legacy_tool_is_checked_when_selected_by_display_name(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    tool = _lookup_tool(calls)
+    tool.name = "2FA_Verify"
+    guardrail = _guardrail("tool", ["Tool"], _BLOCK, match_names=["2FA Verify"])
+    call = AIMessage(
+        content="",
+        tool_calls=[{"name": tool.name, "args": {"query": _FLAG}, "id": "c1"}],
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        _run([guardrail], [call], tool)
+
+    assert evaluated
+    assert evaluated[0][0] == GuardrailScope.TOOL
+    assert calls == []
+
+
+def test_exact_legacy_tool_selection_keeps_normalized_tool_separate(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    tools = [_lookup_tool(calls), _lookup_tool(calls)]
+    tools[0].name = "2nd_lookup"
+    tools[1].name = "_2nd_lookup"
+    guardrail = _guardrail("tool", ["Tool"], _BLOCK, match_names=["2nd_lookup"])
+    hooks = build_advanced_agent_guardrails([guardrail], tools)
+    reply = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": tools[0].name, "args": {"query": "selected-tool"}, "id": "c1"},
+            {"name": tools[1].name, "args": {"query": "other-tool"}, "id": "c2"},
+        ],
+    )
+    graph = create_advanced_agent(
+        model=_Model(messages=iter([reply, AIMessage(content="done")])),
+        tools=tools,
+        middleware=hooks.main,
+    )
+
+    asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}))
+
+    assert sorted(calls) == ["other-tool", "selected-tool"]
+    assert evaluated
+    assert all("selected-tool" in text for _, text in evaluated)
+
+
 def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) -> Any:
     converted = build_advanced_agent_guardrails(guardrails)
     final = AIMessage(

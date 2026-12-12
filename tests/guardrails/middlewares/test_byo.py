@@ -12,9 +12,11 @@ name, which is unique per tenant. These tests pin:
 
 from collections.abc import Iterable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from langchain_core.messages import ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
 from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
@@ -247,6 +249,46 @@ class TestByoGuardrailEvaluationPath:
         assert input_data == "some input"
         assert guardrail.validator_type == BYO_VALIDATOR_TYPE
         assert guardrail.byo_validator_name == _VALIDATOR_NAME
+
+    @pytest.mark.parametrize(
+        "selector,tool_name",
+        [
+            ("2nd Salesforce Lookup", "_2nd_Salesforce_Lookup"),
+            ("2nd Salesforce Lookup", "2nd_Salesforce_Lookup"),
+            ("1Invoice", "_1Invoice"),
+            ("1Invoice", "1Invoice"),
+            ("-lookup", "_-lookup"),
+            ("-lookup", "-lookup"),
+        ],
+    )
+    async def test_display_name_matches_either_connector_spelling(
+        self, selector: str, tool_name: str
+    ) -> None:
+        middleware = _byo(
+            scopes=[GuardrailScope.TOOL],
+            stage=GuardrailExecutionStage.PRE,
+            tools=[selector],
+        )
+        middleware._uipath = MagicMock()
+        evaluate = middleware._uipath.guardrails.evaluate_guardrail
+        evaluate.return_value = self._passed()
+        request = ToolCallRequest(
+            tool_call={
+                "name": tool_name,
+                "args": {"query": "Acme"},
+                "id": "lookup",
+                "type": "tool_call",
+            },
+            tool=MagicMock(),
+            state={},
+            runtime=MagicMock(),
+        )
+        result = ToolMessage(content="ok", tool_call_id="lookup")
+        handler = AsyncMock(return_value=result)
+
+        assert await middleware._run_tool_guardrail(request, handler) is result
+        evaluate.assert_called_once()
+        handler.assert_awaited_once_with(request)
 
     def test_block_action_raises_on_validation_failed(self) -> None:
         middleware = _byo(action=_BLOCK)
