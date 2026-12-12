@@ -19,7 +19,13 @@ from langchain_core.callbacks import BaseCallbackHandler
 from openinference.instrumentation.langchain import LangChainInstrumentor
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
-from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, TraceFlags
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    Span,
+    SpanContext,
+    TraceFlags,
+    TraceState,
+)
 from uipath.core.triggers import UiPathResumeTrigger
 from uipath.runtime import (
     UiPathExecuteOptions,
@@ -41,7 +47,7 @@ _roots: "weakref.WeakSet[RunRootSpan]" = weakref.WeakSet()
 
 def is_exported(span: ReadableSpan) -> bool:
     """Hide the root span of every resumed pass."""
-    return all(root.is_exported(span) for root in list(_roots))
+    return all(root.is_exported(span) for root in _roots)
 
 
 def _openinference_spans() -> MutableMapping[UUID, Span] | None:
@@ -144,7 +150,8 @@ class RunRootSpan:
                 trace_id=int(saved["trace_id"], 16),
                 span_id=int(saved["span_id"], 16),
                 is_remote=True,
-                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+                trace_flags=TraceFlags(saved.get("trace_flags", TraceFlags.SAMPLED)),
+                trace_state=TraceState.from_header([saved.get("trace_state") or ""]),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -161,6 +168,8 @@ class RunRootSpan:
             {
                 "trace_id": format(self._context.trace_id, "032x"),
                 "span_id": format(self._context.span_id, "016x"),
+                "trace_flags": int(self._context.trace_flags),
+                "trace_state": self._context.trace_state.to_header(),
             },
         )
         self._saved = True

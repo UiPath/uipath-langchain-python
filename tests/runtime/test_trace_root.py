@@ -260,6 +260,36 @@ async def test_a_resume_reads_the_saved_root(tmp_path: Path) -> None:
         assert format(context.span_id, "016x") == "2" * 16
 
 
+async def test_the_saved_root_keeps_its_sampling_and_trace_state(
+    tmp_path: Path,
+) -> None:
+    from opentelemetry.trace import SpanContext, TraceFlags, TraceState
+
+    unsampled = SpanContext(
+        trace_id=int("1" * 32, 16),
+        span_id=int("2" * 16, 16),
+        is_remote=False,
+        trace_flags=TraceFlags(TraceFlags.DEFAULT),
+        trace_state=TraceState([("vendor", "value")]),
+    )
+    async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "s.db")) as memory:
+        storage = SqliteResumableStorage(memory)
+        first = RunRootSpan(storage, "job")
+        first.reset()
+        first.capture(unsampled)
+        await first.save()
+
+        restored = await RunRootSpan(storage, "job").load()
+
+        assert restored is not None
+        assert not restored.trace_flags.sampled
+        assert restored.trace_state.get("vendor") == "value"
+        assert (restored.trace_id, restored.span_id) == (
+            unsampled.trace_id,
+            unsampled.span_id,
+        )
+
+
 async def test_the_factory_wires_the_root_span(tmp_path: Path) -> None:
     factory = UiPathLangGraphRuntimeFactory(
         UiPathRuntimeContext(
