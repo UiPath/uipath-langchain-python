@@ -2,6 +2,8 @@
 
 import copy
 import re
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -40,6 +42,8 @@ from .structured_tool_with_argument_properties import (
 from .utils import sanitize_dict_for_serialization, sanitize_tool_name
 
 _ACTIVITY_PATH = re.compile(r"/elements_/v3/element/instances/[^/]+(?:/|$)")
+_DECIMAL_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_MAX_SAFE_INTEGER = 2**53 - 1
 
 _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory]] = {
     (400, None): (
@@ -51,6 +55,43 @@ _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory
         UiPathErrorCategory.USER,
     ),
 }
+
+
+def _coerce_static_parameter(
+    parameter: AgentIntegrationToolParameter,
+) -> AgentIntegrationToolParameter:
+    """Restore scalar types for fixed values stored as text by older flows."""
+    if parameter.field_variant != "static" or not isinstance(parameter.value, str):
+        return parameter
+
+    text = parameter.value.strip()
+    if parameter.type == "boolean":
+        text = text.casefold()
+        if text in ("true", "false"):
+            return parameter.model_copy(update={"value": text == "true"})
+        return parameter
+
+    if parameter.type not in ("integer", "number") or not _DECIMAL_TEXT.fullmatch(text):
+        return parameter
+
+    try:
+        decimal = Decimal(text)
+    except InvalidOperation:
+        return parameter
+
+    if (
+        -_MAX_SAFE_INTEGER <= decimal <= _MAX_SAFE_INTEGER
+        and decimal == decimal.to_integral_value()
+    ):
+        return parameter.model_copy(update={"value": int(decimal)})
+
+    if parameter.type == "number":
+        number = float(decimal)
+        # Preserve text that would round or underflow when serialized as a number.
+        if isfinite(number) and Decimal(str(number)) == decimal:
+            return parameter.model_copy(update={"value": number})
+
+    return parameter
 
 
 def convert_integration_parameters_to_argument_properties(
@@ -361,9 +402,11 @@ def create_integration_tool(
 
     activity_metadata = convert_to_activity_metadata(resource)
 
-    cleaned_input_schema = strip_enums_from_schema(
-        resource.input_schema, resource.properties.parameters
-    )
+    parameters = [
+        _coerce_static_parameter(parameter)
+        for parameter in resource.properties.parameters
+    ]
+    cleaned_input_schema = strip_enums_from_schema(resource.input_schema, parameters)
     input_model = create_model(cleaned_input_schema)
     # note: IS tools output schemas were recently added and are most likely not present in all resources
     output_model: Any = (
@@ -375,7 +418,7 @@ def create_integration_tool(
     )
 
     argument_properties = convert_integration_parameters_to_argument_properties(
-        resource.properties.parameters
+        parameters
     )
 
     sdk = UiPath()

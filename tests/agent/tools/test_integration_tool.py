@@ -30,6 +30,7 @@ from uipath_langchain.agent.exceptions import (
     AgentStartupErrorCode,
 )
 from uipath_langchain.agent.tools.integration_tool import (
+    _coerce_static_parameter,
     _is_param_name_to_jsonpath,
     _param_name_to_segments,
     convert_integration_parameters_to_argument_properties,
@@ -328,6 +329,59 @@ class TestConvertToIntegrationServiceMetadata:
 
         assert "user" in result.parameter_location_info.body_fields
         assert len(result.parameter_location_info.body_fields) == 1
+
+
+@pytest.mark.parametrize(
+    "parameter_type, field_variant, stored, expected",
+    [
+        ("boolean", "static", "true", True),
+        ("boolean", "static", " FaLsE ", False),
+        ("boolean", "static", True, True),
+        ("boolean", "static", " yes ", " yes "),
+        ("integer", "static", " -12 ", -12),
+        ("integer", "static", "+2.0", 2),
+        ("integer", "static", "1e2", 100),
+        ("integer", "static", 2, 2),
+        ("integer", "static", "1.5", "1.5"),
+        ("integer", "static", "9007199254740991", 9007199254740991),
+        ("integer", "static", "9007199254740992", "9007199254740992"),
+        ("number", "static", ".25", 0.25),
+        ("number", "static", "+2e2", 200),
+        ("number", "static", "1.5e-2", 0.015),
+        ("number", "static", "9007199254740992", 9007199254740992.0),
+        ("number", "static", 2.0, 2.0),
+        ("number", "static", 2, 2),
+        ("number", "static", " 2_000 ", " 2_000 "),
+        ("number", "static", "0x10", "0x10"),
+        ("number", "static", " NaN ", " NaN "),
+        ("number", "static", "Infinity", "Infinity"),
+        ("number", "static", "1e309", "1e309"),
+        ("number", "static", "1e-400", "1e-400"),
+        ("number", "static", "0.10000000000000001", "0.10000000000000001"),
+        ("number", "static", "1e9999999999999999999", "1e9999999999999999999"),
+        ("string", "static", "true", "true"),
+        ("object", "static", '{"enabled": true}', '{"enabled": true}'),
+        ("boolean", "prompt", "true", "true"),
+        ("integer", "argument", "2", "2"),
+        ("number", None, "2", "2"),
+    ],
+)
+def test_coerce_static_parameter(
+    parameter_type: str, field_variant: str | None, stored: object, expected: object
+) -> None:
+    parameter = AgentIntegrationToolParameter(
+        name="field",
+        type=parameter_type,
+        value=stored,
+        field_location="body",
+        field_variant=field_variant,
+    )
+
+    actual = _coerce_static_parameter(parameter).value
+
+    assert type(actual) is type(expected)
+    assert actual == expected
+    assert parameter.value is stored
 
 
 class TestConvertIntegrationParametersToArgumentProperties:
@@ -979,6 +1033,70 @@ class TestCreateIntegrationToolWithArgumentProperties:
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize(
+        "stored",
+        [pytest.param("true", id="legacy-text"), pytest.param(True, id="typed")],
+    )
+    async def test_fixed_salutation_reaches_activity_as_boolean(
+        self, mock_uipath_cls, resource_factory, stored: str | bool
+    ) -> None:
+        resource = resource_factory(
+            name="Generate Email",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "includeSalutation": {
+                        "type": "boolean",
+                        "description": "Include salutation",
+                        "oneOf": [
+                            {"const": True, "title": "Yes"},
+                            {"const": False, "title": "No"},
+                        ],
+                    }
+                },
+                "required": ["includeSalutation"],
+            },
+            parameters=[
+                AgentIntegrationToolParameter(
+                    name="includeSalutation",
+                    type="boolean",
+                    value=stored,
+                    field_location="body",
+                    field_variant="static",
+                )
+            ],
+        )
+        original_resource = resource.model_dump()
+        invoke_activity = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+        tool = create_integration_tool(resource)
+
+        resolution = StaticArgsResolution({})
+        [offered_tool] = resolution.pin([tool])
+        declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
+        salutation = declaration["properties"]["includeSalutation"]
+        assert salutation["description"] == "Include salutation"
+        assert salutation["type"] == "boolean"
+        assert salutation["const"] is True
+
+        call: ToolCall = {
+            "name": tool.name,
+            "args": {"includeSalutation": False},
+            "id": "call",
+            "type": "tool_call",
+        }
+        resolution.apply_to_response([call])
+        assert call["args"]["includeSalutation"] is True
+        await tool.ainvoke(call)
+
+        invoke_activity.assert_awaited_once()
+        assert invoke_activity.await_args is not None
+        activity_input = invoke_activity.await_args.kwargs["activity_input"]
+        assert activity_input["includeSalutation"] is True
+        assert json.dumps(activity_input) == '{"includeSalutation": true}'
+        assert resource.model_dump() == original_resource
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize(
         "required, referenced, fixed",
         [
             (True, False, True),
@@ -1184,11 +1302,12 @@ class TestCreateIntegrationToolWithArgumentProperties:
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize(
-        "dropdown_type, choices, fixed_value, authored_default, required",
+        "dropdown_type, choices, fixed_value, expected_value, authored_default, required",
         [
             pytest.param(
                 "string",
                 ["REPLACE", "SEPARATE"],
+                "SEPARATE",
                 "SEPARATE",
                 {"default": "REPLACE"},
                 False,
@@ -1198,18 +1317,20 @@ class TestCreateIntegrationToolWithArgumentProperties:
                 "string",
                 ["REPLACE", "SEPARATE"],
                 "SEPARATE",
+                "SEPARATE",
                 {"default": None},
                 False,
                 id="null-default-without-null-branch",
             ),
-            pytest.param("integer", [1, 2, 3], 2, {}, True, id="integer"),
-            pytest.param("number", [1, 1.5], 1.5, {}, True, id="mixed-numbers"),
-            pytest.param("string", ["A", "B"], None, {}, False, id="null"),
+            pytest.param("integer", [1, 2, 3], 2, 2, {}, True, id="integer"),
+            pytest.param("integer", [1, 2], "2", 2, {}, True, id="numeric-string"),
+            pytest.param("number", [1, 1.5], 1.5, 1.5, {}, True, id="mixed-numbers"),
+            pytest.param("string", ["A", "B"], None, None, {}, False, id="null"),
             pytest.param(
-                "string", ["A"], None, {}, False, id="null-with-single-choice"
+                "string", ["A"], None, None, {}, False, id="null-with-single-choice"
             ),
             pytest.param(
-                "string", ["A", "B", None], None, {}, True, id="explicit-null"
+                "string", ["A", "B", None], None, None, {}, True, id="explicit-null"
             ),
         ],
     )
@@ -1220,6 +1341,7 @@ class TestCreateIntegrationToolWithArgumentProperties:
         dropdown_type,
         choices,
         fixed_value,
+        expected_value,
         authored_default,
         required,
     ) -> None:
@@ -1269,14 +1391,14 @@ class TestCreateIntegrationToolWithArgumentProperties:
         [offered_tool] = resolution.pin([tool])
         declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
         mode = declaration["properties"]["mode"]
-        if fixed_value is None:
+        if expected_value is None:
             assert mode["type"] == "null"
             assert "anyOf" not in mode
         else:
-            assert mode["enum"] == [fixed_value]
+            assert mode["enum"] == [expected_value]
             assert mode["type"] == dropdown_type
         if authored_default:
-            assert mode["default"] == fixed_value
+            assert mode["default"] == expected_value
             assert original_model.model_json_schema() == original_schema
         assert mode["description"] == "Configured mode"
         assert ("mode" in declaration["required"]) == required
@@ -1291,16 +1413,17 @@ class TestCreateIntegrationToolWithArgumentProperties:
         await tool.ainvoke(call)
         assert invoke_activity.await_args is not None
         assert invoke_activity.await_args.kwargs["activity_input"] == {
-            "mode": fixed_value,
+            "mode": expected_value,
             "filename": "test.txt",
         }
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize(
-        "dropdown_type, choices, fixed_value",
+        "dropdown_type, choices, fixed_value, expected_value",
         [
-            pytest.param("string", ["A", "B"], "Z", id="stale-choice"),
-            pytest.param("integer", [1, 2], "2", id="numeric-string"),
+            pytest.param("string", ["A", "B"], "Z", "Z", id="stale-choice"),
+            pytest.param("integer", [1, 2], "bad", "bad", id="invalid-numeric-text"),
+            pytest.param("integer", [1, 2], "3", 3, id="stale-numeric-choice"),
         ],
     )
     async def test_invalid_fixed_dropdown_warns_and_keeps_execution_validation(
@@ -1311,6 +1434,7 @@ class TestCreateIntegrationToolWithArgumentProperties:
         dropdown_type,
         choices,
         fixed_value,
+        expected_value,
     ) -> None:
         tool = create_integration_tool(
             resource_factory(
@@ -1352,7 +1476,7 @@ class TestCreateIntegrationToolWithArgumentProperties:
             "type": "tool_call",
         }
         resolution.apply_to_response([call])
-        assert call["args"]["mode"] == fixed_value
+        assert call["args"]["mode"] == expected_value
         with pytest.raises(AgentRuntimeError) as error:
             await tool.ainvoke(call)
         assert error.value.error_info.code == AgentRuntimeError.full_code(
