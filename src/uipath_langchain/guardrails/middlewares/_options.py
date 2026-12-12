@@ -27,8 +27,7 @@ class GuardrailOptions:
             ``guardrailSpanId`` of its evaluation span: the check's result
             carries it as ``span_id``.
         filter_span_reason: Write ``reason`` on a Filter action span. When off,
-            the span carries ``excludedFields``, ``updatedInput`` and
-            ``updatedOutput`` instead, each when not empty.
+            the span carries ``excludedFields`` instead.
         formatted_block_error: Write a Block's error on its span as the
             formatted runtime error (``error`` attribute and status), not
             "Guardrail violation: ...". An action that raises, a Block or a

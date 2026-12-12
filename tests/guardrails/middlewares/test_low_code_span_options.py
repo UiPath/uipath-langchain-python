@@ -304,7 +304,7 @@ def _filter(**kw: Any) -> FilterAction:
 
 
 class TestFilterSpanReason:
-    def test_low_code_writes_the_fields_and_the_edit_instead_of_the_reason(
+    def test_low_code_writes_the_fields_instead_of_the_reason(
         self, exporter: InMemorySpanExporter
     ) -> None:
         stages = _hosted(
@@ -317,11 +317,10 @@ class TestFilterSpanReason:
         assert attributes["action"] == "Filter"
         assert "reason" not in attributes
         assert attributes["excludedFields"] == json.dumps(["secret", "token"])
-        assert attributes["updatedInput"] == json.dumps({"query": "q"})
-        assert "updatedOutput" not in attributes
+        assert not {"updatedInput", "updatedOutput"} & set(attributes)
         assert run.edited == {"query": "q"}
 
-    def test_low_code_writes_the_output_after_the_tool(
+    def test_low_code_writes_no_filtered_output_after_the_tool(
         self, exporter: InMemorySpanExporter
     ) -> None:
         stages = _hosted(
@@ -337,31 +336,8 @@ class TestFilterSpanReason:
         )
 
         attributes = run.attributes(SpanType.GUARDRAIL_ACTION)
-        assert attributes["updatedOutput"] == json.dumps({"result": 1})
-        assert "updatedInput" not in attributes
-
-    def test_an_action_can_give_its_own_filter_details(
-        self, exporter: InMemorySpanExporter
-    ) -> None:
-        def filter_details(edited: Any) -> dict[str, Any]:
-            return {
-                "excluded_fields": ["only"],
-                "updated_input": "{'kept': 1}",
-                "updated_output": None,
-            }
-
-        stages = _hosted(
-            _rules(_word_rule("input", "secret", "x")),
-            _filter(filter_details=filter_details),
-            LOW_CODE_OPTIONS,
-        )
-
-        run = _run(exporter, stages, {"query": "q", "secret": "x"})
-
-        attributes = run.attributes(SpanType.GUARDRAIL_ACTION)
-        assert attributes["excludedFields"] == json.dumps(["only"])
-        assert attributes["updatedInput"] == json.dumps({"kept": 1})
-        assert "updatedOutput" not in attributes
+        assert attributes["excludedFields"] == json.dumps(["secret", "token"])
+        assert not {"updatedInput", "updatedOutput"} & set(attributes)
 
     def test_the_default_is_todays_span(self, exporter: InMemorySpanExporter) -> None:
         stages = _hosted(

@@ -17,7 +17,6 @@ from opentelemetry.trace import Span, StatusCode
 from uipath.core.guardrails import DeterministicGuardrail, GuardrailValidationResult
 from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.guardrails.decorators import (
-    GuardrailExecutionStage,
     LoggingSeverityLevel,
 )
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
@@ -284,42 +283,17 @@ def json_text(value: Any) -> str:
     return str(value)
 
 
-def filter_attributes(
-    action: Any,
-    stage: GuardrailExecutionStage | None,
-    edited: str | dict[str, Any] | None,
-) -> dict[str, Any]:
-    """A Filter span's ``excludedFields``, ``updatedInput`` and ``updatedOutput``.
+def filter_attributes(action: Any) -> dict[str, Any]:
+    """A Filter span's ``excludedFields``: the paths of the action's ``fields``.
 
-    An action that has a ``filter_details(edited)`` method gives them as
-    ``excluded_fields``, ``updated_input`` and ``updated_output``; otherwise they
-    are the paths of its ``fields`` and its edit, as the input before the tool
-    runs and as the output after. Each is written only when it is not empty.
+    The filtered content is not written: it never reached the old low-code span.
     """
-    details = getattr(action, "filter_details", None)
-    if callable(details):
-        given = details(edited)
-        provided: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
-        excluded = provided.get("excluded_fields")
-        updated_input = provided.get("updated_input")
-        updated_output = provided.get("updated_output")
-    else:
-        excluded = [
-            path
-            for field in getattr(action, "fields", None) or []
-            if (path := getattr(field, "path", None))
-        ]
-        before = stage == GuardrailExecutionStage.PRE
-        updated_input = edited if before else None
-        updated_output = None if before else edited
-    attributes: dict[str, Any] = {}
-    if excluded:
-        attributes["excludedFields"] = json_text(list(excluded))
-    if updated_input:
-        attributes["updatedInput"] = json_text(updated_input)
-    if updated_output:
-        attributes["updatedOutput"] = json_text(updated_output)
-    return attributes
+    excluded = [
+        path
+        for field in getattr(action, "fields", None) or []
+        if (path := getattr(field, "path", None))
+    ]
+    return {"excludedFields": json_text(excluded)} if excluded else {}
 
 
 @contextmanager

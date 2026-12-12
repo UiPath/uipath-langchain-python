@@ -1098,22 +1098,18 @@ class BuiltInGuardrailMiddlewareMixin:
             except Exception as error:
                 _observe_action(info, "raised", error=error)
                 raise
-            span.set_attributes(self._filter_span_attributes(stage, modified))
+            span.set_attributes(self._filter_span_attributes())
         _observe_action(info, "completed")
         return modified
 
-    def _filter_span_attributes(
-        self,
-        stage: GuardrailExecutionStage | None,
-        modified: str | dict[str, Any] | None,
-    ) -> dict[str, Any]:
+    def _filter_span_attributes(self) -> dict[str, Any]:
         """A Filter span's attributes when its ``reason`` is not shown."""
         if (
             self.guardrail_options.filter_span_reason
             or action_type(self.action) != "Filter"
         ):
             return {}
-        return filter_attributes(self.action, stage, modified)
+        return filter_attributes(self.action)
 
     def _act_once(
         self,
@@ -1152,7 +1148,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     span_id=action_span_id(review),
                     show_reason=self.guardrail_options.filter_span_reason,
                     formatted_error=self.guardrail_options.formatted_block_error,
-                    extra=self._filter_span_attributes(stage, modified),
+                    extra=self._filter_span_attributes(),
                 )
             outcome: ActionOutcome = "completed" if error is None else "raised"
             _observe_action(info, outcome, error=error)
