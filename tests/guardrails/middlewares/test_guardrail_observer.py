@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from uipath.core.guardrails import (
     GuardrailValidationResult,
@@ -28,11 +29,17 @@ from uipath.platform.guardrails.decorators import (
 )
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError
-from uipath_langchain.guardrails.middlewares import _grouping
+from uipath_langchain.guardrails.enums import PIIDetectionEntityType
+from uipath_langchain.guardrails.middlewares import (
+    UiPathPIIDetectionMiddleware,
+    _grouping,
+)
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
+from uipath_langchain.guardrails.middlewares._options import GuardrailOptions
 from uipath_langchain.guardrails.middlewares._stages import Check, GuardrailStages
+from uipath_langchain.guardrails.models import PIIDetectionEntity
 from uipath_langchain.guardrails.tracing import (
     GuardrailActionEvent,
     GuardrailCheckEvent,
@@ -90,6 +97,11 @@ def _observing(observer: Any = None) -> Iterator[_Observer]:
         register_guardrail_observer(None)
 
 
+def _observed(action: GuardrailAction, **kw: Any) -> GuardrailStages:
+    """A hosted guardrail whose harness asked for its checks to be observed."""
+    return _stages(action, GuardrailOptions(observed=True), **kw)
+
+
 def _check_and_act(
     stages: GuardrailStages, payload: Any = "mail a@b.com", **kw: Any
 ) -> tuple[Check, Any]:
@@ -107,7 +119,7 @@ class TestChecks:
         service.returns(_PASSED)
 
         with _observing() as observer:
-            _check_and_act(_stages(LogAction()))
+            _check_and_act(_observed(LogAction()))
 
         [event] = observer.checks
         assert event.outcome == "passed"
@@ -132,7 +144,7 @@ class TestChecks:
         action = LogAction(severity_level=LoggingSeverityLevel.ERROR)
 
         with _observing() as observer:
-            _check_and_act(_stages(action))
+            _check_and_act(_observed(action))
 
         [check] = observer.checks
         assert check.outcome == "failed"
@@ -157,7 +169,7 @@ class TestChecks:
         )
 
         with _observing() as observer:
-            _check_and_act(_stages(LogAction()))
+            _check_and_act(_observed(LogAction()))
 
         [check] = observer.checks
         assert check.outcome == "not_evaluated"
@@ -169,7 +181,7 @@ class TestChecks:
 
         with _observing() as observer, pytest.raises(AgentRuntimeError):
             _check_and_act(
-                _stages(BlockAction(), scopes=[_TOOL]),
+                _observed(BlockAction(), scopes=[_TOOL]),
                 {"q": "a@b.com"},
                 scope=_TOOL,
                 component="lookup",
@@ -190,7 +202,7 @@ class TestChecks:
 
         with _observing() as observer:
             _check_and_act(
-                _stages(LogAction(), detection_scope=DetectionScope.BOTH),
+                _observed(LogAction(), detection_scope=DetectionScope.BOTH),
                 attachments=[_FILE],
             )
 
@@ -206,7 +218,7 @@ class TestReviews:
         self, service: _Service
     ) -> None:
         service.returns(_FAILED)
-        graph = _Graph(_stages(_ReviewAction()))
+        graph = _Graph(_observed(_ReviewAction()))
 
         with _observing() as observer:
             graph.run({"text": "mail a@b.com"})
@@ -222,7 +234,7 @@ class TestReviews:
 
     def test_a_rejected_review_is_told_with_its_error(self, service: _Service) -> None:
         service.returns(_FAILED)
-        graph = _Graph(_stages(_ReviewAction()))
+        graph = _Graph(_observed(_ReviewAction()))
 
         with _observing() as observer:
             graph.run({"text": "mail a@b.com"})
@@ -245,9 +257,34 @@ class TestWithoutAnObserver:
         monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_check_info", fail)
         monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_check_event", fail)
 
-        check, _ = _check_and_act(_stages(LogAction()))
+        check, _ = _check_and_act(_observed(LogAction()))
 
         assert not check.passed
+
+
+class TestAHarnessThatDidNotAsk:
+    def test_a_registered_observer_is_told_nothing(self, service: _Service) -> None:
+        service.returns(_FAILED)
+
+        with _observing() as observer:
+            check, _ = _check_and_act(_stages(LogAction()))
+
+        assert not check.passed
+        assert (observer.checks, observer.actions) == ([], [])
+
+    def test_a_coded_middleware_is_not_observed(self, service: _Service) -> None:
+        service.returns(_FAILED)
+        middleware = UiPathPIIDetectionMiddleware(
+            scopes=[_LLM],
+            action=LogAction(),
+            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            name="pii",
+        )
+
+        with _observing() as observer:
+            middleware._check_messages([HumanMessage("mail a@b.com")], _LLM, _PRE)
+
+        assert (observer.checks, observer.actions) == ([], [])
 
 
 class _Raising:
@@ -272,7 +309,7 @@ class TestARaisingObserver:
         service.returns(_FAILED)
 
         with caplog.at_level(logging.WARNING), _observing(_Raising()):
-            check, edited = _check_and_act(_stages(_Redact()))
+            check, edited = _check_and_act(_observed(_Redact()))
 
         assert not check.passed
         assert edited == "mail [redacted]"

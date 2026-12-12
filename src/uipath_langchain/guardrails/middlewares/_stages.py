@@ -99,7 +99,7 @@ class HostedGuardrail(BuiltInGuardrailMiddlewareMixin):
         self._tool_names = self._resolve_tool_names(tool_names)
         self._tool_stage = tool_stage
         self.detection_scope = detection_scope
-        self.options = options if options is not None else GuardrailOptions()
+        self.guardrail_options = options if options is not None else GuardrailOptions()
         self._files_sent_key = files_sent_key
         guardrails_in_use()
 
@@ -163,7 +163,7 @@ class GuardrailStages:
                 beside_node=True,
                 component=component,
                 call_id=call_id,
-                execution_id=mw.options.container_execution_id,
+                execution_id=mw.guardrail_options.container_execution_id,
             ),
             _saving_verdicts() as saved,
         ):
@@ -229,7 +229,7 @@ class GuardrailStages:
                 stage,
                 beside_node=True,
                 component=component,
-                execution_id=mw.options.container_execution_id,
+                execution_id=mw.guardrail_options.container_execution_id,
             ),
         ):
             return mw._handle_validation_result(

@@ -45,7 +45,7 @@ def test_a_block_action_becomes_the_low_code_block() -> None:
     hosted = react.stages.guardrail
     assert isinstance(hosted, HostedGuardrail)
     assert hosted.action is react.action
-    assert hosted.options == LOW_CODE_OPTIONS
+    assert hosted.guardrail_options == LOW_CODE_OPTIONS
     assert hosted.scopes == [GuardrailScope.AGENT, GuardrailScope.LLM]
 
 

@@ -52,7 +52,7 @@ from uipath_langchain.agent.react.utils import (
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._grouping import (
     GUARDRAIL_STATE_KEY,
-    register_guardrail_node,
+    register_stage_node,
 )
 from uipath_langchain.guardrails.middlewares._verdicts import _merge_output_actions
 
@@ -318,10 +318,10 @@ def _build_chain(
         guard.check_node,
         _check_node(guard, react.guardrail, reading, next_node, actions[0][0]),
     )
-    register_guardrail_node(guard.check_node, scope, guard.shared_stage)
+    register_stage_node(guard.check_node, scope, guard.shared_stage)
     for index, (action_name, action_node) in enumerate(actions):
         subgraph.add_node(action_name, action_node, input_schema=subgraph.state_schema)
-        register_guardrail_node(action_name, scope, guard.shared_stage)
+        register_stage_node(action_name, scope, guard.shared_stage)
         if index > 0:
             subgraph.add_edge(actions[index - 1][0], action_name)
     subgraph.add_edge(actions[-1][0], next_node)

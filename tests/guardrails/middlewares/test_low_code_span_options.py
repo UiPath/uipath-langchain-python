@@ -44,7 +44,7 @@ from uipath_langchain.guardrails.middlewares._base import (
 )
 from uipath_langchain.guardrails.middlewares._grouping import (
     enable_guardrail_grouping,
-    register_guardrail_node,
+    register_stage_node,
 )
 from uipath_langchain.guardrails.middlewares._span_name import SpanType
 from uipath_langchain.guardrails.middlewares._spans import span_guid
@@ -130,8 +130,8 @@ def _run(
 
     Both are guardrail nodes of the stage, as the low-code host registers them.
     """
-    register_guardrail_node("check", scope, stage)
-    register_guardrail_node("act", scope, stage)
+    register_stage_node("check", scope, stage)
+    register_stage_node("act", scope, stage)
     provider = exporter.provider  # type: ignore[attr-defined]
     tracer = provider.get_tracer("openinference.instrumentation.langchain")
     current: list[Span | None] = [None]

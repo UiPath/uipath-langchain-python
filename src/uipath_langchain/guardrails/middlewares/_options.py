@@ -12,8 +12,10 @@ class GuardrailOptions:
     Attributes:
         termination_mode: Send ``terminationMode`` with an evaluation: fail fast
             for Block and Log, evaluate all otherwise.
-        raw_evaluation_errors: Log and re-raise the guardrail service's or the
-            rule engine's own error instead of ``TERMINATION_GUARDRAIL_ERROR``.
+        raw_evaluation_errors: Re-raise the guardrail service's or the rule
+            engine's own error instead of ``TERMINATION_GUARDRAIL_ERROR``. The
+            retry without files then raises the service's own error as well,
+            also for a centralized block.
         files_rejection_is_user_error: When the service rejects the files of a
             check that has no text, end the run with the user error "The
             guardrail could not check the files".
@@ -38,6 +40,7 @@ class GuardrailOptions:
         block_cause: Chain a Block's runtime error to the action's exception.
         evaluation_logger: The logger name of the lines an evaluation writes;
             the shared module's own when ``None``.
+        observed: Tell a registered guardrail observer each check and action.
     """
 
     termination_mode: bool = False
@@ -51,3 +54,4 @@ class GuardrailOptions:
     container_execution_id: bool = True
     block_cause: bool = True
     evaluation_logger: str | None = None
+    observed: bool = False

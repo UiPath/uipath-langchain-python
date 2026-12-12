@@ -50,6 +50,7 @@ LOW_CODE_OPTIONS = GuardrailOptions(
     container_execution_id=False,
     block_cause=False,
     evaluation_logger=EVALUATION_LOGGER,
+    observed=True,
 )
 
 

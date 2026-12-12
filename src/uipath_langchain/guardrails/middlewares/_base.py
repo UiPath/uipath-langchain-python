@@ -289,12 +289,13 @@ def _rules_payload(
 
 
 def _observe_action(
-    info: Callable[[], GuardrailCheckInfo],
+    info: Callable[[], GuardrailCheckInfo] | None,
     outcome: ActionOutcome,
     *,
     error: BaseException | None = None,
 ) -> None:
-    observe_action(lambda: GuardrailActionEvent(info(), outcome, error=error))
+    if info is not None:
+        observe_action(lambda: GuardrailActionEvent(info(), outcome, error=error))
 
 
 def _observe_decision(
@@ -572,7 +573,7 @@ class BuiltInGuardrailMiddlewareMixin:
     _tool_stage: GuardrailExecutionStage = GuardrailExecutionStage.PRE_AND_POST
     _uipath: UiPath | None = None
     detection_scope: DetectionScope | None = None
-    options: GuardrailOptions = GuardrailOptions()
+    guardrail_options: GuardrailOptions = GuardrailOptions()
 
     @staticmethod
     def _resolve_detection_scope(
@@ -756,7 +757,7 @@ class BuiltInGuardrailMiddlewareMixin:
         except (AgentRuntimeError, GraphBubbleUp):
             raise
         except Exception as exc:
-            if self.options.raw_evaluation_errors:
+            if self.guardrail_options.raw_evaluation_errors:
                 raise
             raise _evaluation_error(self._name, exc) from exc
 
@@ -770,7 +771,7 @@ class BuiltInGuardrailMiddlewareMixin:
         """Ask the guardrail service for a verdict; any failure raises."""
         guardrail = cast(BuiltInValidatorGuardrail, self._guardrail)
         options = enforcement.evaluation_options() if enforcement else {}
-        if self.options.termination_mode and enforcement is not None:
+        if self.guardrail_options.termination_mode and enforcement is not None:
             options["termination_mode"] = enforcement.termination_mode()
         evaluate = partial(
             self._send_for_evaluation, self._get_uipath(), input_data, options
@@ -793,7 +794,7 @@ class BuiltInGuardrailMiddlewareMixin:
             if exc.status_code != 400:
                 raise
             if input_data == NO_TEXT_PLACEHOLDER:
-                if self.options.files_rejection_is_user_error:
+                if self.guardrail_options.files_rejection_is_user_error:
                     raise _files_rejected(guardrail.name) from exc
                 raise
             self._evaluation_logger().warning(
@@ -802,11 +803,13 @@ class BuiltInGuardrailMiddlewareMixin:
                 self._name,
             )
             _files_not_sent()
-            return evaluate()
+            return evaluate(
+                centralized_block=not self.guardrail_options.raw_evaluation_errors
+            )
 
     def _evaluation_logger(self) -> logging.Logger:
         """The logger of the lines an evaluation writes."""
-        name = self.options.evaluation_logger
+        name = self.guardrail_options.evaluation_logger
         return logging.getLogger(name) if name else logger
 
     def _send_for_evaluation(
@@ -814,9 +817,14 @@ class BuiltInGuardrailMiddlewareMixin:
         uipath: UiPath,
         input_data: str | dict[str, Any],
         options: dict[str, Any],
+        *,
+        centralized_block: bool = True,
         **files: Any,
     ) -> GuardrailValidationResult:
-        """Send one evaluation request; a centralized block raises its violation."""
+        """Send one evaluation request; a centralized block raises its violation.
+
+        With ``centralized_block`` off the service's own error is raised for it too.
+        """
         try:
             return uipath.guardrails.evaluate_guardrail(
                 input_data,
@@ -825,6 +833,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 **options,
             )
         except EnrichedException as exc:
+            if not centralized_block:
+                raise
             if (blocked := centralized_guardrail_error(exc)) is not None:
                 raise blocked from exc
             raise
@@ -859,7 +869,7 @@ class BuiltInGuardrailMiddlewareMixin:
                         input_data=data, guardrail=guardrail
                     )
             except Exception as exc:
-                if self.options.raw_evaluation_errors:
+                if self.guardrail_options.raw_evaluation_errors:
                     raise
                 # The engine's message can quote the checked tool data, so only its
                 # type is logged or raised, and the cause is not chained.
@@ -876,7 +886,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     ),
                     category=UiPathErrorCategory.SYSTEM,
                 ) from None
-            if self.options.rule_span_shows_rules:
+            if self.guardrail_options.rule_span_shows_rules:
                 set_rule_check_result(
                     span,
                     result,
@@ -886,7 +896,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
             else:
                 set_validation_result(span, result, enforcement)
-            if self.options.action_span_links_rule_check:
+            if self.guardrail_options.action_span_links_rule_check:
                 result = result.model_copy(update={"span_id": span_guid(span)})
         return result
 
@@ -1011,7 +1021,9 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         _require_verdict(result)
         review = _review.get()
-        if review is None or review.verdict is None:
+        if self.guardrail_options.observed and (
+            review is None or review.verdict is None
+        ):
             observe_check(
                 partial(self._check_event, result, scope, stage, component, attachments)
             )
@@ -1041,7 +1053,11 @@ class BuiltInGuardrailMiddlewareMixin:
         )
         # A copy, so an action that edits an object in place still returns an edit.
         data = copy.deepcopy(input_data)
-        info = partial(self._check_info, result, scope, stage, component, attachments)
+        info = (
+            partial(self._check_info, result, scope, stage, component, attachments)
+            if self.guardrail_options.observed
+            else None
+        )
         try:
             if review is not None and review.verdict is not None:
                 return self._act_once(result, data, scope, stage, review.verdict, info)
@@ -1049,7 +1065,7 @@ class BuiltInGuardrailMiddlewareMixin:
         except GraphBubbleUp:
             raise
         except Exception as error:
-            if self.options.formatted_block_error:
+            if self.guardrail_options.formatted_block_error:
                 fail_running_container(runtime_error_text(error))
             raise
         finally:
@@ -1061,7 +1077,7 @@ class BuiltInGuardrailMiddlewareMixin:
         input_data: str | dict[str, Any],
         scope: GuardrailScope | None,
         stage: GuardrailExecutionStage | None,
-        info: Callable[[], GuardrailCheckInfo],
+        info: Callable[[], GuardrailCheckInfo] | None,
     ) -> str | dict[str, Any] | None:
         """Run the action in the check's node, in its action span."""
         with guardrail_action_span(
@@ -1069,8 +1085,8 @@ class BuiltInGuardrailMiddlewareMixin:
             self.action,
             result,
             enforcement=self._enforcement(scope, stage),
-            show_reason=self.options.filter_span_reason,
-            formatted_error=self.options.formatted_block_error,
+            show_reason=self.guardrail_options.filter_span_reason,
+            formatted_error=self.guardrail_options.formatted_block_error,
         ) as span:
             try:
                 modified = self.action.handle_validation_result(
@@ -1092,7 +1108,10 @@ class BuiltInGuardrailMiddlewareMixin:
         modified: str | dict[str, Any] | None,
     ) -> dict[str, Any]:
         """A Filter span's attributes when its ``reason`` is not shown."""
-        if self.options.filter_span_reason or action_type(self.action) != "Filter":
+        if (
+            self.guardrail_options.filter_span_reason
+            or action_type(self.action) != "Filter"
+        ):
             return {}
         return filter_attributes(self.action, stage, modified)
 
@@ -1114,7 +1133,7 @@ class BuiltInGuardrailMiddlewareMixin:
         review = self._review_of(result, scope, stage, context, verdict)
         tracker = review_tracker() or review_task_spans
         recorded = (
-            self.options.escalate_span_without_review
+            self.guardrail_options.escalate_span_without_review
             or action_type(self.action) != "Escalate"
         )
 
@@ -1131,13 +1150,12 @@ class BuiltInGuardrailMiddlewareMixin:
                     context=context,
                     start_time=review.checked_at,
                     span_id=action_span_id(review),
-                    show_reason=self.options.filter_span_reason,
-                    formatted_error=self.options.formatted_block_error,
+                    show_reason=self.guardrail_options.filter_span_reason,
+                    formatted_error=self.guardrail_options.formatted_block_error,
                     extra=self._filter_span_attributes(stage, modified),
                 )
-            if info is not None:
-                outcome: ActionOutcome = "completed" if error is None else "raised"
-                _observe_action(info, outcome, error=error)
+            outcome: ActionOutcome = "completed" if error is None else "raised"
+            _observe_action(info, outcome, error=error)
 
         return self._act_tracked(tracker, review, result, input_data, unreviewed, info)
 
@@ -1164,8 +1182,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
             except GraphBubbleUp:
                 tracker.paused(review)
-                if info is not None:
-                    _observe_action(info, "paused")
+                _observe_action(info, "paused")
                 raise
             except Exception as error:
                 if answers.read:
@@ -1342,7 +1359,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 beside_node=beside_node,
                 component=tool_name,
                 call_id=tool_call.get("id"),
-                execution_id=self.options.container_execution_id,
+                execution_id=self.guardrail_options.container_execution_id,
             ),
         ):
             result, sent = await asyncio.to_thread(
@@ -1390,7 +1407,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 beside_node=beside_node,
                 component=tool_name,
                 call_id=call_id,
-                execution_id=self.options.container_execution_id,
+                execution_id=self.guardrail_options.container_execution_id,
             ),
         ):
             result, sent = await asyncio.to_thread(
@@ -2348,7 +2365,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 scope,
                 stage,
                 beside_node=beside_node,
-                execution_id=self.options.container_execution_id,
+                execution_id=self.guardrail_options.container_execution_id,
             ):
                 result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
@@ -2406,7 +2423,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 scope,
                 stage,
                 beside_node=True,
-                execution_id=self.options.container_execution_id,
+                execution_id=self.guardrail_options.container_execution_id,
             ),
         ):
             modified_text = self._handle_validation_result(
@@ -2515,7 +2532,7 @@ class BuiltInGuardrailMiddlewareMixin:
         try:
             yield
         except GuardrailBlockException as exc:
-            if self.options.block_cause:
+            if self.guardrail_options.block_cause:
                 raise convert_block_exception(exc) from exc
             raise convert_block_exception(exc) from None
 
@@ -2560,7 +2577,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 scope,
                 stage,
                 beside_node=beside_node,
-                execution_id=self.options.container_execution_id,
+                execution_id=self.guardrail_options.container_execution_id,
             ):
                 result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage

@@ -121,6 +121,8 @@ class _GroupingState:
         self.trace_manager: Any = None  # offered by the runtime factory
         self.closer: GuardrailStageCloser | None = None
         self.guardrail_nodes: dict[str, str] = {}  # node name -> stage span type
+        # Nodes of a host's own graph that run a stage's checks and actions.
+        self.stage_nodes: dict[str, str] = {}
         # Parent span id -> its open container. One at a time: starting a
         # stage's container ends the other stage's one under the same parent.
         self.containers: dict[int, _Container] = {}
@@ -296,6 +298,18 @@ def register_guardrail_node(
 ) -> None:
     """Record which stage a guardrail hook's LangGraph node belongs to."""
     _state.guardrail_nodes[node_name] = _STAGES[(scope, stage)].span_type
+    guardrails_in_use()
+
+
+def register_stage_node(
+    node_name: str, scope: GuardrailScope, stage: GuardrailExecutionStage
+) -> None:
+    """Let a host's own node share its stage's container with the next one.
+
+    Unlike a guardrail hook's node it stays an ordinary node of the host: its
+    span is exported and its update is treated as any node's.
+    """
+    _state.stage_nodes[node_name] = _STAGES[(scope, stage)].span_type
     guardrails_in_use()
 
 
@@ -585,8 +599,9 @@ class GuardrailStageCloser(SpanProcessor):
             container = _state.containers.get(span.parent.span_id)
             # A guardrail node of the same stage joins the container; anything
             # else starting beside it ends the stage.
-            if container is None or container.span_type == _state.guardrail_nodes.get(
-                span.name
+            if container is None or container.span_type in (
+                _state.guardrail_nodes.get(span.name),
+                _state.stage_nodes.get(span.name),
             ):
                 return
             if container.awaits_model:
