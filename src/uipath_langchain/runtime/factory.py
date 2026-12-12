@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections.abc import Hashable
 from typing import Any, AsyncContextManager
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -66,7 +67,7 @@ class UiPathLangGraphRuntimeFactory:
         self._memory_cm: AsyncContextManager[AsyncSqliteSaver] | None = None
         self._memory_lock = asyncio.Lock()
 
-        self._graph_cache: dict[str, CompiledStateGraph[Any, Any, Any, Any]] = {}
+        self._graph_cache: dict[Hashable, CompiledStateGraph[Any, Any, Any, Any]] = {}
         self._graph_loaders: dict[str, LangGraphLoader] = {}
         self._graph_lock = asyncio.Lock()
         self._fallback_scope = FallbackScope()
@@ -210,6 +211,14 @@ class UiPathLangGraphRuntimeFactory:
 
         return builder.compile(checkpointer=memory)
 
+    def _graph_cache_key(self, entrypoint: str, **kwargs: Any) -> Hashable:
+        """The key a compiled graph is cached under.
+
+        A factory that builds different graphs for one entrypoint adds what
+        tells them apart.
+        """
+        return entrypoint
+
     async def _resolve_and_compile_graph(
         self, entrypoint: str, memory: AsyncSqliteSaver, **kwargs
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
@@ -227,9 +236,10 @@ class UiPathLangGraphRuntimeFactory:
         Raises:
             LangGraphRuntimeError: If resolution or compilation fails
         """
+        cache_key = self._graph_cache_key(entrypoint, **kwargs)
         async with self._graph_lock:
-            if entrypoint in self._graph_cache:
-                return self._graph_cache[entrypoint]
+            if cache_key in self._graph_cache:
+                return self._graph_cache[cache_key]
 
             loaded_graph = await self._load_graph(entrypoint, **kwargs)
 
@@ -238,7 +248,7 @@ class UiPathLangGraphRuntimeFactory:
                 {"configurable": {FALLBACK_SCOPE_KEY: self._fallback_scope}}
             )
 
-            self._graph_cache[entrypoint] = compiled_graph
+            self._graph_cache[cache_key] = compiled_graph
 
             return compiled_graph
 
