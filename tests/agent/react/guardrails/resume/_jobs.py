@@ -15,8 +15,6 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
-from uipath.platform.action_center._tasks_service import TasksService
-from uipath.platform.guardrails import GuardrailsService
 
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
@@ -24,14 +22,11 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_mo
 from ..parity._harness import (
     _GUARDRAIL,
     _INPUT_SCHEMA,
-    _OUTPUT_SCHEMA,
     ENVIRONMENT,
     UNSET_ENVIRONMENT,
     Observation,
     Scenario,
     _ActionCenter,
-    _bound,
-    _bound_async,
     _error_view,
     _interrupt_view,
     _node_path,
@@ -41,6 +36,7 @@ from ..parity._harness import (
     _scripted_model,
     _Service,
     _tools,
+    fake_world,
     message_view,
 )
 from ..parity.conftest import GuardrailPath, guardrails_for
@@ -151,7 +147,7 @@ class Job:
             name: tuple(queue[used[name] :])
             for name, queue in self.scenario.tool_outputs.items()
         }
-        tools = _tools(outputs, self.observation.tool_calls)
+        tools = self.scenario.agent_tools(_tools(outputs, self.observation.tool_calls))
         definitions = [
             _GUARDRAIL.validate_python(copy.deepcopy(g))
             for g in self.scenario.guardrails
@@ -162,7 +158,7 @@ class Job:
             tools,
             _prompt(self.scenario),
             input_schema=create_model(_INPUT_SCHEMA),
-            output_schema=create_model(_OUTPUT_SCHEMA),
+            output_schema=create_model(dict(self.scenario.agent_output_schema)),
             guardrails=guardrails_for(
                 path, definitions, tools, for_evals=self.scenario.for_evals
             ),
@@ -172,7 +168,12 @@ class Job:
         step = Step(path=path)
         self.steps.append(step)
         async with AsyncSqliteSaver.from_conn_string(str(self.database)) as saver:
-            graph = self._graph(path).compile(checkpointer=saver)
+            try:
+                graph = self._graph(path).compile(checkpointer=saver)
+            except Exception as exc:
+                step.error = _error_view(exc)
+                self.observation.error = step.error
+                return step
             try:
                 async for namespace, _mode, chunk in graph.astream(
                     step_input, self.thread, stream_mode=["tasks"], subgraphs=True
@@ -192,15 +193,20 @@ class Job:
                     _interrupt_view(value) for value in step.interrupts.values()
                 )
                 if not step.interrupts:
-                    self.observation.output = _output(snapshot.values)
+                    self.observation.output = _output(
+                        snapshot.values, self.scenario.agent_output_schema
+                    )
             self.observation.messages = [
                 message_view(m) for m in snapshot.values.get("messages", [])
             ]
         return step
 
 
-def install_world(monkeypatch: pytest.MonkeyPatch, scenario: Scenario) -> _Service:
-    """Fake the job's environment and the guardrail service; return the service."""
+def new_job(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, tmp_path: Path) -> Job:
+    """A job of ``scenario`` checkpointing to a SQLite file under ``tmp_path``.
+
+    Fakes the job's environment, the guardrail service and Action Center.
+    """
     for key, value in ENVIRONMENT.items():
         monkeypatch.setenv(key, value)
     for key in UNSET_ENVIRONMENT:
@@ -208,15 +214,8 @@ def install_world(monkeypatch: pytest.MonkeyPatch, scenario: Scenario) -> _Servi
     service = _Service(
         verdicts={name: list(queue) for name, queue in scenario.verdicts.items()}
     )
-    monkeypatch.setattr(GuardrailsService, "evaluate_guardrail", _bound(service))
-    return service
-
-
-def new_job(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, tmp_path: Path) -> Job:
-    """A job of ``scenario`` checkpointing to a SQLite file under ``tmp_path``."""
-    service = install_world(monkeypatch, scenario)
     job = Job(scenario=scenario, database=tmp_path / "state.db", service=service)
-    monkeypatch.setattr(TasksService, "create_async", _bound_async(job.action_center))
+    fake_world(monkeypatch, scenario, service, job.action_center)
     return job
 
 

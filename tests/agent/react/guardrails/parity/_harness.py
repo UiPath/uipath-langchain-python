@@ -25,6 +25,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field, TypeAdapter
 from uipath.agent.models.agent import AgentGuardrail
 from uipath.core.guardrails import (
+    DeterministicGuardrailsService,
     GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
@@ -194,6 +195,30 @@ ToolOutput = Any | Callable[[dict[str, Any]], Any]
 
 
 @dataclass(frozen=True)
+class World:
+    """What the outside world of a generated scenario answers, as functions.
+
+    Attributes:
+        verdict_of: The service's answer to a request (its body), given how many
+            requests of that guardrail, scope and stage came before it.
+        review_of: What a pending interrupt is resumed with, given its value.
+        task_creation_fails: Whether Action Center fails to create a task.
+        asset_value: What an asset recipient resolves to; ``None`` fails the
+            lookup. Assets are not faked when unset.
+        rule_fails: Whether the rule engine raises, given the custom guardrail's
+            name, the stage (``pre`` or ``post``) and how often it ran before.
+        max_resumes: How often a run is resumed before it is left suspended.
+    """
+
+    verdict_of: Callable[[Mapping[str, Any], int], "Outcome"]
+    review_of: Callable[[Any], Any]
+    task_creation_fails: bool = False
+    asset_value: str | None = "asset@parity.test"
+    rule_fails: Callable[[str, str, int], bool] | None = None
+    max_resumes: int = 8
+
+
+@dataclass(frozen=True)
 class Scenario:
     """One low-code agent run with guardrails.
 
@@ -209,6 +234,10 @@ class Scenario:
         prompt: The user message content; by default it names the input's task.
         for_evals: Whether guardrails are built for an evaluation run.
         rows: The plan rows the scenario covers.
+        tools: The tools the agent has; all of them when unset.
+        output_schema: The agent's output schema; ``{"answer": str}`` when unset.
+        world: The outside world as functions; replaces ``verdicts`` and
+            ``reviews`` when set.
     """
 
     name: str
@@ -223,9 +252,21 @@ class Scenario:
     prompt: Any = None
     for_evals: bool = False
     rows: tuple[str, ...] = ()
+    tools: tuple[str, ...] | None = None
+    output_schema: Mapping[str, Any] | None = None
+    world: World | None = None
 
     def __str__(self) -> str:
         return self.name
+
+    def agent_tools(self, tools: list[BaseTool]) -> list[BaseTool]:
+        """The tools of ``tools`` the agent has."""
+        return [t for t in tools if self.tools is None or t.name in self.tools]
+
+    @property
+    def agent_output_schema(self) -> Mapping[str, Any]:
+        """The agent's output schema."""
+        return self.output_schema or _OUTPUT_SCHEMA
 
 
 def validator(
@@ -416,6 +457,7 @@ def _scripted_model(answers: Sequence[AIMessage], seen: list[list[Any]]) -> Any:
 class _Service:
     verdicts: dict[str, list[Outcome]]
     requests: list[dict[str, Any]] = field(default_factory=list)
+    verdict_of: Callable[[Mapping[str, Any], int], Outcome] | None = None
 
     def evaluate_guardrail(
         self,
@@ -438,6 +480,16 @@ class _Service:
             action_type=action_type,
         )
         body.pop("parameters", None)
+        if self.verdict_of is not None:
+            key = ("guardrailName", "scope", "executionStage")
+            before = sum(
+                all(r.get(k) == body.get(k) for k in key) for r in self.requests
+            )
+            self.requests.append(body)
+            outcome = self.verdict_of(copy.deepcopy(body), before)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
         self.requests.append(body)
         queue = self.verdicts.get(guardrail.name) or []
         outcome = queue.pop(0) if queue else passed()
@@ -449,6 +501,7 @@ class _Service:
 @dataclass
 class _ActionCenter:
     tasks: list[dict[str, Any]] = field(default_factory=list)
+    fails: bool = False
 
     async def create_async(
         self,
@@ -460,6 +513,12 @@ class _ActionCenter:
         recipient: TaskRecipient | None = None,
         **kwargs: Any,
     ) -> Task:
+        if self.fails:
+            request = httpx.Request("POST", f"{BASE_URL}/orchestrator_/tasks/AppTasks")
+            response = httpx.Response(500, request=request, text='{"message": "Down"}')
+            raise EnrichedException(
+                httpx.HTTPStatusError("500", request=request, response=response)
+            )
         self.tasks.append(
             {
                 "title": title,
@@ -637,8 +696,7 @@ async def run_scenario(path: GuardrailPath, scenario: Scenario) -> Observation:
             patch.setenv(key, value)
         for key in UNSET_ENVIRONMENT:
             patch.delenv(key, raising=False)
-        patch.setattr(GuardrailsService, "evaluate_guardrail", _bound(service))
-        patch.setattr(TasksService, "create_async", _bound_async(action_center))
+        fake_world(patch, scenario, service, action_center)
         package_logger.addHandler(recorder)
         package_logger.setLevel(logging.INFO)
         try:
@@ -652,6 +710,65 @@ async def run_scenario(path: GuardrailPath, scenario: Scenario) -> Observation:
     observation.logs = recorder.lines
     _normalise_ids(observation)
     return observation
+
+
+def fake_world(
+    patch: pytest.MonkeyPatch,
+    scenario: Scenario,
+    service: _Service,
+    action_center: _ActionCenter,
+) -> None:
+    """Answer the guardrail service, Action Center and the scenario's world."""
+    world = scenario.world
+    if world is not None:
+        service.verdict_of = world.verdict_of
+        action_center.fails = world.task_creation_fails
+    patch.setattr(GuardrailsService, "evaluate_guardrail", _bound(service))
+    patch.setattr(TasksService, "create_async", _bound_async(action_center))
+    if world is None:
+        return
+    value = world.asset_value
+
+    async def resolve_asset(asset_name: str, folder_path: str | None) -> str:
+        if value is None:
+            raise ValueError(
+                f"Failed to resolve asset '{asset_name}' in folder '{folder_path}': "
+                "Asset not found."
+            )
+        return value
+
+    patch.setattr(
+        "uipath_langchain.agent.tools.escalation_recipient._resolve_asset",
+        resolve_asset,
+    )
+    if world.rule_fails is not None:
+        _fail_rules(patch, world.rule_fails)
+
+
+def _fail_rules(
+    patch: pytest.MonkeyPatch, fails: Callable[[str, str, int], bool]
+) -> None:
+    runs: dict[tuple[str, str], int] = {}
+
+    def failing(stage: str, original: Any) -> Any:
+        def evaluate(self: Any, *args: Any, **kwargs: Any) -> Any:
+            guardrail = kwargs.get("guardrail") or args[-1]
+            key = (guardrail.name, stage)
+            before = runs.get(key, 0)
+            runs[key] = before + 1
+            if fails(guardrail.name, stage, before):
+                raise RuntimeError(f"The rule engine failed on {guardrail.name}.")
+            return original(self, *args, **kwargs)
+
+        return evaluate
+
+    for stage in ("pre", "post"):
+        name = f"evaluate_{stage}_deterministic_guardrail"
+        patch.setattr(
+            DeterministicGuardrailsService,
+            name,
+            failing(stage, getattr(DeterministicGuardrailsService, name)),
+        )
 
 
 def _bound(service: _Service) -> Any:
@@ -671,7 +788,7 @@ def _bound_async(action_center: _ActionCenter) -> Any:
 async def _drive(
     path: GuardrailPath, scenario: Scenario, observation: Observation
 ) -> None:
-    tools = _tools(scenario.tool_outputs, observation.tool_calls)
+    tools = scenario.agent_tools(_tools(scenario.tool_outputs, observation.tool_calls))
     try:
         definitions = [
             _GUARDRAIL.validate_python(copy.deepcopy(g)) for g in scenario.guardrails
@@ -684,7 +801,7 @@ async def _drive(
             tools,
             _prompt(scenario),
             input_schema=create_model(_INPUT_SCHEMA),
-            output_schema=create_model(_OUTPUT_SCHEMA),
+            output_schema=create_model(dict(scenario.agent_output_schema)),
             guardrails=guardrails,
         ).compile(checkpointer=InMemorySaver())
     except NotImplementedError:
@@ -696,6 +813,8 @@ async def _drive(
     config: Any = {"configurable": {"thread_id": f"parity-{scenario.name}"}}
     reviews = list(scenario.reviews)
     step: Any = dict(scenario.agent_input)
+    world = scenario.world
+    resumes = 0
     try:
         while True:
             async for namespace, _mode, chunk in graph.astream(
@@ -706,9 +825,17 @@ async def _drive(
             snapshot = await graph.aget_state(config)
             pending = list(snapshot.interrupts)
             if not pending:
-                observation.output = _output(snapshot.values)
+                observation.output = _output(
+                    snapshot.values, scenario.agent_output_schema
+                )
                 break
             observation.interrupts.extend(_interrupt_view(i.value) for i in pending)
+            if world is not None:
+                if resumes >= world.max_resumes:
+                    break
+                resumes += 1
+                step = Command(resume={i.id: world.review_of(i.value) for i in pending})
+                continue
             if not reviews:
                 break
             step = Command(resume=reviews.pop(0))
@@ -722,8 +849,10 @@ async def _drive(
     ]
 
 
-def _output(values: Mapping[str, Any]) -> Any:
-    return {key: values[key] for key in _OUTPUT_SCHEMA["properties"] if key in values}
+def _output(
+    values: Mapping[str, Any], schema: Mapping[str, Any] = _OUTPUT_SCHEMA
+) -> Any:
+    return {key: values[key] for key in schema["properties"] if key in values}
 
 
 def observation_diff(legacy: Observation, middleware: Observation) -> str:
