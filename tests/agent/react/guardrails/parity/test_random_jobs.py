@@ -92,5 +92,7 @@ async def test_p5_a_seed_observes_the_same_run_twice(seed: int) -> None:
 
 
 def test_a_seed_draws_the_same_job_every_time() -> None:
-    assert describe(plan(7)) == describe(plan(7))
-    assert describe(plan(7)) != describe(plan(8))
+    first, again, other = describe(plan(7)), describe(plan(7)), describe(plan(8))
+
+    assert first == again
+    assert first != other
