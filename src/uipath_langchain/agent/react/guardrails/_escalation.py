@@ -216,8 +216,12 @@ _waiting: ContextVar[_Waiting | None] = ContextVar(
 )
 
 
-def _applied_edit(escalation_data: dict[str, Any]) -> None:
+def _applied_edit(escalation_data: dict[str, Any]) -> bool:
     """Apply an approved answer to the waiting state, as the old node does.
+
+    Returns:
+        Whether the answer changes the state: the old node records the review's
+        edits only then; an edit it can't use is ignored.
 
     Raises:
         Exception: The edit can't be applied; the old node treats the review as
@@ -225,11 +229,12 @@ def _applied_edit(escalation_data: dict[str, Any]) -> None:
     """
     waiting = _waiting.get()
     if waiting is None:
-        return
+        return True
     guard = waiting.guard
     waiting.response = _process_escalation_response(
         waiting.state, escalation_data, guard.scope, guard.stage, guard.guarded_node
     )
+    return isinstance(waiting.response, Command) and bool(waiting.response.update)
 
 
 class LowCodeEscalateAction(LowCodeAction, EscalateAction):
@@ -412,9 +417,10 @@ class LowCodeEscalateAction(LowCodeAction, EscalateAction):
         review_data = _review_data(escalation_result, escalation_data)
         approved = escalation_result.action == "Approve"
         task_id = getattr(escalation_result, "id", None) or created_task.id
+        edited = True
         if approved:
             try:
-                _applied_edit(escalation_data)
+                edited = _applied_edit(escalation_data)
             except Exception:
                 note_review_outcome(
                     GuardrailReviewOutcome(approved=False, task_id=task_id)
@@ -425,8 +431,12 @@ class LowCodeEscalateAction(LowCodeAction, EscalateAction):
                 approved=approved,
                 reviewed_by=review_data.get("reviewed_by"),
                 reason=escalation_data.get("Reason") or None,
-                reviewed_inputs=escalation_data.get("ReviewedInputs") or None,
-                reviewed_outputs=escalation_data.get("ReviewedOutputs") or None,
+                reviewed_inputs=escalation_data.get("ReviewedInputs")
+                if edited
+                else None,
+                reviewed_outputs=(
+                    escalation_data.get("ReviewedOutputs") if edited else None
+                ),
                 task_id=task_id,
                 completed_at=_completed_at(escalation_result),
             )

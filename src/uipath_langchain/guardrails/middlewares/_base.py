@@ -311,9 +311,8 @@ def _observe_decision(
             "approved" if outcome.approved else "rejected",
             error=outcome.error,
             reviewed_by=outcome.reviewed_by,
-            data_modified_by_reviewer=(
-                outcome.reviewed_inputs is not None
-                or outcome.reviewed_outputs is not None
+            data_modified_by_reviewer=bool(
+                outcome.reviewed_inputs or outcome.reviewed_outputs
             ),
         )
     )
