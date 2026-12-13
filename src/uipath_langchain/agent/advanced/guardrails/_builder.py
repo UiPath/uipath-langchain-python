@@ -22,7 +22,7 @@ from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.decorators import GuardrailAction
 
-from uipath_langchain.agent.guardrails.guardrails_factory import (
+from uipath_langchain.agent.react.guardrails._rule_conversion import (
     _convert_agent_custom_guardrail_to_deterministic,
     _require_tool_scope,
     log_severity_level,

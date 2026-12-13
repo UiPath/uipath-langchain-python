@@ -1,7 +1,9 @@
 """``agent.json`` guardrails and tools for the low-code guard node tests."""
 
 import copy
+import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -12,6 +14,25 @@ LOOKUP = "lookup_customer"
 NOTIFY = "notify_team"
 
 _GUARDRAIL = TypeAdapter(AgentGuardrail)
+
+_LEGACY_NODES = Path(__file__).parent / "goldens" / "legacy_nodes.json"
+
+
+def legacy(name: str) -> Any:
+    """What the removed legacy nodes produced for ``name``, recorded before removal."""
+    return json.loads(_LEGACY_NODES.read_text())[name]
+
+
+def error_view(error: Any) -> dict[str, Any]:
+    """The parts of an agent error's info a legacy recording holds."""
+    info = error.error_info
+    return {
+        "code": info.code,
+        "title": info.title,
+        "detail": info.detail,
+        "category": getattr(info.category, "value", info.category),
+        "status": info.status,
+    }
 
 
 def validator(

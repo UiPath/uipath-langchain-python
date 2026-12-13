@@ -1,4 +1,4 @@
-"""The guard subgraphs of ``_host`` have the old shape and keep their verdicts inside."""
+"""The guard subgraphs of ``_host`` have the legacy shape and keep their verdicts inside."""
 
 import logging
 from collections.abc import Callable, Iterator, Sequence
@@ -14,28 +14,21 @@ from uipath.platform.attachments import Attachment
 from uipath.platform.guardrails import GuardrailScope, GuardrailsService
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.guardrails import build_guardrails_with_actions
-from uipath_langchain.agent.guardrails.types import ExecutionStage
-from uipath_langchain.agent.guardrails.utils import current_tool_call_args
 from uipath_langchain.agent.react.guardrails import _host
 from uipath_langchain.agent.react.guardrails._actions import Guard
 from uipath_langchain.agent.react.guardrails._builder import (
     ReactAgentGuardrails,
     build_react_agent_guardrails,
 )
-from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
-    create_agent_init_guardrails_subgraph,
-    create_agent_terminate_guardrails_subgraph,
-    create_llm_guardrails_subgraph,
-    create_tools_guardrails_subgraph,
-)
+from uipath_langchain.agent.react.guardrails._execution_stage import ExecutionStage
+from uipath_langchain.agent.react.guardrails._payloads import current_tool_call_args
 from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.react.utils import create_state_with_input
 from uipath_langchain.agent.tools import create_tool_node
 from uipath_langchain.guardrails.middlewares._grouping import GUARDRAIL_STATE_KEY
 from uipath_langchain.guardrails.middlewares._stages import GuardrailStages
 
-from ._fixtures import LOOKUP, NOTIFY, block, log, parsed, tools, validator
+from ._fixtures import LOOKUP, NOTIFY, block, legacy, log, parsed, tools, validator
 
 FILE_ID = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
 
@@ -62,12 +55,8 @@ EVERY_STAGE = (
 )
 
 
-def _both(*definitions: dict[str, Any]) -> tuple[Any, ReactAgentGuardrails]:
-    agent_tools = tools()
-    return (
-        build_guardrails_with_actions(parsed(*definitions), agent_tools),
-        build_react_agent_guardrails(parsed(*definitions), agent_tools),
-    )
+def _built(*definitions: dict[str, Any]) -> ReactAgentGuardrails:
+    return build_react_agent_guardrails(parsed(*definitions), tools())
 
 
 @pytest.fixture(autouse=True)
@@ -94,11 +83,9 @@ def compiled(
     yield graphs
 
 
-def _shape(
-    graph: CompiledStateGraph[Any, Any, Any, Any],
-) -> tuple[list[str], list[tuple[str, str]]]:
+def _shape(graph: CompiledStateGraph[Any, Any, Any, Any]) -> list[Any]:
     drawn = graph.get_graph()
-    return list(drawn.nodes), sorted((e.source, e.target) for e in drawn.edges)
+    return [list(drawn.nodes), sorted([e.source, e.target] for e in drawn.edges)]
 
 
 def _llm(state: Any) -> dict[str, Any]:
@@ -109,61 +96,44 @@ def _terminate(state: Any) -> dict[str, Any]:
     return {"answer": "done"}
 
 
-def test_each_subgraph_has_the_old_nodes_and_edges(
+def test_each_subgraph_has_the_legacy_nodes_and_edges(
     compiled: list[CompiledStateGraph[Any, Any, Any, Any]],
 ) -> None:
-    old, new = _both(*EVERY_STAGE)
+    built = _built(*EVERY_STAGE)
     tool_nodes = create_tool_node(tools())
 
-    builds: list[tuple[Callable[[Any], Any], Callable[[Any], Any]]] = [
-        (
-            lambda g: create_agent_init_guardrails_subgraph(("guarded-init", _llm), g),
-            lambda g: _host.guarded_init(("guarded-init", _llm), g),
+    builds: dict[str, Callable[[Any], Any]] = {
+        "init": lambda g: _host.guarded_init(("guarded-init", _llm), g),
+        "llm": lambda g: _host.guarded_llm(("llm", _llm), g),
+        "terminate": lambda g: _host.guarded_terminate(
+            ("guarded-terminate", _terminate), g
         ),
-        (
-            lambda g: create_llm_guardrails_subgraph(("llm", _llm), g),
-            lambda g: _host.guarded_llm(("llm", _llm), g),
-        ),
-        (
-            lambda g: create_agent_terminate_guardrails_subgraph(
-                ("guarded-terminate", _terminate), g
-            ),
-            lambda g: _host.guarded_terminate(("guarded-terminate", _terminate), g),
-        ),
-        (
-            lambda g: create_tools_guardrails_subgraph(tool_nodes, g),
-            lambda g: _host.guarded_tools(tool_nodes, g),
-        ),
-    ]
-    for build_old, build_new in builds:
+        "tools": lambda g: _host.guarded_tools(tool_nodes, g),
+    }
+    for name, build in builds.items():
         compiled.clear()
-        build_old(old)
-        old_shapes = [_shape(graph) for graph in compiled]
-        compiled.clear()
-        build_new(new)
-        new_shapes = [_shape(graph) for graph in compiled]
+        build(built)
 
-        assert old_shapes
-        assert new_shapes == old_shapes
+        assert [_shape(graph) for graph in compiled] == (
+            legacy("subgraph_shapes")[name]
+        ), name
 
 
 def test_check_and_action_nodes_carry_no_old_metadata() -> None:
-    _, new = _both(*EVERY_STAGE)
-
-    graph = _host.guarded_llm(("llm", _llm), new)
+    graph = _host.guarded_llm(("llm", _llm), _built(*EVERY_STAGE))
 
     for name, node in graph.builder.nodes.items():
         assert not (node.metadata or {}), name
 
 
 def test_the_plain_node_is_returned_when_no_guardrail_applies() -> None:
-    _, new = _both(
+    new = _built(
         validator("Notify only", ["Tool"], block(), tools=[NOTIFY]),
         validator(
             "After only", ["Agent"], log(), validator_type="intellectual_property"
         ),
     )
-    _, none = _both()
+    none = _built()
     tool_nodes = create_tool_node(tools())
 
     guarded = _host.guarded_tools(tool_nodes, new)

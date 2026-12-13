@@ -36,8 +36,10 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
-from uipath_langchain.agent.guardrails import build_guardrails_with_actions
 from uipath_langchain.agent.react import create_agent
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
+)
 
 NAME = "judge_guardrail"
 
@@ -108,9 +110,8 @@ def build_graph(llm, judge_model: str):
     """Build a ReAct agent guarded by an LLM-as-judge whose judge is `judge_model`.
 
     Wired the same way generated coded agents wire guardrails: an
-    ``AgentBuiltInValidatorGuardrail`` definition converted by the public
-    ``build_guardrails_with_actions`` factory — no middleware, no private
-    attributes. ``create_agent`` evaluates AGENT-scope guardrails at both PRE
+    ``AgentBuiltInValidatorGuardrail`` definition converted by
+    ``build_react_agent_guardrails``, as the low-code runtime does. ``create_agent`` evaluates AGENT-scope guardrails at both PRE
     and POST (see the module docstring).
 
     Args:
@@ -144,7 +145,7 @@ def build_graph(llm, judge_model: str):
         tools=[],
         input_schema=AgentInput,
         output_schema=AgentOutput,
-        guardrails=build_guardrails_with_actions([guardrail], []),
+        guardrails=build_react_agent_guardrails([guardrail]),
     )
 
 
@@ -162,7 +163,7 @@ async def _run_once(llm, judge_model: str, prompt: str) -> tuple[bool, str]:
         # Only a fired block action counts as a block: exact code match AND
         # category USER. The guardrail node raises the *same* code with
         # category DEPLOYMENT for infra outcomes (feature disabled, missing
-        # entitlements — see agent/guardrails/guardrail_nodes.py), and
+        # entitlements — see agent/react/guardrails/_host.py), and
         # counting those as blocks would report a broken tenant as a working
         # judge. (A fired block is an AgentRuntimeError, NOT
         # GuardrailBlockException, which an earlier version of this file

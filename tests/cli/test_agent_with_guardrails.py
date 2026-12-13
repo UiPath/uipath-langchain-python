@@ -83,12 +83,12 @@ class TestAgentWithGuardrails:
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([block_agent_pii_detection_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([block_agent_pii_detection_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -217,12 +217,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([block_agent_pii_detection_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([block_agent_pii_detection_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -418,12 +418,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([block_llm_prompt_injection_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([block_llm_prompt_injection_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -562,12 +562,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([filter_tool_custom_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([filter_tool_custom_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -727,12 +727,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([block_tool_forbidden_pattern_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([block_tool_forbidden_pattern_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -871,12 +871,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([block_tool_pii_detection_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([block_tool_pii_detection_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -1041,12 +1041,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([escalate_llm_pii_detection_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([escalate_llm_pii_detection_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -1206,15 +1206,15 @@ graph = create_agent(
                         side_effect=mock_evaluate_guardrail,
                     ),
                     patch(
-                        "uipath_langchain.agent.guardrails.actions.escalate_action.interrupt",
+                        "uipath_langchain.agent.react.guardrails._escalation.interrupt",
                         side_effect=mock_interrupt,
                     ),
                     patch(
-                        "uipath_langchain.agent.guardrails.actions.escalate_action.UiPath",
+                        "uipath_langchain.agent.react.guardrails._escalation.UiPath",
                         return_value=mock_uipath_instance,
                     ),
                     patch(
-                        "uipath_langchain.agent.guardrails.actions.escalate_action.resolve_recipient_value",
+                        "uipath_langchain.agent.react.guardrails._escalation.resolve_recipient_value",
                         mock_resolve,
                     ),
                 ):
@@ -1287,12 +1287,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([escalate_llm_pii_detection_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([escalate_llm_pii_detection_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(
@@ -1425,15 +1425,15 @@ graph = create_agent(
                         side_effect=mock_evaluate_guardrail,
                     ),
                     patch(
-                        "uipath_langchain.agent.guardrails.actions.escalate_action.interrupt",
+                        "uipath_langchain.agent.react.guardrails._escalation.interrupt",
                         side_effect=mock_interrupt,
                     ),
                     patch(
-                        "uipath_langchain.agent.guardrails.actions.escalate_action.UiPath",
+                        "uipath_langchain.agent.react.guardrails._escalation.UiPath",
                         return_value=mock_uipath_instance,
                     ),
                     patch(
-                        "uipath_langchain.agent.guardrails.actions.escalate_action.resolve_recipient_value",
+                        "uipath_langchain.agent.react.guardrails._escalation.resolve_recipient_value",
                         mock_resolve,
                     ),
                 ):
@@ -1521,12 +1521,12 @@ graph = create_agent(
 
             try:
                 guardrails_setup = """
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    build_guardrails_with_actions,
+from uipath_langchain.agent.react.guardrails._builder import (
+    build_react_agent_guardrails,
 )
 from uipath_langchain.agent.react import create_agent
 
-guardrails = build_guardrails_with_actions([block_tool_forbidden_pattern_regex_guardrail], all_tools)
+guardrails = build_react_agent_guardrails([block_tool_forbidden_pattern_regex_guardrail], all_tools)
 
 # Create agent graph WITH guardrails
 graph = create_agent(

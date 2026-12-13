@@ -1,9 +1,8 @@
 """Run a low-code agent with guardrails and record everything a user could see.
 
-The guardrail service and Action Center are faked at the SDK boundary that both
-guardrail paths end in, so a scenario runs unchanged on either path. The graph is
-driven as the UiPath runtime drives it: until it interrupts, then resumed with the
-completed Action Center task.
+The guardrail service and Action Center are faked at the SDK boundary the guard
+nodes end in. The graph is driven as the UiPath runtime drives it: until it
+interrupts, then resumed with the completed Action Center task.
 """
 
 import copy
@@ -11,7 +10,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 import httpx
@@ -48,7 +47,7 @@ from uipath_langchain.agent.tools.internal_tools.schema_utils import (
     JOB_ATTACHMENT_DEFINITION,
 )
 
-from .conftest import GuardrailPath, guardrails_for
+from .conftest import guardrails_for
 
 BASE_URL = "https://cloud.uipath.test/parity-org/parity-tenant"
 ENVIRONMENT = {
@@ -676,12 +675,8 @@ def _prompt(scenario: Scenario) -> Callable[[Any], list[SystemMessage | HumanMes
     return messages
 
 
-async def run_scenario(path: GuardrailPath, scenario: Scenario) -> Observation:
-    """Run ``scenario`` on ``path`` and record what it showed.
-
-    Raises:
-        NotImplementedError: The path is not built yet.
-    """
+async def run_scenario(scenario: Scenario) -> Observation:
+    """Run ``scenario`` and record what it showed."""
     observation = Observation()
     service = _Service(
         verdicts={name: list(queue) for name, queue in scenario.verdicts.items()}
@@ -700,7 +695,7 @@ async def run_scenario(path: GuardrailPath, scenario: Scenario) -> Observation:
         package_logger.addHandler(recorder)
         package_logger.setLevel(logging.INFO)
         try:
-            await _drive(path, scenario, observation)
+            await _drive(scenario, observation)
         finally:
             package_logger.removeHandler(recorder)
             package_logger.setLevel(previous_level)
@@ -785,17 +780,13 @@ def _bound_async(action_center: _ActionCenter) -> Any:
     return create_async
 
 
-async def _drive(
-    path: GuardrailPath, scenario: Scenario, observation: Observation
-) -> None:
+async def _drive(scenario: Scenario, observation: Observation) -> None:
     tools = scenario.agent_tools(_tools(scenario.tool_outputs, observation.tool_calls))
     try:
         definitions = [
             _GUARDRAIL.validate_python(copy.deepcopy(g)) for g in scenario.guardrails
         ]
-        guardrails = guardrails_for(
-            path, definitions, tools, for_evals=scenario.for_evals
-        )
+        guardrails = guardrails_for(definitions, tools, for_evals=scenario.for_evals)
         graph: Any = create_agent(
             _scripted_model(scenario.answers, observation.model_inputs),
             tools,
@@ -804,8 +795,6 @@ async def _drive(
             output_schema=create_model(dict(scenario.agent_output_schema)),
             guardrails=guardrails,
         ).compile(checkpointer=InMemorySaver())
-    except NotImplementedError:
-        raise
     except Exception as exc:
         observation.error = _error_view(exc)
         return
@@ -839,8 +828,6 @@ async def _drive(
             if not reviews:
                 break
             step = Command(resume=reviews.pop(0))
-    except NotImplementedError:
-        raise
     except Exception as exc:
         observation.error = _error_view(exc)
     snapshot = await graph.aget_state(config)
@@ -855,17 +842,27 @@ def _output(
     return {key: values[key] for key in schema["properties"] if key in values}
 
 
-def observation_diff(legacy: Observation, middleware: Observation) -> str:
+def observation_diff(left: Observation, right: Observation) -> str:
     """A readable account of every field where two observations differ."""
+    return golden_diff(golden_view(left), golden_view(right))
+
+
+def golden_view(observation: Observation) -> dict[str, Any]:
+    """The observation as JSON, the form a golden holds."""
+    return json.loads(json.dumps(asdict(observation), default=str))
+
+
+def golden_diff(expected: Mapping[str, Any], observed: Mapping[str, Any]) -> str:
+    """A readable account of every field where an observation differs from a golden."""
     parts: list[str] = []
     for item in fields(Observation):
-        left = getattr(legacy, item.name)
-        right = getattr(middleware, item.name)
+        left = expected.get(item.name)
+        right = observed.get(item.name)
         if left == right:
             continue
         parts.append(
             f"--- {item.name}\n"
-            f"legacy:     {json.dumps(left, indent=2, default=str)}\n"
-            f"middleware: {json.dumps(right, indent=2, default=str)}"
+            f"expected: {json.dumps(left, indent=2)}\n"
+            f"observed: {json.dumps(right, indent=2)}"
         )
     return "\n".join(parts)

@@ -1,4 +1,4 @@
-"""The low-code guardrail scenarios both guardrail paths must run the same way.
+"""The low-code guardrail scenarios a run must observe as the legacy path did.
 
 Each scenario names the plan rows (``Design Documents/AL-776-plan.md``, section 4)
 it covers.

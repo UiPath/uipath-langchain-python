@@ -7,6 +7,8 @@ processes: the guardrail service, Action Center, the tool and model calls made.
 """
 
 import copy
+import json
+import shutil
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,7 +41,7 @@ from ..parity._harness import (
     fake_world,
     message_view,
 )
-from ..parity.conftest import GuardrailPath, guardrails_for
+from ..parity.conftest import guardrails_for
 
 GUARDED_FIELDS = (
     "requests",
@@ -63,14 +65,12 @@ class Step:
     """What one process of a job did.
 
     Attributes:
-        path: The guardrail path its graph was built on.
         nodes: The graph nodes it ran, subgraph nodes as ``parent/child``.
         interrupts: The interrupts it left pending, by id.
         error: The job error, when the step failed.
         died: Whether the process was killed during the step.
     """
 
-    path: GuardrailPath
     nodes: list[str] = field(default_factory=list)
     interrupts: dict[str, Any] = field(default_factory=dict)
     error: dict[str, Any] | None = None
@@ -117,20 +117,18 @@ class Job:
         """The tools that ran, in order."""
         return [name for name, _ in self.observation.tool_calls]
 
-    async def start(self, path: GuardrailPath) -> Step:
+    async def start(self) -> Step:
         """Run the job from its input until it suspends or ends."""
-        return await self._process(path, dict(self.scenario.agent_input))
+        return await self._process(dict(self.scenario.agent_input))
 
-    async def resume(self, path: GuardrailPath, value: Any) -> Step:
+    async def resume(self, value: Any) -> Step:
         """Resume every pending interrupt with ``value``, as the runtime does."""
         assert self.pending, "the job is not suspended"
-        return await self._process(
-            path, Command(resume={key: value for key in self.pending})
-        )
+        return await self._process(Command(resume={key: value for key in self.pending}))
 
-    async def resume_with(self, path: GuardrailPath, step: Any) -> Step:
+    async def resume_with(self, step: Any) -> Step:
         """Run the job with ``step`` as the graph input."""
-        return await self._process(path, step)
+        return await self._process(step)
 
     def finish(self) -> Observation:
         """The job's observation, with ids normalised like a never-rebuilt run."""
@@ -141,7 +139,7 @@ class Job:
         _normalise_ids(observation)
         return observation
 
-    def _graph(self, path: GuardrailPath) -> Any:
+    def _graph(self) -> Any:
         used = Counter(name for name, _ in self.observation.tool_calls)
         outputs = {
             name: tuple(queue[used[name] :])
@@ -160,16 +158,16 @@ class Job:
             input_schema=create_model(_INPUT_SCHEMA),
             output_schema=create_model(dict(self.scenario.agent_output_schema)),
             guardrails=guardrails_for(
-                path, definitions, tools, for_evals=self.scenario.for_evals
+                definitions, tools, for_evals=self.scenario.for_evals
             ),
         )
 
-    async def _process(self, path: GuardrailPath, step_input: Any) -> Step:
-        step = Step(path=path)
+    async def _process(self, step_input: Any) -> Step:
+        step = Step()
         self.steps.append(step)
         async with AsyncSqliteSaver.from_conn_string(str(self.database)) as saver:
             try:
-                graph = self._graph(path).compile(checkpointer=saver)
+                graph = self._graph().compile(checkpointer=saver)
             except Exception as exc:
                 step.error = _error_view(exc)
                 self.observation.error = step.error
@@ -217,6 +215,41 @@ def new_job(monkeypatch: pytest.MonkeyPatch, scenario: Scenario, tmp_path: Path)
     job = Job(scenario=scenario, database=tmp_path / "state.db", service=service)
     fake_world(monkeypatch, scenario, service, job.action_center)
     return job
+
+
+LEGACY_JOBS = Path(__file__).parent / "legacy_jobs"
+
+
+def legacy_job(
+    monkeypatch: pytest.MonkeyPatch, scenario: Scenario, tmp_path: Path
+) -> tuple[Job, dict[str, Any]]:
+    """A job of ``scenario`` suspended on the legacy path, before its removal.
+
+    ``legacy_jobs/<scenario>`` holds the job's SQLite checkpoint and, as JSON,
+    what the outside world saw until it suspended: they were saved from a job run
+    on the legacy guard subgraphs. Also returns the observation of the same
+    scenario run on the legacy path without suspending the process.
+    """
+    folder = LEGACY_JOBS / scenario.name
+    saved = json.loads((folder / "job.json").read_text())
+    job = new_job(monkeypatch, scenario, tmp_path)
+    shutil.copyfile(folder / "state.sqlite", job.database)
+    for request in saved["requests"]:
+        queue = job.service.verdicts.get(request["guardrailName"])
+        if queue:
+            queue.pop(0)
+    job.service.requests = saved["requests"]
+    job.action_center.tasks = saved["tasks"]
+    job.observation = Observation(**saved["observation"])
+    job.steps = [
+        Step(
+            nodes=step["nodes"],
+            interrupts=dict.fromkeys(step["interrupts"]),
+            error=step["error"],
+        )
+        for step in saved["steps"]
+    ]
+    return job, saved["never_rebuilt"]
 
 
 def diff(left: Observation, right: Observation, names: tuple[str, ...]) -> str:

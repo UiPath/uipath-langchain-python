@@ -8,7 +8,6 @@ from langgraph.constants import END, START
 from langgraph.graph import StateGraph
 from pydantic import BaseModel
 from uipath.platform.context_grounding import DeepRagContent
-from uipath.platform.guardrails import BaseGuardrail
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.tools.client_side_tool import ClientSideToolInfo
@@ -20,17 +19,10 @@ from ..attachments.output_files import (
     get_output_file_fields,
 )
 from ..exceptions import AgentStartupError, AgentStartupErrorCode
-from ..guardrails.actions import GuardrailAction
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
 from ..tools.structured_tool_with_output_type import StructuredToolWithOutputType
 from .conversational_output_node import (
     create_conversational_output_node,
-)
-from .guardrails.guardrails_subgraph import (
-    create_agent_init_guardrails_subgraph,
-    create_agent_terminate_guardrails_subgraph,
-    create_llm_guardrails_subgraph,
-    create_tools_guardrails_subgraph,
 )
 from .init_node import (
     create_init_node,
@@ -76,7 +68,7 @@ def create_agent(
     input_schema: Type[InputT] | None = None,
     output_schema: Type[OutputT] | None = None,
     config: AgentGraphConfig | None = None,
-    guardrails: "Sequence[tuple[BaseGuardrail, GuardrailAction]] | ReactAgentGuardrails | None" = None,
+    guardrails: "ReactAgentGuardrails | None" = None,
     memory: MemoryConfig | None = None,
 ) -> StateGraph[AgentGraphState, None, InputT, OutputT]:
     """Build agent graph with INIT -> AGENT (subgraph) <-> TOOLS loop, terminated by control flow tools.
@@ -88,8 +80,8 @@ def create_agent(
 
     Control flow tools (end_execution, raise_error) are auto-injected alongside regular tools.
 
-    ``guardrails`` are ``(guardrail, action)`` pairs, run by the old guard nodes, or
-    a ``ReactAgentGuardrails``, whose guard nodes run the shared guardrail logic.
+    ``guardrails`` run in guard nodes with the shared guardrail logic; build them
+    with ``build_react_agent_guardrails``.
     """
     from ..tools import create_tool_node, wrap_tools_with_error_handling
     from .guardrails._builder import ReactAgentGuardrails
@@ -102,6 +94,17 @@ def create_agent(
 
     if config is None:
         config = AgentGraphConfig()
+    if not isinstance(guardrails, ReactAgentGuardrails):
+        if guardrails:
+            raise AgentStartupError(
+                code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+                title="Unsupported guardrails",
+                detail="create_agent takes the guardrails that "
+                "build_react_agent_guardrails returns; (guardrail, action) pairs "
+                "are no longer supported.",
+                category=UiPathErrorCategory.SYSTEM,
+            )
+        guardrails = ReactAgentGuardrails()
 
     agent_tools = list(tools)
     output_file_fields = (
@@ -160,12 +163,8 @@ def create_agent(
             ):
                 node.awrapper = cas_deep_rag_citation_wrapper
 
-    tool_nodes_with_guardrails = (
-        guarded_tools(tool_nodes, guardrails, input_schema=input_schema)
-        if isinstance(guardrails, ReactAgentGuardrails)
-        else create_tools_guardrails_subgraph(
-            tool_nodes, guardrails, input_schema=input_schema
-        )
+    tool_nodes_with_guardrails = guarded_tools(
+        tool_nodes, guardrails, input_schema=input_schema
     )
 
     processed_tool_nodes = tool_nodes_with_guardrails
@@ -188,36 +187,20 @@ def create_agent(
     builder: StateGraph[AgentGraphState, None, InputT, OutputT] = StateGraph(
         CompleteAgentGraphState, input_schema=input_schema, output_schema=output_schema
     )
-    init_with_guardrails_subgraph = (
-        guarded_init(
-            (AgentGraphNode.GUARDED_INIT, init_node),
-            guardrails,
-            input_schema=input_schema,
-        )
-        if isinstance(guardrails, ReactAgentGuardrails)
-        else create_agent_init_guardrails_subgraph(
-            (AgentGraphNode.GUARDED_INIT, init_node),
-            guardrails,
-            input_schema=input_schema,
-        )
+    init_with_guardrails_subgraph = guarded_init(
+        (AgentGraphNode.GUARDED_INIT, init_node),
+        guardrails,
+        input_schema=input_schema,
     )
     builder.add_node(AgentGraphNode.INIT, init_with_guardrails_subgraph)
 
     for tool_name, tool_node in processed_tool_nodes.items():
         builder.add_node(tool_name, tool_node)
 
-    terminate_with_guardrails_subgraph = (
-        guarded_terminate(
-            (AgentGraphNode.GUARDED_TERMINATE, terminate_node),
-            guardrails,
-            input_schema=input_schema,
-        )
-        if isinstance(guardrails, ReactAgentGuardrails)
-        else create_agent_terminate_guardrails_subgraph(
-            (AgentGraphNode.GUARDED_TERMINATE, terminate_node),
-            guardrails,
-            input_schema=input_schema,
-        )
+    terminate_with_guardrails_subgraph = guarded_terminate(
+        (AgentGraphNode.GUARDED_TERMINATE, terminate_node),
+        guardrails,
+        input_schema=input_schema,
     )
     builder.add_node(AgentGraphNode.TERMINATE, terminate_with_guardrails_subgraph)
 
@@ -261,14 +244,8 @@ def create_agent(
         strict_mode=config.strict_mode,
         prompt_caching=config.prompt_caching,
     )
-    llm_with_guardrails_subgraph = (
-        guarded_llm(
-            (AgentGraphNode.LLM, llm_node), guardrails, input_schema=input_schema
-        )
-        if isinstance(guardrails, ReactAgentGuardrails)
-        else create_llm_guardrails_subgraph(
-            (AgentGraphNode.LLM, llm_node), guardrails, input_schema=input_schema
-        )
+    llm_with_guardrails_subgraph = guarded_llm(
+        (AgentGraphNode.LLM, llm_node), guardrails, input_schema=input_schema
     )
     builder.add_node(AgentGraphNode.AGENT, llm_with_guardrails_subgraph)
     builder.add_edge(AgentGraphNode.INIT, AgentGraphNode.AGENT)

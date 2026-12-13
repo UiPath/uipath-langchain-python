@@ -771,3 +771,37 @@ class TestCreateAgentUnknownTool:
         assert isinstance(tool_message, ToolMessage)
         assert tool_message.name == replayed_name
         assert f"{replayed_name} is not a valid tool" in tool_message.content
+
+
+class TestCreateAgentGuardrails:
+    """``create_agent`` takes the guardrails ``build_react_agent_guardrails`` builds."""
+
+    def _nodes(self, guardrails: Any) -> list[str]:
+        result: StateGraph[Any] = create_agent(
+            _make_mock_model(),
+            [_make_mock_tool(mock_tool_a_name)],
+            [SystemMessage(content="sys")],
+            guardrails=guardrails,
+        )
+        return list(result.compile().get_graph().nodes)
+
+    def test_none_and_an_empty_sequence_build_the_same_graph(self) -> None:
+        from uipath_langchain.agent.react.guardrails._builder import (
+            ReactAgentGuardrails,
+        )
+
+        assert (
+            self._nodes([]) == self._nodes(None) == self._nodes(ReactAgentGuardrails())
+        )
+
+    def test_old_guardrail_action_pairs_fail_the_start(self) -> None:
+        pairs: Any = [(MagicMock(), MagicMock())]
+
+        with pytest.raises(AgentStartupError) as exc_info:
+            self._nodes(pairs)
+
+        info = exc_info.value.error_info
+        assert info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG
+        )
+        assert "build_react_agent_guardrails" in info.detail

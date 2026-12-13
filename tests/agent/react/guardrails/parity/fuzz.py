@@ -1,4 +1,4 @@
-"""Run many random low-code guardrail jobs on both paths and report what fails.
+"""Run many random low-code guardrail jobs and report what fails.
 
 Usage, from the repository root::
 
@@ -7,9 +7,10 @@ Usage, from the repository root::
         [--show 17]
 
 ``--seeds`` takes ``start:stop`` ranges and single seeds, comma separated.
-``--properties`` picks among p1 (parity), p2 (parity across suspends, with the
-fail-closed checks of P3 on every reviewed step), p3 (a review resumed on the
-other path), p4 (replay after a kill) and p5 (determinism); all by default.
+``--properties`` picks among p1 (the legacy path's run), p2 (the same across
+suspends, with the fail-closed checks of P3 on every reviewed step), p4 (replay
+after a kill) and p5 (determinism); all by default. P1 and P2 compare with the
+legacy path only for the seeds its goldens hold.
 ``--heavy`` draws heavy jobs: more turns, guardrails, violations and waiting tools.
 ``--shrink`` shrinks every failing seed to the smallest plan that still fails.
 ``--show`` prints the plan of one seed and every problem it shows.
@@ -34,7 +35,6 @@ from ._known import known_defects
 from ._properties import (
     p1_parity,
     p2_suspends,
-    p3_cross_path,
     p4_replay,
     p5_determinism,
 )
@@ -42,7 +42,6 @@ from ._properties import (
 PROPERTIES: dict[str, Callable[[Plan], Coroutine[Any, Any, list[str]]]] = {
     "p1": p1_parity,
     "p2": p2_suspends,
-    "p3": p3_cross_path,
     "p4": p4_replay,
     "p5": p5_determinism,
 }

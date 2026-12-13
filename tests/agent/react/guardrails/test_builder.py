@@ -1,4 +1,4 @@
-"""``build_react_agent_guardrails`` converts as ``build_guardrails_with_actions`` does."""
+"""``build_react_agent_guardrails`` converts as the removed ``build_guardrails_with_actions`` did."""
 
 import logging
 

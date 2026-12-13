@@ -16,18 +16,14 @@ from uipath.core.guardrails import (
 )
 
 from uipath_langchain.agent.exceptions import AgentStartupError
-from uipath_langchain.agent.guardrails import build_guardrails_with_actions
-from uipath_langchain.agent.guardrails.guardrails_factory import (
-    _convert_agent_custom_guardrail_to_deterministic,
-)
 from uipath_langchain.agent.react.guardrails import _host
 from uipath_langchain.agent.react.guardrails._builder import (
     build_react_agent_guardrails,
 )
-from uipath_langchain.agent.react.guardrails._rules import custom_rules
-from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
-    create_tools_guardrails_subgraph,
+from uipath_langchain.agent.react.guardrails._rule_conversion import (
+    _convert_agent_custom_guardrail_to_deterministic,
 )
+from uipath_langchain.agent.react.guardrails._rules import custom_rules
 from uipath_langchain.agent.react.utils import create_state_with_input
 from uipath_langchain.agent.tools import create_tool_node
 from uipath_langchain.guardrails.middlewares._stages import GuardrailStages
@@ -38,6 +34,8 @@ from ._fixtures import (
     always_rule,
     block,
     custom,
+    error_view,
+    legacy,
     log,
     parsed,
     word_rule,
@@ -93,13 +91,8 @@ def _parent(node: Any) -> Any:
     return graph.compile()
 
 
-def _guarded_lookup(
-    definition: dict[str, Any], agent_tools: list[BaseTool], *, legacy: bool = False
-) -> Any:
+def _guarded_lookup(definition: dict[str, Any], agent_tools: list[BaseTool]) -> Any:
     tool_nodes = create_tool_node(agent_tools)
-    if legacy:
-        old = build_guardrails_with_actions(parsed(definition), agent_tools)
-        return _parent(create_tools_guardrails_subgraph(tool_nodes, old)[LOOKUP])
     new = build_react_agent_guardrails(parsed(definition), agent_tools)
     return _parent(_host.guarded_tools(tool_nodes, new)[LOOKUP])
 
@@ -148,12 +141,10 @@ def test_a_rule_outside_tool_scope_fails_the_start_as_before(for_evals: bool) ->
         custom("Wrong scope", block(), scopes=["Tool", "Llm"], enabled_for_evals=False)
     )
 
-    with pytest.raises(AgentStartupError) as old:
-        build_guardrails_with_actions(definitions, _tools())
     with pytest.raises(AgentStartupError) as new:
         build_react_agent_guardrails(definitions, _tools(), for_evals=for_evals)
 
-    assert new.value.error_info == old.value.error_info
+    assert error_view(new.value) == legacy("rule_outside_tool_scope")
     assert "Wrong scope" in new.value.error_info.detail
 
 
@@ -225,15 +216,13 @@ async def test_the_same_tool_twice_checks_each_call(
     assert after["call_id"] == "c2"
 
 
-@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "middleware"])
 async def test_an_output_that_is_not_json_is_wrapped_and_warned_twice(
-    legacy: bool, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     rule = word_rule("output", "output", "contains", "nothing")
     guarded = _guarded_lookup(
         custom("Text", block(), scopes=["Tool"], rules=[rule]),
         _tools("plain text"),
-        legacy=legacy,
     )
 
     with caplog.at_level(logging.INFO, logger="uipath_langchain"):
@@ -257,29 +246,20 @@ async def test_a_rule_engine_error_surfaces_as_before(
     definition = custom(
         "Broken", block(), scopes=["Tool"], rules=[always_rule("input")]
     )
-    raised: dict[bool, BaseException] = {}
-    lines: dict[bool, list[tuple[str, int, str]]] = {}
-    for legacy in (True, False):
-        caplog.clear()
-        guarded = _guarded_lookup(definition, _tools(), legacy=legacy)
-        with caplog.at_level(logging.INFO, logger="uipath_langchain"):
-            with pytest.raises(RuntimeError) as error:
-                await guarded.ainvoke(
-                    {"messages": _calling((LOOKUP, {"name": "Ada"}, "c1"))}
-                )
-        raised[legacy] = error.value
-        lines[legacy] = [(r.name, r.levelno, r.getMessage()) for r in caplog.records]
-
-    assert type(raised[False]) is type(raised[True]) is RuntimeError
-    assert str(raised[False]) == str(raised[True]) == "engine broke on 123-45-6789"
-    assert (
-        lines[False]
-        == lines[True]
-        == [
-            (
-                "uipath_langchain.agent.guardrails.guardrail_nodes",
-                logging.ERROR,
-                "Failed to evaluate guardrail 'Broken': engine broke on 123-45-6789",
+    guarded = _guarded_lookup(definition, _tools())
+    with caplog.at_level(logging.INFO, logger="uipath_langchain"):
+        with pytest.raises(RuntimeError) as error:
+            await guarded.ainvoke(
+                {"messages": _calling((LOOKUP, {"name": "Ada"}, "c1"))}
             )
-        ]
-    )
+    lines = [(r.name, r.levelno, r.getMessage()) for r in caplog.records]
+
+    assert type(error.value) is RuntimeError
+    assert str(error.value) == "engine broke on 123-45-6789"
+    assert lines == [
+        (
+            "uipath_langchain.agent.guardrails.guardrail_nodes",
+            logging.ERROR,
+            "Failed to evaluate guardrail 'Broken': engine broke on 123-45-6789",
+        )
+    ]

@@ -6,7 +6,7 @@ from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import AgentCustomGuardrail
 from uipath.core.guardrails import DeterministicGuardrail
 
-from uipath_langchain.agent.guardrails.guardrails_factory import (
+from ._rule_conversion import (
     _convert_agent_custom_guardrail_to_deterministic,
     _require_tool_scope,
 )

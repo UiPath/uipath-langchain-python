@@ -55,10 +55,10 @@ def _only_filtered_args_differ(left: Any, right: Any, filtered: set[str]) -> boo
 def filtered_args_race(current: Plan, problem: str) -> bool:
     """Whether ``problem`` is only the stale or filtered arguments of a failed job.
 
-    The input Filter (``filter_action._filter_tool_input_fields``, shared by both
-    paths) writes the filtered arguments into the tool call dict of the model's
-    message in place: the very object the parent graph's state holds. When the
-    guarded tool then fails, the job ends with the parent's last checkpoint, and
+    The input Filter (``_filter_fields._filter_tool_input_fields``) writes the
+    filtered arguments into the tool call dict of the model's message in place:
+    the very object the parent graph's state holds. When the guarded tool then
+    fails, the job ends with the parent's last checkpoint, and
     whether that checkpoint holds the filtered or the original arguments depends
     on whether LangGraph serialised it before or after the mutation (an
     asynchronous write in one process; always the original after a restart).
@@ -79,8 +79,8 @@ def agent_input_edit_not_text(current: Plan, problem: str) -> bool:
     """Whether ``problem`` is a restart failing on a user message that is not text.
 
     An approved review of an Agent input check writes the reviewer's JSON into the
-    user message's content as it parses (``escalate_action.
-    _process_agent_escalation_response``, shared by both paths): a number, or an
+    user message's content as it parses
+    (``_escalation_data._process_agent_escalation_response``): a number, or an
     object such as the files listing with a key added, is set on the message
     without validation. The run goes on in its process; a process that restarts
     from the checkpoint (after a kill) fails with a ``ValidationError`` for
