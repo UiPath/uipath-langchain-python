@@ -24,6 +24,7 @@ from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath_langchain.agent.attachments.job_attachments import files_sent_key
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.guardrails.guardrail_nodes import (
+    _NOTHING_TO_CHECK,
     AttachmentSource,
     _resolve_attachments,
 )
@@ -226,6 +227,7 @@ def _check_node(
         payload: str | dict[str, Any]
         tool_args: dict[str, Any] | None = None
         attachments = None
+        unevaluated = None
         if isinstance(guardrail, DeterministicGuardrail):
             payload, tool_args = _rule_data(state, guard)
         else:
@@ -235,8 +237,9 @@ def _check_node(
             )
             if guard.scope == GuardrailScope.LLM and not payload:
                 if not attachments:
-                    return Command(goto=success_node)
-                payload = NO_TEXT_PLACEHOLDER
+                    unevaluated = _NOTHING_TO_CHECK
+                else:
+                    payload = NO_TEXT_PLACEHOLDER
         call: ToolCall | None = None
         if guard.tool_name is not None:
             call, _ = current_tool_call(state.messages, guard.tool_name, guard.stage)
@@ -248,6 +251,7 @@ def _check_node(
             tool_args=tool_args,
             component=guard.tool_name,
             call_id=call["id"] if call else None,
+            unevaluated=unevaluated,
         )
         read = (
             {files_check: [a.id.lower() for a in result.files_read]}

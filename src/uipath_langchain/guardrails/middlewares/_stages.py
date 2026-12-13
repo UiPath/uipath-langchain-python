@@ -141,6 +141,7 @@ class GuardrailStages:
         tool_args: dict[str, Any] | None = None,
         component: str | None = None,
         call_id: str | None = None,
+        unevaluated: GuardrailValidationResult | None = None,
     ) -> Check:
         """Evaluate ``payload`` in the stage's container; never act.
 
@@ -155,6 +156,8 @@ class GuardrailStages:
             tool_args: A tool call's arguments, for rules checking its output.
             component: The guarded tool's name, for the container and the action.
             call_id: The tool call's id, so the container joins its Tool call span.
+            unevaluated: A result to record in the container without asking the
+                service, for a host that finds nothing to check.
 
         Returns:
             The result, with a verdict to save when the check failed.
@@ -172,15 +175,18 @@ class GuardrailStages:
             ),
             _saving_verdicts() as saved,
         ):
-            result, sent = await asyncio.to_thread(
-                mw._evaluated_with_files,
-                payload,
-                attachments,
-                scope,
-                stage,
-                tool_args,
-                component=component,
-            )
+            if unevaluated is not None:
+                result, sent = unevaluated, None
+            else:
+                result, sent = await asyncio.to_thread(
+                    mw._evaluated_with_files,
+                    payload,
+                    attachments,
+                    scope,
+                    stage,
+                    tool_args,
+                    component=component,
+                )
             mw._handle_validation_result(
                 result,
                 payload,
