@@ -161,6 +161,25 @@ class TestEnforcementContext:
         assert attributes["uipath_governance.evaluator_result"] == "ERROR"
         assert attributes["uipath_governance.action_applied"] == "DENY"
 
+    @pytest.mark.parametrize(
+        ("unevaluated_evidence", "evidence"),
+        [
+            (False, "PII detected"),
+            (True, "Guardrail could not be evaluated (provider_error): PII detected"),
+        ],
+    )
+    def test_a_check_that_failed_closed_says_so_when_asked(
+        self, unevaluated_evidence: bool, evidence: str
+    ) -> None:
+        result = _FAILED.model_copy(
+            update={"error_type": GuardrailValidationErrorType.PROVIDER_ERROR}
+        )
+        context = self._context(
+            BlockAction(), unevaluated_evidence=unevaluated_evidence
+        )
+
+        assert context.attributes(result)["uipath_governance.evidence"] == evidence
+
     def test_an_unknown_action_writes_nothing(self) -> None:
         context = self._context(_CustomAction())
 

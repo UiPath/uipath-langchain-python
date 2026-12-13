@@ -158,6 +158,12 @@ def _acting_on(verdict: Mapping[str, Any]) -> Generator[None]:
         _review.reset(token)
 
 
+def acting_verdict() -> dict[str, Any] | None:
+    """The saved verdict the running action acts on, in an action's node."""
+    review = _review.get()
+    return review.verdict if review is not None else None
+
+
 def _with_container(verdict: dict[str, Any]) -> dict[str, Any]:
     """``verdict`` with the running check's container, if it runs in one."""
     container = checking_container()

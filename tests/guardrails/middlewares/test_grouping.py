@@ -61,7 +61,9 @@ from uipath_langchain.guardrails.middlewares._grouping import (
     checking_container,
     close_deferred_guardrail_containers,
     close_guardrail_container_under,
+    continue_guardrail_container,
     enable_guardrail_grouping,
+    fail_running_container,
     guardrail_stage,
     in_checked_container,
     is_exported,
@@ -1658,3 +1660,118 @@ class TestParentResolver:
 
         assert len(_named(spans, "Tool output guardrail check")) == 1
         assert not [r for r in caplog.records if "ended span" in r.getMessage()]
+
+
+_TOOL_PRE = (GuardrailScope.TOOL, GuardrailExecutionStage.PRE)
+_TOOL_POST = (GuardrailScope.TOOL, GuardrailExecutionStage.POST)
+
+
+def _restored(span_id: int, sampled: bool = True) -> SpanContext:
+    return SpanContext(
+        trace_id=0x1234,
+        span_id=span_id,
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED if sampled else 0),
+    )
+
+
+class TestContinuedContainer:
+    """A runtime hands the grouping a container opened before a pause."""
+
+    @pytest.fixture(autouse=True)
+    def _resolved_to_call(self, graph: _Graph, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_grouping, "_parent_resolver", None)
+        _pii()
+        self.call = NonRecordingSpan(_restored(0xCA11))
+        register_guardrail_parent_resolver(lambda *_: self.call)
+
+    def _check(self, stage: tuple[Any, Any] = _TOOL_PRE) -> dict[str, str] | None:
+        with guardrail_stage(*stage, component="lookup", call_id="c1"):
+            return checking_container()
+
+    def test_a_later_check_of_the_stage_joins_it(self, graph: _Graph) -> None:
+        continue_guardrail_container(self.call, _restored(0xC0), *_TOOL_PRE)
+
+        with graph.node("tools"):
+            saved = self._check()
+            again = self._check()
+        spans = graph.finish()
+
+        assert _named(spans, "Tool input guardrail check") == []
+        assert (
+            saved
+            == again
+            == {"trace_id": format(0x1234, "032x"), "span_id": format(0xC0, "016x")}
+        )
+        assert _grouping._state.deferred == {}
+
+    def test_the_next_stage_replaces_it(self, graph: _Graph) -> None:
+        continue_guardrail_container(self.call, _restored(0xC0), *_TOOL_PRE)
+
+        with graph.node("tools"):
+            self._check()
+            saved = self._check(_TOOL_POST)
+            close_guardrail_container_under(self.call)
+        spans = graph.finish()
+
+        [post] = _named(spans, "Tool output guardrail check")
+        assert saved == {
+            "trace_id": format(post.context.trace_id, "032x"),
+            "span_id": format(post.context.span_id, "016x"),
+        }
+        assert _grouping._state.containers == {}
+
+    def test_its_error_is_left_to_the_runtime(self, graph: _Graph) -> None:
+        continue_guardrail_container(self.call, _restored(0xC0), *_TOOL_PRE)
+
+        with graph.node("tools"):
+            with pytest.raises(RuntimeError):
+                with guardrail_stage(*_TOOL_PRE, component="lookup", call_id="c1"):
+                    assert fail_running_container("blocked") is False
+                    raise RuntimeError("blocked")
+            assert self._check() is not None
+
+    def test_its_last_check_end_is_known_and_it_closes(self, graph: _Graph) -> None:
+        continue_guardrail_container(self.call, _restored(0xC0), *_TOOL_PRE)
+
+        assert last_guardrail_check_end_under(self.call) is None
+        with graph.node("tools"):
+            before = time.time_ns()
+            self._check()
+            ended = last_guardrail_check_end_under(self.call)
+            close_guardrail_container_under(self.call)
+            close_deferred_guardrail_containers(graph.span)
+        graph.finish()
+
+        assert ended is not None and ended >= before
+        assert last_guardrail_check_end_under(self.call) is None
+        assert _grouping._state.containers == {}
+
+    @pytest.mark.parametrize(
+        "container",
+        [_restored(0), _restored(0xC0, sampled=False)],
+        ids=["invalid", "unsampled"],
+    )
+    def test_a_container_it_cant_group_under_is_ignored(
+        self, graph: _Graph, container: SpanContext
+    ) -> None:
+        continue_guardrail_container(self.call, container, *_TOOL_PRE)
+
+        assert _grouping._state.containers == {}
+
+    def test_an_open_container_under_the_parent_stays(self, graph: _Graph) -> None:
+        with graph.node("tools"):
+            first = self._check()
+            continue_guardrail_container(self.call, _restored(0xC0), *_TOOL_PRE)
+            assert self._check() == first
+            close_guardrail_container_under(self.call)
+        graph.finish()
+
+    def test_nothing_happens_with_grouping_off(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_grouping, "_state", _grouping._GroupingState())
+
+        continue_guardrail_container(self.call, _restored(0xC0), *_TOOL_PRE)
+
+        assert _grouping._state.containers == {}
