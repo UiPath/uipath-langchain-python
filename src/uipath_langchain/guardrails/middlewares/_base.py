@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import json
 import logging
+import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -872,50 +873,80 @@ class BuiltInGuardrailMiddlewareMixin:
         the run with ``TERMINATION_GUARDRAIL_ERROR``.
         """
         guardrail = cast(DeterministicGuardrail, self._guardrail)
+        if not self.guardrail_options.rule_span_after_evaluation:
+            with guardrail_evaluation_span(self._name, guardrail.description) as span:
+                result = self._rules_result(input_data, tool_args, enforcement)
+                return self._recorded_rule_check(
+                    span, result, input_data, tool_args, enforcement
+                )
+        started = time.time_ns()
+        result = self._rules_result(input_data, tool_args, enforcement)
+        with guardrail_evaluation_span(
+            self._name, guardrail.description, start_time=started
+        ) as span:
+            return self._recorded_rule_check(
+                span, result, input_data, tool_args, enforcement
+            )
+
+    def _rules_result(
+        self,
+        input_data: str | dict[str, Any],
+        tool_args: dict[str, Any] | None,
+        enforcement: EnforcementContext,
+    ) -> GuardrailValidationResult:
+        guardrail = cast(DeterministicGuardrail, self._guardrail)
         service = DeterministicGuardrailsService()
         data = input_data if isinstance(input_data, dict) else {"input": input_data}
-        with guardrail_evaluation_span(self._name, guardrail.description) as span:
-            try:
-                if enforcement.stage == GuardrailExecutionStage.POST:
-                    result = service.evaluate_post_deterministic_guardrail(
-                        input_data=tool_args or {},
-                        output_data=data,
-                        guardrail=guardrail,
-                    )
-                else:
-                    result = service.evaluate_pre_deterministic_guardrail(
-                        input_data=data, guardrail=guardrail
-                    )
-            except Exception as exc:
-                if self.guardrail_options.raw_evaluation_errors:
-                    raise
-                # The engine's message can quote the checked tool data, so only its
-                # type is logged or raised, and the cause is not chained.
-                error_type = type(exc).__name__
-                logger.error(
-                    "Guardrail '%s' could not be evaluated (%s)", self._name, error_type
+        try:
+            if enforcement.stage == GuardrailExecutionStage.POST:
+                return service.evaluate_post_deterministic_guardrail(
+                    input_data=tool_args or {},
+                    output_data=data,
+                    guardrail=guardrail,
                 )
-                raise AgentRuntimeError(
-                    code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
-                    title="Guardrail could not be evaluated",
-                    detail=(
-                        f"Guardrail '{self._name}' could not be evaluated "
-                        f"({error_type})."
-                    ),
-                    category=UiPathErrorCategory.SYSTEM,
-                ) from None
-            if self.guardrail_options.rule_span_shows_rules:
-                set_rule_check_result(
-                    span,
-                    result,
-                    enforcement,
-                    guardrail,
-                    _rules_payload(enforcement.stage, input_data, tool_args),
-                )
-            else:
-                set_validation_result(span, result, enforcement)
-            if self.guardrail_options.action_span_links_rule_check:
-                result = result.model_copy(update={"span_id": span_guid(span)})
+            return service.evaluate_pre_deterministic_guardrail(
+                input_data=data, guardrail=guardrail
+            )
+        except Exception as exc:
+            if self.guardrail_options.raw_evaluation_errors:
+                raise
+            # The engine's message can quote the checked tool data, so only its
+            # type is logged or raised, and the cause is not chained.
+            error_type = type(exc).__name__
+            logger.error(
+                "Guardrail '%s' could not be evaluated (%s)", self._name, error_type
+            )
+            raise AgentRuntimeError(
+                code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+                title="Guardrail could not be evaluated",
+                detail=(
+                    f"Guardrail '{self._name}' could not be evaluated ({error_type})."
+                ),
+                category=UiPathErrorCategory.SYSTEM,
+            ) from None
+
+    def _recorded_rule_check(
+        self,
+        span: trace.Span,
+        result: GuardrailValidationResult,
+        input_data: str | dict[str, Any],
+        tool_args: dict[str, Any] | None,
+        enforcement: EnforcementContext,
+    ) -> GuardrailValidationResult:
+        """``result`` written on the rule check's evaluation span."""
+        guardrail = cast(DeterministicGuardrail, self._guardrail)
+        if self.guardrail_options.rule_span_shows_rules:
+            set_rule_check_result(
+                span,
+                result,
+                enforcement,
+                guardrail,
+                _rules_payload(enforcement.stage, input_data, tool_args),
+            )
+        else:
+            set_validation_result(span, result, enforcement)
+        if self.guardrail_options.action_span_links_rule_check:
+            result = result.model_copy(update={"span_id": span_guid(span)})
         return result
 
     def _evaluate_tool_call(
@@ -1088,6 +1119,33 @@ class BuiltInGuardrailMiddlewareMixin:
             raise
         finally:
             _action_context.reset(token)
+
+    def _action_step_failed(
+        self,
+        error: BaseException,
+        verdict: Mapping[str, Any],
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        component: str | None,
+    ) -> None:
+        """A host's step of the action on ``verdict`` raised, as an action that raised.
+
+        Runs in the check's container, which ends failed if this process holds it.
+        """
+        if self.guardrail_options.formatted_block_error:
+            fail_running_container(runtime_error_text(error))
+        if not self.guardrail_options.observed:
+            return
+        result = GuardrailValidationResult.model_validate(verdict["result"])
+        info = partial(
+            self._check_info,
+            result,
+            scope,
+            stage,
+            component,
+            _saved_attachments(verdict),
+        )
+        _observe_action(info, "raised", error=error)
 
     def _act_in_node(
         self,

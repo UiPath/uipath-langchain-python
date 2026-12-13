@@ -8,10 +8,12 @@ the spans are the ones coded and advanced agents run.
 """
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from langgraph.errors import GraphBubbleUp
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     GuardrailScope,
@@ -242,3 +244,45 @@ class GuardrailStages:
                 input_payload=input_payload,
                 attachments=_saved_attachments(verdict),
             )
+
+    @contextmanager
+    def acting(
+        self,
+        verdict: Mapping[str, Any],
+        *,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        component: str | None = None,
+    ) -> Generator[None]:
+        """Run a host's own step as part of the action on a saved ``verdict``.
+
+        A step such as creating a review task belongs to the action, but runs
+        where the host runs it. One that raises is reported as the action
+        raising, from the check's container: the container ends failed, while
+        this process holds it open, and an observer is told. The error is
+        raised unchanged.
+
+        Args:
+            verdict: ``Check.verdict`` as the host saved it.
+            scope: Agent, LLM or Tool.
+            stage: Before or after the guarded step.
+            component: The guarded tool's name.
+        """
+        mw = self._guardrail
+        try:
+            yield
+        except GraphBubbleUp:
+            raise
+        except Exception as error:
+            with (
+                _acting_on(verdict),
+                guardrail_stage(
+                    scope,
+                    stage,
+                    beside_node=True,
+                    component=component,
+                    execution_id=mw.guardrail_options.container_execution_id,
+                ),
+            ):
+                mw._action_step_failed(error, verdict, scope, stage, component)
+            raise

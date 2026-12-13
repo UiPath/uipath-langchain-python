@@ -1,6 +1,7 @@
 """What a registered observer is told when a low-code agent's guardrails run."""
 
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
@@ -131,3 +132,33 @@ async def test_a_check_the_service_fails_is_told_once_as_errored(
     assert observer.told == [("check", where, "errored")]
     assert observer.checks[0].error is not None
     assert observer.actions == []
+
+
+async def test_a_create_step_that_raises_is_told_as_the_escalate_raising(
+    observer: _Observer,
+) -> None:
+    scenario = replace(
+        _BY_NAME["escalate_argument_recipient"], agent_input={"task": "Find Ada."}
+    )
+
+    await run_scenario("middleware", scenario)
+
+    assert observer.told == [
+        ("check", "AGENT PRE", "failed"),
+        ("Escalate", "AGENT PRE", "raised"),
+    ]
+    assert isinstance(observer.actions[0].error, ValueError)
+
+
+async def test_an_approved_edit_that_cannot_be_applied_is_told_as_rejected(
+    observer: _Observer,
+) -> None:
+    await run_scenario("middleware", _BY_NAME["escalate_llm_output_edit_empty"])
+
+    assert observer.told[-2:] == [
+        ("Escalate", "LLM POST", "paused"),
+        ("Escalate", "LLM POST", "rejected"),
+    ]
+    rejected = observer.actions[-1]
+    assert rejected.error is not None
+    assert (rejected.reviewed_by, rejected.data_modified_by_reviewer) == (None, False)

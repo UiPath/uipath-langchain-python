@@ -398,6 +398,97 @@ class TestErroredChecks:
         assert observer.checks == []
 
 
+class TestAHostStepOfTheAction:
+    """A host's own step of an action, run through ``GuardrailStages.acting``."""
+
+    def _verdict(self, stages: GuardrailStages) -> dict[str, Any]:
+        check = asyncio.run(stages.check("mail a@b.com", scope=_LLM, stage=_PRE))
+        assert check.verdict is not None
+        return check.verdict
+
+    def test_a_step_that_raises_is_told_as_the_action_raising(
+        self, service: _Service
+    ) -> None:
+        service.returns(_FAILED)
+        stages = _observed(_ReviewAction())
+        error = ValueError("asset not found")
+
+        with _observing() as observer:
+            verdict = self._verdict(stages)
+            with pytest.raises(ValueError) as raised:
+                with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                    raise error
+
+        assert raised.value is error
+        [acted] = observer.actions
+        assert (acted.outcome, acted.error) == ("raised", error)
+        assert (acted.info.scope, acted.info.stage) == (_LLM, _PRE)
+        assert acted.info.guardrail_name == "pii"
+
+    def test_a_step_that_goes_on_or_pauses_is_not_told(self, service: _Service) -> None:
+        service.returns(_FAILED)
+        stages = _observed(_ReviewAction())
+
+        with _observing() as observer:
+            verdict = self._verdict(stages)
+            with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                pass
+            with pytest.raises(GraphInterrupt):
+                with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                    raise GraphInterrupt(())
+
+        assert observer.actions == []
+
+    def test_a_harness_that_did_not_ask_is_not_told(self, service: _Service) -> None:
+        service.returns(_FAILED)
+        stages = _stages(_ReviewAction())
+
+        with _observing() as observer:
+            verdict = self._verdict(stages)
+            with pytest.raises(ValueError):
+                with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                    raise ValueError("asset not found")
+
+        assert (observer.checks, observer.actions) == ([], [])
+
+    def test_the_checks_container_ends_failed(
+        self, service: _Service, exporter: InMemorySpanExporter
+    ) -> None:
+        service.returns(_FAILED)
+        tracer = exporter.provider.get_tracer("openinference.instrumentation.langchain")  # type: ignore[attr-defined]
+        current: list[Span | None] = [None]
+        enable_guardrail_grouping(exporter.provider, lambda: current[0])  # type: ignore[attr-defined]
+        options = GuardrailOptions(observed=True, formatted_block_error=True)
+        stages = _stages(_ReviewAction(), options)
+        _grouping.register_stage_node("check", _LLM, _PRE)
+        _grouping.register_stage_node("create", _LLM, _PRE)
+        told: list[bool] = []
+
+        class _Rewriting(_Observer):
+            def acted(self, event: GuardrailActionEvent) -> None:
+                told.append(fail_running_guardrail_container("as the runtime shows it"))
+
+        root = tracer.start_span("LangGraph")
+        current[0] = tracer.start_span("check", context=trace.set_span_in_context(root))
+        verdict = self._verdict(stages)
+        current[0].end()  # type: ignore[union-attr]
+        current[0] = tracer.start_span(
+            "create", context=trace.set_span_in_context(root)
+        )
+        with _observing(_Rewriting()), pytest.raises(ValueError):
+            with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                raise ValueError("asset not found")
+        current[0].end()  # type: ignore[union-attr]
+        root.end()
+
+        assert told == [True]
+        [container] = _typed(
+            list(exporter.get_finished_spans()), SpanType.LLM_PRE_GUARDRAILS
+        )
+        assert (container.attributes or {}).get("error") == "as the runtime shows it"
+        assert container.status.description == "as the runtime shows it"
+
+
 class TestReviews:
     def test_an_approved_review_is_told_paused_then_approved(
         self, service: _Service

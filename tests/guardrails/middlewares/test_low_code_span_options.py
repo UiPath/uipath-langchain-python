@@ -8,8 +8,9 @@ them through ``GuardrailStages``.
 
 import asyncio
 import json
+import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from opentelemetry.trace import Span, StatusCode
 from uipath.core.guardrails import (
     DeterministicGuardrail,
+    DeterministicGuardrailsService,
     GuardrailValidationResult,
 )
 from uipath.core.guardrails.guardrails import FieldReference, FieldSource
@@ -261,6 +263,95 @@ class TestRuleSpanShowsRules:
         assert attributes["validationResult"] == "VALIDATION_FAILED"
         assert attributes["details"] == (run.checked.reason,)
         assert "payload" not in attributes
+
+
+class _Engine:
+    """The rule engine, watched: when it ran and in which span; raises if told."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, error: Exception | None):
+        self.ran_at: int | None = None
+        self.ran_in: Any = None
+        evaluate = DeterministicGuardrailsService.evaluate_pre_deterministic_guardrail
+
+        def watched(service: Any, **kwargs: Any) -> Any:
+            self.ran_at = time.time_ns()
+            current = trace.get_current_span()
+            self.ran_in = (getattr(current, "attributes", None) or {}).get("span_type")
+            if error is not None:
+                raise error
+            return evaluate(service, **kwargs)
+
+        monkeypatch.setattr(
+            DeterministicGuardrailsService,
+            "evaluate_pre_deterministic_guardrail",
+            watched,
+        )
+
+
+_AFTER = replace(_DEFAULTS, rule_span_after_evaluation=True)
+
+
+class TestRuleSpanAfterEvaluation:
+    def test_low_code_sets_it(self) -> None:
+        assert LOW_CODE_OPTIONS.rule_span_after_evaluation is True
+        assert _DEFAULTS.rule_span_after_evaluation is False
+
+    def test_on_the_span_starts_when_the_evaluation_did(
+        self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _Engine(monkeypatch, None)
+
+        run = _run(
+            exporter, _hosted(_flag_rule(), LogAction(), _AFTER), {"query": "FLAG"}
+        )
+
+        span = run.one(SpanType.GUARDRAIL_EVALUATION)
+        assert engine.ran_in != SpanType.GUARDRAIL_EVALUATION
+        assert engine.ran_at is not None and span.start_time is not None
+        assert span.start_time <= engine.ran_at
+        assert span.status.status_code == StatusCode.OK
+        assert run.attributes(SpanType.GUARDRAIL_EVALUATION)["validationResult"]
+
+    def test_on_a_raising_engine_leaves_no_span(
+        self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _Engine(monkeypatch, KeyError("query"))
+        options = replace(_AFTER, raw_evaluation_errors=True)
+
+        with pytest.raises(KeyError):
+            _run(exporter, _hosted(_flag_rule(), LogAction(), options), {"query": "x"})
+
+        spans = list(exporter.get_finished_spans())
+        assert _typed(spans, SpanType.GUARDRAIL_EVALUATION) == []
+
+    def test_off_the_engine_runs_in_the_span(
+        self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _Engine(monkeypatch, None)
+
+        run_ = _run(
+            exporter, _hosted(_flag_rule(), LogAction(), _DEFAULTS), {"query": "FLAG"}
+        )
+
+        assert engine.ran_in == SpanType.GUARDRAIL_EVALUATION
+        assert run_.one(SpanType.GUARDRAIL_EVALUATION).status.status_code == (
+            StatusCode.OK
+        )
+
+    def test_off_a_raising_engine_leaves_a_failed_span(
+        self, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _Engine(monkeypatch, KeyError("query"))
+
+        with pytest.raises(AgentRuntimeError):
+            _run(
+                exporter, _hosted(_flag_rule(), LogAction(), _DEFAULTS), {"query": "x"}
+            )
+
+        [span] = _typed(
+            list(exporter.get_finished_spans()), SpanType.GUARDRAIL_EVALUATION
+        )
+        assert span.status.status_code == StatusCode.ERROR
 
 
 class TestActionSpanLinksRuleCheck:

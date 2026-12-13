@@ -298,15 +298,21 @@ def filter_attributes(action: Any) -> dict[str, Any]:
 
 @contextmanager
 def guardrail_evaluation_span(
-    guardrail_name: str, description: str | None = None
+    guardrail_name: str,
+    description: str | None = None,
+    *,
+    start_time: int | None = None,
 ) -> Generator[Span]:
-    """Record a rule check that runs in the agent."""
-    span = new_span(
+    """Record a rule check that runs in the agent; ``start_time`` if it ran before."""
+    span = _start_span(
         guardrail_name,
         SpanType.GUARDRAIL_EVALUATION,
-        guardrailName=guardrail_name,
-        guardrailDescription=description,
-        guardrailType="custom",
+        {
+            "guardrailName": guardrail_name,
+            "guardrailDescription": description,
+            "guardrailType": "custom",
+        },
+        start_time=start_time,
     )
     with _active(span):
         yield span

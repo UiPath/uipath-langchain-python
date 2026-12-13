@@ -6,6 +6,8 @@ action waits for the review and applies the old outcome and edit rules.
 """
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from langgraph.types import Command, interrupt
@@ -200,6 +202,36 @@ def _task_not_found() -> AgentRuntimeError:
     )
 
 
+@dataclass
+class _Waiting:
+    """The state a wait node reviews, and the edit the review's answer makes of it."""
+
+    state: AgentGuardrailsGraphState
+    guard: Guard
+    response: dict[str, Any] | Command[Any] | None = None
+
+
+_waiting: ContextVar[_Waiting | None] = ContextVar(
+    "uipath_low_code_escalation_waiting", default=None
+)
+
+
+def _applied_edit(escalation_data: dict[str, Any]) -> None:
+    """Apply an approved answer to the waiting state, as the old node does.
+
+    Raises:
+        Exception: The edit can't be applied; the old node treats the review as
+            rejected with this error.
+    """
+    waiting = _waiting.get()
+    if waiting is None:
+        return
+    guard = waiting.guard
+    waiting.response = _process_escalation_response(
+        waiting.state, escalation_data, guard.scope, guard.stage, guard.guarded_node
+    )
+
+
 class LowCodeEscalateAction(LowCodeAction, EscalateAction):
     """Escalate as low-code agents do: create the task, then wait for its review.
 
@@ -254,30 +286,36 @@ class LowCodeEscalateAction(LowCodeAction, EscalateAction):
             verdict = saved_verdict(state, guard)
             if verdict.get(TASK_KEY) is not None:
                 return {}
-            legacy = _legacy_state(state, verdict)
-            internal_fields = set(AgentGraphState.model_fields.keys())
-            input_args = {
-                k: v
-                for k, v in sanitize_dict_for_serialization(dict(legacy)).items()
-                if k not in internal_fields
-            }
-            task_recipient = await resolve_recipient_value(
-                self.agent_recipient, input_args=input_args
-            )
-            assigned_to = _assigned_to(self.agent_recipient, task_recipient)
-            _validate_message_count(legacy, guard.stage)
-            data, files_listed = _task_data(
-                legacy,
-                guard,
-                getattr(guard.stages.guardrail._guardrail, "description", None),
-            )
-            created_task = await UiPath().tasks.create_async(
-                title="Agents Guardrail Task",
-                data=data,
-                app_name=self.app_name,
-                app_folder_path=self.app_folder_path,
-                recipient=task_recipient,
-            )
+            with guard.stages.acting(
+                verdict,
+                scope=guard.scope,
+                stage=guard.shared_stage,
+                component=guard.tool_name,
+            ):
+                legacy = _legacy_state(state, verdict)
+                internal_fields = set(AgentGraphState.model_fields.keys())
+                input_args = {
+                    k: v
+                    for k, v in sanitize_dict_for_serialization(dict(legacy)).items()
+                    if k not in internal_fields
+                }
+                task_recipient = await resolve_recipient_value(
+                    self.agent_recipient, input_args=input_args
+                )
+                assigned_to = _assigned_to(self.agent_recipient, task_recipient)
+                _validate_message_count(legacy, guard.stage)
+                data, files_listed = _task_data(
+                    legacy,
+                    guard,
+                    getattr(guard.stages.guardrail._guardrail, "description", None),
+                )
+                created_task = await UiPath().tasks.create_async(
+                    title="Agents Guardrail Task",
+                    data=data,
+                    app_name=self.app_name,
+                    app_folder_path=self.app_folder_path,
+                    recipient=task_recipient,
+                )
             return {
                 GUARDRAIL_STATE_KEY: {
                     guard.check_node: {
@@ -297,20 +335,27 @@ class LowCodeEscalateAction(LowCodeAction, EscalateAction):
     def _wait_node(self, guard: Guard) -> GuardNode:
         async def wait(state: AgentGuardrailsGraphState) -> dict[str, Any]:
             verdict = saved_verdict(state, guard)
-            reviewed = guard.stages.act(
-                verdict,
-                self.data(state, guard, verdict),
-                scope=guard.scope,
-                stage=guard.shared_stage,
-                component=guard.tool_name,
-            )
-            response = _process_escalation_response(
-                state,
-                reviewed if isinstance(reviewed, dict) else {},
-                guard.scope,
-                guard.stage,
-                guard.guarded_node,
-            )
+            waiting = _Waiting(state, guard)
+            token = _waiting.set(waiting)
+            try:
+                reviewed = guard.stages.act(
+                    verdict,
+                    self.data(state, guard, verdict),
+                    scope=guard.scope,
+                    stage=guard.shared_stage,
+                    component=guard.tool_name,
+                )
+            finally:
+                _waiting.reset(token)
+            response = waiting.response
+            if response is None:
+                response = _process_escalation_response(
+                    state,
+                    reviewed if isinstance(reviewed, dict) else {},
+                    guard.scope,
+                    guard.stage,
+                    guard.guarded_node,
+                )
             update = response.update if isinstance(response, Command) else response
             return merged_updates(
                 update or {},
@@ -366,6 +411,15 @@ class LowCodeEscalateAction(LowCodeAction, EscalateAction):
         )
         review_data = _review_data(escalation_result, escalation_data)
         approved = escalation_result.action == "Approve"
+        task_id = getattr(escalation_result, "id", None) or created_task.id
+        if approved:
+            try:
+                _applied_edit(escalation_data)
+            except Exception:
+                note_review_outcome(
+                    GuardrailReviewOutcome(approved=False, task_id=task_id)
+                )
+                raise
         note_review_outcome(
             GuardrailReviewOutcome(
                 approved=approved,
@@ -373,7 +427,7 @@ class LowCodeEscalateAction(LowCodeAction, EscalateAction):
                 reason=escalation_data.get("Reason") or None,
                 reviewed_inputs=escalation_data.get("ReviewedInputs") or None,
                 reviewed_outputs=escalation_data.get("ReviewedOutputs") or None,
-                task_id=getattr(escalation_result, "id", None) or created_task.id,
+                task_id=task_id,
                 completed_at=_completed_at(escalation_result),
             )
         )

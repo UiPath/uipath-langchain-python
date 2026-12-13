@@ -43,6 +43,7 @@ LOW_CODE_OPTIONS = GuardrailOptions(
     raw_evaluation_errors=True,
     files_rejection_is_user_error=True,
     rule_span_shows_rules=True,
+    rule_span_after_evaluation=True,
     action_span_links_rule_check=True,
     filter_span_reason=False,
     formatted_block_error=True,

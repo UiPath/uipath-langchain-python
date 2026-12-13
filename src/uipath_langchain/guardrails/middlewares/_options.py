@@ -23,6 +23,9 @@ class GuardrailOptions:
             failure text as ``validationResult``, the rule descriptions as a
             JSON list in ``details`` and the checked data as JSON in ``payload``
             (the input; after the tool, the input and the output).
+        rule_span_after_evaluation: Evaluate a custom guardrail's rules first and
+            write its evaluation span afterwards, from the evaluation's start
+            time, so a rule engine that raises leaves no evaluation span.
         action_span_links_rule_check: Give a custom rule's action span the
             ``guardrailSpanId`` of its evaluation span: the check's result
             carries it as ``span_id``.
@@ -46,6 +49,7 @@ class GuardrailOptions:
     raw_evaluation_errors: bool = False
     files_rejection_is_user_error: bool = False
     rule_span_shows_rules: bool = False
+    rule_span_after_evaluation: bool = False
     action_span_links_rule_check: bool = False
     filter_span_reason: bool = True
     formatted_block_error: bool = False
