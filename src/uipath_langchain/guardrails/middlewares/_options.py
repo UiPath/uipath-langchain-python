@@ -43,6 +43,9 @@ class GuardrailOptions:
         evaluation_logger: The logger name of the lines an evaluation writes;
             the shared module's own when ``None``.
         observed: Tell a registered guardrail observer each check and action.
+        unevaluated_evidence: Write the evidence of a check that could not
+            evaluate as "Guardrail could not be evaluated (<error type>):
+            <reason>" instead of the reason alone.
     """
 
     termination_mode: bool = False
@@ -58,3 +61,4 @@ class GuardrailOptions:
     block_cause: bool = True
     evaluation_logger: str | None = None
     observed: bool = False
+    unevaluated_evidence: bool = False

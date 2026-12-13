@@ -87,6 +87,7 @@ class EnforcementContext:
     action: Any
     guardrail_name: str
     guardrail_type: str
+    unevaluated_evidence: bool = False
 
     def evaluation_options(self) -> dict[str, Any]:
         """The ``scope``, ``execution_stage`` and ``action_type`` of ``evaluate_guardrail``.
@@ -120,6 +121,11 @@ class EnforcementContext:
             evaluator_result = "ERROR" if result.error_type else "MATCHED"
             action_applied = _ACTIONS_APPLIED[kind]
             evidence = result.reason or None
+            if result.error_type and self.unevaluated_evidence:
+                evidence = (
+                    f"Guardrail could not be evaluated "
+                    f"({result.error_type.value}): {result.reason}"
+                )
         else:
             evaluator_result, action_applied = "NOT_MATCHED", "ALLOW"
             evidence = result.reason or f"{self.guardrail_name} passed"

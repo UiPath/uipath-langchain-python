@@ -676,6 +676,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 if isinstance(self._guardrail, DeterministicGuardrail)
                 else self._guardrail.validator_type
             ),
+            unevaluated_evidence=self.guardrail_options.unevaluated_evidence,
         )
 
     @property
