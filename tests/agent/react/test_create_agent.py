@@ -3,6 +3,7 @@
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrockConverse
@@ -13,6 +14,13 @@ from langchain_core.runnables.graph import Edge
 from langchain_core.tools import BaseTool
 from langgraph.graph import StateGraph
 from pydantic import BaseModel, Field
+from uipath.agent.models.agent import (
+    AgentIntegrationToolParameter,
+    AgentIntegrationToolProperties,
+    AgentIntegrationToolResourceConfig,
+)
+from uipath.platform.connections import Connection
+from uipath.platform.errors import EnrichedException
 
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.react.agent import create_agent
@@ -27,6 +35,7 @@ from uipath_langchain.agent.react.types import (
     AgentGraphConfig,
     AgentGraphNode,
 )
+from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 
@@ -555,6 +564,93 @@ class TestCreateAgentPromptCaching:
         await graph.ainvoke({})
 
         assert ("cache_control" in model.bind_tools.call_args.kwargs) is prompt_caching
+
+
+@patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+async def test_autonomous_agent_retries_rejected_integration_call(
+    mock_uipath_cls: MagicMock,
+) -> None:
+    resource = AgentIntegrationToolResourceConfig(
+        name="Get Contact",
+        description="Read a contact by ID",
+        properties=AgentIntegrationToolProperties(
+            method="GETBYID",
+            object_name="contacts",
+            tool_path="/contacts/{id}",
+            tool_display_name="Get Contact",
+            tool_description="Read a contact by ID",
+            connection=Connection(id="1", name="Contacts", element_instance_id=1),
+            parameters=[
+                AgentIntegrationToolParameter(
+                    name="id", type="string", field_location="path"
+                )
+            ],
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+    )
+    tool = create_integration_tool(resource)
+    request = httpx.Request(
+        "GET",
+        "https://cloud.uipath.com/test/elements_/v3/element/instances/1/contacts/missing",
+    )
+    rejection = "No contact matches the supplied ID."
+    response = httpx.Response(404, json={"providerMessage": rejection}, request=request)
+    error = EnrichedException(
+        httpx.HTTPStatusError(rejection, request=request, response=response)
+    )
+    contact = {"id": "42", "name": "Ada"}
+    invoke_activity = AsyncMock(side_effect=[error, contact])
+    mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+
+    model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+    model.model_details = {}
+    model.bind_tools = Mock(return_value=model)
+    model.ainvoke = AsyncMock(
+        side_effect=[
+            AIMessage(
+                content="",
+                tool_calls=[create_tool_call(name=name, args=args, id=call_id)],
+            )
+            for name, args, call_id in (
+                (tool.name, {"id": "missing"}, "c1"),
+                (tool.name, {"id": "42"}, "c2"),
+                ("end_execution", {"answer": "Ada"}, "c3"),
+            )
+        ]
+    )
+    graph: Any = create_agent(
+        model,
+        [tool],
+        [SystemMessage(content="Find the contact.")],
+        output_schema=_AnswerOutput,
+        config=AgentGraphConfig(is_conversational=False),
+    ).compile()
+
+    assert await graph.ainvoke({}) == {"answer": "Ada"}
+    assert [
+        call.kwargs["activity_input"] for call in invoke_activity.await_args_list
+    ] == [
+        {"id": "missing"},
+        {"id": "42"},
+    ]
+    error_message = model.ainvoke.await_args_list[1].args[0][-1]
+    assert isinstance(error_message, ToolMessage)
+    assert error_message.status == "error"
+    assert error_message.tool_call_id == "c1"
+    assert error_message.name == tool.name
+    assert resource.name in error_message.content
+    assert rejection in error_message.content
+
+    contact_message = model.ainvoke.await_args_list[2].args[0][-1]
+    assert isinstance(contact_message, ToolMessage)
+    assert contact_message.status == "success"
+    assert contact_message.tool_call_id == "c2"
+    assert contact_message.name == tool.name
+    assert contact_message.content == '{"id": "42", "name": "Ada"}'
 
 
 class TestCreateAgentUnknownTool:
