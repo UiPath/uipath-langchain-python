@@ -238,11 +238,8 @@ def _check_node(
                     return Command(goto=success_node)
                 payload = NO_TEXT_PLACEHOLDER
         call: ToolCall | None = None
-        answer: AIMessage | None = None
         if guard.tool_name is not None:
-            call, answer = current_tool_call(
-                state.messages, guard.tool_name, guard.stage
-            )
+            call, _ = current_tool_call(state.messages, guard.tool_name, guard.stage)
         result = await guard.stages.check(
             payload,
             scope=guard.scope,
@@ -260,11 +257,9 @@ def _check_node(
         if result.verdict is None:
             update = {"inner_state": {"guardrail_files_sent": read}} if read else {}
             return Command(goto=success_node, update=update)
-        verdict = dict(result.verdict)
-        if guard.tool_name is not None:
-            verdict["tool_call_id"] = call["id"] if call else None
-            verdict["message_id"] = answer.id if answer else None
-        failed: dict[str, Any] = {GUARDRAIL_STATE_KEY: {guard.check_node: verdict}}
+        failed: dict[str, Any] = {
+            GUARDRAIL_STATE_KEY: {guard.check_node: dict(result.verdict)}
+        }
         if read:
             failed["inner_state"] = {"guardrail_files_sent_pending": read}
         return Command(goto=failure_node, update=failed)

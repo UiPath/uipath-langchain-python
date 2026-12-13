@@ -399,22 +399,11 @@ async def test_a_tool_called_twice_checks_and_saves_the_second_call(
         parsed(validator("PII", ["Tool"], log(), tools=[LOOKUP])), tools()
     )
     tool_node = _host.guarded_tools(create_tool_node(tools()), react)[LOOKUP]
-    captured: list[dict[str, Any]] = []
-    action = react.guardrails[0].action
-    data = action.data
-
-    def capturing(state: Any, guard: Guard, verdict: Any) -> Any:
-        captured.append(verdict)
-        return data(state, guard, verdict)
-
-    monkeypatch.setattr(action, "data", capturing)
 
     state = await _parent(tool_node).ainvoke({"messages": _answered("c1", "n1")})
 
     assert checked == ["c2", "c2"]
     assert service.requests[0]["text"] == '{"name": "Grace"}'
-    assert captured[0]["tool_call_id"] == "c2"
-    assert captured[0]["message_id"] == "answer-1"
     assert state["messages"][-1].tool_call_id == "c2"
 
 
