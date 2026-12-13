@@ -259,8 +259,10 @@ class TestRuntimeErrorPropagation:
     async def test_execute_reraises_a_uipath_error_with_its_cause(self) -> None:
         err, inner = _chained_violation()
 
+        run = _runtime_raising(err).execute({"value": "x"})
+
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await _runtime_raising(err).execute({"value": "x"})
+            await run
 
         assert exc_info.value is err
         assert (
@@ -272,8 +274,10 @@ class TestRuntimeErrorPropagation:
     async def test_stream_reraises_a_uipath_error_with_its_cause(self) -> None:
         err, inner = _chained_violation()
 
+        run = _drain(_runtime_raising(err))
+
         with pytest.raises(AgentRuntimeError) as exc_info:
-            await _drain(_runtime_raising(err))
+            await run
 
         assert exc_info.value is err
         assert (
@@ -285,8 +289,10 @@ class TestRuntimeErrorPropagation:
     async def test_execute_wraps_a_plain_error(self) -> None:
         inner = ValueError("boom")
 
+        run = _runtime_raising(inner).execute({"value": "x"})
+
         with pytest.raises(LangGraphRuntimeError) as exc_info:
-            await _runtime_raising(inner).execute({"value": "x"})
+            await run
 
         assert exc_info.value.error_info.code == "LANGGRAPH.EXECUTION_ERROR"
         assert exc_info.value.__cause__ is inner
@@ -294,8 +300,10 @@ class TestRuntimeErrorPropagation:
     async def test_stream_wraps_a_plain_error(self) -> None:
         inner = ValueError("boom")
 
+        run = _drain(_runtime_raising(inner))
+
         with pytest.raises(LangGraphRuntimeError) as exc_info:
-            await _drain(_runtime_raising(inner))
+            await run
 
         assert exc_info.value.error_info.code == "LANGGRAPH.EXECUTION_ERROR"
         assert exc_info.value.__cause__ is inner

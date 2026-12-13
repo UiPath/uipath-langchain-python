@@ -499,15 +499,15 @@ def test_a_rejected_escalation_ends_the_run_with_a_guardrail_violation(
     asyncio.run(_run(runtime, streamed, {"messages": [("user", "hi")]}, None))
     reject = Task(action="Reject", data={"Reason": "AL-771 reviewer reason"})
 
+    resume = _run(
+        runtime,
+        streamed,
+        {_pending_interrupt(runtime): reject},
+        UiPathExecuteOptions(resume=True),
+    )
+
     with pytest.raises(AgentRuntimeError) as exc_info:
-        asyncio.run(
-            _run(
-                runtime,
-                streamed,
-                {_pending_interrupt(runtime): reject},
-                UiPathExecuteOptions(resume=True),
-            )
-        )
+        asyncio.run(resume)
 
     error = exc_info.value.error_info
     assert error.code == "AGENT_RUNTIME.TERMINATION_GUARDRAIL_VIOLATION"
