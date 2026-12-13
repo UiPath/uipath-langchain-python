@@ -1115,7 +1115,14 @@ class BuiltInGuardrailMiddlewareMixin:
             raise
         except Exception as error:
             if self.guardrail_options.formatted_block_error:
-                fail_running_container(runtime_error_text(error))
+                try:
+                    fail_running_container(runtime_error_text(error))
+                except Exception as failure:
+                    logger.warning(
+                        "Could not write the error of guardrail '%s' on its span (%s)",
+                        self._name,
+                        type(failure).__name__,
+                    )
             raise
         finally:
             _action_context.reset(token)

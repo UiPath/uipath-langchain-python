@@ -8,6 +8,7 @@ the spans are the ones coded and advanced agents run.
 """
 
 import asyncio
+import logging
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -37,6 +38,8 @@ from ._options import GuardrailOptions
 from ._verdicts import _acting_on, _saving_verdicts
 
 __all__ = ["Check", "GuardrailOptions", "GuardrailStages", "HostedGuardrail"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -274,15 +277,22 @@ class GuardrailStages:
         except GraphBubbleUp:
             raise
         except Exception as error:
-            with (
-                _acting_on(verdict),
-                guardrail_stage(
-                    scope,
-                    stage,
-                    beside_node=True,
-                    component=component,
-                    execution_id=mw.guardrail_options.container_execution_id,
-                ),
-            ):
-                mw._action_step_failed(error, verdict, scope, stage, component)
+            try:
+                with (
+                    _acting_on(verdict),
+                    guardrail_stage(
+                        scope,
+                        stage,
+                        beside_node=True,
+                        component=component,
+                        execution_id=mw.guardrail_options.container_execution_id,
+                    ),
+                ):
+                    mw._action_step_failed(error, verdict, scope, stage, component)
+            except Exception as failure:
+                logger.warning(
+                    "Could not report a failed step of guardrail '%s' (%s)",
+                    mw._name,
+                    type(failure).__name__,
+                )
             raise

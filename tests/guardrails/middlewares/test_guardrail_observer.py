@@ -43,6 +43,7 @@ from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
 from uipath_langchain.guardrails.middlewares import (
     UiPathPIIDetectionMiddleware,
+    _base,
     _grouping,
 )
 from uipath_langchain.guardrails.middlewares._base import (
@@ -591,3 +592,90 @@ class TestARaisingObserver:
         assert edited == "mail [redacted]"
         assert "The guardrail observer failed on a check" in caplog.text
         assert "The guardrail observer failed on an action" in caplog.text
+
+
+class TestReportingNeverReplacesTheError:
+    """Reporting a failed action is bookkeeping: the original error is what is raised."""
+
+    def _verdict(self, stages: GuardrailStages) -> dict[str, Any]:
+        check = asyncio.run(stages.check("mail a@b.com", scope=_LLM, stage=_PRE))
+        assert check.verdict is not None
+        return check.verdict
+
+    def _low_code(self) -> GuardrailStages:
+        return _stages(
+            _ReviewAction(),
+            GuardrailOptions(observed=True, formatted_block_error=True),
+        )
+
+    def test_a_container_that_cannot_be_failed(
+        self, service: _Service, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        service.returns(_FAILED)
+        stages = self._low_code()
+        verdict = self._verdict(stages)
+
+        def broken(_: str) -> bool:
+            raise RuntimeError("container bookkeeping broke")
+
+        monkeypatch.setattr(_base, "fail_running_container", broken)
+        error = ValueError("create failed")
+
+        with pytest.raises(ValueError) as raised:
+            with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                raise error
+
+        assert raised.value is error
+
+    def test_an_error_that_cannot_be_formatted(self, service: _Service) -> None:
+        service.returns(_FAILED)
+        stages = self._low_code()
+        verdict = self._verdict(stages)
+
+        class Unprintable(Exception):
+            def __str__(self) -> str:
+                raise TypeError("no text")
+
+        error = Unprintable()
+
+        with pytest.raises(Unprintable) as raised:
+            with stages.acting(verdict, scope=_LLM, stage=_PRE):
+                raise error
+
+        assert raised.value is error
+
+    def test_a_verdict_without_its_result(self, service: _Service) -> None:
+        stages = _observed(_ReviewAction())
+        error = ValueError("create failed")
+
+        with _observing():
+            with pytest.raises(ValueError) as raised:
+                with stages.acting({}, scope=_LLM, stage=_PRE):
+                    raise error
+
+        assert raised.value is error
+
+    def test_an_action_whose_error_cannot_be_written_on_its_span(
+        self, service: _Service, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        service.returns(_FAILED)
+        error = ValueError("the action failed")
+
+        class _Failing(GuardrailAction):
+            def handle_validation_result(self, *args: Any, **kwargs: Any) -> Any:
+                raise error
+
+        stages = _stages(
+            _Failing(), GuardrailOptions(observed=True, formatted_block_error=True)
+        )
+        verdict = self._verdict(stages)
+
+        def broken(_: str) -> bool:
+            raise RuntimeError("container bookkeeping broke")
+
+        monkeypatch.setattr(_base, "fail_running_container", broken)
+
+        with pytest.raises(ValueError) as raised:
+            stages.act(verdict, "mail a@b.com", scope=_LLM, stage=_PRE)
+
+        assert raised.value is error
