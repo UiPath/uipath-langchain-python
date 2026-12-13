@@ -172,6 +172,33 @@ def _end_deferred(parent_span_id: int) -> None:
         container.end(container.last_check_end or None)
 
 
+def continue_guardrail_container(
+    parent: Span,
+    container: SpanContext,
+    scope: GuardrailScope,
+    stage: GuardrailExecutionStage,
+) -> None:
+    """Let the checks of ``stage`` under ``parent`` join a container from before a pause.
+
+    A runtime that restores a paused review's container calls this after the
+    resume: the later checks of the same stage under the same parent join it
+    instead of starting their own. It is not recorded in this process; the
+    runtime writes its end. Nothing happens when grouping is off, the stage is
+    unknown, ``container`` can't be grouped under, or a container is already
+    open under ``parent``.
+    """
+    stage_spans = _STAGES.get((scope, stage))
+    if not _state.enabled or stage_spans is None or not _can_group_under(container):
+        return
+    parent_id = parent.get_span_context().span_id
+    with _state.lock:
+        if parent_id in _state.containers:
+            return
+        _state.containers[parent_id] = _Container(
+            NonRecordingSpan(container), stage_spans.span_type
+        )
+
+
 def close_guardrail_container_under(span: Span) -> None:
     """End the open container under ``span`` now."""
     with _state.lock:
@@ -538,7 +565,9 @@ def fail_running_container(error: str) -> bool:
     Writes ``error`` and an ERROR status on the container the running check or
     action is in, also when an action in a later node acts on a check saved
     there, as long as this process still holds it open. ``False`` when it
-    doesn't.
+    doesn't, or when the container is one continued from before a pause (see
+    ``continue_guardrail_container``), which this process doesn't record: the
+    runtime that continued it writes its error.
     """
     running = _current_container.get()
     if running is None:
@@ -557,7 +586,7 @@ def fail_running_container(error: str) -> bool:
             ),
             None,
         )
-    if container is None:
+    if container is None or not container.span.is_recording():
         return False
     container.span.set_attribute("error", error)
     container.span.set_status(StatusCode.ERROR, error)

@@ -1062,17 +1062,28 @@ class BuiltInGuardrailMiddlewareMixin:
         output check, and the ``attachments`` the evaluation was sent) for the
         duration of the action call so context-aware actions (e.g.
         ``EscalateAction``) can read it instead of requiring it to be hardcoded.
-        A result without a verdict ends the run.
+        A result without a verdict ends the run; an observer is told it as a
+        check that raised.
 
         In a check node for an action that may pause the run, the failed verdict
         is saved for the action's node instead, with its files; the action's
         node publishes the files saved with the verdict.
         """
-        _require_verdict(result)
         review = _review.get()
-        if self.guardrail_options.observed and (
+        checking = self.guardrail_options.observed and (
             review is None or review.verdict is None
-        ):
+        )
+        try:
+            _require_verdict(result)
+        except Exception as error:
+            if checking:
+                observe_check(
+                    partial(
+                        self._error_event, error, scope, stage, component, attachments
+                    )
+                )
+            raise
+        if checking:
             observe_check(
                 partial(self._check_event, result, scope, stage, component, attachments)
             )

@@ -341,6 +341,80 @@ class TestErroredChecks:
         assert (check.outcome, check.error) == ("errored", engine_error)
         assert (check.info.guardrail_type, check.info.stage) == ("custom", stage)
 
+    @pytest.mark.parametrize(
+        "result",
+        [
+            GuardrailValidationResultType.ENTITLEMENTS_MISSING,
+            GuardrailValidationResultType.FEATURE_DISABLED,
+        ],
+    )
+    def test_a_result_without_a_verdict_is_told_as_a_raise(
+        self, service: _Service, result: GuardrailValidationResultType
+    ) -> None:
+        service.returns(GuardrailValidationResult(result=result, reason="not entitled"))
+
+        with _observing() as observer, pytest.raises(AgentRuntimeError) as raised:
+            _check_and_act(
+                _observed(BlockAction(), scopes=[_TOOL]),
+                scope=_TOOL,
+                component="lookup",
+            )
+
+        [check] = observer.checks
+        assert (check.outcome, check.error) == ("errored", raised.value)
+        assert check.info.tool_name == "lookup"
+        assert observer.actions == []
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            GuardrailValidationResultType.ENTITLEMENTS_MISSING,
+            GuardrailValidationResultType.FEATURE_DISABLED,
+        ],
+    )
+    def test_a_result_without_a_verdict_is_told_in_its_container(
+        self,
+        service: _Service,
+        exporter: InMemorySpanExporter,
+        result: GuardrailValidationResultType,
+    ) -> None:
+        service.returns(GuardrailValidationResult(result=result, reason="not entitled"))
+        tracer = exporter.provider.get_tracer("openinference.instrumentation.langchain")  # type: ignore[attr-defined]
+        current: list[Span | None] = [None]
+        enable_guardrail_grouping(exporter.provider, lambda: current[0])  # type: ignore[attr-defined]
+        written: list[bool] = []
+
+        class _Failing(_Observer):
+            def checked(self, event: GuardrailCheckEvent) -> None:
+                written.append(fail_running_guardrail_container("formatted"))
+
+        root = tracer.start_span("LangGraph")
+        current[0] = tracer.start_span("check", context=trace.set_span_in_context(root))
+        with _observing(_Failing()), pytest.raises(AgentRuntimeError):
+            _check_and_act(_observed(LogAction()))
+        current[0].end()  # type: ignore[union-attr]
+        root.end()
+
+        assert written == [True]
+        [container] = _typed(
+            list(exporter.get_finished_spans()), SpanType.LLM_PRE_GUARDRAILS
+        )
+        assert (container.attributes or {}).get("error") == "formatted"
+
+    def test_a_result_without_a_verdict_is_not_told_when_not_asked(
+        self, service: _Service
+    ) -> None:
+        service.returns(
+            GuardrailValidationResult(
+                result=GuardrailValidationResultType.ENTITLEMENTS_MISSING, reason="no"
+            )
+        )
+
+        with _observing() as observer, pytest.raises(AgentRuntimeError):
+            _check_and_act(_stages(LogAction()))
+
+        assert observer.checks == []
+
     def test_a_pause_is_not_told(self, service: _Service) -> None:
         service.returns(GraphInterrupt(()))
 
