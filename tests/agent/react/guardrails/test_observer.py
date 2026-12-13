@@ -118,3 +118,16 @@ async def test_the_old_path_tells_nothing(observer: _Observer) -> None:
     await run_scenario("legacy", _BY_NAME["agent_input_log_violation"])
 
     assert observer.told == []
+
+
+@pytest.mark.parametrize(
+    "name, where", [("service_http_500", "TOOL PRE"), ("service_timeout", "LLM PRE")]
+)
+async def test_a_check_the_service_fails_is_told_once_as_errored(
+    observer: _Observer, name: str, where: str
+) -> None:
+    await run_scenario("middleware", _BY_NAME[name])
+
+    assert observer.told == [("check", where, "errored")]
+    assert observer.checks[0].error is not None
+    assert observer.actions == []

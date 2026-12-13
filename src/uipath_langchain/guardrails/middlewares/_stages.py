@@ -174,6 +174,7 @@ class GuardrailStages:
                 scope,
                 stage,
                 tool_args,
+                component=component,
             )
             mw._handle_validation_result(
                 result,

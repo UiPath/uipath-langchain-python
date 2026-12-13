@@ -14,16 +14,27 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import HumanMessage
+from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import Span
 from uipath.core.guardrails import (
+    DeterministicGuardrailsService,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
 from uipath.core.guardrails.guardrails import GuardrailValidationErrorType
+from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.guardrails import DetectionScope
 from uipath.platform.guardrails.decorators import (
     BlockAction,
     GuardrailAction,
+    GuardrailExecutionStage,
     LogAction,
     LoggingSeverityLevel,
 )
@@ -38,11 +49,14 @@ from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
 from uipath_langchain.guardrails.middlewares._options import GuardrailOptions
+from uipath_langchain.guardrails.middlewares._span_name import SpanType
 from uipath_langchain.guardrails.middlewares._stages import Check, GuardrailStages
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 from uipath_langchain.guardrails.tracing import (
     GuardrailActionEvent,
     GuardrailCheckEvent,
+    enable_guardrail_grouping,
+    fail_running_guardrail_container,
     register_guardrail_observer,
 )
 
@@ -54,9 +68,14 @@ from .test_stages import (
     _PRE,
     _TOOL,
     _Graph,
+    _http_error,
     _ReviewAction,
+    _rule_stages,
+    _rules,
     _Service,
     _stages,
+    _typed,
+    _word_rule,
 )
 
 
@@ -73,6 +92,18 @@ def service(monkeypatch: pytest.MonkeyPatch) -> _Service:
         BuiltInGuardrailMiddlewareMixin, "_get_uipath", lambda _: client
     )
     return fake
+
+
+@pytest.fixture
+def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    exporter.provider = provider  # type: ignore[attr-defined]
+    yield exporter
+    UiPathSpanUtils.register_current_span_provider(None)
+    provider.shutdown()
 
 
 @dataclass
@@ -211,6 +242,160 @@ class TestChecks:
         assert (check.info.files_sent, check.info.files_flagged) == (1, 1)
         [acted] = observer.actions
         assert (acted.info.files_sent, acted.info.files_flagged) == (1, 1)
+
+
+_POST = GuardrailExecutionStage.POST
+
+
+class TestErroredChecks:
+    """A check whose evaluation raises is told once as ``errored``, then raised."""
+
+    def test_the_check_is_told_once_and_its_error_raised_unchanged(
+        self, service: _Service
+    ) -> None:
+        service.returns(_http_error(503))
+
+        with _observing() as observer, pytest.raises(AgentRuntimeError) as raised:
+            _check_and_act(
+                _observed(BlockAction(), scopes=[_TOOL]),
+                scope=_TOOL,
+                component="lookup",
+            )
+
+        [check] = observer.checks
+        assert check.outcome == "errored"
+        assert check.error is raised.value
+        assert (check.reason, check.error_type, check.evaluation_span_id) == (
+            None,
+            None,
+            None,
+        )
+        assert (check.info.scope, check.info.stage, check.info.tool_name) == (
+            _TOOL,
+            _PRE,
+            "lookup",
+        )
+        assert check.info.action_type == "Block"
+        assert observer.actions == []
+
+    def test_the_service_error_itself_is_told_and_raised(
+        self, service: _Service
+    ) -> None:
+        error = _http_error(503)
+        service.returns(error)
+        options = GuardrailOptions(observed=True, raw_evaluation_errors=True)
+
+        with _observing() as observer, pytest.raises(type(error)) as raised:
+            _check_and_act(_stages(LogAction(), options))
+
+        assert raised.value is error
+        [check] = observer.checks
+        assert check.error is error
+
+    def test_the_files_it_was_sent_are_counted_none_flagged(
+        self, service: _Service
+    ) -> None:
+        service.returns(_http_error(503))
+
+        with _observing() as observer, pytest.raises(AgentRuntimeError):
+            _check_and_act(
+                _observed(LogAction(), detection_scope=DetectionScope.BOTH),
+                attachments=[_FILE],
+            )
+
+        [check] = observer.checks
+        assert (check.info.files_sent, check.info.files_flagged) == (1, 0)
+
+    @pytest.mark.parametrize("stage", [_PRE, _POST])
+    def test_a_raising_rule_engine_is_told(
+        self, monkeypatch: pytest.MonkeyPatch, stage: GuardrailExecutionStage
+    ) -> None:
+        engine_error = KeyError("note")
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise engine_error
+
+        for name in (
+            "evaluate_pre_deterministic_guardrail",
+            "evaluate_post_deterministic_guardrail",
+        ):
+            monkeypatch.setattr(DeterministicGuardrailsService, name, broken)
+        stages = _rule_stages(
+            _rules(_word_rule("input", "query", "secret")),
+            GuardrailOptions(observed=True, raw_evaluation_errors=True),
+        )
+
+        with _observing() as observer, pytest.raises(KeyError) as raised:
+            _check_and_act(
+                stages,
+                {"query": "secret"},
+                scope=_TOOL,
+                stage=stage,
+                component="lookup",
+                tool_args={"query": "secret"},
+            )
+
+        assert raised.value is engine_error
+        [check] = observer.checks
+        assert (check.outcome, check.error) == ("errored", engine_error)
+        assert (check.info.guardrail_type, check.info.stage) == ("custom", stage)
+
+    def test_a_pause_is_not_told(self, service: _Service) -> None:
+        service.returns(GraphInterrupt(()))
+
+        with _observing() as observer, pytest.raises(GraphInterrupt):
+            _check_and_act(_observed(LogAction()))
+
+        assert observer.checks == []
+
+    def test_the_observer_is_told_inside_the_running_container(
+        self, service: _Service, exporter: InMemorySpanExporter
+    ) -> None:
+        service.returns(_http_error(503))
+        tracer = exporter.provider.get_tracer("openinference.instrumentation.langchain")  # type: ignore[attr-defined]
+        current: list[Span | None] = [None]
+        enable_guardrail_grouping(exporter.provider, lambda: current[0])  # type: ignore[attr-defined]
+        written: list[bool] = []
+
+        class _Failing(_Observer):
+            def checked(self, event: GuardrailCheckEvent) -> None:
+                written.append(fail_running_guardrail_container("formatted run error"))
+
+        root = tracer.start_span("LangGraph")
+        current[0] = tracer.start_span("check", context=trace.set_span_in_context(root))
+        with _observing(_Failing()), pytest.raises(AgentRuntimeError):
+            _check_and_act(_observed(LogAction()))
+        current[0].end()  # type: ignore[union-attr]
+        root.end()
+
+        assert written == [True]
+        [container] = _typed(
+            list(exporter.get_finished_spans()), SpanType.LLM_PRE_GUARDRAILS
+        )
+        assert (container.attributes or {}).get("error") == "formatted run error"
+        assert container.status.description == "formatted run error"
+
+    def test_a_harness_that_did_not_ask_is_not_told(self, service: _Service) -> None:
+        service.returns(_http_error(503))
+
+        with _observing() as observer, pytest.raises(AgentRuntimeError):
+            _check_and_act(_stages(LogAction()))
+
+        assert observer.checks == []
+
+    def test_a_coded_middleware_is_not_told(self, service: _Service) -> None:
+        service.returns(_http_error(503))
+        middleware = UiPathPIIDetectionMiddleware(
+            scopes=[_LLM],
+            action=LogAction(),
+            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            name="pii",
+        )
+
+        with _observing() as observer, pytest.raises(AgentRuntimeError):
+            middleware._check_messages([HumanMessage("mail a@b.com")], _LLM, _PRE)
+
+        assert observer.checks == []
 
 
 class TestReviews:

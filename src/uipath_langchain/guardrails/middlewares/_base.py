@@ -712,16 +712,34 @@ class BuiltInGuardrailMiddlewareMixin:
         scope: GuardrailScope | None,
         stage: GuardrailExecutionStage | None,
         tool_args: dict[str, Any] | None = None,
+        *,
+        component: str | None = None,
     ) -> tuple[GuardrailValidationResult, list[GuardrailAttachment] | None]:
         """The verdict on ``payload``, and the files sent with it.
 
         No files after a retry with the text alone. In an action's node, the
-        files saved with its verdict.
+        files saved with its verdict. An observed evaluation that raises is told
+        to the observer, in the check's container, then raised as it is.
         """
         record = _FilesSent(attachments)
         token = _files_sent.set(record)
         try:
             result = self._evaluated(payload, attachments, scope, stage, tool_args)
+        except GraphBubbleUp:
+            raise
+        except Exception as error:
+            if self.guardrail_options.observed:
+                observe_check(
+                    partial(
+                        self._error_event,
+                        error,
+                        scope,
+                        stage,
+                        component,
+                        record.attachments,
+                    )
+                )
+            raise
         finally:
             _files_sent.reset(token)
         review = _review.get()
@@ -1198,7 +1216,7 @@ class BuiltInGuardrailMiddlewareMixin:
 
     def _check_info(
         self,
-        result: GuardrailValidationResult,
+        result: GuardrailValidationResult | None,
         scope: GuardrailScope | None,
         stage: GuardrailExecutionStage | None,
         component: str | None,
@@ -1216,7 +1234,11 @@ class BuiltInGuardrailMiddlewareMixin:
             self.action, "recipient", None
         )
         recipient_type = getattr(recipient, "type", None)
-        flagged = {i.lower() for i in result.flagged_attachment_ids or []}
+        flagged = {
+            i.lower()
+            for i in (result.flagged_attachment_ids if result is not None else None)
+            or []
+        }
         sent = attachments or []
         return GuardrailCheckInfo(
             guardrail=guardrail,
@@ -1283,6 +1305,23 @@ class BuiltInGuardrailMiddlewareMixin:
                 result.error_type.value if result.error_type is not None else None
             ),
             evaluation_span_id=result.span_id,
+        )
+
+    def _error_event(
+        self,
+        error: BaseException,
+        scope: GuardrailScope | None,
+        stage: GuardrailExecutionStage | None,
+        component: str | None,
+        attachments: list[GuardrailAttachment] | None,
+    ) -> GuardrailCheckEvent:
+        return GuardrailCheckEvent(
+            info=self._check_info(None, scope, stage, component, attachments),
+            outcome="errored",
+            reason=None,
+            error_type=None,
+            evaluation_span_id=None,
+            error=error,
         )
 
     def _review_of(
@@ -1364,6 +1403,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 attachments,
                 GuardrailScope.TOOL,
                 GuardrailExecutionStage.PRE,
+                component=tool_name,
             )
             return self._handle_validation_result(
                 result,
@@ -1413,6 +1453,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 GuardrailScope.TOOL,
                 GuardrailExecutionStage.POST,
                 call_args,
+                component=tool_name,
             )
             return self._handle_validation_result(
                 result,
@@ -2364,7 +2405,11 @@ class BuiltInGuardrailMiddlewareMixin:
                 execution_id=self.guardrail_options.container_execution_id,
             ):
                 result, sent = self._evaluated_with_files(
-                    payload_text(payload), attachments, scope, stage
+                    payload_text(payload),
+                    attachments,
+                    scope,
+                    stage,
+                    component=component_label(scope),
                 )
                 failed = _with_container(
                     {
@@ -2576,7 +2621,11 @@ class BuiltInGuardrailMiddlewareMixin:
                 execution_id=self.guardrail_options.container_execution_id,
             ):
                 result, sent = self._evaluated_with_files(
-                    payload_text(payload), attachments, scope, stage
+                    payload_text(payload),
+                    attachments,
+                    scope,
+                    stage,
+                    component=component_label(scope),
                 )
                 modified_text = self._handle_validation_result(
                     result,

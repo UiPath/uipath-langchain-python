@@ -17,8 +17,12 @@ from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 logger = logging.getLogger(__name__)
 
-CheckOutcome = Literal["passed", "failed", "not_evaluated"]
-"""``not_evaluated``: the check could not run and failed closed; its action runs."""
+CheckOutcome = Literal["passed", "failed", "not_evaluated", "errored"]
+"""How a check ended.
+
+``not_evaluated``: the check could not run and failed closed; its action runs.
+``errored``: the evaluation raised; no action runs and the error ends the run.
+"""
 
 ActionOutcome = Literal["completed", "raised", "paused", "approved", "rejected"]
 """How an action ended.
@@ -76,10 +80,12 @@ class GuardrailCheckEvent:
 
     Attributes:
         info: What was checked.
-        outcome: Passed, failed, or could not be evaluated.
+        outcome: Passed, failed, could not be evaluated, or raised.
         reason: The guardrail's reason, as the result gives it.
         error_type: Why the check could not be evaluated, when it could not.
         evaluation_span_id: The evaluation's span id, as a GUID, if known.
+        error: What the evaluation raised, when it ``errored``. The observer is
+            told while the check's stage container is still the running one.
     """
 
     info: GuardrailCheckInfo
@@ -87,6 +93,7 @@ class GuardrailCheckEvent:
     reason: str | None
     error_type: str | None
     evaluation_span_id: str | None
+    error: BaseException | None = None
 
 
 @dataclass(frozen=True)
