@@ -668,21 +668,28 @@ def _typed(spans: list[ReadableSpan], span_type: str) -> list[ReadableSpan]:
     return [s for s in spans if (s.attributes or {}).get("span_type") == span_type]
 
 
-def _old_request(
-    action_type: str,
-    termination_mode: GuardrailTerminationMode,
-    guardrail: BuiltInValidatorGuardrail,
-) -> dict[str, Any]:
-    """The request body the removed low-code node sent for an LLM input check."""
-    return GuardrailsService._build_validate_payload(
-        "mail a@b.com",
-        guardrail,
-        None,
-        termination_mode,
-        scope=_LLM,
-        execution_stage="preExecution",
-        action_type=action_type,
-    )
+def _old_request(action_type: str, termination_mode: str) -> dict[str, Any]:
+    """The request body the removed low-code node sent for an LLM input check.
+
+    Recorded from that node before its removal.
+    """
+    return {
+        "validator": "pii_detection",
+        "input": "mail a@b.com",
+        "parameters": [
+            {"$parameterType": "enum-list", "id": "entities", "value": ["Email"]},
+            {
+                "$parameterType": "map-enum",
+                "id": "entityThresholds",
+                "value": {"Email": 0.5},
+            },
+        ],
+        "guardrailName": "pii",
+        "terminationMode": termination_mode,
+        "scope": "Llm",
+        "executionStage": "preExecution",
+        "actionType": action_type,
+    }
 
 
 _ACTIONS: dict[str, tuple[Callable[[], GuardrailAction], GuardrailTerminationMode]] = {
@@ -707,10 +714,7 @@ class TestTerminationMode:
         _check(stages)
 
         assert service.calls[0][1]["termination_mode"] is mode
-        body = service.bodies.pop()
-        guardrail = cast(BuiltInValidatorGuardrail, stages.guardrail._guardrail)
-        old = _old_request(action_type, mode, guardrail)
-        assert body == old
+        assert service.bodies.pop() == _old_request(action_type, mode.value)
 
     @pytest.mark.parametrize("action_type", list(_ACTIONS))
     def test_off_no_termination_mode_is_sent(
@@ -908,16 +912,16 @@ class TestFilesRejection:
             _check(stages, NO_TEXT_PLACEHOLDER, attachments=[_FILE])
         assert len(service.calls) == 1
 
-        assert hosted.value.error_info.code == AgentRuntimeError.full_code(
-            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
-        )
-        assert hosted.value.error_info.category == UiPathErrorCategory.USER
-        assert hosted.value.error_info.title == (
-            "The guardrail could not check the files"
-        )
-        assert hosted.value.error_info.detail == (
+        info = hosted.value.error_info
+        assert (info.code, info.title, info.detail, info.category, info.status) == (
+            AgentRuntimeError.full_code(
+                AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+            ),
+            "The guardrail could not check the files",
             "Guardrail 'pii': the service rejected the files, and there is no "
-            "text to check without them."
+            "text to check without them.",
+            UiPathErrorCategory.USER,
+            400,
         )
         assert isinstance(hosted.value.__cause__, EnrichedException)
 

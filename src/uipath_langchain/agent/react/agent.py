@@ -80,7 +80,8 @@ def create_agent(
 
     Control flow tools (end_execution, raise_error) are auto-injected alongside regular tools.
 
-    ``guardrails`` run in guard nodes with the shared guardrail logic.
+    ``guardrails`` run in guard nodes with the shared guardrail logic; build them
+    with ``build_react_agent_guardrails``.
     """
     from ..tools import create_tool_node, wrap_tools_with_error_handling
     from .guardrails._builder import ReactAgentGuardrails
@@ -93,7 +94,16 @@ def create_agent(
 
     if config is None:
         config = AgentGraphConfig()
-    if guardrails is None:
+    if not isinstance(guardrails, ReactAgentGuardrails):
+        if guardrails:
+            raise AgentStartupError(
+                code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+                title="Unsupported guardrails",
+                detail="create_agent takes the guardrails that "
+                "build_react_agent_guardrails returns; (guardrail, action) pairs "
+                "are no longer supported.",
+                category=UiPathErrorCategory.SYSTEM,
+            )
         guardrails = ReactAgentGuardrails()
 
     agent_tools = list(tools)

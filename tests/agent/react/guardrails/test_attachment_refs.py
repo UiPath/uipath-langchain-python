@@ -13,8 +13,13 @@ from uipath.platform.guardrails.guardrails import EnumParameterValue
 from uipath_langchain.agent.attachments.job_attachments import guardrail_references
 from uipath_langchain.agent.react.guardrails._attachment_refs import (
     _MAX_ATTACHMENTS,
+    _resolve_attachments,
     resolve_guardrail_attachments,
     resolve_referenced_attachments,
+)
+from uipath_langchain.agent.react.types import (
+    AgentGuardrailsGraphState,
+    InnerAgentGuardrailsGraphState,
 )
 
 _UUID = "7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10"
@@ -550,3 +555,53 @@ class TestResolveReferencedAttachmentsErrorPaths:
 
         assert result is not None
         assert [r.id for r in result] == [_UUID]
+
+
+class TestResolveAttachments:
+    """Tests of the removed guard nodes, pointed at the function they called.
+
+    The removed node sent what ``_resolve_attachments`` returns to the service;
+    the assertions on what the service received are on that return value.
+    """
+
+    @staticmethod
+    def _state_with_attachment() -> AgentGuardrailsGraphState:
+        return AgentGuardrailsGraphState(
+            messages=[],
+            inner_state=InnerAgentGuardrailsGraphState(
+                job_attachments={
+                    _UUID: Attachment(
+                        id=uuid.UUID(_UUID),
+                        full_name="Tickets.csv",
+                        mime_type="text/csv",
+                    )
+                }
+            ),
+        )
+
+    async def test_node_without_an_attachment_source_reads_the_whole_registry(
+        self,
+    ) -> None:
+        """No source means the guardrail judges the conversation so far."""
+        sent = await _resolve_attachments(self._state_with_attachment(), _judge(), None)
+
+        assert [a.id for a in sent or []] == [_UUID]
+
+    async def test_a_raising_attachment_source_says_nothing_about_files(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A source that blows up degrades to the text check: ``None``, not ``[]``,
+        which would let a files-only guardrail pass unread."""
+
+        def broken(_state: Any) -> Any:
+            raise RuntimeError("boom")
+
+        with caplog.at_level(
+            "WARNING", logger="uipath_langchain.agent.guardrails.guardrail_nodes"
+        ):
+            sent = await _resolve_attachments(
+                self._state_with_attachment(), _judge(), broken
+            )
+
+        assert sent is None
+        assert "Could not read the payload of guardrail" in caplog.text

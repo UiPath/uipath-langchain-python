@@ -15,7 +15,7 @@ Guidance for working inside `src/uipath_langchain/agent/` — the ReAct agent or
 The agent module is designed so that subsystems can be composed into different loop patterns without coupling:
 
 - **`tools/` must not know about the loop.** Tools are standalone capabilities — they receive input, do work, return output. They must not import from `react/` (except shared types in `react/types.py` and helpers in `react/utils.py`). A tool should work regardless of whether it's orchestrated by a ReAct loop, a plan-and-execute loop, or something else entirely.
-- **`guardrails/` must not know about the loop.** Guardrail evaluation and actions are generic validation — they inspect data, return pass/fail, and execute actions. The *wiring* of guardrails into a specific loop happens in `react/guardrails/`, not in `guardrails/` itself.
+- **Guardrail logic must not know about the loop.** Evaluation and actions are shared with coded agents in `uipath_langchain/guardrails/middlewares/` — they inspect data, return pass/fail, and execute actions. The *wiring* of guardrails into the ReAct loop happens in `react/guardrails/`.
 - **`react/` is one loop implementation, not the only possible one.** It owns graph construction, routing, and node lifecycle. It composes tools and guardrails but those subsystems don't depend back on it.
 - **`exceptions/`, `multimodal/`, `messages/` are fully standalone.** They have no knowledge of the loop or each other.
 - **`wrappers/` are loop-agnostic but impose state contracts.** They don't import the loop, but they do depend on specific state fields existing (e.g., `inner_state.job_attachments`). When adding a wrapper, ensure the state fields it expects are documented in `react/types.py`.
@@ -28,7 +28,7 @@ Agent definition models, resource configs, guardrail models, flow control tools 
 
 Key connection points:
 - `tools/tool_factory.py` dispatches on `isinstance(resource, AgentXResourceConfig)` — each resource config type maps to a tool factory
-- `guardrails/guardrails_factory.py` converts `AgentGuardrail` models into executable `(BaseGuardrail, GuardrailAction)` pairs
+- `react/guardrails/_builder.py` → `build_react_agent_guardrails()` converts `AgentGuardrail` models into the `ReactAgentGuardrails` that `create_agent(guardrails=...)` takes
 
 **Adding a new tool type requires the `AgentXResourceConfig` to exist in uipath-python first.** If it doesn't, that's a cross-package change.
 
@@ -37,19 +37,19 @@ Key connection points:
 | Change | Owner | Read first |
 |--------|-------|------------|
 | New tool type | `tools/<name>_tool.py` | `tools/process_tool.py` (simple), `tools/context_tool.py` (complex) |
-| New guardrail action | `guardrails/actions/<name>_action.py` | `guardrails/actions/log_action.py` (simple), `guardrails/actions/escalate_action.py` (complex) |
+| New guardrail action | `react/guardrails/_actions.py` (or its own `react/guardrails/_<name>.py`) | `LowCodeLogAction` in `_actions.py` (simple), `react/guardrails/_escalation.py` (complex) |
 | New graph node | `react/<name>_node.py` | `react/llm_node.py`, `react/types.py` |
 | Routing changes | `react/router.py` or `react/router_conversational.py` | Both routers + `react/utils.py` |
 | State fields | `react/types.py` + `react/reducers.py` | Existing state classes and their reducers |
 | Error codes | `exceptions/exceptions.py` | Existing error code enums |
 | Tool wrapper | `wrappers/` | `wrappers/job_attachment_wrapper.py` |
 | Multimodal | `multimodal/` | `multimodal/invoke.py` |
-| Guardrail evaluation | `guardrails/guardrail_nodes.py` | Existing scope-specific node creators |
-| Guardrail subgraph wiring | `react/guardrails/guardrails_subgraph.py` | Existing subgraph creators |
+| Guardrail evaluation | `uipath_langchain/guardrails/middlewares/` (shared stages) | `_stages.py`, `_base.py` |
+| Guardrail subgraph wiring | `react/guardrails/_host.py` | `guarded_init`, `guarded_llm`, `guarded_tools`, `guarded_terminate` |
 
 After adding a new tool: **also** register it in `tools/tool_factory.py` → `_build_tool_for_resource()` and export from `tools/__init__.py`.
 
-After adding a new guardrail action: **also** register it in `guardrails/guardrails_factory.py` → `build_guardrails_with_actions()` and export from `guardrails/actions/__init__.py`.
+After adding a new guardrail action: **also** convert it in `react/guardrails/_builder.py` → `_convert_action()`.
 
 ---
 
@@ -60,9 +60,9 @@ These are the constraints you can't discover by reading any single file:
 **`react/agent.py` is the composition root.** It imports from everywhere in agent/. Nothing else may import from `react/agent.py` — only the runtime layer above does.
 
 ```
-react/agent.py  ←  react/*, tools/, guardrails/, exceptions/
+react/agent.py  ←  react/*, tools/, exceptions/
 tools/*         ←  tools/*, react/types, react/utils, exceptions/, chat.hitl
-guardrails/*    ←  guardrails/*, react/types, exceptions/, messages/
+react/guardrails/*  ←  react/types, react/utils, exceptions/, messages/, uipath_langchain.guardrails
 wrappers/*      ←  react/*, tools/tool_node
 multimodal/*    ←  standalone (uipath._utils._ssl_context only)
 exceptions/*    ←  standalone (uipath.runtime.errors, uipath.platform.errors)
@@ -100,7 +100,7 @@ The LangGraph state system has sharp edges. These rules prevent silent corruptio
 | Add `AgentGraphState` fields without reducers | Use `Annotated[T, reducer_func]` |
 | Catch and silently swallow exceptions | Re-raise or wrap with `AgentRuntimeError` |
 | Use `asyncio.run()` for sync→async bridging | Use `asyncio.run_coroutine_threadsafe()` |
-| Add guardrail eval logic outside `guardrail_nodes.py` | Create a scope-specific creator there |
+| Add guardrail eval logic to the guard nodes in `react/guardrails/` | Put it in the shared stages under `uipath_langchain/guardrails/middlewares/`; `_host.py` only reads payloads and wires nodes |
 | Put HITL logic in tool functions | Set `REQUIRE_CONVERSATIONAL_CONFIRMATION` metadata on the tool |
 | Skip registering new tools in `tool_factory.py` | Always add dispatch entry in `_build_tool_for_resource()` |
 

@@ -4,6 +4,10 @@ The goldens under ``goldens/`` were recorded on the legacy guard subgraphs, befo
 their removal, by running each scenario of this package on them. A test runs its
 scenario on the guard subgraphs of ``agent/react/guardrails/_host`` and asserts
 that it observes the recorded run.
+
+A golden holds the observation as JSON (``json.dumps(asdict(...), default=str)``):
+tuples become lists and objects JSON cannot hold become their ``str()``, so a
+golden cannot tell a tuple from a list, nor two objects with the same text.
 """
 
 import json

@@ -2,8 +2,8 @@
 
 Each function returns what its counterpart in the removed ``guardrails_subgraph``
 returned: the plain node when no guardrail applies, else a subgraph with the same
-node names, order and routes. A check node evaluates and saves a failed verdict; the action
-nodes act on it, so a resume replays only the node that waits.
+node names, order and routes. A check node evaluates and saves a failed verdict;
+the action nodes act on it, so a resume replays only the node that waits.
 """
 
 import json
