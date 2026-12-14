@@ -38,9 +38,21 @@ from uipath_langchain.agent.tools.mcp.protocol_strategy import (
     AutoStrategy,
     LegacyHandshakeStrategy,
 )
+from uipath_langchain.agent.tools.mcp.streamable_http import (
+    HttpErrorResponse,
+    McpHttpError,
+)
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
+
+
+def _http_error(status: int, body: str) -> McpHttpError:
+    """The error ``McpClient`` raises for a non-2xx reply with no JSON-RPC body."""
+    return McpHttpError(
+        MCPError(code=-32603, message="Server returned an error response"),
+        HttpErrorResponse(status_code=status, body=body),
+    )
 
 
 def display_name(tool: BaseTool) -> str:
@@ -521,6 +533,60 @@ class TestMcpToolErrorHandling:
         assert "test_tool" in exc_info.value.error_info.detail
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Error proxying request: Upstream unreachable (SecureConnectionError)",
+            '"Error proxying request: Upstream unreachable (ConnectionError)"',
+        ],
+    )
+    async def test_upstream_unreachable_is_a_deployment_error(self, mcp_tool, body):
+        """AgentHub could not reach the MCP server's own host (PC-5358)."""
+        error = _http_error(502, body)
+        client = self._mock_client(error)
+
+        tool_fn = build_mcp_tool(mcp_tool, client)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool_fn()
+        info = exc_info.value.error_info
+        assert info.category == UiPathErrorCategory.DEPLOYMENT
+        assert info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.HTTP_ERROR
+        )
+        assert info.status == 502
+        assert "my-mcp-server" in info.detail
+        assert "could not be reached" in info.detail
+        assert exc_info.value.__cause__ is error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            # AgentHub's own failures, and a proxy in front of it.
+            (500, "Configuration error: missing setting"),
+            (504, "Request timeout"),
+            (502, "Error proxying request: Request blocked for security reasons"),
+            (502, "Bad Gateway"),
+            (502, ""),
+            # The upstream's own 5xx passed through: not AgentHub's text.
+            (503, "Error proxying request: Upstream unreachable (ConnectionError)"),
+        ],
+    )
+    async def test_other_http_failures_stay_system_errors(self, mcp_tool, status, body):
+        error = _http_error(status, body)
+        client = self._mock_client(error)
+
+        tool_fn = build_mcp_tool(mcp_tool, client)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool_fn()
+        info = exc_info.value.error_info
+        assert info.category == UiPathErrorCategory.SYSTEM
+        assert info.status == status
+        assert "Server returned an error response" in info.detail
+
+    @pytest.mark.asyncio
     async def test_non_mcp_error_propagates_unchanged(self, mcp_tool):
         client = MagicMock(spec=McpClient)
         client.server_slug = "my-mcp-server"
@@ -770,6 +836,45 @@ class TestToolsConfiguration:
         assert info.title == "Could not load tools from MCP server 'dynamic-server'"
         assert "Server returned an error response" in info.detail
         assert exc_info.value.__cause__ is error
+
+    @pytest.mark.asyncio
+    async def test_dynamic_list_tools_upstream_unreachable_is_deployment(
+        self, mcp_resource_dynamic, mock_mcp_client
+    ):
+        """The customer's MCP host reset the connection at startup (PC-5358)."""
+        error = _http_error(
+            502, "Error proxying request: Upstream unreachable (SecureConnectionError)"
+        )
+        mock_mcp_client.list_tools = AsyncMock(side_effect=error)
+
+        with pytest.raises(AgentStartupError) as exc_info:
+            await create_mcp_tools(mcp_resource_dynamic, mock_mcp_client)
+
+        info = exc_info.value.error_info
+        assert info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.HTTP_ERROR
+        )
+        assert info.category == UiPathErrorCategory.DEPLOYMENT
+        assert info.status == 502
+        assert info.title == "Could not load tools from MCP server 'dynamic-server'"
+        assert "could not be reached" in info.detail
+        assert exc_info.value.__cause__ is error
+
+    @pytest.mark.asyncio
+    async def test_dynamic_list_tools_agenthub_failure_stays_system(
+        self, mcp_resource_dynamic, mock_mcp_client
+    ):
+        """AgentHub's own 5xx says nothing about the customer's server."""
+        error = _http_error(500, "Configuration error: missing setting")
+        mock_mcp_client.list_tools = AsyncMock(side_effect=error)
+
+        with pytest.raises(AgentStartupError) as exc_info:
+            await create_mcp_tools(mcp_resource_dynamic, mock_mcp_client)
+
+        info = exc_info.value.error_info
+        assert info.category == UiPathErrorCategory.SYSTEM
+        assert info.status == 500
+        assert "Server returned an error response" in info.detail
 
     @pytest.mark.asyncio
     async def test_dynamic_returns_all_server_tools(

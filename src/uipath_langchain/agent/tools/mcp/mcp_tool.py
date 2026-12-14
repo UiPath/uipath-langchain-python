@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, AsyncGenerator
@@ -39,6 +40,7 @@ from .mcp_task_suspension import (
 )
 from .mcp_tasks import McpTaskHandle, McpTaskPollBudgetExhausted
 from .protocol_strategy import ProtocolMode
+from .streamable_http import McpHttpError
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -52,6 +54,42 @@ _IDENTITY_SEPARATOR = "\x00"
 _SCAFFOLDING_LENGTH = 10
 # What a shortened resource keeps, enough to tell two servers apart by eye.
 _MIN_RESOURCE_LENGTH = 8
+
+# AgentHub's reply when its request to the MCP server's own host failed in
+# transport (connection refused or reset, TLS, DNS): a 502 whose body is
+# "Error proxying request: Upstream unreachable (<HttpRequestError>)". AgentHub's
+# own failures are 500/504, or a 502 with a different body.
+_UPSTREAM_UNREACHABLE_STATUS = 502
+_UPSTREAM_UNREACHABLE_BODY = "Error proxying request: Upstream unreachable"
+
+
+def _is_upstream_unreachable(error: MCPError) -> bool:
+    """Whether AgentHub reported that it could not reach the MCP server's host.
+
+    That host is the customer's, so the failure is the server's deployment, not
+    the platform's. Anything that does not say so explicitly stays a platform
+    failure.
+    """
+    if not isinstance(error, McpHttpError):
+        return False
+    response = error.response
+    if response.status_code != _UPSTREAM_UNREACHABLE_STATUS:
+        return False
+    body = response.body.strip()
+    if body.startswith('"'):
+        # The same text, written as a JSON string.
+        try:
+            decoded = json.loads(body)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, str):
+            body = decoded
+    return body.startswith(_UPSTREAM_UNREACHABLE_BODY)
+
+
+def _http_status(error: MCPError) -> int | None:
+    """The HTTP status the MCP request failed with, when the transport kept it."""
+    return error.response.status_code if isinstance(error, McpHttpError) else None
 
 
 def mcp_tool_identity(resource_name: str, tool_name: str) -> str:
@@ -299,15 +337,29 @@ async def create_mcp_tools(
         except MCPError as e:
             # The MCP client reduces an HTTP error from the server to a generic
             # message, so say which server could not be reached.
-            raise AgentStartupError(
-                code=AgentStartupErrorCode.HTTP_ERROR,
-                title=f"Could not load tools from MCP server '{config.slug}'",
-                detail=(
+            if _is_upstream_unreachable(e):
+                detail = (
+                    f"The agent could not list the tools of MCP server "
+                    f"'{config.slug}' at startup: the server's host could not "
+                    "be reached (connection refused or reset, or a TLS or DNS "
+                    "failure). "
+                    "Check that the server is running and reachable from "
+                    "UiPath, then retry the run."
+                )
+                category = UiPathErrorCategory.DEPLOYMENT
+            else:
+                detail = (
                     f"The agent could not list the tools of MCP server "
                     f"'{config.slug}' at startup: {e}. Check that the server is "
                     "running and that the agent has access to it."
-                ),
-                category=UiPathErrorCategory.SYSTEM,
+                )
+                category = UiPathErrorCategory.SYSTEM
+            raise AgentStartupError(
+                code=AgentStartupErrorCode.HTTP_ERROR,
+                title=f"Could not load tools from MCP server '{config.slug}'",
+                detail=detail,
+                category=category,
+                status=_http_status(e),
                 should_wrap=False,
             ) from e
         server_tools = result.tools
@@ -384,14 +436,24 @@ def _map_mcp_error(
 
     MCP tool execution failures come back as ``CallToolResult.is_error`` results,
     so an MCPError raised during a call is a protocol/session/transport failure —
-    hence the SYSTEM category.
+    hence the SYSTEM category, unless AgentHub reports that the MCP server's own
+    host was unreachable (DEPLOYMENT).
     """
+    category = UiPathErrorCategory.SYSTEM
     if McpClient.is_session_error(error):
         detail = (
             f"The connection to MCP server '{server_slug}' was terminated and "
             f"could not be re-established while calling tool '{tool_name}'. "
             "This is usually a transient issue; please retry the run later."
         )
+    elif _is_upstream_unreachable(error):
+        detail = (
+            f"MCP server '{server_slug}' could not be reached while calling tool "
+            f"'{tool_name}' (connection refused or reset, or a TLS or DNS "
+            "failure). Check that the server is running and reachable from "
+            "UiPath."
+        )
+        category = UiPathErrorCategory.DEPLOYMENT
     else:
         detail = (
             f"MCP server '{server_slug}' returned an error for tool "
@@ -401,7 +463,8 @@ def _map_mcp_error(
         code=AgentRuntimeErrorCode.HTTP_ERROR,
         title=f"MCP tool '{tool_name}' failed",
         detail=detail,
-        category=UiPathErrorCategory.SYSTEM,
+        category=category,
+        status=_http_status(error),
         should_wrap=False,
     )
 

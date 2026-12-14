@@ -183,6 +183,28 @@ The adapter yields the SDK's two transport streams unchanged. If no HTTP client
 is supplied, it creates and owns an `httpx2.AsyncClient`; `McpClient` normally
 supplies its long-lived authenticated client.
 
+#### Failed replies: `capture_http_errors`, `McpHttpError`
+
+The SDK turns a non-2xx reply that carries no JSON-RPC error into
+`MCPError(INTERNAL_ERROR, "Server returned an error response")`, dropping the
+status and the body. Those are the only way to tell AgentHub failing from the
+MCP server's own host being unreachable (AgentHub's 502
+`"Error proxying request: Upstream unreachable (...)"`, PC-5358).
+
+- The adapter adds a third response hook, `_record_http_error`. On a failed POST
+  it reads the body (cached on the response, so the SDK can still read it) and
+  stores `HttpErrorResponse(status_code, body[:1024])` in the
+  `HttpErrorCapture` held by a `ContextVar`.
+- `capture_http_errors()` opens a capture for the current context. The SDK hands
+  each POST to the transport with the **sender's** `contextvars` context
+  (`ContextSendStream.last_context`), so the hook writes into the capture of the
+  operation that sent the request. Concurrent operations open their own captures
+  and never see each other's replies.
+- `HttpErrorCapture.attach_to(error)` turns **only** the SDK's stand-in error
+  (code and message both match) into `McpHttpError`, an `MCPError` subclass with
+  the same code, message and data plus `.response`. A JSON-RPC error the server
+  returned is left alone.
+
 ---
 
 ### protocol_strategy.py — Per-Era Session Lifecycle
@@ -931,6 +953,25 @@ reconnect cannot fix.
 `McpClient.is_session_error` remains public and keeps the legacy rules — it is
 called by `mcp_tool._map_mcp_error`.
 
+### Error Categories
+
+`McpClient._execute_with_retry` runs every attempt inside `capture_http_errors()`
+and, when it gives up, raises `capture.attach_to(error)` (from the original), so
+a failed reply reaches the caller as `McpHttpError`. Retry and recovery decisions
+still read the original error.
+
+| Where | Error | Category |
+|-------|-------|----------|
+| `create_mcp_tools` (dynamic `list_tools` at startup) → `AgentStartupError` `HTTP_ERROR` | `McpHttpError` 502 with body `Error proxying request: Upstream unreachable` (plain or a JSON string) | **DEPLOYMENT**: the customer's MCP host is down |
+| same | any other `MCPError` | SYSTEM |
+| `_map_mcp_error` (tool call) → `AgentRuntimeError` `HTTP_ERROR` | `McpHttpError` 502 upstream unreachable, as above | **DEPLOYMENT** |
+| same | session error, or any other `MCPError` | SYSTEM |
+
+Both pass the HTTP status as the error's `status` when it is known. Anything
+that does not say "upstream unreachable" explicitly (AgentHub's 500/504, its
+IS-connection 502, an SSRF block, a gateway's own 502) stays SYSTEM, so a
+platform failure keeps counting.
+
 ## Key Implementation Details
 
 ### 1. Lazy SDK Loading
@@ -1090,6 +1131,7 @@ For detailed test documentation, mocking strategies, and guidelines for adding n
 | `test_protocol_strategy.py` | Pure per-era policy (`is_recoverable`, `reset`, `build_protocol_strategy`) plus the two server behaviours a cooperative server cannot produce |
 | `test_protocol_version_support.py` | Tripwires on the SDK facts the strategies depend on |
 | `test_mcp_tool.py` | Tool factory, schema refresh, result serialization, and error mapping |
+| `test_http_error_capture.py` | A failed reply's status and body reach the caller as `McpHttpError` over real HTTP (every era, handshake failure, concurrent calls), and AgentHub's upstream-unreachable 502 maps to DEPLOYMENT |
 | `test_session_tools.py` | `load_mcp_tools` discovery, invocation, and error mapping |
 | `test_session_info.py` | SessionInfo and SessionInfoFactory contract |
 
@@ -1170,7 +1212,10 @@ Rules when touching serialization:
 When the upstream MCP SDK changes its transport:
 
 1. Keep delegating to [`mcp.client.streamable_http`](https://github.com/modelcontextprotocol/python-sdk/blob/main/src/mcp/client/streamable_http.py); do not copy the transport again
-2. Preserve the async `SessionInfo` request/response hooks and remove both hooks on context exit
+2. Preserve the async `SessionInfo` request/response hooks and the
+   `_record_http_error` response hook, and remove all three on context exit.
+   `test_http_error_capture.py` fails if the SDK stops propagating the sender's
+   context to the POST, or changes the text of its non-2xx stand-in error
 3. Confirm the SDK still accepts a supplied `httpx2.AsyncClient` and yields two transport streams
 4. Re-run `test_mcp_client_real_http.py` first — it drives a real server, so an
    SDK transport change surfaces there before it surfaces in a mock
