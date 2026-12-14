@@ -94,6 +94,7 @@ dev = [
     "pytest-cov>=4.1.0",
     "pytest-mock>=3.11.1",
     "pytest-asyncio>=1.0.0",
+    "pytest-xdist>=3.6.0",
     "pre-commit>=4.5.1",
     "filelock>=4.2.1",
     "virtualenv>=20.36.1",
