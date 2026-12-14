@@ -6,8 +6,14 @@ import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Overwrite
 from pydantic import BaseModel
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+)
 from uipath_langchain.agent.react.init_node import create_init_node
+from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 
 
 class MockState(BaseModel):
@@ -280,3 +286,70 @@ class TestCreateInitNodeInnerState:
 
         assert "initial_message_count" in result["inner_state"]
         assert result["inner_state"]["initial_message_count"] == 3
+
+
+class TestCreateInitNodeInputAttachments:
+    """The init node reads the job attachments of the agent input."""
+
+    SCHEMA = {
+        "type": "object",
+        "properties": {
+            "invoice": {"$ref": "#/definitions/job-attachment"},
+        },
+        "definitions": {
+            "job-attachment": {
+                "type": "object",
+                "properties": {
+                    "ID": {"type": "string"},
+                    "FullName": {"type": "string"},
+                    "MimeType": {"type": "string"},
+                },
+                "required": ["ID"],
+            }
+        },
+    }
+
+    def test_path_shaped_input_attachment_id_is_a_user_error(self):
+        """A caller that passes a blob path as the attachment id gets a User error."""
+        input_model = create_model(self.SCHEMA)
+        bad_id = "/attachments/0f0e7c1a-5b8e-4a35-9d8b-0b6f2c6f1d10/invoice.pdf"
+        state = input_model(
+            invoice={
+                "ID": bad_id,
+                "FullName": "invoice.pdf",
+                "MimeType": "application/pdf",
+            }
+        )
+        init_node = create_init_node(
+            [SystemMessage(content="System"), HumanMessage(content="Query")],
+            input_schema=input_model,
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            init_node(state)
+
+        error_info = exc_info.value.error_info
+        assert error_info.category == UiPathErrorCategory.USER
+        assert error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_ATTACHMENT_ID
+        )
+        assert "The agent input has a job attachment" in error_info.detail
+        assert "A tool returned" not in error_info.detail
+
+    def test_valid_input_attachment_is_kept_in_inner_state(self):
+        input_model = create_model(self.SCHEMA)
+        attachment_id = "550e8400-e29b-41d4-a716-446655440001"
+        state = input_model(
+            invoice={
+                "ID": attachment_id,
+                "FullName": "invoice.pdf",
+                "MimeType": "application/pdf",
+            }
+        )
+        init_node = create_init_node(
+            [SystemMessage(content="System")], input_schema=input_model
+        )
+
+        result = init_node(state)
+
+        assert list(result["inner_state"]["job_attachments"]) == [attachment_id]

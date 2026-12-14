@@ -57,6 +57,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain._utils import get_unique_model_field_name
 from uipath_langchain.agent.attachments.job_attachments import (
+    JobAttachmentSource,
     get_job_attachment_paths,
     get_job_attachments,
 )
@@ -1383,7 +1384,11 @@ def create_advanced_agent_graph(
             update[JOB_ATTACHMENTS_STATE_KEY] = dump_attachments(
                 {
                     str(attachment.id): attachment
-                    for attachment in get_job_attachments(input_schema, input_args)
+                    for attachment in get_job_attachments(
+                        input_schema,
+                        input_args,
+                        source=JobAttachmentSource.AGENT_INPUT,
+                    )
                     if attachment.id is not None
                 }
             )

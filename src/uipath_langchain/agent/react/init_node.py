@@ -6,6 +6,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Overwrite
 from pydantic import BaseModel
 
+from uipath_langchain.agent.attachments.job_attachments import JobAttachmentSource
 from uipath_langchain.agent.tools.client_side_tool import (
     UIPATH_CLIENT_SIDE_TOOLS_INPUT_KEY,
     ClientSideToolInfo,
@@ -60,7 +61,9 @@ def create_init_node(
             resolved_messages = Overwrite([*resolved_messages, *preserved_messages])
 
         schema = input_schema if input_schema is not None else BaseModel
-        job_attachments = get_job_attachments(schema, state)
+        job_attachments = get_job_attachments(
+            schema, state, source=JobAttachmentSource.AGENT_INPUT
+        )
         job_attachments_dict = {
             str(att.id): att for att in job_attachments if att.id is not None
         }
