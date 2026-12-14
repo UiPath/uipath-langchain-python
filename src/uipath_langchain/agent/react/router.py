@@ -1,8 +1,9 @@
 """Routing functions for conditional edges in the agent graph."""
 
-from collections.abc import Container
+from collections.abc import Container, Mapping
 from typing import Literal
 
+from langchain_core.messages import AIMessage
 from uipath.agent.react import END_EXECUTION_TOOL
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -12,6 +13,22 @@ from .utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
 )
+
+# Set by LLM Gateway (and forwarded by AgentHub) when the call ran on the
+# tenant's own model deployment. The UiPath chat models copy it into the
+# message's ``response_metadata["headers"]``.
+_BYO_EXECUTION_HEADER = "x-uipath-llmgateway-isbyoexecution"
+
+
+def _is_byo_execution(message: AIMessage) -> bool:
+    """Whether the tenant's own (BYO) model deployment produced this message."""
+    headers = message.response_metadata.get("headers")
+    if not isinstance(headers, Mapping):
+        return False
+    for name, value in headers.items():
+        if str(name).lower() == _BYO_EXECUTION_HEADER:
+            return str(value).strip().lower() == "true"
+    return False
 
 
 def create_route_agent(
@@ -71,12 +88,18 @@ def create_route_agent(
             if last_message.content:
                 return AgentGraphNode.AGENT
 
+            # An empty answer from the tenant's own model is the deployment's
+            # behaviour, not a platform fault; from a managed model it is ours.
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.ROUTING_ERROR,
                 title="Agent produced empty response without tool calls.",
                 detail="The model returned no content and no tool calls. "
                 "If you are using a BYOM configuration, verify your model deployment.",
-                category=UiPathErrorCategory.SYSTEM,
+                category=(
+                    UiPathErrorCategory.DEPLOYMENT
+                    if _is_byo_execution(last_message)
+                    else UiPathErrorCategory.SYSTEM
+                ),
             )
 
         current_index = extract_current_tool_call_index(messages)
