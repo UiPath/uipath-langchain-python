@@ -3,16 +3,25 @@
 import base64
 import codecs
 import io
+import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from langchain_core.messages import DataContentBlock
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 
-from .types import IMAGE_MIME_TYPES, TIFF_MIME_TYPES
+from .types import (
+    IMAGE_MIME_TYPES,
+    MANY_IMAGES_MAX_SIDE_PX,
+    MANY_IMAGES_THRESHOLD,
+    MAX_IMAGE_SIDE_PX,
+    TIFF_MIME_TYPES,
+)
+
+logger = logging.getLogger("uipath")
 
 
 class FileTooLargeError(ValueError):
@@ -465,6 +474,99 @@ def tiff_to_content_blocks(buf: io.BytesIO) -> list[DataContentBlock]:
             png_b64 = base64.b64encode(png_buf.getvalue()).decode("ascii")
             blocks.append(create_image_block(base64=png_b64, mime_type="image/png"))
     return blocks
+
+
+def max_image_side(image_count: int) -> int:
+    """The longest side, in pixels, the model accepts for any image of a request.
+
+    Args:
+        image_count: How many images the request holds.
+    """
+    if image_count > MANY_IMAGES_THRESHOLD:
+        return MANY_IMAGES_MAX_SIDE_PX
+    return MAX_IMAGE_SIDE_PX
+
+
+# The Pillow format a downscaled image is saved in, by the type its block declares.
+_PIL_FORMATS = {
+    "image/png": "PNG",
+    "image/jpeg": "JPEG",
+    "image/gif": "GIF",
+    "image/webp": "WEBP",
+}
+_LOSSY_QUALITY = 90
+
+
+def downscale_image_base64(data: str, mime_type: str, max_side: int) -> str | None:
+    """Shrink a base64 image so neither side is longer than ``max_side`` pixels.
+
+    The aspect ratio is kept, and the EXIF orientation is applied first, since the
+    re-encoded image carries no EXIF. The image is saved in the format
+    ``mime_type`` names, so the block's type stays true.
+
+    Returns:
+        The downscaled image as base64, or ``None`` when the image already fits
+        or cannot be read; the provider then judges the original.
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(data))) as img:
+            if max(img.size) <= max_side:
+                return None
+            original_size = img.size
+            image_format = _PIL_FORMATS.get(base_mime_type(mime_type)) or img.format
+            resized = ImageOps.exif_transpose(img)
+            resized.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            if image_format == "JPEG" and resized.mode not in ("RGB", "L", "CMYK"):
+                resized = resized.convert("RGB")
+            out = io.BytesIO()
+            save_options = (
+                {"quality": _LOSSY_QUALITY} if image_format in ("JPEG", "WEBP") else {}
+            )
+            resized.save(out, format=image_format, **save_options)
+    except Exception as exc:
+        logger.warning(
+            "Could not downscale an image to %d px: %s: %s",
+            max_side,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    logger.info(
+        "Downscaled an image from %dx%d to %dx%d px, the model's limit for this "
+        "request",
+        *original_size,
+        *resized.size,
+    )
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def fit_images_to_request(blocks: list[DataContentBlock]) -> None:
+    """Downscale, in place, the image blocks one request sends to the model.
+
+    Claude rejects the whole request when one image is wider or taller than
+    :func:`max_image_side` allows for the number of images in it, so every image
+    block over that limit is shrunk to it. Smaller images are left untouched.
+    Other providers scale images down to well under these limits themselves, so
+    the limits apply whatever the model.
+
+    Args:
+        blocks: The request's content blocks; every image among them counts.
+    """
+    images = [
+        block
+        for block in blocks
+        if block.get("type") == "image" and isinstance(block.get("base64"), str)
+    ]
+    max_side = max_image_side(len(images))
+    for block in images:
+        image = cast(dict[str, Any], block)
+        resized = downscale_image_base64(
+            image["base64"], image.get("mime_type") or "", max_side
+        )
+        if resized is not None:
+            image["base64"] = resized
 
 
 async def download_file_base64(url: str, *, max_size: int = 0) -> str:

@@ -33,6 +33,7 @@ from .utils import (
     content_mime_type,
     decode_text,
     download_file_base64,
+    fit_images_to_request,
     is_image,
     is_pdf,
     is_text,
@@ -371,6 +372,7 @@ async def llm_call_with_files(
     for file_info in files:
         blocks = await build_file_content_blocks_for(file_info)
         content_blocks.extend(blocks)
+    fit_images_to_request(content_blocks)
 
     file_message = HumanMessage(content_blocks=content_blocks)
     all_messages = list(messages) + [file_message]

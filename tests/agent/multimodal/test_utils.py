@@ -8,7 +8,12 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from langchain_core.messages import HumanMessage, convert_to_openai_data_block
+from langchain_core.messages import (
+    DataContentBlock,
+    HumanMessage,
+    convert_to_openai_data_block,
+)
+from langchain_core.messages.content import create_file_block, create_image_block
 from PIL import Image
 from pytest_httpx import HTTPXMock
 from uipath.runtime.errors import UiPathErrorCategory
@@ -26,8 +31,10 @@ from uipath_langchain.agent.multimodal.utils import (
     decode_text,
     download_file_base64,
     encode_streamed_base64,
+    fit_images_to_request,
     is_text,
     is_unlabeled_text,
+    max_image_side,
     normalize_mime_type,
 )
 
@@ -1471,3 +1478,113 @@ class TestAttachmentTagsForPdfOnlyModels:
         payload = json.dumps(formatted)
         assert "uipath_" not in payload
         assert _ATTACHMENT_ID not in payload
+
+
+def _image_b64(
+    width: int, height: int, image_format: str = "PNG", mode: str = "RGB", **save: Any
+) -> str:
+    buf = io.BytesIO()
+    Image.new(mode, (width, height)).save(buf, format=image_format, **save)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _decoded(data: str) -> Image.Image:
+    return Image.open(io.BytesIO(base64.b64decode(data)))
+
+
+def _image(data: str, mime_type: str = "image/png") -> DataContentBlock:
+    return create_image_block(base64=data, mime_type=mime_type)
+
+
+class TestFitImagesToRequest:
+    """Claude rejects an image over 8000 px, or over 2000 px past 20 images (PC-5228)."""
+
+    @pytest.mark.parametrize(
+        "image_count, max_side", [(1, 8000), (20, 8000), (21, 2000), (100, 2000)]
+    )
+    def test_the_limit_drops_past_twenty_images(
+        self, image_count: int, max_side: int
+    ) -> None:
+        assert max_image_side(image_count) == max_side
+
+    def test_a_request_with_more_than_twenty_images_is_shrunk_to_2000_px(
+        self,
+    ) -> None:
+        large = _image_b64(3000, 2000)
+        small = _image_b64(1000, 800)
+        blocks = [_image(small) for _ in range(21)] + [_image(large)]
+
+        fit_images_to_request(blocks)
+
+        assert _decoded(blocks[-1]["base64"]).size == (2000, 1333)
+        assert all(block["base64"] == small for block in blocks[:-1])
+
+    def test_twenty_images_keep_their_size_up_to_8000_px(self) -> None:
+        large = _image_b64(3000, 2000)
+        blocks = [_image(large) for _ in range(20)]
+
+        fit_images_to_request(blocks)
+
+        assert all(block["base64"] == large for block in blocks)
+
+    def test_a_single_image_over_8000_px_is_shrunk_to_it(self) -> None:
+        blocks = [_image(_image_b64(9000, 90))]
+
+        fit_images_to_request(blocks)
+
+        resized = _decoded(blocks[0]["base64"])
+        assert resized.size == (8000, 80)
+        assert resized.format == "PNG"
+
+    def test_file_blocks_do_not_count_as_images(self) -> None:
+        large = _image_b64(3000, 2000)
+        pdf = create_file_block(base64=_b64(b"%PDF-1.4\n"), mime_type="application/pdf")
+        blocks = [_image(large) for _ in range(20)] + [pdf for _ in range(5)]
+
+        fit_images_to_request(blocks)
+
+        assert all(block["base64"] == large for block in blocks[:20])
+
+    def test_keeps_the_extras_of_a_shrunk_image(self) -> None:
+        block = create_image_block(
+            base64=_image_b64(9000, 90),
+            mime_type="image/png",
+            uipath_attachment_id=_ATTACHMENT_ID,
+        )
+
+        fit_images_to_request([block])
+
+        assert block["extras"] == {"uipath_attachment_id": _ATTACHMENT_ID}
+        assert block["mime_type"] == "image/png"
+
+    def test_an_image_is_saved_in_the_format_its_block_declares(self) -> None:
+        # A PNG with transparency labeled as JPEG comes back as a JPEG.
+        blocks = [_image(_image_b64(9000, 90, mode="RGBA"), "image/jpeg")]
+
+        fit_images_to_request(blocks)
+
+        resized = _decoded(blocks[0]["base64"])
+        assert resized.format == "JPEG"
+        assert resized.size == (8000, 80)
+
+    def test_the_exif_orientation_is_applied_before_shrinking(self) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6  # rotate 90° to display
+        blocks = [
+            _image(_image_b64(9000, 90, "JPEG", exif=exif.tobytes()), "image/jpeg")
+        ]
+
+        fit_images_to_request(blocks)
+
+        assert _decoded(blocks[0]["base64"]).size == (80, 8000)
+
+    def test_an_image_that_cannot_be_read_is_sent_unchanged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        unreadable = _b64(b"\x89PNG not really")
+        blocks = [_image(unreadable)]
+
+        fit_images_to_request(blocks)
+
+        assert blocks[0]["base64"] == unreadable
+        assert "Could not downscale an image" in caplog.text

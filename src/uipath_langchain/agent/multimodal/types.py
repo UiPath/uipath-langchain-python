@@ -4,6 +4,13 @@ from dataclasses import dataclass
 
 MAX_FILE_SIZE_BYTES: int = 30 * 1024 * 1024  # 30MB
 
+# Claude (directly, on Bedrock or on Vertex AI) rejects an image wider or taller
+# than 8000 px, and than 2000 px when the request holds more than 20 images.
+# Other providers scale large images down to well under these sizes themselves.
+MAX_IMAGE_SIDE_PX: int = 8000
+MANY_IMAGES_MAX_SIDE_PX: int = 2000
+MANY_IMAGES_THRESHOLD: int = 20
+
 IMAGE_MIME_TYPES: set[str] = {
     "image/png",
     "image/jpeg",

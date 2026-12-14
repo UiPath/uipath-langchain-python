@@ -19,6 +19,7 @@ from langchain_core.messages.content import (
 from langchain_core.messages.tool import tool_call
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 from pytest_httpx import HTTPXMock
 from uipath.agent.models.agent import (
@@ -2209,6 +2210,44 @@ class TestSentTypeInTracesAndErrors:
                 "id-r-masked"
             )
         }
+
+
+class TestManyImagesFitTheModelLimits:
+    """22 photos in one call: Claude rejects any over 2000 px (PC-5228)."""
+
+    async def test_every_image_of_a_many_image_call_is_shrunk_to_2000_px(
+        self,
+    ) -> None:
+        buf = io.BytesIO()
+        Image.new("RGB", (4032, 3024)).save(buf, format="JPEG")
+        photo = base64.b64encode(buf.getvalue()).decode()
+        files = [
+            FileInfo(
+                url=f"https://blob/{i}.jpg",
+                name=f"receipt-{i}.jpg",
+                mime_type="image/jpeg",
+                attachment_id=f"id-{i}",
+            )
+            for i in range(22)
+        ]
+        with patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            AsyncMock(return_value=photo),
+        ):
+            message = await add_files_to_message(HumanMessage(content="t"), files)
+
+        images = [
+            part
+            for part in message.content
+            if isinstance(part, dict) and part.get("type") == "image"
+        ]
+        assert len(images) == 22
+        for i, part in enumerate(images):
+            image = Image.open(io.BytesIO(base64.b64decode(part["base64"])))
+            assert image.size == (2000, 1500)
+            assert image.format == "JPEG"
+            assert part["mime_type"] == "image/jpeg"
+            assert part["extras"]["uipath_sent_attachment_id"] == f"id-{i}"
 
 
 class TestAnalyzeFileToolPassesAttachmentsViaConfig:

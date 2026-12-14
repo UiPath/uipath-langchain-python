@@ -54,6 +54,7 @@ from uipath_langchain.agent.multimodal import (
     accepts_only_pdf_documents,
     build_file_content_blocks_for,
     file_part_filename,
+    fit_images_to_request,
     is_pdf,
     normalize_mime_type,
 )
@@ -682,7 +683,9 @@ async def add_files_to_message(
             name (see :func:`build_file_content_blocks_for`).
 
     Returns:
-        New message of the same type with file content blocks appended. An image
+        New message of the same type with file content blocks appended. Images
+        larger than the model accepts in one request with this many images are
+        downscaled (see :func:`fit_images_to_request`). An image
         part names, in its extras, the Orchestrator attachment its bytes came from.
         Each file's ``sent_mime_type`` is set to the type it is sent as.
     """
@@ -714,6 +717,7 @@ async def add_files_to_message(
                     extras = cast(dict[str, Any], block).setdefault("extras", {})
                     extras[_SENT_ATTACHMENT_ID_EXTRA] = sent_id
         file_content_blocks.extend(blocks)
+    fit_images_to_request(file_content_blocks)
     return append_content_blocks_to_message(
         message, cast(list[ContentBlock], file_content_blocks)
     )

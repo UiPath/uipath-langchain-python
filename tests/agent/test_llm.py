@@ -468,6 +468,15 @@ def test_400_with_too_many_images_maps_to_user_file_error():
         ),
         (
             {
+                "message": "messages.0.content.16.image.source.base64.data: At "
+                "least one of the image dimensions exceed max allowed size: "
+                "8000 pixels"
+            },
+            "An image sent to the model is too large",
+            "width and height",
+        ),
+        (
+            {
                 "message": "The maximum document size is 4.5 MB. Reduce the size "
                 "of your document and retry your request."
             },
