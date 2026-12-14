@@ -259,6 +259,130 @@ def test_429_prefers_the_gateway_detail_over_the_canned_text():
 
 
 # --------------------------------------------------------------------------
+# 2xx: a success the client could not read as a completion
+# --------------------------------------------------------------------------
+#
+# PC-5352 / SRE-689092: a tenant's BYO OpenAI-compatible endpoint, behind an
+# Integration Service connection, answered 43 of 506 calls with HTTP 200 and one
+# fixed-size body that is not a completion. The client fails to parse it, finds
+# the 200 response on the exception and builds UiPathAPIError(200), which used
+# to surface as HTTP_ERROR "LLM provider returned HTTP 200" / "OK" (Unknown).
+
+_BYO_HEADER = "X-UiPath-LlmGateway-IsByoExecution"
+_EDGE_PAGE = "<!doctype html><title>Sign in</title><p>jane.doe@example.com</p>"
+
+
+def _success_response(
+    text: str,
+    *,
+    status_code: int = 200,
+    byo: str | None = "true",
+    content_type: str = "text/html",
+) -> httpx.Response:
+    headers = {"content-type": content_type}
+    if byo is not None:
+        headers[_BYO_HEADER] = byo
+    return httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "http://gateway/"),
+        text=text,
+        headers=headers,
+    )
+
+
+def _success_error(text: str = _EDGE_PAGE, **kwargs: object) -> UiPathAPIError:
+    return UiPathAPIError.from_response(_success_response(text, **kwargs))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("status_code", [200, 201, 204])
+@pytest.mark.parametrize("byo", ["true", "True", " TRUE "])
+def test_unreadable_success_from_a_byo_endpoint_is_a_deployment_error(
+    status_code: int, byo: str
+):
+    info = _raise(_success_error(status_code=status_code, byo=byo)).error_info
+
+    assert info.status == status_code
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_INVALID_RESPONSE.value)
+    assert info.title == (
+        "The model endpoint returned a response that is not a model completion"
+    )
+    assert "bring-your-own-model endpoint" in info.detail
+    assert "connection configured for this model" in info.detail
+
+
+@pytest.mark.parametrize("byo", [None, "false", "", "yes"])
+def test_unreadable_success_from_a_managed_model_stays_a_system_error(
+    byo: str | None,
+):
+    """Not marked BYO, it is a platform fault, which the alert must still see."""
+    info = _raise(_success_error(byo=byo)).error_info
+
+    assert info.status == 200
+    assert info.category == UiPathErrorCategory.SYSTEM
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_INVALID_RESPONSE.value)
+    assert info.title == "The model returned a response that is not a model completion"
+    assert info.detail != "OK"
+
+
+@pytest.mark.parametrize(
+    "err_factory",
+    [
+        pytest.param(lambda: _success_error(), id="html-page"),
+        pytest.param(
+            lambda: _success_error(
+                '{"detail": "jane.doe@example.com", "title": "Sign in"}',
+                content_type="application/json",
+            ),
+            id="json-with-detail",
+        ),
+        pytest.param(
+            lambda: _success_error(
+                '{"detail": "jane.doe@example.com"}',
+                byo=None,
+                content_type="application/json",
+            ),
+            id="managed-json-with-detail",
+        ),
+    ],
+)
+def test_unreadable_success_body_is_never_quoted(err_factory):
+    """A 2xx body is whatever answered instead of the model, never gateway text."""
+    info = _raise(err_factory()).error_info
+
+    assert "jane.doe" not in info.detail
+    assert "Sign in" not in info.title
+
+
+def test_byo_header_does_not_change_an_error_status():
+    err = UiPathAPIError.from_response(
+        _success_response("Internal Server Error", status_code=500)
+    )
+    info = _raise(err).error_info
+
+    assert info.category == UiPathErrorCategory.SYSTEM
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
+    assert info.title == "LLM provider returned HTTP 500"
+
+
+def test_unparsable_byo_completion_from_the_chat_model_is_a_deployment_error():
+    """The path of SRE-689092 end to end: langchain-openai fails to parse the 200
+    and attaches the response to the exception; the call error mapping reads it."""
+    from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
+
+    parse_failure = ValueError("Expecting value: line 1 column 1 (char 0)")
+    parse_failure.response = _success_response(_EDGE_PAGE)  # type: ignore[attr-defined]
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        raise_for_llm_call_error(parse_failure)
+    info = exc_info.value.error_info
+
+    assert info.status == 200
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_INVALID_RESPONSE.value)
+
+
+# --------------------------------------------------------------------------
 # 400: User, with a canned detail instead of the reason phrase
 # --------------------------------------------------------------------------
 
