@@ -107,25 +107,22 @@ def connector(monkeypatch: pytest.MonkeyPatch) -> tuple[BaseTool, AsyncMock]:
     return tool, activity
 
 
-@pytest.fixture(params=[_END, _RAISE])
-def control_name(request: pytest.FixtureRequest) -> str:
-    return str(request.param)
-
-
-@pytest.fixture(params=[True, False], ids=["control-first", "connector-first"])
-def batch(
-    request: pytest.FixtureRequest, control_name: str
-) -> list[tuple[str, dict[str, Any]]]:
-    control_args = (
-        {"summary": "Premature output"}
-        if control_name == _END
-        else {"message": "Premature error"}
-    )
-    calls = [
-        (control_name, control_args),
-        (_CONNECTOR, {"query": "invoices", "mode": "model"}),
+@pytest.fixture(
+    params=[
+        pytest.param((_END, _CONNECTOR), id="end_execution-control-first"),
+        pytest.param((_CONNECTOR, _END), id="end_execution-connector-first"),
+        pytest.param((_RAISE, _CONNECTOR), id="raise_error-control-first"),
+        pytest.param((_CONNECTOR, _RAISE), id="raise_error-connector-first"),
+        pytest.param((_CONNECTOR, _END, _RAISE), id="both-controls"),
     ]
-    return calls if request.param else calls[::-1]
+)
+def batch(request: pytest.FixtureRequest) -> list[tuple[str, dict[str, Any]]]:
+    args = {
+        _END: {"summary": "Premature output"},
+        _RAISE: {"message": "Premature error"},
+        _CONNECTOR: {"query": "invoices", "mode": "model"},
+    }
+    return [(name, args[name]) for name in request.param]
 
 
 def _vertex_reply(parts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -156,7 +153,6 @@ async def test_gemini_replays_signed_batch(
     monkeypatch: pytest.MonkeyPatch,
     httpx_mock: HTTPXMock,
     gemini: BaseChatModel,
-    control_name: str,
     batch: list[tuple[str, dict[str, Any]]],
     connector: tuple[BaseTool, AsyncMock],
 ) -> None:
@@ -211,11 +207,11 @@ async def test_gemini_replays_signed_batch(
         if "functionResponse" in part
     ]
     assert [response["name"] for response in responses] == [name for name, _ in batch]
-    responses_by_name = {
-        response["name"]: response["response"] for response in responses
-    }
-    assert "Deferred:" in json.dumps(responses_by_name[control_name])
-    assert responses_by_name[_CONNECTOR] == _RESULT
+    for response in responses:
+        if response["name"] == _CONNECTOR:
+            assert response["response"] == _RESULT
+        else:
+            assert response["response"]["output"].startswith("Deferred:")
     activity.assert_awaited_once()
     assert activity.await_args is not None
     assert activity.await_args.kwargs["activity_input"] == {
@@ -345,8 +341,9 @@ async def test_gpt_and_claude_replay_matching_results(
     provider: str,
 ) -> None:
     tool, activity = connector
-    # Unsigned raise_error batches still filter out the premature error.
-    call_ids = [f"call_{name}" for name, _ in batch if name != _RAISE]
+    # Unsigned batches only defer raise_error when end_execution is also present.
+    names = [name for name, _ in batch]
+    call_ids = [f"call_{name}" for name in names if name != _RAISE or _END in names]
     final = [(_END, {"summary": "Final output"})]
     model: BaseChatModel
     if provider == "gpt":
@@ -408,18 +405,26 @@ async def test_gpt_and_claude_replay_matching_results(
     messages = json.loads(requests[1].content)["messages"]
     if provider == "gpt":
         assert [call["id"] for call in messages[1]["tool_calls"]] == call_ids
-        assert [
-            msg["tool_call_id"] for msg in messages if msg["role"] == "tool"
-        ] == call_ids
+        response_pairs = [
+            (msg["tool_call_id"], msg["content"])
+            for msg in messages
+            if msg["role"] == "tool"
+        ]
     else:
         assert [
             part["id"] for part in messages[1]["content"] if part["type"] == "tool_use"
         ] == call_ids
-        assert [
-            part["tool_use_id"]
+        response_pairs = [
+            (part["tool_use_id"], part["content"])
             for part in messages[2]["content"]
             if part["type"] == "tool_result"
-        ] == call_ids
+        ]
+    assert [call_id for call_id, _ in response_pairs] == call_ids
+    for call_id, content in response_pairs:
+        if call_id == f"call_{_CONNECTOR}":
+            assert json.loads(content) == _RESULT
+        else:
+            assert content.startswith("Deferred:")
     activity.assert_awaited_once()
     assert result == {"summary": "Final output"}
 
