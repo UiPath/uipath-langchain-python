@@ -429,6 +429,39 @@ def test_fixed_parameter_checks_nested_schema_type(
     assert _coerce_static_parameter(parameter, schema).value == expected
 
 
+@pytest.mark.parametrize(
+    "field, expected",
+    [
+        ({"oneOf": [{"$ref": "#/$defs/Flag"}, {"type": "null"}]}, True),
+        ({"anyOf": [{"$ref": "#/$defs/Alias"}]}, True),
+        ({"anyOf": [{"$ref": "#/$defs/Loop"}]}, "true"),
+        ({"anyOf": [{"$ref": "#/$defs/Missing"}]}, "true"),
+        ({"anyOf": [{"$ref": "https://example.com/flag"}]}, "true"),
+    ],
+)
+def test_fixed_parameter_follows_union_references(
+    field: dict[str, object], expected: bool | str
+) -> None:
+    parameter = AgentIntegrationToolParameter(
+        name="flag",
+        type="boolean",
+        value="true",
+        field_location="body",
+        field_variant="static",
+    )
+    schema = {
+        "type": "object",
+        "properties": {"flag": field},
+        "$defs": {
+            "Flag": {"type": "boolean", "const": True},
+            "Alias": {"$ref": "#/$defs/Flag"},
+            "Loop": {"$ref": "#/$defs/Loop"},
+        },
+    }
+
+    assert _coerce_static_parameter(parameter, schema).value == expected
+
+
 class TestConvertIntegrationParametersToArgumentProperties:
     """Test cases for convert_integration_parameters_to_argument_properties function."""
 
@@ -1197,6 +1230,51 @@ class TestCreateIntegrationToolWithArgumentProperties:
         assert activity_input["includeSalutation"] is True
         assert json.dumps(activity_input) == '{"includeSalutation": true}'
         assert resource.model_dump() == original_resource
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_fixed_text_reaches_activity_through_referenced_union(
+        self, mock_uipath_cls, resource_factory
+    ) -> None:
+        resource = resource_factory(
+            name="Generate Email",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "includeSalutation": {
+                        "oneOf": [{"$ref": "#/$defs/Flag"}, {"type": "null"}]
+                    }
+                },
+                "$defs": {"Flag": {"type": "boolean", "const": True}},
+            },
+            parameters=[
+                AgentIntegrationToolParameter(
+                    name="includeSalutation",
+                    type="boolean",
+                    value="true",
+                    field_location="body",
+                    field_variant="static",
+                )
+            ],
+        )
+        invoke_activity = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+        tool = create_integration_tool(resource)
+
+        resolution = StaticArgsResolution({})
+        resolution.pin([tool])
+        call: ToolCall = {
+            "name": tool.name,
+            "args": {},
+            "id": "call",
+            "type": "tool_call",
+        }
+        resolution.apply_to_response([call])
+        await tool.ainvoke(call)
+
+        invoke_activity.assert_awaited_once()
+        assert invoke_activity.await_args is not None
+        activity_input = invoke_activity.await_args.kwargs["activity_input"]
+        assert json.dumps(activity_input) == '{"includeSalutation": true}'
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize(

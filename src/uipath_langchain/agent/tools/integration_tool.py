@@ -38,6 +38,7 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
 from .schema_editing import (
     SchemaNavigationError,
     _navigate_schema_inlining_refs,
+    _resolve_definition,
     handle_enum,
 )
 from .structured_tool_with_argument_properties import (
@@ -70,14 +71,24 @@ def _field_declares_type(schema: dict[str, Any], name: str, expected: str) -> bo
     except SchemaNavigationError:
         return False
 
-    def matches(node: dict[str, Any]) -> bool:
+    def matches(node: dict[str, Any], seen: frozenset[str] = frozenset()) -> bool:
         declared = node.get("type")
         if isinstance(declared, list):
             return expected in declared
         if declared is not None:
             return declared == expected
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            # Union branches may point at a definition; follow it once.
+            if ref in seen:
+                return False
+            try:
+                target = _resolve_definition(schema, ref)
+            except ValueError:
+                return False
+            return matches(target, seen | {ref})
         return any(
-            matches(branch)
+            matches(branch, seen)
             for keyword in ("anyOf", "oneOf")
             for branch in node.get(keyword, [])
             if isinstance(branch, dict)
