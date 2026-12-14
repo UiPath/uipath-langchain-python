@@ -3,7 +3,7 @@ import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, AsyncGenerator
 
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from mcp.client.extension import UnexpectedClaimedResult
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
@@ -52,6 +52,16 @@ _IDENTITY_SEPARATOR = "\x00"
 _SCAFFOLDING_LENGTH = 10
 # What a shortened resource keeps, enough to tell two servers apart by eye.
 _MIN_RESOURCE_LENGTH = 8
+# The messages of the plain RuntimeError the MCP SDK raises from
+# ClientSession.validate_tool_result when a tool's result does not satisfy the
+# tool's own declared outputSchema. ``{name}`` is the tool name the call used.
+_OUTPUT_SCHEMA_ERROR_PREFIXES = (
+    "Invalid structured content returned by tool {name}: ",
+    "Tool {name} has an output schema but did not return structured content",
+    "Invalid schema for tool {name}: ",
+)
+# The SDK message embeds the whole outputSchema (kilobytes); the model gets a cut.
+_MAX_OUTPUT_SCHEMA_ERROR_DETAIL = 500
 
 
 def mcp_tool_identity(resource_name: str, tool_name: str) -> str:
@@ -363,6 +373,9 @@ async def create_mcp_tools(
                 mcp_tool, mcpClient, refresh_schema_before_call, tool_holder
             ),
             output_type=Any,
+            # A ToolException from tool_fn (a result that breaks the tool's
+            # output schema) goes back to the model as an error ToolMessage.
+            handle_tool_error=True,
             metadata={
                 "tool_type": "mcp",
                 "display_name": mcp_tool.name,
@@ -403,6 +416,48 @@ def _map_mcp_error(
         detail=detail,
         category=UiPathErrorCategory.SYSTEM,
         should_wrap=False,
+    )
+
+
+def _output_schema_violation(
+    error: RuntimeError, tool_name: str, server_slug: str
+) -> ToolException | None:
+    """Turn the SDK's output-schema check failure into an error for the model.
+
+    The MCP SDK validates a successful tool result against the tool's declared
+    ``outputSchema`` and raises a plain ``RuntimeError`` when it does not fit.
+    The call itself succeeded: the server broke its own contract, and the model
+    can still try other arguments or carry on without this result, so the
+    error goes back to it as a tool error instead of ending the run. Any other
+    ``RuntimeError`` is not this check's and yields ``None``.
+    """
+    message = str(error)
+    if not any(
+        message.startswith(prefix.format(name=tool_name))
+        for prefix in _OUTPUT_SCHEMA_ERROR_PREFIXES
+    ):
+        return None
+
+    logger.warning(
+        f"MCP server '{server_slug}' returned a result for tool '{tool_name}' "
+        f"that breaks its output schema: {message}"
+    )
+    # A jsonschema ValidationError names the offending value and where it sits;
+    # its str() appends the whole schema, which the model has no use for.
+    cause = error.__cause__
+    reason = getattr(cause, "message", None)
+    path = getattr(cause, "json_path", None)
+    if isinstance(reason, str) and isinstance(path, str):
+        detail = f"{reason} (at {path})"
+    else:
+        detail = message.split("\n", 1)[0]
+    if len(detail) > _MAX_OUTPUT_SCHEMA_ERROR_DETAIL:
+        detail = detail[:_MAX_OUTPUT_SCHEMA_ERROR_DETAIL] + "..."
+    return ToolException(
+        f"MCP server '{server_slug}' returned a result for tool '{tool_name}' "
+        f"that does not match the tool's declared output schema, so the result "
+        f"cannot be used: {detail}. Calling the tool again with the same "
+        "arguments will fail the same way."
     )
 
 
@@ -541,6 +596,10 @@ def build_mcp_tool(
         If a session disconnect error occurs (e.g., 404 or session terminated),
         the tool will retry once by re-initializing the session.
 
+        A result the MCP SDK rejects against the tool's declared output schema
+        raises a ``ToolException``, which the tool returns to the model as an
+        error (``handle_tool_error``) instead of ending the run.
+
         A call the server turns into a long task may suspend the run until the
         Orchestrator job behind it ends (``mcp_task_suspension.py``). That
         happens only in this tool's own node: reached any other way, the task
@@ -564,6 +623,13 @@ def build_mcp_tool(
                 )
             except MCPError as e:
                 raise _map_mcp_error(e, mcp_tool.name, mcpClient.server_slug) from e
+            except RuntimeError as e:
+                violation = _output_schema_violation(
+                    e, mcp_tool.name, mcpClient.server_slug
+                )
+                if violation is None:
+                    raise
+                raise violation from e
             if isinstance(outcome, str):
                 return outcome
             logger.info(f"Tool call successful for {mcp_tool.name}")
@@ -577,6 +643,13 @@ def build_mcp_tool(
             result = await mcpClient.call_tool(mcp_tool.name, arguments=kwargs)
         except MCPError as e:
             raise _map_mcp_error(e, mcp_tool.name, mcpClient.server_slug) from e
+        except RuntimeError as e:
+            violation = _output_schema_violation(
+                e, mcp_tool.name, mcpClient.server_slug
+            )
+            if violation is None:
+                raise
+            raise violation from e
         logger.info(f"Tool call successful for {mcp_tool.name}")
         return _normalize_tool_result(result)
 
