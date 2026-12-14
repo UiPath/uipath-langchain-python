@@ -7,8 +7,10 @@ from langchain_core.messages import AIMessage, ToolMessage
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.core.feature_flags import FeatureFlags
 from uipath.platform.entities import DataFabricEntityItem
+from uipath.runtime.errors import UiPathErrorCategory
 
 import uipath_langchain.agent.tools as agent_tools
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.tools.base_uipath_structured_tool import (
     BaseUiPathStructuredTool,
 )
@@ -276,3 +278,84 @@ async def test_entity_resolution_uses_v3_when_v3_flag_enabled():
 
     sdk.entities.resolve_entity_set_v3_async.assert_awaited_once_with([entity])
     sdk.entities.resolve_entity_set_async.assert_not_called()
+
+
+def _sdk_resolving_no_entity() -> MagicMock:
+    """A UiPath SDK mock whose resolvers skipped every entity (e.g. all 204)."""
+    resolution = SimpleNamespace(entities=[], entities_service=MagicMock())
+    sdk = MagicMock()
+    sdk.entities.resolve_entity_set_async = AsyncMock(return_value=resolution)
+    sdk.entities.resolve_entity_set_v3_async = AsyncMock(return_value=resolution)
+    return sdk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("v3_api", [False, True])
+async def test_no_resolved_entity_raises_deployment_error(v3_api: bool):
+    """Every bound entity skipped: a Deployment error naming them, not Unknown."""
+    entity = _entity()
+    sdk = _sdk_resolving_no_entity()
+    handler = DataFabricTextQueryHandler(entity_set=[entity], llm=MagicMock())
+
+    FeatureFlags.configure_flags({ENTITY_V3_API_FF: v3_api})
+    try:
+        with (
+            patch("uipath.platform.UiPath", return_value=sdk),
+            patch(
+                "uipath_langchain.agent.tools.datafabric_tool.datafabric_subgraph.DataFabricGraph.create",
+            ) as create_graph,
+            pytest.raises(AgentRuntimeError) as exc_info,
+        ):
+            await handler("how many rows?")
+    finally:
+        FeatureFlags.reset_flags()
+
+    error = exc_info.value.error_info
+    assert error.category == UiPathErrorCategory.DEPLOYMENT
+    assert error.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.DATAFABRIC_ENTITIES_UNAVAILABLE
+    )
+    assert "No Data Fabric entity schemas could be fetched" in error.detail
+    assert "'agentTest'" in error.detail
+    assert "379fec63-62b1-41ec-b2fc-718f8f7dda3c" in error.detail
+    assert not error.detail.startswith("An unexpected error occurred")
+    create_graph.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_empty_entity_set_raises_deployment_error():
+    """A tool bound to no entity fails as configuration, not as Unknown."""
+    sdk = _sdk_resolving_no_entity()
+    handler = DataFabricTextQueryHandler(entity_set=[], llm=MagicMock())
+
+    FeatureFlags.configure_flags({ENTITY_V3_API_FF: False})
+    try:
+        with (
+            patch("uipath.platform.UiPath", return_value=sdk),
+            pytest.raises(AgentRuntimeError) as exc_info,
+        ):
+            await handler._ensure_datafabric_graph()
+    finally:
+        FeatureFlags.reset_flags()
+
+    assert exc_info.value.error_info.category == UiPathErrorCategory.DEPLOYMENT
+    assert "The context binds no entity." in exc_info.value.error_info.detail
+
+
+@pytest.mark.asyncio
+async def test_no_resolved_entity_is_retried_on_next_call():
+    """A failed resolution is not cached: the next call resolves again."""
+    entity = _entity()
+    sdk = _sdk_resolving_no_entity()
+    handler = DataFabricTextQueryHandler(entity_set=[entity], llm=MagicMock())
+
+    FeatureFlags.configure_flags({ENTITY_V3_API_FF: False})
+    try:
+        with patch("uipath.platform.UiPath", return_value=sdk):
+            for _ in range(2):
+                with pytest.raises(AgentRuntimeError):
+                    await handler._ensure_datafabric_graph()
+    finally:
+        FeatureFlags.reset_flags()
+
+    assert sdk.entities.resolve_entity_set_async.await_count == 2
