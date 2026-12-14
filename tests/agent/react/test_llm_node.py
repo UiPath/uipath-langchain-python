@@ -20,6 +20,7 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.content import create_text_block, create_tool_call
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import AzureChatOpenAI
 from pydantic import BaseModel
 from uipath.agent.models.agent import AgentToolArgumentArgumentProperties
@@ -41,6 +42,7 @@ from uipath_langchain.agent.react.llm_node import (
     ForcedToolChoiceLLMNode,
     create_llm_node,
 )
+from uipath_langchain.agent.react.router import create_route_agent
 from uipath_langchain.agent.react.tools import create_flow_control_tools
 from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
@@ -1454,3 +1456,170 @@ class TestLLMNodeArgumentBindings:
 
         assert host(await first) == "a.example.com"
         assert host(second) == "b.example.com"
+
+
+class _StubChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+
+
+class TestEmptyResponseIsAskedAgain:
+    """A response with no content and no tool calls is asked for once more (PC-5490).
+
+    Managed Vertex gemini-3.1-pro-preview occasionally answers a well-formed request
+    with an empty 200 (finishReason STOP); without a second ask, route_agent fails
+    the run with ROUTING_ERROR on that one answer.
+    """
+
+    @staticmethod
+    def _empty(content: Any = "") -> AIMessage:
+        return AIMessage(content=content, response_metadata={"finish_reason": "STOP"})
+
+    @staticmethod
+    def _search_call() -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[create_tool_call(name="search", args={"q": "x"}, id="c1")],
+            response_metadata={"finish_reason": "STOP"},
+        )
+
+    @staticmethod
+    def _gemini(*responses: BaseMessage) -> Any:
+        model: Any = _StubChatGoogleGenerativeAI.model_construct(
+            model="gemini-3.1-pro-preview"
+        )
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(side_effect=list(responses))
+        return model
+
+    @staticmethod
+    def _tools() -> list[BaseTool]:
+        search = StructuredTool(
+            name="search",
+            description="search",
+            args_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+            func=lambda **_: None,
+        )
+        return [search, *create_flow_control_tools(_Output)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty_content", ["", []])
+    async def test_empty_answer_is_asked_again_with_the_same_call(
+        self, empty_content: Any
+    ) -> None:
+        model = self._gemini(self._empty(empty_content), self._search_call())
+        state = AgentGraphState(messages=[HumanMessage("q")])
+
+        result = await create_llm_node(model, self._tools())(state)
+
+        assert model.ainvoke.await_count == 2
+        first, second = model.ainvoke.await_args_list
+        assert first.args[0] == second.args[0]
+        first_binding, second_binding = model.bind_tools.call_args_list
+        assert first_binding == second_binding
+        assert second_binding.kwargs["tool_config"] == {
+            "function_calling_config": {"mode": "ANY"}
+        }
+        [response] = result["messages"]
+        assert [tc["name"] for tc in response.tool_calls] == ["search"]
+
+    @pytest.mark.asyncio
+    async def test_second_empty_answer_still_fails_the_run(self) -> None:
+        model = self._gemini(self._empty(), self._empty())
+        state = AgentGraphState(messages=[HumanMessage("q")])
+
+        result = await create_llm_node(model, self._tools())(state)
+
+        assert model.ainvoke.await_count == 2
+        [response] = result["messages"]
+        assert not response.content and not response.tool_calls
+        route_agent = create_route_agent()
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            route_agent(AgentGraphState(messages=[*state.messages, response]))
+        info = exc_info.value.error_info
+        assert info.code.endswith(AgentRuntimeErrorCode.ROUTING_ERROR.value)
+        assert "also when asked again" in info.detail
+
+    @pytest.mark.asyncio
+    async def test_second_ask_does_not_count_against_llm_messages_limit(
+        self,
+    ) -> None:
+        model = self._gemini(self._empty(), self._search_call())
+        node = create_llm_node(model, self._tools(), llm_messages_limit=1)
+
+        result = await node(AgentGraphState(messages=[HumanMessage("q")]))
+
+        assert model.ainvoke.await_count == 2
+        assert result["messages"][0].tool_calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            AIMessage(content="Thinking it over."),
+            AIMessage(
+                content="",
+                tool_calls=[create_tool_call(name="search", args={}, id="c1")],
+            ),
+        ],
+    )
+    async def test_answer_with_content_or_tool_calls_is_not_asked_again(
+        self, answer: AIMessage
+    ) -> None:
+        model = self._gemini(answer)
+
+        await create_llm_node(model, self._tools())(
+            AgentGraphState(messages=[HumanMessage("q")])
+        )
+
+        assert model.ainvoke.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_empty_answer_is_logged_with_its_metadata(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        model = self._gemini(self._empty(), self._search_call())
+
+        with caplog.at_level("WARNING", logger="uipath_langchain.agent.react"):
+            await create_llm_node(model, self._tools())(
+                AgentGraphState(messages=[HumanMessage("q")])
+            )
+
+        [record] = [r for r in caplog.records if "asking again" in r.getMessage()]
+        assert "STOP" in record.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_auto_tool_choice_node_asks_again(self) -> None:
+        end = AIMessage(
+            content=[],
+            tool_calls=[
+                create_tool_call(
+                    name=END_EXECUTION_TOOL.name, args={"answer": "Lisbon"}, id="t1"
+                )
+            ],
+            response_metadata={"stop_reason": "tool_use"},
+        )
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.model_details = _REJECTS_FORCING
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(
+            side_effect=[AIMessage(content=[], response_metadata={}), end]
+        )
+        node = create_llm_node(model, self._tools())
+        assert isinstance(node, AutoToolChoiceLLMNode)
+
+        result = await node(AgentGraphState(messages=[HumanMessage("q")]))
+
+        assert model.ainvoke.await_count == 2
+        assert result["messages"][0].tool_calls[0]["args"] == {"answer": "Lisbon"}
+
+    @pytest.mark.asyncio
+    async def test_conversational_node_asks_again(self) -> None:
+        model = self._gemini(self._empty(), AIMessage(content="Hello!"))
+        node = create_llm_node(model, self._tools(), is_conversational=True)
+        assert isinstance(node, ConversationalLLMNode)
+
+        result = await node(AgentGraphState(messages=[HumanMessage("hi")]))
+
+        assert model.ainvoke.await_count == 2
+        assert result["messages"][0].content == "Hello!"

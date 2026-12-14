@@ -1,5 +1,6 @@
 """LLM node for ReAct Agent graph."""
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Container
 from typing import Generic, Literal, NamedTuple, Sequence, TypeVar
@@ -44,6 +45,20 @@ from .no_forced_tool_choice import (
 )
 from .types import FLOW_CONTROL_TOOLS, AgentGraphState
 from .utils import count_consecutive_tool_less_turns
+
+logger = logging.getLogger(__name__)
+
+
+def _is_empty_response(response: AIMessage) -> bool:
+    """Whether the model answered with neither content nor tool calls.
+
+    Args:
+        response: The model's response.
+
+    Returns:
+        True when the response has no content and no tool calls.
+    """
+    return not response.tool_calls and not response.content
 
 
 def filter_control_flow_tool_calls(
@@ -197,8 +212,24 @@ class LLMNode(ABC, Generic[StateT]):
     async def get_response(
         self, messages: list[AnyMessage], tools: Sequence[BaseTool]
     ) -> AIMessage:
-        """The model's response for this turn."""
-        return await self._invoke_model(self.prepare_call(messages), tools)
+        """The model's response for this turn.
+
+        A response with no content and no tool calls is asked for once more with the
+        same call: models such as Vertex Gemini occasionally answer a well-formed
+        request with an empty 200. The second call belongs to the same turn, so it
+        doesn't count against llm_messages_limit. A second empty response is
+        returned as is, and the router fails the run on it.
+        """
+        call = self.prepare_call(messages)
+        response = await self._invoke_model(call, tools)
+        if _is_empty_response(response):
+            logger.warning(
+                "The model returned no content and no tool calls; asking again. "
+                "Response metadata: %s",
+                response.response_metadata,
+            )
+            response = await self._invoke_model(call, tools)
+        return response
 
     async def _invoke_model(
         self, call: LLMCall, tools: Sequence[BaseTool]
