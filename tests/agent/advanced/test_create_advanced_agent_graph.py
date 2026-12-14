@@ -357,6 +357,50 @@ async def test_transform_input_passes_alias_keyed_args_to_message_builder() -> N
     assert out["messages"][0].content == "schema:invoice"
 
 
+@pytest.mark.asyncio
+async def test_transform_input_reports_a_non_uuid_input_attachment_as_user() -> None:
+    """A caller's non-UUID attachment id is the caller's error, not a tool's."""
+    from uipath.runtime.errors import UiPathErrorCategory
+
+    from uipath_langchain.agent.exceptions import (
+        AgentRuntimeError,
+        AgentRuntimeErrorCode,
+    )
+    from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
+        create_model as create_model_from_schema,
+    )
+    from uipath_langchain.agent.tools.internal_tools.schema_utils import (
+        JOB_ATTACHMENT_DEFINITION,
+    )
+
+    input_model = create_model_from_schema(
+        {
+            "type": "object",
+            "properties": {"invoice": {"$ref": "#/definitions/job-attachment"}},
+            "definitions": {"job-attachment": JOB_ATTACHMENT_DEFINITION},
+        }
+    )
+    graph = _build(input_schema=input_model)
+    state_cls = create_state_with_input(input_model)
+    state = state_cls(
+        invoice={
+            "ID": "evaluationFiles/invoice.pdf",
+            "FullName": "invoice.pdf",
+            "MimeType": "application/pdf",
+        }
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        await graph.nodes["transform_input"].runnable.ainvoke(state)
+
+    error_info = exc_info.value.error_info
+    assert error_info.category == UiPathErrorCategory.USER
+    assert error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.INVALID_ATTACHMENT_ID
+    )
+    assert "The agent input has a job attachment" in error_info.detail
+
+
 def test_transform_output_validates_structured_response() -> None:
     """transform_output coerces the agent's structured_response into the output schema."""
     graph = _build()

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from uipath.platform.attachments import Attachment
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.job_attachments import JobAttachmentSource
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -705,6 +706,120 @@ class TestGetJobAttachments:
         assert result[0].full_name == "file1.pdf"
         assert str(result[1].id) == uuid2
         assert result[1].full_name == "file2.docx"
+
+
+class TestGetJobAttachmentsFromAgentInput:
+    """An invalid attachment in the agent input is reported as the caller's."""
+
+    @staticmethod
+    def _schema(required: list[str]) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "invoice": {"$ref": "#/definitions/job-attachment"},
+            },
+            "definitions": {
+                "job-attachment": {
+                    "type": "object",
+                    "properties": {
+                        "ID": {"type": "string"},
+                        "FullName": {"type": "string"},
+                        "MimeType": {"type": "string"},
+                    },
+                    "required": required,
+                }
+            },
+        }
+
+    SCHEMA = _schema(["ID"])
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            "/attachments/0f0e7c1a-5b8e-4a35-9d8b-0b6f2c6f1d10/"
+            "3c2b1a09-8f7e-4d6c-b5a4-938271605f4e.pdf",
+            "evaluationFiles/invoice.pdf",
+            "",
+        ],
+    )
+    def test_non_uuid_id_in_agent_input_is_a_user_error(self, bad_id: str):
+        model = create_model(self.SCHEMA)
+        data = {
+            "invoice": {
+                "ID": bad_id,
+                "FullName": "invoice.pdf",
+                "MimeType": "application/pdf",
+            }
+        }
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            get_job_attachments(model, data, source=JobAttachmentSource.AGENT_INPUT)
+
+        error_info = exc_info.value.error_info
+        assert error_info.category == UiPathErrorCategory.USER
+        assert error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_ATTACHMENT_ID
+        )
+        assert error_info.detail.startswith(
+            f"The agent input has a job attachment with id {bad_id!r}"
+        )
+        assert "A tool returned" not in error_info.detail
+
+    def test_non_uuid_id_in_tool_output_stays_a_system_error(self):
+        model = create_model(self.SCHEMA)
+        data = {
+            "invoice": {
+                "ID": "att_x",
+                "FullName": "invoice.pdf",
+                "MimeType": "application/pdf",
+            }
+        }
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            get_job_attachments(model, data)
+
+        error_info = exc_info.value.error_info
+        assert error_info.category == UiPathErrorCategory.SYSTEM
+        assert "A tool returned a job attachment with id 'att_x'" in error_info.detail
+
+    def test_invalid_shape_in_agent_input_names_the_input(self):
+        """Only the id is the caller's to get wrong; any other shape stays SYSTEM."""
+        model = create_model(self._schema(["ID", "FullName", "MimeType"]))
+        data = {
+            "invoice": {
+                "ID": "550e8400-e29b-41d4-a716-446655440001",
+                "FullName": "invoice.pdf",
+                "MimeType": {"not": "a string"},
+            }
+        }
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            get_job_attachments(model, data, source=JobAttachmentSource.AGENT_INPUT)
+
+        error_info = exc_info.value.error_info
+        assert error_info.category == UiPathErrorCategory.SYSTEM
+        assert error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.OUTPUT_VALIDATION_ERROR
+        )
+        assert "The agent input has a job attachment" in error_info.detail
+        assert "Verify the agent input provides" in error_info.detail
+
+    def test_valid_agent_input_attachment_is_returned(self):
+        model = create_model(self.SCHEMA)
+        attachment_id = "550e8400-e29b-41d4-a716-446655440001"
+        data = {
+            "invoice": {
+                "ID": attachment_id,
+                "FullName": "invoice.pdf",
+                "MimeType": "application/pdf",
+            }
+        }
+
+        result = get_job_attachments(
+            model, data, source=JobAttachmentSource.AGENT_INPUT
+        )
+
+        assert [str(att.id) for att in result] == [attachment_id]
 
 
 class TestMergeDicts:

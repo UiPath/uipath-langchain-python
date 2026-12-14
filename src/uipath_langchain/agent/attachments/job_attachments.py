@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import uuid
+from enum import Enum
 from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
@@ -66,24 +67,57 @@ def raise_for_job_attachment_error(
     )
 
 
+class JobAttachmentSource(str, Enum):
+    """Where the data given to :func:`get_job_attachments` comes from."""
+
+    TOOL_OUTPUT = "tool_output"
+    """A tool's arguments or result: an invalid attachment is a System failure."""
+
+    AGENT_INPUT = "agent_input"
+    """The run's input, as its caller gave it: an attachment id that is not a UUID
+    is the caller's mistake, a User failure."""
+
+
+class _SourceWording(NamedTuple):
+    subject: str
+    origin: str
+    invalid_id_category: UiPathErrorCategory
+
+
+_SOURCE_WORDING: dict[JobAttachmentSource, _SourceWording] = {
+    JobAttachmentSource.TOOL_OUTPUT: _SourceWording(
+        "A tool returned", "the tool's output", UiPathErrorCategory.SYSTEM
+    ),
+    JobAttachmentSource.AGENT_INPUT: _SourceWording(
+        "The agent input has", "the agent input", UiPathErrorCategory.USER
+    ),
+}
+
+
 def get_job_attachments(
     schema: type[BaseModel],
     data: dict[str, Any] | BaseModel,
+    *,
+    source: JobAttachmentSource = JobAttachmentSource.TOOL_OUTPUT,
 ) -> list[Attachment]:
     """Extract job attachments from data based on schema and convert to Attachment objects.
 
     Args:
         schema: The Pydantic model class defining the data structure
         data: The data object (dict or Pydantic model) to extract attachments from
+        source: Where ``data`` comes from. It sets the wording of the error and
+            the category of an invalid attachment id.
 
     Returns:
         List of Attachment objects.
 
     Raises:
-        AgentRuntimeError: If a tool-output attachment fails validation (e.g. its
-            ID is not a valid UUID). This is unrecoverable invalid data and is
-            surfaced as a SYSTEM failure rather than silently skipped.
+        AgentRuntimeError: If an attachment fails validation. An id that is not a
+            valid UUID is INVALID_ATTACHMENT_ID: SYSTEM in a tool's output, USER in
+            the agent input. Any other invalid shape is a SYSTEM
+            OUTPUT_VALIDATION_ERROR. Invalid data is never silently skipped.
     """
+    wording = _SOURCE_WORDING[source]
     job_attachment_paths = get_job_attachment_paths(schema)
     job_attachments = extract_values_by_paths(data, job_attachment_paths)
 
@@ -108,19 +142,19 @@ def get_job_attachments(
                     code=AgentRuntimeErrorCode.INVALID_ATTACHMENT_ID,
                     title="Invalid attachment id",
                     detail=(
-                        f"A tool returned a job attachment with id {id_error.get('input')!r}, "
-                        f"which is not a valid UUID. The agent cannot proceed with an "
-                        f"invalid attachment."
+                        f"{wording.subject} a job attachment with id "
+                        f"{id_error.get('input')!r}, which is not a valid UUID. The "
+                        f"agent cannot proceed with an invalid attachment."
                     ),
-                    category=UiPathErrorCategory.SYSTEM,
+                    category=wording.invalid_id_category,
                 ) from e
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.OUTPUT_VALIDATION_ERROR,
                 title="Invalid job attachment",
                 detail=(
-                    f"A tool returned a job attachment that does not match the "
+                    f"{wording.subject} a job attachment that does not match the "
                     f"expected shape — {_describe_validation_errors(e)}. "
-                    f"Verify the tool's output provides valid attachment fields; the "
+                    f"Verify {wording.origin} provides valid attachment fields; the "
                     f"agent cannot proceed with an invalid attachment."
                 ),
                 category=UiPathErrorCategory.SYSTEM,
