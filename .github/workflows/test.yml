@@ -62,7 +62,7 @@ jobs:
 
       - name: Run tests with coverage
         if: "!contains(github.event.pull_request.labels.*.name, 'test-core-dev-version') && matrix.os == 'uipath-ubuntu-latest' && matrix.python-version == '3.13'"
-        run: uv run --python ${{ matrix.python-version }} pytest --cov-report=xml --cov-report=html --tb=short
+        run: uv run --python ${{ matrix.python-version }} pytest --cov=src/uipath_langchain --cov-report=term-missing --cov-report=xml --cov-report=html --tb=short
         env:
           UIPATH_URL: ${{ secrets.UIPATH_URL }}
           UIPATH_CLIENT_ID: ${{ secrets.UIPATH_CLIENT_ID }}
