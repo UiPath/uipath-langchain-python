@@ -14,6 +14,7 @@ from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.react.utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
+    pending_invalid_tool_calls,
 )
 
 from .types import AgentGraphNode
@@ -54,10 +55,14 @@ def create_route_agent_conversational(
         """Route after agent.
 
         Routing logic:
+        - If the latest AIMessage has invalid tool calls (arguments that could not
+          be parsed) not answered yet, route to UNKNOWN_TOOL, which answers them
+          with a tool error.
         - If the latest AIMessage has tool calls
             - If pending tools, route to the next pending tool node, or to
             UNKNOWN_TOOL for a tool not given to the model.
             - Otherwise: route to AGENT as all tool calls completed.
+        - If it has only answered invalid tool calls, route to AGENT.
         - Otherwise:
             - If schema declares custom output fields: route to
             GENERATE_CONVERSATIONAL_OUTPUT to generate the output fields.
@@ -75,6 +80,8 @@ def create_route_agent_conversational(
                 detail="The agent state contains no AIMessage, which is required for routing decisions.",
                 category=UiPathErrorCategory.SYSTEM,
             )
+        if pending_invalid_tool_calls(state.messages):
+            return AgentGraphNode.UNKNOWN_TOOL
         if last_message.tool_calls:
             current_index = extract_current_tool_call_index(state.messages)
             # all tool calls completed, go back to agent
@@ -99,6 +106,9 @@ def create_route_agent_conversational(
                 )
 
             return current_tool_name
+        elif last_message.invalid_tool_calls:
+            # The invalid calls are answered: let the model see the errors.
+            return AgentGraphNode.AGENT
         else:
             return (
                 AgentGraphNode.GENERATE_CONVERSATIONAL_OUTPUT

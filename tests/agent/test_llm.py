@@ -489,6 +489,34 @@ def test_400_with_an_oversized_file_maps_to_user_file_error(
     assert "10817992" not in info.detail
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {
+            "error": {
+                "message": "No tool output found for function call "
+                "call_BQtUFsKONtRCk40c8YkUnGZF.",
+                "type": "invalid_request_error",
+                "param": "input",
+                "code": None,
+            }
+        },
+        {"message": "No tool output found for custom tool call call_1."},
+    ],
+)
+def test_400_for_a_tool_call_without_output_is_a_system_error(
+    body: dict[str, object],
+):
+    """The runtime built the history, so it is not the user's input (PC-5131)."""
+    info = _raise(_api_error(400, body)).error_info
+
+    assert info.status == 400
+    assert info.category == UiPathErrorCategory.SYSTEM
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST.value)
+    assert info.title == "The agent sent the model a tool call without its result"
+    assert "call_BQtUFsKONtRCk40c8YkUnGZF" not in info.detail
+
+
 def test_400_with_an_unrecognized_file_size_message_keeps_the_generic_detail():
     body: dict[str, object] = {"message": "image exceeds the allowed size"}
 

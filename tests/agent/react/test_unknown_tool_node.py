@@ -1,5 +1,7 @@
 """Tests for unknown_tool_node.py module."""
 
+from typing import Any
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -90,3 +92,72 @@ class TestUnknownToolNode:
         assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.ROUTING_ERROR
         )
+
+
+def _invalid_call(call_id: str | None, name: str | None = "search") -> dict[str, Any]:
+    return {
+        "type": "invalid_tool_call",
+        "name": name,
+        "args": '{"q": "x"',
+        "id": call_id,
+        "error": "Expecting ',' delimiter: line 1 column 10 (char 9)",
+    }
+
+
+class TestUnknownToolNodeInvalidToolCalls:
+    """Calls whose arguments could not be parsed are answered with a tool error."""
+
+    def test_each_pending_invalid_call_gets_an_error(self) -> None:
+        ai_message = AIMessage(
+            content="",
+            invalid_tool_calls=[_invalid_call("call_1"), _invalid_call("call_2")],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="hi"), ai_message])
+
+        messages = unknown_tool_node(state)["messages"]
+
+        assert [m.tool_call_id for m in messages] == ["call_1", "call_2"]  # type: ignore[union-attr]
+        for message in messages:
+            assert isinstance(message, ToolMessage)
+            assert message.status == "error"
+            assert message.name == "search"
+            assert "not valid JSON" in str(message.content)
+            assert "Expecting ',' delimiter" in str(message.content)
+
+    def test_invalid_calls_are_answered_before_a_pending_valid_call(self) -> None:
+        ai_message = AIMessage(
+            content="",
+            tool_calls=[{"name": "other_tool", "args": {}, "id": "call_ok"}],
+            invalid_tool_calls=[_invalid_call("call_bad")],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="hi"), ai_message])
+
+        messages = unknown_tool_node(state)["messages"]
+
+        assert len(messages) == 1
+        assert isinstance(messages[0], ToolMessage)
+        assert messages[0].tool_call_id == "call_bad"
+
+    def test_answered_and_id_less_invalid_calls_are_skipped(self) -> None:
+        ai_message = AIMessage(
+            content="",
+            invalid_tool_calls=[
+                _invalid_call("call_1"),
+                _invalid_call(None),
+                _invalid_call("call_2", name=None),
+            ],
+        )
+        state = AgentGraphState(
+            messages=[
+                HumanMessage(content="hi"),
+                ai_message,
+                ToolMessage(content="x", tool_call_id="call_1", status="error"),
+            ]
+        )
+
+        messages = unknown_tool_node(state)["messages"]
+
+        assert len(messages) == 1
+        assert isinstance(messages[0], ToolMessage)
+        assert messages[0].tool_call_id == "call_2"
+        assert messages[0].name == "unknown_tool"

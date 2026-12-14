@@ -16,7 +16,53 @@ from uipath_langchain.agent.react.utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
     has_custom_conversational_output_fields,
+    pending_invalid_tool_calls,
 )
+
+
+def _invalid_call(call_id: str | None) -> dict[str, Any]:
+    return {
+        "type": "invalid_tool_call",
+        "name": "search",
+        "args": '{"q": "x"',
+        "id": call_id,
+        "error": "Expecting ',' delimiter",
+    }
+
+
+class TestPendingInvalidToolCalls:
+    def test_no_messages(self) -> None:
+        assert pending_invalid_tool_calls([]) == []
+
+    def test_unanswered_calls_of_the_latest_ai_message(self) -> None:
+        messages: list[AnyMessage] = [
+            HumanMessage(content="q"),
+            AIMessage(content="", invalid_tool_calls=[_invalid_call("old")]),
+            ToolMessage(content="e", tool_call_id="old"),
+            AIMessage(
+                content="",
+                invalid_tool_calls=[_invalid_call("a"), _invalid_call("b")],
+            ),
+            ToolMessage(content="e", tool_call_id="a"),
+        ]
+
+        assert [call["id"] for call in pending_invalid_tool_calls(messages)] == ["b"]
+
+    def test_calls_without_id_cannot_be_answered(self) -> None:
+        messages: list[AnyMessage] = [
+            AIMessage(content="", invalid_tool_calls=[_invalid_call(None)])
+        ]
+
+        assert pending_invalid_tool_calls(messages) == []
+
+    def test_ai_message_without_invalid_calls(self) -> None:
+        messages: list[AnyMessage] = [
+            AIMessage(content="", invalid_tool_calls=[_invalid_call("old")]),
+            ToolMessage(content="e", tool_call_id="old"),
+            AIMessage(content="done"),
+        ]
+
+        assert pending_invalid_tool_calls(messages) == []
 
 
 class TestCountSuccessiveCompletions:

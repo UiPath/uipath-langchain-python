@@ -414,3 +414,41 @@ class TestRouteAgentConversationalCustomOutput:
         state = AgentGraphState(messages=[HumanMessage(content="hi"), ai_message])
 
         assert route_func(state) == AgentGraphNode.TERMINATE
+
+
+class TestRouteAgentConversationalInvalidToolCalls:
+    """An invalid tool call is answered, and the model sees the error (PC-5131)."""
+
+    _INVALID_CALL: dict[str, Any] = {
+        "type": "invalid_tool_call",
+        "name": "search_tool",
+        "args": '{"query": "x"',
+        "id": "call_bad",
+        "error": "Expecting ',' delimiter",
+    }
+
+    def test_pending_invalid_call_routes_to_unknown_tool(self) -> None:
+        route_func = create_route_agent_conversational(valid_targets=_VALID_TARGETS)
+        ai_message = AIMessage(
+            content="",
+            invalid_tool_calls=[self._INVALID_CALL],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="q"), ai_message])
+
+        assert route_func(state) == AgentGraphNode.UNKNOWN_TOOL
+
+    def test_answered_invalid_call_routes_to_agent_not_terminate(self) -> None:
+        route_func = create_route_agent_conversational(valid_targets=_VALID_TARGETS)
+        ai_message = AIMessage(
+            content="",
+            invalid_tool_calls=[self._INVALID_CALL],
+        )
+        state = AgentGraphState(
+            messages=[
+                HumanMessage(content="q"),
+                ai_message,
+                ToolMessage(content="Error", tool_call_id="call_bad", status="error"),
+            ]
+        )
+
+        assert route_func(state) == AgentGraphNode.AGENT

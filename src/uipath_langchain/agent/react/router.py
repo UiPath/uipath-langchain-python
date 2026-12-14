@@ -11,6 +11,7 @@ from .types import FLOW_CONTROL_TOOLS, AgentGraphNode, AgentGraphState
 from .utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
+    pending_invalid_tool_calls,
 )
 
 
@@ -38,6 +39,10 @@ def create_route_agent(
         """Route after agent: handles sequential tool execution.
 
         Routing logic:
+        0. If the model made tool calls whose arguments could not be parsed
+           (invalid_tool_calls) and they are not answered yet, route to
+           UNKNOWN_TOOL, which answers them with a tool error. The provider
+           integrations replay them, and a call without a result is rejected.
         1. Get current tool call index from messages
         2. If current tool call index is None (all tools completed), route to AGENT
         3. If current tool call is a flow control tool, route to TERMINATE
@@ -51,6 +56,8 @@ def create_route_agent(
 
         Returns:
             - str: Single tool node name for sequential execution
+            - AgentGraphNode.UNKNOWN_TOOL: For an unanswered invalid tool call or a
+              call to a tool not given to the model
             - AgentGraphNode.AGENT: When all tool calls completed or no tool calls
             - AgentGraphNode.TERMINATE: For control flow termination
 
@@ -67,8 +74,12 @@ def create_route_agent(
                 category=UiPathErrorCategory.SYSTEM,
             )
 
+        if pending_invalid_tool_calls(messages):
+            return AgentGraphNode.UNKNOWN_TOOL
+
         if not last_message.tool_calls:
-            if last_message.content:
+            # Answered invalid tool calls are a tool turn: the model sees the errors.
+            if last_message.content or last_message.invalid_tool_calls:
                 return AgentGraphNode.AGENT
 
             raise AgentRuntimeError(

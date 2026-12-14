@@ -1008,6 +1008,30 @@ class TestFinishWithoutForcing:
         assert result["messages"][0].tool_calls[0]["name"] == "search"
 
     @pytest.mark.asyncio
+    async def test_invalid_tool_call_needs_no_finish_call(self) -> None:
+        """The graph answers the invalid call; replaying it unanswered 400s (PC-5131)."""
+        invalid_call = {
+            "type": "invalid_tool_call",
+            "name": "search",
+            "args": '{"q": ',
+            "id": "c1",
+            "error": "Expecting value",
+        }
+        model = self._model(
+            AIMessage(
+                content=[{"type": "text", "text": "Looking it up."}],
+                invalid_tool_calls=[invalid_call],
+                response_metadata={"stop_reason": "tool_use"},
+            )
+        )
+
+        result = await self._node(model)(AgentGraphState(messages=[HumanMessage("q")]))
+
+        assert model.ainvoke.await_count == 1
+        [response] = result["messages"]
+        assert response.invalid_tool_calls == [invalid_call]
+
+    @pytest.mark.asyncio
     async def test_text_answer_finishes_whatever_the_stop_reason(self) -> None:
         reply = AIMessage(
             content=[],

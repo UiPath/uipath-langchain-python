@@ -325,7 +325,15 @@ class AutoToolChoiceLLMNode(LLMNode[StateT]):
         self, messages: list[AnyMessage], tools: Sequence[BaseTool]
     ) -> AIMessage:
         response = await super().get_response(messages, tools)
-        if self.output_fields is None or response.tool_calls or not response.text:
+        # A turn with invalid tool calls goes back to the graph, which answers them
+        # with a tool error: replaying them in the finish call without a result
+        # would be rejected by the provider.
+        if (
+            self.output_fields is None
+            or response.tool_calls
+            or response.invalid_tool_calls
+            or not response.text
+        ):
             return response
         finishing_tools, finish_messages = finish_without_forcing(
             tools, messages, response

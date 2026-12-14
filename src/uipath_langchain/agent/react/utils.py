@@ -2,7 +2,13 @@
 
 from typing import Any, Sequence, TypeVar, cast
 
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    InvalidToolCall,
+    ToolMessage,
+)
 from pydantic import BaseModel
 from pydantic import create_model as pydantic_create_model
 from uipath.agent.react import END_EXECUTION_TOOL
@@ -181,6 +187,37 @@ def find_latest_ai_message(messages: list[AnyMessage]) -> AIMessage | None:
         if isinstance(message, AIMessage):
             return message
     return None
+
+
+def pending_invalid_tool_calls(
+    messages: Sequence[BaseMessage],
+) -> list[InvalidToolCall]:
+    """Invalid tool calls of the latest AIMessage that no ToolMessage answers yet.
+
+    A tool call whose arguments the provider integration could not parse (for
+    OpenAI, arguments that fail ``json.loads``) lands in ``invalid_tool_calls``
+    instead of ``tool_calls``. The integrations still replay it on the next request
+    (OpenAI as a ``function_call`` item, Anthropic as a ``tool_use`` block), and the
+    provider rejects a call that has no result, so each one must be answered.
+
+    Args:
+        messages: The message history.
+
+    Returns:
+        The latest AIMessage's invalid tool calls that carry an id and have no
+        ToolMessage after it; empty when there is none or no AIMessage.
+    """
+    answered: set[str] = set()
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage):
+            answered.add(message.tool_call_id)
+        elif isinstance(message, AIMessage):
+            return [
+                call
+                for call in message.invalid_tool_calls
+                if call.get("id") and call["id"] not in answered
+            ]
+    return []
 
 
 def extract_current_tool_call_index(

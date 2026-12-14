@@ -408,3 +408,78 @@ class TestRouteAgentTargetValidation:
         state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
 
         assert route_func(state) == "unwired_tool"
+
+
+def _invalid_call(call_id: str) -> dict[str, Any]:
+    """A tool call whose arguments failed json.loads in the provider integration."""
+    return {
+        "type": "invalid_tool_call",
+        "name": "search_tool",
+        "args": '{"query": "x"',
+        "id": call_id,
+        "error": "Expecting ',' delimiter",
+    }
+
+
+class TestRouteAgentInvalidToolCalls:
+    """An invalid tool call is answered before the turn goes back to the model.
+
+    OpenAI rejects a replayed function_call without its output with 400 "No tool
+    output found for function call" (PC-5131).
+    """
+
+    def test_turn_with_only_an_invalid_call_routes_to_unknown_tool(
+        self, route_function_no_limit
+    ) -> None:
+        ai_message = AIMessage(
+            content=[{"type": "function_call", "call_id": "call_bad"}],
+            invalid_tool_calls=[_invalid_call("call_bad")],
+        )
+        state = AgentGraphState(messages=[HumanMessage(content="query"), ai_message])
+
+        assert route_function_no_limit(state) == AgentGraphNode.UNKNOWN_TOOL
+
+    def test_answered_invalid_call_without_content_routes_to_agent(
+        self, route_function_no_limit
+    ) -> None:
+        ai_message = AIMessage(
+            content="",
+            invalid_tool_calls=[_invalid_call("call_bad")],
+        )
+        state = AgentGraphState(
+            messages=[
+                HumanMessage(content="query"),
+                ai_message,
+                ToolMessage(content="Error", tool_call_id="call_bad", status="error"),
+            ]
+        )
+
+        assert route_function_no_limit(state) == AgentGraphNode.AGENT
+
+    def test_invalid_call_is_answered_before_the_valid_calls(
+        self, route_function_no_limit
+    ) -> None:
+        ai_message = AIMessage(
+            content="",
+            tool_calls=[{"name": "search_tool", "args": {}, "id": "call_ok"}],
+            invalid_tool_calls=[_invalid_call("call_bad")],
+        )
+        messages: list[AnyMessage] = [HumanMessage(content="query"), ai_message]
+
+        assert (
+            route_function_no_limit(AgentGraphState(messages=messages))
+            == AgentGraphNode.UNKNOWN_TOOL
+        )
+
+        messages.append(
+            ToolMessage(content="Error", tool_call_id="call_bad", status="error")
+        )
+        assert (
+            route_function_no_limit(AgentGraphState(messages=messages)) == "search_tool"
+        )
+
+        messages.append(ToolMessage(content="ok", tool_call_id="call_ok"))
+        assert (
+            route_function_no_limit(AgentGraphState(messages=messages))
+            == AgentGraphNode.AGENT
+        )
