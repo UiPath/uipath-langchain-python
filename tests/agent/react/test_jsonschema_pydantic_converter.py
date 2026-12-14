@@ -2,6 +2,7 @@
 
 import copy
 import importlib
+import json
 import logging
 import os
 import subprocess
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent.exceptions import AgentStartupError
@@ -532,6 +533,108 @@ class TestCreateOutputModel:
             create_output_model(schema, "my_tool")
         assert "my_tool" in caplog.text
         assert "#/$defs/Nullableofdecimal" in caplog.text
+
+
+# --- String patterns the default rust-regex engine rejects ---
+
+# JSON Schema patterns are ECMA-262, where look-around is valid; pydantic-core's
+# default rust-regex engine rejects it. The pattern that broke agent startup in
+# PC-5814.
+LOOKAROUND_PATTERN = r"^(?!.*\bmaterialId\b)(?=.*\b(?:poNumber|prNumber)\b).+$"
+
+
+class TestLookAroundPattern:
+    """A look-around pattern builds a model that still enforces it."""
+
+    def test_top_level_property(self) -> None:
+        model = create_model(
+            {
+                "type": "object",
+                "properties": {
+                    "queryExpression": {
+                        "type": "string",
+                        "pattern": LOOKAROUND_PATTERN,
+                    }
+                },
+                "required": ["queryExpression"],
+            }
+        )
+        model.model_validate({"queryExpression": "poNumber eq 42"})
+        with pytest.raises(ValidationError, match="string_pattern_mismatch"):
+            model.model_validate({"queryExpression": "materialId and poNumber"})
+        with pytest.raises(ValidationError, match="string_pattern_mismatch"):
+            model.model_validate({"queryExpression": "nothing relevant"})
+
+    def test_array_items_nested_object_and_defs(self) -> None:
+        model = create_model(
+            {
+                "type": "object",
+                "properties": {
+                    "codes": {
+                        "type": "array",
+                        "items": {"type": "string", "pattern": r"(?<=a)b"},
+                    },
+                    "filter": {
+                        "type": "object",
+                        "properties": {
+                            "expr": {"type": "string", "pattern": LOOKAROUND_PATTERN}
+                        },
+                    },
+                    "owner": {"$ref": "#/$defs/Owner"},
+                },
+                "$defs": {
+                    "Owner": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "pattern": r"^(?!0)\d+$"}
+                        },
+                    }
+                },
+            }
+        )
+        model.model_validate(
+            {"codes": ["ab"], "filter": {"expr": "prNumber 1"}, "owner": {"id": "7"}}
+        )
+        for invalid in (
+            {"codes": ["cb"]},
+            {"filter": {"expr": "materialId poNumber"}},
+            {"owner": {"id": "07"}},
+        ):
+            with pytest.raises(ValidationError, match="string_pattern_mismatch"):
+                model.model_validate(invalid)
+
+    def test_json_schema_keeps_the_pattern_text(self) -> None:
+        """The tool schema shown to the model still carries the pattern string."""
+        model = create_model(
+            {
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "pattern": LOOKAROUND_PATTERN},
+                },
+                "required": ["q"],
+            }
+        )
+        js = model.model_json_schema()
+        assert js["properties"]["q"]["pattern"] == LOOKAROUND_PATTERN
+        json.dumps(js)
+
+    def test_input_schema_not_mutated(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"q": {"type": "string", "pattern": LOOKAROUND_PATTERN}},
+        }
+        original = copy.deepcopy(schema)
+        create_model(schema)
+        assert schema == original
+
+    def test_invalid_pattern_raises_agent_startup_error(self) -> None:
+        with pytest.raises(AgentStartupError):
+            create_model(
+                {
+                    "type": "object",
+                    "properties": {"q": {"type": "string", "pattern": "(?<=a"}},
+                }
+            )
 
 
 # --- Dynamic module registration (checkpoint-deserialization safety) ---

@@ -17,14 +17,90 @@ a model rather than a dict.
 """
 
 import inspect
+import re
 import sys
 from types import ModuleType
 from typing import Any, Type, cast
 
 from jsonschema_pydantic_converter import transform_with_modules
 from pydantic import BaseModel, PydanticUndefinedAnnotation
+from pydantic_core import SchemaError, SchemaValidator, core_schema
+from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
+
+# Keywords whose value is a JSON instance, not a subschema: a "pattern" key
+# inside one is data and must be left alone.
+_INSTANCE_KEYWORDS = frozenset({"default", "const", "enum", "examples"})
+
+# Keywords whose value maps names to subschemas: the keys are user-chosen names
+# (a property may well be called "pattern" or "default"), not keywords.
+_SCHEMA_MAP_KEYWORDS = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
+)
+
+
+def _rust_regex_compiles(pattern: str) -> bool:
+    """Whether pydantic-core's default ``rust-regex`` engine accepts `pattern`."""
+    try:
+        SchemaValidator(core_schema.str_schema(pattern=pattern))
+    except SchemaError:
+        return False
+    return True
+
+
+def _compile_pattern(pattern: str, pointer: str) -> str | re.Pattern[str]:
+    """Hand pydantic a ``pattern`` it can build a validator for.
+
+    JSON Schema patterns are ECMA-262, where look-around is valid, but the
+    converter builds its models with pydantic's default ``rust-regex`` engine,
+    which rejects it, and offers no way to choose another. Pydantic compiles a
+    pattern given as a compiled ``re.Pattern`` with ``python-re`` whatever the
+    model's ``regex_engine``, so such a pattern is passed precompiled. Patterns
+    the default engine accepts are left as they are, keeping its linear-time
+    matching.
+    """
+    if _rust_regex_compiles(pattern):
+        return pattern
+    try:
+        return re.compile(pattern)
+    except re.error as e:
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
+            title="Invalid schema",
+            detail=(
+                f"The pattern '{pattern}' at '{pointer}' is not a supported "
+                f"regular expression: {e}."
+            ),
+            # the user's own schema, not a fault to retry: shown unwrapped
+            category=UiPathErrorCategory.USER,
+        ) from e
+
+
+def _compile_unsupported_patterns(node: Any, pointer: str = "#") -> Any:
+    """A copy of `node` with every pattern ``rust-regex`` rejects precompiled."""
+    if isinstance(node, list):
+        return [
+            _compile_unsupported_patterns(item, f"{pointer}/{index}")
+            for index, item in enumerate(node)
+        ]
+    if not isinstance(node, dict):
+        return node
+    converted: dict[str, Any] = {}
+    for key, value in node.items():
+        child = f"{pointer}/{key}"
+        if key in _INSTANCE_KEYWORDS:
+            converted[key] = value
+        elif key == "pattern" and isinstance(value, str):
+            converted[key] = _compile_pattern(value, child)
+        elif key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+            converted[key] = {
+                name: _compile_unsupported_patterns(subschema, f"{child}/{name}")
+                for name, subschema in value.items()
+            }
+        else:
+            converted[key] = _compile_unsupported_patterns(value, child)
+    return converted
 
 
 def _create_dynamic_module(module_name: str) -> ModuleType:
@@ -47,10 +123,11 @@ def create_model(
     """Convert a JSON schema dict to a Pydantic model homed in `module_name`.
 
     Raises:
-        AgentStartupError: If the schema contains a type that cannot be resolved.
+        AgentStartupError: If the schema contains a type that cannot be resolved,
+            or a pattern that is not a regular expression.
     """
     try:
-        model, namespace = transform_with_modules(schema)
+        model, namespace = transform_with_modules(_compile_unsupported_patterns(schema))
     except PydanticUndefinedAnnotation as e:
         # Strip the __ prefix the converter adds to forward references
         # so the user sees the original type name from their JSON schema.
