@@ -207,20 +207,10 @@ def get_message_content(msg: AnyMessage) -> str:
 
 
 def _resolve_tool_selector(name: str, tools: Sequence[BaseTool]) -> list[str]:
-    """Prefer registered identities and literal display labels over sanitized aliases."""
+    """Match exact and normalized registered names before display aliases."""
     registered = {tool.name for tool in tools}
     if name in registered:
         return [name]
-
-    labels = {
-        tool.name: tool.metadata["display_name"]
-        for tool in tools
-        if isinstance(tool.metadata, dict)
-        and isinstance(tool.metadata.get("display_name"), str)
-    }
-    matches = [key for key, label in labels.items() if label == name]
-    if matches:
-        return matches
 
     model_name = sanitize_tool_name(name)
     if model_name in registered:
@@ -235,6 +225,16 @@ def _resolve_tool_selector(name: str, tools: Sequence[BaseTool]) -> list[str]:
         for tool in tools
         if sanitize_tool_name(tool.name, is_fragment=True) == legacy_name
     ]
+    if matches:
+        return matches
+
+    labels = {
+        tool.name: tool.metadata["display_name"]
+        for tool in tools
+        if isinstance(tool.metadata, dict)
+        and isinstance(tool.metadata.get("display_name"), str)
+    }
+    matches = [key for key, label in labels.items() if label == name]
     if matches:
         return matches
     return [

@@ -16,6 +16,9 @@ from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
     AgentIntegrationToolProperties,
     AgentIntegrationToolResourceConfig,
+    AgentProcessToolProperties,
+    AgentProcessToolResourceConfig,
+    AgentToolType,
 )
 from uipath.core.guardrails import (
     GuardrailValidationResult,
@@ -31,6 +34,7 @@ from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     create_tools_guardrails_subgraph,
 )
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
+from uipath_langchain.agent.tools.process_tool import create_process_tool
 from uipath_langchain.agent.tools.tool_node import create_tool_node
 from uipath_langchain.governance.callbacks import GovernanceCallbackHandler
 
@@ -314,3 +318,33 @@ def test_guardrail_targets_only_the_selected_registered_tool(
     assert {name for name in nodes if guarded[name] is not nodes[name]} == {expected}
     assert advanced.checked_tools == {expected}
     invoke_activity.assert_not_awaited()
+
+
+@pytest.mark.parametrize("selector", ["Send Email", "SendMail"])
+def test_registered_process_name_precedes_another_tools_display_label(
+    selector: str,
+) -> None:
+    tools: list[BaseTool] = [
+        create_process_tool(
+            AgentProcessToolResourceConfig(
+                type=AgentToolType.PROCESS,
+                name=name,
+                description="Send a notification.",
+                input_schema={"type": "object", "properties": {}},
+                output_schema={"type": "object", "properties": {}},
+                properties=AgentProcessToolProperties(
+                    process_name=process, folder_path="/Shared"
+                ),
+            )
+        )
+        for name, process in [("Notify", "Send Email"), ("Send Email", "SendMail")]
+    ]
+    nodes = create_tool_node(tools)
+    guardrails = build_guardrails_with_actions([_lookup_guardrail(selector)], tools)
+    guarded = create_tools_guardrails_subgraph(nodes, guardrails)
+    advanced = build_advanced_agent_guardrails([_lookup_guardrail(selector)], tools)
+
+    assert {name for name in nodes if guarded[name] is not nodes[name]} == {
+        "Send_Email"
+    }
+    assert advanced.checked_tools == {"Send_Email"}
