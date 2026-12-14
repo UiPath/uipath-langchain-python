@@ -16,6 +16,7 @@ import re
 from collections.abc import Sequence
 from typing import NoReturn
 
+from httpx import Headers
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathBaseRuntimeError, UiPathErrorCategory
@@ -45,6 +46,28 @@ _RATE_LIMIT_DETAIL = (
 
 _Verdict = tuple[AgentRuntimeErrorCode, UiPathErrorCategory, str, str | None]
 _ResponseSignature = tuple[re.Pattern[str], _Verdict]
+
+# The LLM gateway's response headers that say who answered a 429: whether the
+# call ran on a bring-your-own-model deployment, who imposed the rate limit
+# ("vendor", or the gateway's own "llm-gateway" / "short-circuit"), and whether
+# the failure came from the model ("llm") or from a UiPath hop on the way
+# ("internal-service").
+_BYO_EXECUTION_HEADER = "X-UiPath-LlmGateway-IsByoExecution"
+_RATE_LIMIT_SOURCE_HEADER = "X-RateLimit-Source"
+_ERROR_SOURCE_HEADER = "X-UiPath-LlmGateway-ErrorSource"
+
+# A 429 that the customer's own provider deployment answered (PC-5392): only the
+# customer can raise that deployment's rate or token limit.
+_BYO_RATE_LIMIT_VERDICT: _Verdict = (
+    AgentRuntimeErrorCode.LLM_PROVIDER_RATE_LIMITED,
+    UiPathErrorCategory.DEPLOYMENT,
+    "The model provider rate-limited the request",
+    "The bring-your-own-model deployment this agent uses refused the model call "
+    "as too many requests (HTTP 429): its rate or token limit was reached, and "
+    "the automatic retries were used up. Raise the deployment's quota with the "
+    "model provider, or send smaller or fewer requests (for example, run fewer "
+    "agents in parallel), then run the agent again.",
+)
 
 _CONTENT_FILTER_VERDICT: _Verdict = (
     AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST,
@@ -500,11 +523,40 @@ def _forbidden_verdict(body: object) -> _Verdict:
     )
 
 
-def _status_verdict(status_code: int, body: object) -> _Verdict:
+def _header(headers: Headers | None, name: str) -> str:
+    """A response header's value, stripped and lowercased; empty when absent."""
+    value = headers.get(name) if headers is not None else None
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _is_byo_provider_rate_limit(headers: Headers | None) -> bool:
+    """True for a 429 the customer's own bring-your-own-model provider answered.
+
+    All three gateway markers must agree: a BYO call, a limit the vendor imposed,
+    and a failure from the model rather than from a UiPath hop. The gateway
+    reports any upstream 429 without its own source header as ``vendor``, so the
+    error source is what tells a UiPath hop's 429 (LLMOps answers with
+    ``internal-service``) apart. Anything else -- a managed model, the gateway's
+    own limits, a response without the markers -- is not shown to be the
+    customer's to fix, and keeps the generic verdict.
+    """
+    return (
+        _header(headers, _BYO_EXECUTION_HEADER) == "true"
+        and _header(headers, _RATE_LIMIT_SOURCE_HEADER) == "vendor"
+        and _header(headers, _ERROR_SOURCE_HEADER) == "llm"
+    )
+
+
+def _status_verdict(
+    status_code: int, body: object, *, headers: Headers | None = None
+) -> _Verdict:
     """The verdict this mapping decides for a status, before the gateway's detail.
 
-    Only 400, 403 and 404 are classified beyond the 5xx/other split; 429 keeps
-    that split and gains a canned detail.
+    Only 400, 403 and 404 are classified beyond the 5xx/other split from the
+    body. A 429 is classified from the gateway's response ``headers``: when the
+    customer's own bring-your-own-model provider answered it
+    (:func:`_is_byo_provider_rate_limit`) it is Deployment; any other 429 keeps
+    the split and gains a canned detail.
 
     400, 403 and 404 are the statuses whose meaning depends on the body; keeping the
     code, category, title and detail decided in one place stops them drifting
@@ -535,19 +587,25 @@ def _status_verdict(status_code: int, body: object) -> _Verdict:
     ):
         return verdict
 
+    if status_code == 429 and _is_byo_provider_rate_limit(headers):
+        return _BYO_RATE_LIMIT_VERDICT
+
     return (
         AgentRuntimeErrorCode.HTTP_ERROR,
         UiPathErrorCategory.SYSTEM
         if status_code >= 500
         else UiPathErrorCategory.UNKNOWN,
         f"LLM provider returned HTTP {status_code}",
-        # Whether the limit is the tenant's quota or shared capacity is not in
-        # the status, so the category stays as it was; only the advice is added.
+        # Without the gateway's BYO vendor markers, whether the limit is the
+        # tenant's quota or shared capacity is unknown, so the category stays as
+        # it was; only the advice is added.
         _RATE_LIMIT_DETAIL if status_code == 429 else None,
     )
 
 
-def _classify(status_code: int, body: object) -> _Verdict:
+def _classify(
+    status_code: int, body: object, *, headers: Headers | None = None
+) -> _Verdict:
     """Map an LLM provider HTTP status onto (code, category, title, detail).
 
     The gateway's own ProblemDetails ``detail`` is first-party UiPath text and
@@ -556,7 +614,9 @@ def _classify(status_code: int, body: object) -> _Verdict:
     useless two-word message, so only statuses whose cause neither the gateway
     nor this mapping can name are left with it.
     """
-    code, category, title, own_detail = _status_verdict(status_code, body)
+    code, category, title, own_detail = _status_verdict(
+        status_code, body, headers=headers
+    )
     return code, category, title, _gateway_detail(body) or own_detail
 
 
@@ -589,17 +649,19 @@ def raise_for_llm_call_error(error: Exception) -> None:
 def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
     """Convert a normalized ``UiPathAPIError`` into a structured ``AgentRuntimeError``.
 
-    Reads the HTTP status code and ``error.body``, and re-raises as an
-    ``AgentRuntimeError`` chained on the original. A centralized guardrail block
-    is recognised first (:func:`centralized_guardrail_error`). When
-    ``_classify`` names no detail, the error's own message -- the HTTP reason
-    phrase -- is all that is left.
+    Reads the HTTP status code, ``error.body`` and the gateway's response
+    headers, and re-raises as an ``AgentRuntimeError`` chained on the original.
+    A centralized guardrail block is recognised first
+    (:func:`centralized_guardrail_error`). When ``_classify`` names no detail,
+    the error's own message -- the HTTP reason phrase -- is all that is left.
     """
     if (blocked := centralized_guardrail_error(error)) is not None:
         raise blocked from error
 
     status_code = error.status_code
-    code, category, title, detail = _classify(status_code, error.body)
+    code, category, title, detail = _classify(
+        status_code, error.body, headers=error.response.headers
+    )
 
     raise AgentRuntimeError(
         code=code,
