@@ -425,6 +425,33 @@ def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None
     assert not folder.exists()
 
 
+def test_after_fork_resets_live_locks_and_forgets_parent_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Isolate the simulated child from the real exit hook and any other backends.
+    sweep = _fallback_workspace._ExitSweep()
+    monkeypatch.setattr(_fallback_workspace, "_sweep", sweep)
+    monkeypatch.setattr(_fallback_workspace, "_owners", weakref.WeakSet())
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    backend = _fallback_workspace.FallbackFolders()
+    scope = _fallback_workspace.FallbackScope()
+    parent = backend.folder("run", scope)
+    assert sweep.owns(parent)
+
+    with sweep._lock, backend._lock, scope._lock:
+        sweep.after_fork()
+        assert not sweep._lock.locked()
+        assert not backend._lock.locked()
+        assert not scope._lock.locked()
+
+    assert not sweep.owns(parent)
+    child = backend.folder("run", scope)
+    assert child != parent and sweep.owns(child)
+    sweep.delete_all()
+    assert parent.is_dir()
+    assert not child.exists()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux fork workers")
 def test_forked_worker_uses_and_cleans_only_its_own_folders(tmp_path: Path) -> None:
     # Fork in a fresh interpreter, away from pytest's threads and exit hooks.
