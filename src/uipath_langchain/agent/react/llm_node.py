@@ -250,15 +250,9 @@ class LLMNode(ABC, Generic[StateT]):
         defer_control_calls = self.defer_control_calls and should_defer_control_calls(
             response
         )
-        if defer_control_calls:
-            if response.invalid_tool_calls:
-                response = _omit_invalid_tool_calls(response)
-        elif response.tool_calls:
-            filtered_tool_calls = filter_control_flow_tool_calls(
-                response.tool_calls, {tool.name for tool in self.tools}
-            )
-            if len(filtered_tool_calls) != len(response.tool_calls):
-                response = replace_tool_calls(response, filtered_tool_calls)
+        response = self._filter_response_tool_calls(
+            response, defer_control_calls=defer_control_calls
+        )
 
         if preserve_gemini_args and (
             defer_control_calls or has_gemini_call_signature(response)
@@ -267,6 +261,21 @@ class LLMNode(ABC, Generic[StateT]):
         else:
             static_args.apply_to_response(response.tool_calls)
         return {"messages": [response]}
+
+    def _filter_response_tool_calls(
+        self, response: AIMessage, *, defer_control_calls: bool
+    ) -> AIMessage:
+        """Filter tool calls while preserving every valid call in deferred batches."""
+        if defer_control_calls:
+            if response.invalid_tool_calls:
+                return _omit_invalid_tool_calls(response)
+        elif response.tool_calls:
+            filtered_tool_calls = filter_control_flow_tool_calls(
+                response.tool_calls, {tool.name for tool in self.tools}
+            )
+            if len(filtered_tool_calls) != len(response.tool_calls):
+                return replace_tool_calls(response, filtered_tool_calls)
+        return response
 
     async def get_response(
         self, messages: list[AnyMessage], tools: Sequence[BaseTool]
