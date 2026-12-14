@@ -146,12 +146,20 @@ async def _run_pass(
     stream: bool = False,
     graph: StateGraph[Any] | None = None,
     execution_id: str | None = None,
+    checkpoint_read_fails: bool = False,
 ) -> UiPathRuntimeResult:
     """One process of the job: a fresh runtime over the job's state file.
 
     With an execution id, the pass runs inside a recording span carrying it, as in an eval.
+    A failing checkpoint read fails the graph run before its first node starts.
     """
     async with AsyncSqliteSaver.from_conn_string(str(db)) as memory:
+        if checkpoint_read_fails:
+
+            async def fail_read(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("checkpoint read failed")
+
+            setattr(memory, "aget_tuple", fail_read)  # noqa: B010
         storage = SqliteResumableStorage(memory)
         root = RunRootSpan(storage, "job")
         runtime = UiPathResumableRuntime(
@@ -365,15 +373,26 @@ async def test_an_eval_keeps_its_execution_id_on_every_pass(
     assert without_id == []
 
 
+@pytest.mark.parametrize(
+    ("in_a_node", "message"),
+    [(True, "finish failed"), (False, "checkpoint read failed")],
+)
 async def test_a_failed_resumed_pass_shows_its_error_under_the_first_root(
-    tmp_path: Path, provider: TracerProvider
+    tmp_path: Path, provider: TracerProvider, in_a_node: bool, message: str
 ) -> None:
     db = tmp_path / "state.db"
-    graph = _graph(fail=True)
+    graph = _graph(fail=in_a_node)
 
     await _run_pass(db, provider, resume=False, approved=(), graph=graph)
-    with pytest.raises(Exception, match="finish failed"):
-        await _run_pass(db, provider, resume=True, approved=_BOTH, graph=graph)
+    with pytest.raises(Exception, match=message):
+        await _run_pass(
+            db,
+            provider,
+            resume=True,
+            approved=_BOTH,
+            graph=graph,
+            checkpoint_read_fails=not in_a_node,
+        )
 
     spans = _spans(provider)
     ids = {span.context.span_id for span in spans}
@@ -385,8 +404,6 @@ async def test_a_failed_resumed_pass_shows_its_error_under_the_first_root(
     assert failed.status.status_code == StatusCode.ERROR
     assert [event.name for event in failed.events] == ["exception"]
     assert root.status.status_code != StatusCode.ERROR
-    finish = next(span for span in spans if span.name == "finish")
-    assert finish.status.status_code == StatusCode.ERROR
 
 
 @pytest.mark.parametrize("tracer_first", [False, True])

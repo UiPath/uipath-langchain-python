@@ -91,6 +91,7 @@ class RunRootSpan:
         self._saved = False
         self._resuming = False
         self._hidden_ids: set[int] = set()
+        self._pass_hidden_ids: set[int] = set()
         self._hidden_spans: list[Span] = []
         with _roots_lock:
             _roots.add(self)
@@ -117,21 +118,34 @@ class RunRootSpan:
         for span in self._hidden_spans:
             span.end()
         self._hidden_spans.clear()
+        self._pass_hidden_ids.clear()
+
+    def _hide_id(self, span_id: int) -> None:
+        self._hidden_ids.add(span_id)
+        self._pass_hidden_ids.add(span_id)
 
     def hide(self, span: Span) -> None:
         """Hide a resumed pass's root span; it is ended with the pass."""
-        self._hidden_ids.add(span.get_span_context().span_id)
+        self._hide_id(span.get_span_context().span_id)
         self._hidden_spans.append(span)
         self._resuming = False
 
     def fail(self, error: BaseException) -> None:
-        """Show the failed pass's root span, with the error."""
+        """Show the failed pass's root span, with the error.
+
+        A root that failed before its first child started was never stood in:
+        OpenInference records the error on it, and it only has to be shown.
+        """
         for span in self._hidden_spans:
             span.record_exception(error)
             span.set_status(
                 Status(StatusCode.ERROR, f"{type(error).__name__}: {error}")
             )
-            self._hidden_ids.discard(span.get_span_context().span_id)
+        self._show_pass_root()
+
+    def _show_pass_root(self) -> None:
+        self._resuming = False
+        self._hidden_ids -= self._pass_hidden_ids
 
     def is_exported(self, span: ReadableSpan) -> bool:
         """False for a resumed pass's root span.
@@ -143,6 +157,7 @@ class RunRootSpan:
         """
         span_id = span.context.span_id if span.context else None
         if span.parent is not None and span.parent.span_id in self._hidden_ids:
+            self._show_pass_root()
             self._hidden_ids.discard(span.parent.span_id)
         if span_id in self._hidden_ids:
             return False
@@ -154,7 +169,7 @@ class RunRootSpan:
             and span_id is not None
             and _from_openinference(span)
         ):
-            self._hidden_ids.add(span_id)
+            self._hide_id(span_id)
             return False
         return True
 
