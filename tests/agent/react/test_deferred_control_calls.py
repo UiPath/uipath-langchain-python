@@ -8,16 +8,30 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
+from langgraph.types import Command
 from pydantic import BaseModel, SecretStr
 from pytest_httpx import HTTPXMock
 from uipath.agent.models.agent import AgentIntegrationToolResourceConfig
+from uipath.core.guardrails.guardrails import FieldReference, FieldSource
 
+from uipath_langchain.agent.guardrails.actions.escalate_action import (
+    _process_tool_escalation_response,
+)
+from uipath_langchain.agent.guardrails.actions.filter_action import (
+    _filter_tool_input_fields,
+)
+from uipath_langchain.agent.guardrails.types import ExecutionStage
+from uipath_langchain.agent.messages.guardrail_payloads import apply_answer_edit
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
-from uipath_langchain.agent.react.types import AgentGraphConfig
+from uipath_langchain.agent.react.llm_node import create_llm_node
+from uipath_langchain.agent.react.types import (
+    AgentGraphConfig,
+    AgentGuardrailsGraphState,
+)
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.chat.vertex import UiPathChatGoogleGenerativeAI
 
@@ -103,12 +117,8 @@ def _vertex_reply(parts: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def test_gemini_replays_signed_batch(
-    monkeypatch: pytest.MonkeyPatch,
-    httpx_mock: HTTPXMock,
-    batch: list[tuple[str, dict[str, Any]]],
-    connector: tuple[BaseTool, AsyncMock],
-) -> None:
+@pytest.fixture
+def gemini(monkeypatch: pytest.MonkeyPatch) -> BaseChatModel:
     monkeypatch.setenv(
         "UIPATH_ACCESS_TOKEN",
         "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9."
@@ -118,6 +128,18 @@ async def test_gemini_replays_signed_batch(
     monkeypatch.setenv("UIPATH_TENANT_ID", "tenant")
     monkeypatch.setenv("UIPATH_ORGANIZATION_ID", "org")
     monkeypatch.setenv("UIPATH_LLM_SERVICE", "agenthub")
+    return UiPathChatGoogleGenerativeAI(
+        model_name="gemini-3.1-pro-preview", model_details={}, max_retries=0
+    )
+
+
+async def test_gemini_replays_signed_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_mock: HTTPXMock,
+    gemini: BaseChatModel,
+    batch: list[tuple[str, dict[str, Any]]],
+    connector: tuple[BaseTool, AsyncMock],
+) -> None:
     tool, activity = connector
 
     # Only the standalone call should reach output-file verification. It
@@ -142,9 +164,7 @@ async def test_gemini_replays_signed_batch(
         )
     )
     agent: Any = create_agent(
-        UiPathChatGoogleGenerativeAI(
-            model_name="gemini-3.1-pro-preview", model_details={}, max_retries=0
-        ),
+        gemini,
         [tool],
         [HumanMessage(content="List the invoices.")],
         output_schema=create_model(output_schema()),
@@ -160,19 +180,7 @@ async def test_gemini_replays_signed_batch(
     call_parts = [
         part for item in contents for part in item["parts"] if "functionCall" in part
     ]
-    expected_parts = [
-        {
-            **part,
-            "functionCall": {
-                "name": _CONNECTOR,
-                "args": {"query": "invoices", "mode": "configured"},
-            },
-        }
-        if part["functionCall"]["name"] == _CONNECTOR
-        else part
-        for part in original_parts
-    ]
-    assert call_parts == expected_parts
+    assert call_parts == original_parts
     assert _SKIP_SIGNATURE not in json.dumps(contents)
     assert "skip_thought_signature_validator" not in json.dumps(contents)
 
@@ -197,6 +205,79 @@ async def test_gemini_replays_signed_batch(
     assert result["summary"] == "Final output"
     assert result["report"]["FullName"] == "verified.md"
     assert orchestrator.lookups == [ATTACHMENT_ID]
+
+
+@pytest.mark.parametrize("edit", ["filter", "tool-review", "llm-review"])
+async def test_gemini_replay_respects_guardrail_edits(
+    httpx_mock: HTTPXMock,
+    gemini: BaseChatModel,
+    connector: tuple[BaseTool, AsyncMock],
+    edit: str,
+) -> None:
+    """An edit to one call must not restore redacted input or affect its sibling."""
+    tool, _ = connector
+    node = create_llm_node(gemini, [tool])
+    first = {"mode": "model", "query": "private"}
+    second = {"mode": "model", "query": "invoices"}
+    parts: list[dict[str, Any]] = [
+        {
+            "functionCall": {"name": _CONNECTOR, "args": first},
+            "thoughtSignature": _SIGNATURE,
+        },
+        {"functionCall": {"name": _CONNECTOR, "args": second}},
+        {"functionCall": {"name": _END, "args": {}}},
+    ]
+    httpx_mock.add_response(json=_vertex_reply(parts))
+    httpx_mock.add_response(json=_vertex_reply([{"text": "done"}]))
+    state = AgentGuardrailsGraphState(messages=[HumanMessage("List records.")])
+    answer = (await node(state))["messages"][0]
+    state.messages.append(answer)
+    assert answer.tool_calls[0]["args"] == {"mode": "configured", "query": "private"}
+
+    redacted = {"mode": "configured"}
+    if edit == "llm-review":
+        edited = apply_answer_edit(
+            answer,
+            {
+                _CONNECTOR: redacted,
+                f"{_CONNECTOR} (2)": None,
+                _END: None,
+            },
+        )
+        assert edited is not None
+    else:
+        if edit == "filter":
+            update = _filter_tool_input_fields(
+                state,
+                [FieldReference(path="query", source=FieldSource.INPUT)],
+                _CONNECTOR,
+            ).command
+        else:
+            update = _process_tool_escalation_response(
+                state,
+                {"ReviewedInputs": json.dumps(redacted)},
+                ExecutionStage.PRE_EXECUTION,
+                _CONNECTOR,
+            )
+        assert isinstance(update, Command)
+        assert update.update is not None
+        edited = update.update["messages"][0]
+
+    state.messages[-1] = edited
+    state.messages.extend(
+        ToolMessage("ok", tool_call_id=call["id"], name=call["name"])
+        for call in edited.tool_calls
+    )
+    await node(state)
+    contents = json.loads(httpx_mock.get_requests()[1].content)["contents"]
+    assert "private" not in json.dumps(contents)
+    calls = [
+        part for item in contents for part in item["parts"] if "functionCall" in part
+    ]
+    assert calls[0]["functionCall"]["args"] == redacted
+    assert calls[0]["thoughtSignature"] == _SIGNATURE
+    assert calls[1:] == parts[1:]
+    assert edited.tool_calls[1]["args"]["mode"] == "configured"
 
 
 @pytest.mark.parametrize("provider", ["gpt", "claude"])

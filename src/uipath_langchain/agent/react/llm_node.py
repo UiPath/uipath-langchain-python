@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Container
+from copy import deepcopy
 from typing import Generic, Literal, NamedTuple, Sequence, TypeVar
 
 from langchain_core.language_models import BaseChatModel
@@ -19,7 +20,7 @@ from uipath.llm_client import UiPathAPIError, UiPathError
 from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathErrorCategory
 
-from uipath_langchain.chat.handlers import get_payload_handler
+from uipath_langchain.chat.handlers import GeminiPayloadHandler, get_payload_handler
 from uipath_langchain.chat.handlers.base import ModelPayloadHandler
 from uipath_langchain.chat.thinking import thinking_rejects_forced_tool_choice
 
@@ -32,8 +33,8 @@ from ..exceptions.llm import (
     raise_for_llm_client_error,
     raise_for_provider_http_error,
 )
-from ..messages.message_utils import replace_tool_calls
-from ..tools.static_args import StaticArgsHandler
+from ..messages.message_utils import GEMINI_ORIGINAL_ARGS, replace_tool_calls
+from ..tools.static_args import StaticArgsHandler, StaticArgsResolution
 from .constants import DEFAULT_MAX_LLM_MESSAGES
 from .forced_extraction import build_extraction_call
 from .no_forced_tool_choice import (
@@ -103,6 +104,40 @@ def _omit_invalid_tool_calls(message: AIMessage) -> AIMessage:
             )
         ]
     return message.model_copy(update={"content": content, "invalid_tool_calls": []})
+
+
+def _bind_gemini_batch(
+    message: AIMessage, static_args: StaticArgsResolution
+) -> AIMessage:
+    """Bind execution inputs while retaining only arguments changed by binding."""
+    # JSONPath bindings can update nested objects in place.
+    bound = deepcopy(message.tool_calls)
+    static_args.apply_to_response(bound)
+    originals = {
+        call["id"]: call["args"]
+        for call, applied in zip(message.tool_calls, bound, strict=True)
+        if call["id"] is not None and call["args"] != applied["args"]
+    }
+    kwargs = message.additional_kwargs
+    if originals:
+        kwargs = {**kwargs, GEMINI_ORIGINAL_ARGS: originals}
+    return message.model_copy(update={"tool_calls": bound, "additional_kwargs": kwargs})
+
+
+def _gemini_replay(message: AnyMessage) -> AnyMessage:
+    """Send Gemini its original call parts without changing graph state."""
+    if (
+        not isinstance(message, AIMessage)
+        or GEMINI_ORIGINAL_ARGS not in message.additional_kwargs
+    ):
+        return message
+    kwargs = dict(message.additional_kwargs)
+    originals = kwargs.pop(GEMINI_ORIGINAL_ARGS)
+    calls = [
+        {**call, "args": originals[call["id"]]} if call["id"] in originals else call
+        for call in message.tool_calls
+    ]
+    return message.model_copy(update={"tool_calls": calls, "additional_kwargs": kwargs})
 
 
 async def _ainvoke(
@@ -201,6 +236,11 @@ class LLMNode(ABC, Generic[StateT]):
             state, self.input_schema or type(state)
         )
 
+        preserve_gemini_args = self.defer_control_calls and isinstance(
+            self.payload_handler, GeminiPayloadHandler
+        )
+        if preserve_gemini_args:
+            messages = [_gemini_replay(message) for message in messages]
         response = await self.get_response(messages, static_args.pin(self.tools))
 
         defer_control_calls = self.defer_control_calls and has_premature_end_execution(
@@ -216,7 +256,10 @@ class LLMNode(ABC, Generic[StateT]):
             if len(filtered_tool_calls) != len(response.tool_calls):
                 response = replace_tool_calls(response, filtered_tool_calls)
 
-        static_args.apply_to_response(response.tool_calls)
+        if defer_control_calls and preserve_gemini_args:
+            response = _bind_gemini_batch(response, static_args)
+        else:
+            static_args.apply_to_response(response.tool_calls)
         return {"messages": [response]}
 
     async def get_response(

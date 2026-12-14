@@ -22,6 +22,8 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from .message_utils import tool_call_metadata
+
 logger = logging.getLogger(__name__)
 
 MessageT = TypeVar("MessageT", bound=BaseMessage)
@@ -501,7 +503,7 @@ def with_tool_calls(message: AIMessage, tool_calls: Sequence[ToolCall]) -> AIMes
     if isinstance(content, list):
         blocks = (_block_with_args(block, args) for block in content)
         content = [block for block in blocks if block is not None]
-    kwargs = dict(message.additional_kwargs)
+    kwargs = tool_call_metadata(message, tool_calls)
     kwargs.pop("function_call", None)
     raw_calls = kwargs.get("tool_calls")
     if isinstance(raw_calls, list):

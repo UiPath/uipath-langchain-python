@@ -727,7 +727,10 @@ def _process_tool_escalation_response(
                         # Update args for the specific tool call at current index
                         if isinstance(reviewed_tool_calls_args, dict):
                             if isinstance(tool_call, dict):
-                                tool_call["args"] = reviewed_tool_calls_args
+                                tool_calls[current_index] = {
+                                    **tool_call,
+                                    "args": reviewed_tool_calls_args,
+                                }
                             else:
                                 tool_call.args = reviewed_tool_calls_args
 

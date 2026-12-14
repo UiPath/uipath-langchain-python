@@ -1,5 +1,31 @@
+from collections.abc import Sequence
+from typing import Any
+
 from langchain.messages import AIMessage, ToolCall
 from langchain_core.messages.content import ContentBlock, create_tool_call
+
+GEMINI_ORIGINAL_ARGS = "__uipath_gemini_original_args__"
+
+
+def tool_call_metadata(
+    message: AIMessage, tool_calls: Sequence[ToolCall]
+) -> dict[str, Any]:
+    """Keep replay arguments only for calls left untouched by a guardrail edit."""
+    kwargs = dict(message.additional_kwargs)
+    originals = kwargs.pop(GEMINI_ORIGINAL_ARGS, None)
+    if originals:
+        previous = {call["id"]: call for call in message.tool_calls}
+        unchanged = {
+            call["id"]: originals[call["id"]]
+            for call in tool_calls
+            if call["id"] in originals and call == previous.get(call["id"])
+        }
+        if len(unchanged) != len(originals):
+            # Gemini also keeps a raw copy of the last function call.
+            kwargs.pop("function_call", None)
+        if unchanged:
+            kwargs[GEMINI_ORIGINAL_ARGS] = unchanged
+    return kwargs
 
 
 def replace_tool_calls(message: AIMessage, tool_calls: list[ToolCall]) -> AIMessage:
@@ -43,7 +69,7 @@ def replace_tool_calls(message: AIMessage, tool_calls: list[ToolCall]) -> AIMess
     return AIMessage(
         content_blocks=content_blocks,
         tool_calls=tool_calls,
-        additional_kwargs=dict(message.additional_kwargs),
+        additional_kwargs=tool_call_metadata(message, tool_calls),
         response_metadata=response_metadata,
         usage_metadata=message.usage_metadata,
         id=message.id,
