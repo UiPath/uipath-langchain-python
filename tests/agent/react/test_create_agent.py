@@ -22,7 +22,12 @@ from uipath.agent.models.agent import (
 from uipath.platform.connections import Connection
 from uipath.platform.errors import EnrichedException
 
-from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
+)
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.init_node import create_init_node
 from uipath_langchain.agent.react.router import create_route_agent
@@ -43,6 +48,21 @@ def _make_mock_model() -> MagicMock:
     """Create a mock chat model."""
     model = MagicMock(spec=BaseChatModel)
     return model
+
+
+def _validate_output_edges(*sources: str) -> list[Edge]:
+    """The output validation gate's edges: in from every node the router runs
+    after, out to TERMINATE on a valid output and back to AGENT on a correction."""
+    return [
+        *(
+            Edge(source, AgentGraphNode.VALIDATE_OUTPUT, conditional=True)
+            for source in sources
+        ),
+        Edge(
+            AgentGraphNode.VALIDATE_OUTPUT, AgentGraphNode.TERMINATE, conditional=True
+        ),
+        Edge(AgentGraphNode.VALIDATE_OUTPUT, AgentGraphNode.AGENT, conditional=True),
+    ]
 
 
 def _make_mock_tool(name: str = "test_tool") -> Mock:
@@ -168,6 +188,7 @@ class TestCreateAgent:
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
                 AgentGraphNode.UNKNOWN_TOOL,
+                AgentGraphNode.VALIDATE_OUTPUT,
             ]
         )
         assert set(graph.edges) == set(
@@ -175,6 +196,12 @@ class TestCreateAgent:
                 Edge("__start__", AgentGraphNode.INIT),
                 Edge(AgentGraphNode.INIT, AgentGraphNode.AGENT),
                 Edge(AgentGraphNode.TERMINATE, "__end__"),
+                *_validate_output_edges(
+                    AgentGraphNode.AGENT,
+                    mock_tool_a_name,
+                    mock_tool_b_name,
+                    AgentGraphNode.UNKNOWN_TOOL,
+                ),
                 Edge(AgentGraphNode.AGENT, mock_tool_a_name, conditional=True),
                 Edge(AgentGraphNode.AGENT, mock_tool_b_name, conditional=True),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, conditional=True),
@@ -245,6 +272,7 @@ class TestCreateAgent:
                 AgentGraphNode.AGENT,
                 AgentGraphNode.INIT,
                 AgentGraphNode.UNKNOWN_TOOL,
+                AgentGraphNode.VALIDATE_OUTPUT,
             ]
         )
         assert set(graph.edges) == set(
@@ -252,6 +280,9 @@ class TestCreateAgent:
                 Edge("__start__", AgentGraphNode.INIT),
                 Edge(AgentGraphNode.INIT, AgentGraphNode.AGENT),
                 Edge(AgentGraphNode.TERMINATE, "__end__"),
+                *_validate_output_edges(
+                    AgentGraphNode.AGENT, AgentGraphNode.UNKNOWN_TOOL
+                ),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.TERMINATE, conditional=True),
                 Edge(AgentGraphNode.AGENT, AgentGraphNode.AGENT, conditional=True),
                 Edge(
@@ -771,3 +802,89 @@ class TestCreateAgentUnknownTool:
         assert isinstance(tool_message, ToolMessage)
         assert tool_message.name == replayed_name
         assert f"{replayed_name} is not a valid tool" in tool_message.content
+
+
+class _HeadlineOutput(BaseModel):
+    headline: str = Field(max_length=20)
+
+
+def _end_execution_turns(*headlines: str) -> list[AIMessage]:
+    return [
+        AIMessage(
+            content="",
+            tool_calls=[
+                create_tool_call(
+                    name="end_execution", args={"headline": headline}, id=f"c{i}"
+                )
+            ],
+        )
+        for i, headline in enumerate(headlines)
+    ]
+
+
+class TestCreateAgentOutputValidation:
+    """PC-4989: an output a few characters over a maxLength faulted the whole job."""
+
+    @staticmethod
+    def _graph(*turns: AIMessage, llm_messages_limit: int = 25) -> tuple[Any, Any]:
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.model_details = {}
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(side_effect=list(turns))
+        graph: Any = create_agent(
+            model,
+            [],
+            [SystemMessage(content="system")],
+            output_schema=_HeadlineOutput,
+            config=AgentGraphConfig(llm_messages_limit=llm_messages_limit),
+        ).compile()
+        return model, graph
+
+    @pytest.mark.asyncio
+    async def test_the_model_corrects_an_overlong_string_and_the_run_succeeds(
+        self,
+    ) -> None:
+        model, graph = self._graph(
+            *_end_execution_turns("A headline that is too long", "Short headline")
+        )
+
+        assert await graph.ainvoke({}) == {"headline": "Short headline"}
+        *_, refused_call, correction = model.ainvoke.call_args_list[1].args[0]
+        assert isinstance(refused_call, AIMessage)
+        assert refused_call.tool_calls[0]["id"] == "c0"
+        assert isinstance(correction, ToolMessage)
+        assert correction.tool_call_id == "c0"
+        assert correction.status == "error"
+        assert (
+            "- headline: String should have at most 20 characters (yours has 27)"
+            in correction.content
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_run_faults_once_the_corrections_are_spent(self) -> None:
+        model, graph = self._graph(*_end_execution_turns(*["x" * 21] * 3))
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await graph.ainvoke({})
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.OUTPUT_VALIDATION_ERROR
+        )
+        assert "given 2 chance(s)" in exc_info.value.error_info.detail
+        assert model.ainvoke.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_the_last_turn_faults_on_the_schema_not_the_iteration_limit(
+        self,
+    ) -> None:
+        model, graph = self._graph(
+            *_end_execution_turns("x" * 21, "ok"), llm_messages_limit=1
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await graph.ainvoke({})
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.OUTPUT_VALIDATION_ERROR
+        )
+        assert model.ainvoke.await_count == 1

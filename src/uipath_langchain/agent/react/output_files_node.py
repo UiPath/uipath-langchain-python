@@ -31,22 +31,7 @@ from ..attachments.output_files import (
 )
 from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from .types import AgentGraphNode, AgentGraphState
-from .utils import extract_current_tool_call_index, find_latest_ai_message
-
-
-def _pending_end_execution(
-    state: AgentGraphState,
-) -> tuple[AIMessage, int] | None:
-    """The message making the current ``end_execution`` call, and the call's index."""
-    last_message = find_latest_ai_message(state.messages)
-    if last_message is None or not last_message.tool_calls:
-        return None
-    index = extract_current_tool_call_index(state.messages)
-    if index is None:
-        return None
-    if last_message.tool_calls[index]["name"] != END_EXECUTION_TOOL.name:
-        return None
-    return last_message, index
+from .utils import find_pending_end_execution
 
 
 def _with_args(message: AIMessage, index: int, args: dict[str, Any]) -> AIMessage:
@@ -60,13 +45,29 @@ def create_output_files_node(
     fields: list[OutputFileField],
     max_retries: int,
     file_tool_name: str | None = None,
+    next_node: Literal[
+        AgentGraphNode.TERMINATE, AgentGraphNode.VALIDATE_OUTPUT
+    ] = AgentGraphNode.TERMINATE,
 ):
-    """Create the node that gates termination on the declared output files."""
+    """Create the node that gates termination on the declared output files.
+
+    Args:
+        fields: The output schema's file fields.
+        max_retries: How many times the agent may correct its output.
+        file_tool_name: The create-file tool's name, quoted in corrections.
+        next_node: Where an accepted output goes next.
+    """
 
     async def output_files_node(
         state: AgentGraphState,
-    ) -> Command[Literal[AgentGraphNode.TERMINATE, AgentGraphNode.AGENT]]:
-        pending = _pending_end_execution(state)
+    ) -> Command[
+        Literal[
+            AgentGraphNode.TERMINATE,
+            AgentGraphNode.VALIDATE_OUTPUT,
+            AgentGraphNode.AGENT,
+        ]
+    ]:
+        pending = find_pending_end_execution(state.messages)
         if pending is None:
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.ROUTING_ERROR,
@@ -86,7 +87,7 @@ def create_output_files_node(
         )
         if problem is None:
             return Command(
-                goto=AgentGraphNode.TERMINATE,
+                goto=next_node,
                 update={
                     "messages": [_with_args(message, index, output)],
                     "inner_state": {

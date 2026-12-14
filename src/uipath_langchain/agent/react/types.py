@@ -33,6 +33,7 @@ class InnerAgentGraphState(BaseModel):
     memory_injection: str = ""
     conversational_output: dict[str, Any] | None = None
     output_file_retries: int = 0
+    output_validation_retries: int = 0
 
 
 class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
@@ -76,6 +77,7 @@ class AgentGraphNode(StrEnum):
     TOOLS = "tools"
     GENERATE_CONVERSATIONAL_OUTPUT = "generate-conversational-output"
     VERIFY_OUTPUT_FILES = "verify-output-files"
+    VALIDATE_OUTPUT = "validate-output"
     TERMINATE = "terminate"
     UNKNOWN_TOOL = "unknown tool"
     GUARDED_TERMINATE = "guarded-terminate"

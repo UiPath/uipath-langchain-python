@@ -183,6 +183,29 @@ def find_latest_ai_message(messages: list[AnyMessage]) -> AIMessage | None:
     return None
 
 
+def find_pending_end_execution(
+    messages: list[AnyMessage],
+) -> tuple[AIMessage, int] | None:
+    """The message making the current ``end_execution`` call, and the call's index.
+
+    Args:
+        messages: The agent's messages.
+
+    Returns:
+        The latest AIMessage and the index of its unanswered tool call, when that
+        call is ``end_execution``; None otherwise.
+    """
+    last_message = find_latest_ai_message(messages)
+    if last_message is None or not last_message.tool_calls:
+        return None
+    index = extract_current_tool_call_index(messages)
+    if index is None:
+        return None
+    if last_message.tool_calls[index]["name"] != END_EXECUTION_TOOL.name:
+        return None
+    return last_message, index
+
+
 def extract_current_tool_call_index(
     messages: list[AnyMessage], tool_name: str | None = None
 ) -> int | None:

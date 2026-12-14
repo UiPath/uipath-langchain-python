@@ -40,6 +40,10 @@ from .llm_node import (
 )
 from .memory_node import create_memory_recall_node
 from .output_files_node import create_output_files_node
+from .output_validation_node import (
+    DEFAULT_MAX_OUTPUT_VALIDATION_RETRIES,
+    create_output_validation_node,
+)
 from .router import (
     create_route_agent,
 )
@@ -188,6 +192,18 @@ def create_agent(
     )
     builder.add_node(AgentGraphNode.TERMINATE, terminate_with_guardrails_subgraph)
 
+    # A conversational agent's output is assembled at the end of the exchange,
+    # not handed over in an end_execution call, so there is nothing to gate.
+    validate_output = not config.is_conversational
+    if validate_output:
+        builder.add_node(
+            AgentGraphNode.VALIDATE_OUTPUT,
+            create_output_validation_node(
+                output_schema,
+                DEFAULT_MAX_OUTPUT_VALIDATION_RETRIES,
+                config.llm_messages_limit,
+            ),
+        )
     if output_file_fields:
         builder.add_node(
             AgentGraphNode.VERIFY_OUTPUT_FILES,
@@ -195,6 +211,7 @@ def create_agent(
                 output_file_fields,
                 DEFAULT_MAX_OUTPUT_FILE_RETRIES,
                 create_file_tool_name(tools),
+                next_node=AgentGraphNode.VALIDATE_OUTPUT,
             ),
         )
     if with_conversational_output_node and output_schema is not None:
@@ -264,10 +281,13 @@ def create_agent(
         ]
         if output_file_fields:
             target_node_names.append(AgentGraphNode.VERIFY_OUTPUT_FILES)
+        if validate_output:
+            target_node_names.append(AgentGraphNode.VALIDATE_OUTPUT)
         route_agent = create_route_agent(
             valid_targets=target_node_names,
             verify_output_files=bool(output_file_fields),
             tool_names=llm_tool_names,
+            validate_output=validate_output,
         )
 
     builder.add_conditional_edges(

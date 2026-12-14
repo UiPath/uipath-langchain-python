@@ -101,6 +101,17 @@ class TestOutputFilesNode:
         (message,) = command.update["messages"]
         assert message.tool_calls[0]["args"]["report"]["ID"] == ATTACHMENT_ID
 
+    async def test_valid_output_goes_to_the_configured_next_node(
+        self, fields, linked_job
+    ):
+        node = create_output_files_node(
+            fields, max_retries=2, next_node=AgentGraphNode.VALIDATE_OUTPUT
+        )
+
+        command = await node(state_ending_with({"summary": "s", "report": ticket()}))
+
+        assert command.goto == AgentGraphNode.VALIDATE_OUTPUT
+
     async def test_a_verified_reference_lands_in_the_registry(self, fields, linked_job):
         """Agent-output guardrails resolve files through the registry, so a file a
         tool never registered is still inspected once Orchestrator vouched for it."""
@@ -268,3 +279,13 @@ class TestGraphWiring:
 
         assert AgentGraphNode.TERMINATE in targets
         assert AgentGraphNode.AGENT in targets
+
+    def test_verified_output_is_then_validated_against_the_schema(self):
+        edges = self.build(output_schema()).get_graph().edges
+        targets = {
+            edge.target
+            for edge in edges
+            if edge.source == AgentGraphNode.VERIFY_OUTPUT_FILES
+        }
+
+        assert AgentGraphNode.VALIDATE_OUTPUT in targets
