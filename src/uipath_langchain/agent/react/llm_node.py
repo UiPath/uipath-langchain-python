@@ -120,6 +120,17 @@ def _no_finishing_tool_call_error() -> AgentRuntimeError:
     )
 
 
+def _empty_turn_error() -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.EMPTY_USER_MESSAGE,
+        title="The agent received an empty message.",
+        detail="The agent has nothing to send to the model besides its system "
+        "prompt: the user message has no text and no attachment. Send a message "
+        "with text or an attachment, or give the agent a user prompt.",
+        category=UiPathErrorCategory.USER,
+    )
+
+
 def _tool_less_turns_error() -> AgentRuntimeError:
     return AgentRuntimeError(
         code=AgentRuntimeErrorCode.THINKING_LIMIT_EXCEEDED,
@@ -210,6 +221,8 @@ class LLMNode(ABC, Generic[StateT]):
             strict_mode=self.strict_mode,
         )
         messages = call.messages
+        if call.handler.fails_before_sending(messages):
+            raise _empty_turn_error()
         if self.prompt_caching and call.cacheable:
             messages, caching_kwargs = call.handler.apply_prompt_caching(messages)
             binding_kwargs.update(caching_kwargs)

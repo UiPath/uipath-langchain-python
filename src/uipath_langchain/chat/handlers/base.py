@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Literal, Sequence
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage
 from langchain_core.tools import BaseTool
 
 
@@ -44,6 +44,20 @@ class ModelPayloadHandler(ABC):
         self, messages: list[AnyMessage]
     ) -> tuple[list[AnyMessage], dict[str, Any]]:
         return messages, {}
+
+    def fails_before_sending(self, messages: Sequence[BaseMessage]) -> bool:
+        """Whether the model's client raises on these messages before sending them.
+
+        Override for a client that drops messages it cannot send and then fails
+        on what is left.
+
+        Args:
+            messages: The messages of the model call.
+
+        Returns:
+            True when the call cannot reach the provider.
+        """
+        return False
 
     @abstractmethod
     def check_stop_reason(self, response: AIMessage) -> None:

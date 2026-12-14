@@ -20,6 +20,7 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.content import create_text_block, create_tool_call
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import AzureChatOpenAI
 from pydantic import BaseModel
 from uipath.agent.models.agent import AgentToolArgumentArgumentProperties
@@ -27,6 +28,11 @@ from uipath.agent.react import (
     END_EXECUTION_TOOL,
     RAISE_ERROR_TOOL,
     SET_CONVERSATIONAL_OUTPUT_TOOL,
+)
+from uipath.core.chat import (
+    UiPathConversationContentPart,
+    UiPathConversationMessage,
+    UiPathInlineValue,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
@@ -47,6 +53,11 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
     StructuredToolWithArgumentProperties,
 )
 from uipath_langchain.chat.exceptions import ChatModelError
+from uipath_langchain.chat.handlers import (
+    DefaultModelPayloadHandler,
+    GeminiPayloadHandler,
+)
+from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
 
 
 class _StubAzureChatOpenAI(AzureChatOpenAI):
@@ -1454,3 +1465,160 @@ class TestLLMNodeArgumentBindings:
 
         assert host(await first) == "a.example.com"
         assert host(second) == "b.example.com"
+
+
+class TestEmptyGeminiTurnIsRejected:
+    """A Gemini turn with nothing but the system prompt fails as User (PC-5442).
+
+    Gemini clients drop empty human messages and raise ValueError('contents are
+    required.') before sending, which the run reported as UNEXPECTED_ERROR / Unknown.
+    Other providers keep getting the turn: OpenAI answers a system prompt alone.
+    """
+
+    @staticmethod
+    def _gemini() -> Any:
+        return ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key="fake")
+
+    @staticmethod
+    def _nodes(model: Any) -> list[Any]:
+        tools = create_flow_control_tools(_Output)
+        return [
+            ConversationalLLMNode(model, []),
+            ForcedToolChoiceLLMNode(model, tools),
+            AutoToolChoiceLLMNode(model, tools),
+        ]
+
+    @staticmethod
+    def _user_message_without_content() -> list[Any]:
+        empty_text = UiPathConversationContentPart(
+            content_part_id="part-1",
+            mime_type="text/plain",
+            data=UiPathInlineValue(inline=""),
+            citations=[],
+        )
+        messages = [
+            UiPathConversationMessage(
+                message_id="msg-1",
+                role="user",
+                created_at="2026-11-10T08:52:43Z",
+                updated_at="2026-11-10T08:52:43Z",
+                content_parts=parts,
+                tool_calls=[],
+                interrupts=[],
+            )
+            for parts in ([], [empty_text])
+        ]
+        return UiPathChatMessagesMapper("runtime", None).map_messages(messages)
+
+    _EMPTY_TURNS: list[list[BaseMessage]] = [
+        [],
+        [SystemMessage("You are a helpful assistant.")],
+        [SystemMessage("You are a helpful assistant."), HumanMessage("")],
+        [
+            SystemMessage("You are a helpful assistant."),
+            HumanMessage(content_blocks=[]),
+        ],
+    ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.filterwarnings("ignore")
+    @pytest.mark.parametrize("messages", _EMPTY_TURNS[1:])
+    async def test_gemini_fails_before_sending_an_empty_turn(
+        self, messages: list[BaseMessage]
+    ) -> None:
+        with pytest.raises(ValueError, match="contents are required"):
+            await self._gemini().ainvoke(messages)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("messages", _EMPTY_TURNS)
+    async def test_empty_turn_fails_as_user_error_without_calling_the_model(
+        self, messages: list[BaseMessage]
+    ) -> None:
+        model: Any = self._gemini()
+        for node in self._nodes(model):
+            with patch.object(type(model), "ainvoke") as ainvoke:
+                with pytest.raises(AgentRuntimeError) as exc_info:
+                    await node(AgentGraphState(messages=messages))
+
+            ainvoke.assert_not_called()
+            error = exc_info.value.error_info
+            assert error.code.endswith(AgentRuntimeErrorCode.EMPTY_USER_MESSAGE.value)
+            assert error.category == UiPathErrorCategory.USER
+
+    @pytest.mark.asyncio
+    async def test_conversation_message_without_content_is_an_empty_turn(
+        self,
+    ) -> None:
+        mapped = self._user_message_without_content()
+        assert [message.content for message in mapped] == [[], []]
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await ConversationalLLMNode[AgentGraphState](self._gemini(), [])(
+                AgentGraphState(messages=[SystemMessage("system"), *mapped])
+            )
+
+        assert exc_info.value.error_info.category == UiPathErrorCategory.USER
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            [SystemMessage("system"), HumanMessage("hi")],
+            [
+                SystemMessage("system"),
+                HumanMessage(content_blocks=[create_text_block("hi")]),
+            ],
+            [SystemMessage("system"), HumanMessage(""), AIMessage("Hello!")],
+            [
+                SystemMessage("system"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "search", "args": {}, "id": "call-1"}],
+                ),
+                ToolMessage(content="", tool_call_id="call-1"),
+            ],
+        ],
+    )
+    async def test_gemini_turn_with_content_calls_the_model(
+        self, messages: list[BaseMessage]
+    ) -> None:
+        model: Any = self._gemini()
+        with patch.object(
+            type(model), "ainvoke", AsyncMock(return_value=AIMessage("Hello!"))
+        ) as ainvoke:
+            node = ConversationalLLMNode[AgentGraphState](model, [])
+            await node(AgentGraphState(messages=messages))
+
+        ainvoke.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("messages", _EMPTY_TURNS[1:])
+    async def test_other_providers_still_get_the_turn(
+        self, messages: list[BaseMessage]
+    ) -> None:
+        model: Any = _StubAzureChatOpenAI.model_construct()
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(return_value=AIMessage(content="Hello!"))
+
+        node = ConversationalLLMNode[AgentGraphState](model, [])
+        await node(AgentGraphState(messages=messages))
+
+        model.ainvoke.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("messages", "fails"),
+        [
+            *((messages, True) for messages in _EMPTY_TURNS),
+            ([SystemMessage("system"), HumanMessage(" ")], False),
+            ([SystemMessage("system"), AIMessage("")], False),
+            ([ToolMessage(content="", tool_call_id="call-1")], False),
+        ],
+    )
+    def test_gemini_handler_spots_what_its_client_cannot_send(
+        self, messages: list[BaseMessage], fails: bool
+    ) -> None:
+        handler = GeminiPayloadHandler(self._gemini())
+        assert handler.fails_before_sending(messages) is fails
+        assert not DefaultModelPayloadHandler(self._gemini()).fails_before_sending(
+            messages
+        )
