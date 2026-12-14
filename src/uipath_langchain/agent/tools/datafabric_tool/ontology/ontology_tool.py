@@ -31,6 +31,7 @@ from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 
 from ...base_uipath_structured_tool import BaseUiPathStructuredTool
+from ...utils import config_hiding_inner_graph
 
 # ``..datafabric_tool`` is the sibling *module* datafabric_tool.py (which defines
 # BASE_SYSTEM_PROMPT), not the datafabric_tool package __init__.
@@ -157,7 +158,8 @@ class DataFabricOntologyQueryHandler:
 
         compiled_graph = await self._ensure_graph()
         result_state = await compiled_graph.ainvoke(
-            {"messages": [HumanMessage(content=user_query)]}
+            {"messages": [HumanMessage(content=user_query)]},
+            config=config_hiding_inner_graph(),
         )
         messages = result_state["messages"]
         last_message = messages[-1] if messages else None

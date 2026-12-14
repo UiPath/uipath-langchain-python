@@ -25,6 +25,7 @@ from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.platform.entities import DataFabricEntityItem
 
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
+from ..utils import config_hiding_inner_graph
 from .models import DataFabricQueryInput
 
 logger = logging.getLogger(__name__)
@@ -119,7 +120,8 @@ class DataFabricTextQueryHandler:
 
         compiled_graph = await self._ensure_datafabric_graph()
         result_state = await compiled_graph.ainvoke(
-            {"messages": [HumanMessage(content=user_query)]}
+            {"messages": [HumanMessage(content=user_query)]},
+            config=config_hiding_inner_graph(),
         )
         messages = result_state["messages"]
         last_message = messages[-1] if messages else None

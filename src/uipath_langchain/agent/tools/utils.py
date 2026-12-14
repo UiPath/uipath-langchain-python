@@ -7,7 +7,7 @@ from typing import Any, cast
 from langchain_core.messages import ToolMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
-from langgraph.constants import TAG_NOSTREAM
+from langgraph.constants import TAG_HIDDEN, TAG_NOSTREAM
 from uipath.agent.models.agent import TaskTitle, TextBuilderTaskTitle
 from uipath.agent.utils.text_tokens import build_string_from_tokens
 
@@ -128,6 +128,28 @@ def config_without_streaming(config: RunnableConfig | None) -> RunnableConfig:
     """
     new_config = cast(RunnableConfig, dict(config) if config else {})
     new_config["tags"] = [*(new_config.get("tags") or []), TAG_NOSTREAM]
+    return new_config
+
+
+def config_hiding_inner_graph(config: RunnableConfig | None = None) -> RunnableConfig:
+    """Return a RunnableConfig that keeps a tool's own inner graph out of the chat.
+
+    A tool that runs its own LangGraph graph (e.g. the Data Fabric tool's text-to-SQL
+    sub-agent) runs it under the agent's run, so the runtime's
+    ``stream(subgraphs=True)`` sees the inner graph's messages as the agent's: its
+    tool calls (``execute_sql``) reach the conversation and come back as history,
+    and the outer model then calls a tool it was never given (ROUTING_ERROR).
+
+    LangGraph's StreamMessagesHandler emits messages on two paths, so both tags
+    are needed: ``TAG_NOSTREAM`` drops the inner model's messages (its tool
+    calls) and ``TAG_HIDDEN`` drops the inner nodes' outputs (its tool results).
+    The trace spans of the inner run are not affected.
+
+    Only for a graph the tool owns: ``TAG_HIDDEN`` also stops the inner graph's
+    tasks from streaming state updates and interrupts.
+    """
+    new_config = config_without_streaming(config)
+    new_config["tags"] = [*(new_config.get("tags") or []), TAG_HIDDEN]
     return new_config
 
 

@@ -4,10 +4,11 @@ import re
 
 import pytest
 from langchain_core.runnables.config import RunnableConfig
-from langgraph.constants import TAG_NOSTREAM
+from langgraph.constants import TAG_HIDDEN, TAG_NOSTREAM
 from pydantic import BaseModel
 
 from uipath_langchain.agent.tools.utils import (
+    config_hiding_inner_graph,
     config_without_streaming,
     sanitize_dict_for_serialization,
     sanitize_tool_name,
@@ -169,6 +170,22 @@ class TestConfigWithoutStreaming:
         config: RunnableConfig = {"metadata": {"key": "value"}}
         result = config_without_streaming(config)
         assert result["tags"] == [TAG_NOSTREAM]
+
+
+class TestConfigHidingInnerGraph:
+    """Both tags are needed to keep a tool's inner graph out of the chat:
+    TAG_NOSTREAM for its model's messages, TAG_HIDDEN for its nodes' outputs."""
+
+    def test_adds_both_tags_to_empty_config(self) -> None:
+        result = config_hiding_inner_graph()
+        assert result["tags"] == [TAG_NOSTREAM, TAG_HIDDEN]
+
+    def test_keeps_existing_tags_and_keys(self) -> None:
+        config: RunnableConfig = {"metadata": {"key": "value"}, "tags": ["t"]}
+        result = config_hiding_inner_graph(config)
+        assert result["tags"] == ["t", TAG_NOSTREAM, TAG_HIDDEN]
+        assert result["metadata"] == {"key": "value"}
+        assert config["tags"] == ["t"]
 
 
 class TestToReplayableToolName:
