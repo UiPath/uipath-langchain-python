@@ -90,6 +90,19 @@ _BAD_REQUEST_SIGNATURES: tuple[_ResponseSignature, ...] = (
         ),
     ),
     (re.compile(r"content management policy"), _CONTENT_FILTER_VERDICT),
+    # OpenAI rejects a history that replays a tool call without its result. The
+    # agent runtime builds that history, so this is never the user's input (PC-5131).
+    (
+        re.compile(r"no tool output found for (?:function|custom tool) call"),
+        (
+            AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST,
+            UiPathErrorCategory.SYSTEM,
+            "The agent sent the model a tool call without its result",
+            "The conversation the agent runtime sent to the model contained a tool "
+            "call that had no result, and the model provider rejected it. This is "
+            "not caused by the agent's settings or input.",
+        ),
+    ),
 )
 
 _NOT_FOUND_SIGNATURES: tuple[_ResponseSignature, ...] = (

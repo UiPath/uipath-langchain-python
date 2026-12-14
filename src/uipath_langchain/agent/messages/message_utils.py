@@ -43,6 +43,9 @@ def replace_tool_calls(message: AIMessage, tool_calls: list[ToolCall]) -> AIMess
     return AIMessage(
         content_blocks=content_blocks,
         tool_calls=tool_calls,
+        # Keep the calls whose arguments could not be parsed: the provider
+        # integrations replay them, and the graph answers them with a tool error.
+        invalid_tool_calls=list(message.invalid_tool_calls),
         additional_kwargs=dict(message.additional_kwargs),
         response_metadata=response_metadata,
         usage_metadata=message.usage_metadata,

@@ -88,6 +88,33 @@ def unknown_tool_message(tool_name: str, tool_call_id: str) -> ToolMessage:
     )
 
 
+def invalid_tool_call_message(
+    tool_name: str | None, tool_call_id: str, error: str | None
+) -> ToolMessage:
+    """Build the tool error that answers a call whose arguments could not be parsed.
+
+    Args:
+        tool_name: The name the model called, if any.
+        tool_call_id: The id of the tool call to answer.
+        error: Why the arguments could not be parsed, such as the JSON error.
+
+    Returns:
+        An error-status ToolMessage for the call.
+    """
+    name = tool_name or UNKNOWN_TOOL_FALLBACK_NAME
+    reason = f" ({error})" if error else ""
+    return ToolMessage(
+        content=(
+            f"Error: the arguments of this call to {name} are not valid JSON"
+            f"{reason}. Call {name} again with its arguments as one valid JSON "
+            "object."
+        ),
+        tool_call_id=tool_call_id,
+        name=name,
+        status="error",
+    )
+
+
 def sanitize_dict_for_serialization(args: dict[str, Any]) -> dict[str, Any]:
     """Convert Pydantic models in args to dicts."""
     converted_args: dict[str, Any] = {}

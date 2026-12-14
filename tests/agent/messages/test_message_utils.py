@@ -318,3 +318,29 @@ class TestReplaceToolCalls:
         assert len(tool_call_blocks) == 1
         assert tool_call_blocks[0]["name"] == "new_tool"
         assert tool_call_blocks[0]["args"] == {"new": "args"}
+
+    def test_replace_tool_calls_keeps_invalid_tool_calls(self) -> None:
+        """Calls whose arguments could not be parsed survive the replacement.
+
+        The provider integrations replay them, and the graph answers them with a
+        tool error; dropping them here would orphan that answer (PC-5131).
+        """
+        invalid_call = {
+            "type": "invalid_tool_call",
+            "name": "search",
+            "args": '{"q": "x"',
+            "id": "call_bad",
+            "error": "Expecting ',' delimiter",
+        }
+        original_message = AIMessage(
+            content="",
+            tool_calls=[ToolCall(name="lookup", args={}, id="call_good")],
+            invalid_tool_calls=[invalid_call],
+        )
+
+        result = replace_tool_calls(
+            original_message, [ToolCall(name="renamed", args={}, id="call_good")]
+        )
+
+        assert result.invalid_tool_calls == [invalid_call]
+        assert [call["name"] for call in result.tool_calls] == ["renamed"]

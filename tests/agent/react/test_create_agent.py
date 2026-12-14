@@ -1,5 +1,6 @@
 """Tests for create_agent function in agent.py module."""
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -11,7 +12,9 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.messages.content import create_tool_call
 from langchain_core.runnables.graph import Edge
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
+from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models.base import _construct_responses_api_input
 from langgraph.graph import StateGraph
 from pydantic import BaseModel, Field
 from uipath.agent.models.agent import (
@@ -771,3 +774,151 @@ class TestCreateAgentUnknownTool:
         assert isinstance(tool_message, ToolMessage)
         assert tool_message.name == replayed_name
         assert f"{replayed_name} is not a valid tool" in tool_message.content
+
+
+class _StubChatOpenAI(ChatOpenAI):
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+
+
+def _responses_turn(*function_calls: dict[str, Any]) -> AIMessage:
+    """An AIMessage the way langchain-openai builds it from a Responses API reply.
+
+    A function_call whose arguments fail json.loads goes to invalid_tool_calls,
+    while its raw block stays in the content and is replayed on the next request.
+    """
+    tool_calls: list[Any] = []
+    invalid_tool_calls: list[Any] = []
+    for call in function_calls:
+        try:
+            args = json.loads(call["arguments"])
+        except json.JSONDecodeError as e:
+            invalid_tool_calls.append(
+                {
+                    "type": "invalid_tool_call",
+                    "name": call["name"],
+                    "args": call["arguments"],
+                    "id": call["call_id"],
+                    "error": str(e),
+                }
+            )
+        else:
+            tool_calls.append(
+                {"type": "tool_call", "name": call["name"], "args": args}
+                | {"id": call["call_id"]}
+            )
+    return AIMessage(
+        content=[
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            *(
+                {"type": "function_call", "status": "completed"} | c
+                for c in function_calls
+            ),
+        ],
+        tool_calls=tool_calls,
+        invalid_tool_calls=invalid_tool_calls,
+        response_metadata={"model_provider": "openai"},
+    )
+
+
+def _unanswered_function_calls(messages: list[Any]) -> set[str]:
+    """call_ids langchain-openai would send without a function_call_output."""
+    items = _construct_responses_api_input(messages)
+    calls = {i["call_id"] for i in items if i.get("type") == "function_call"}
+    outputs = {i["call_id"] for i in items if i.get("type") == "function_call_output"}
+    return calls - outputs
+
+
+class TestCreateAgentInvalidToolCall:
+    """A call with unparsable arguments is answered, not replayed without output.
+
+    PC-5131: gpt-5.x on the Responses API emitted a function_call whose arguments
+    were not valid JSON; the graph looped back to the model with the call
+    unanswered and OpenAI rejected the request with 400 "No tool output found for
+    function call".
+    """
+
+    @staticmethod
+    def _model(*replies: AIMessage) -> Any:
+        model: Any = _StubChatOpenAI.model_construct(
+            model_name="gpt-5.4", use_responses_api=True
+        )
+        model.model_details = {}
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(side_effect=list(replies))
+        return model
+
+    @staticmethod
+    def _end(call_id: str) -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[
+                create_tool_call(
+                    name="end_execution", args={"answer": "Lisbon"}, id=call_id
+                )
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_invalid_call_alone_gets_a_tool_error(self) -> None:
+        bad_call = {
+            "name": "search",
+            "arguments": '{"query": "capital of Portugal"',
+            "call_id": "call_BQtUFsKONtRCk40c8YkUnGZF",
+            "id": "fc_1",
+        }
+        model = self._model(_responses_turn(bad_call), self._end("c2"))
+        graph: Any = create_agent(
+            model,
+            [_make_mock_tool("search")],
+            [SystemMessage(content="system")],
+            output_schema=_AnswerOutput,
+        ).compile()
+
+        assert await graph.ainvoke({}) == {"answer": "Lisbon"}
+
+        second_input = model.ainvoke.call_args_list[1].args[0]
+        tool_message = second_input[-1]
+        assert isinstance(tool_message, ToolMessage)
+        assert tool_message.tool_call_id == "call_BQtUFsKONtRCk40c8YkUnGZF"
+        assert tool_message.status == "error"
+        assert "not valid JSON" in tool_message.content
+        assert _unanswered_function_calls(second_input) == set()
+
+    @pytest.mark.asyncio
+    async def test_invalid_call_next_to_a_valid_call_gets_a_tool_error(self) -> None:
+        def _search(query: str) -> str:
+            return "Lisbon"
+
+        search = StructuredTool.from_function(
+            _search, name="search", description="Search the web."
+        )
+        bad_call = {
+            "name": "search",
+            "arguments": '{"query": ',
+            "call_id": "call_bad",
+            "id": "fc_1",
+        }
+        good_call = {
+            "name": "search",
+            "arguments": '{"query": "capital of Portugal"}',
+            "call_id": "call_good",
+            "id": "fc_2",
+        }
+        model = self._model(_responses_turn(bad_call, good_call), self._end("c3"))
+        graph: Any = create_agent(
+            model,
+            [search],
+            [SystemMessage(content="system")],
+            output_schema=_AnswerOutput,
+        ).compile()
+
+        assert await graph.ainvoke({}) == {"answer": "Lisbon"}
+
+        second_input = model.ainvoke.call_args_list[1].args[0]
+        answered = {
+            m.tool_call_id: m.status for m in second_input if isinstance(m, ToolMessage)
+        }
+        assert answered["call_bad"] == "error"
+        assert "call_good" in answered
+        assert _unanswered_function_calls(second_input) == set()
