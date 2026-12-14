@@ -38,6 +38,7 @@ from langgraph.types import Command
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
 from uipath_langchain.agent.tools.static_args import ToolWithBoundArguments
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -241,8 +242,8 @@ def build_code_interpreter_middleware(
             REPL is derived from them; see
             :func:`subagent_dispatch_is_replay_safe`.
         timeout: Per-eval wall clock in seconds.
-        exclude_from_ptc: Tool names not to expose in the REPL, though the agent
-            has them.
+        exclude_from_ptc: Tool names to withhold from the REPL. Exact registered
+            names take precedence over normalized matches.
         ptc_tool_wrapper: Maps each exposed tool, the file tools included, to the
             object the REPL calls, on each turn the tool is offered; a tool
             returned unchanged is called as it is.
@@ -257,10 +258,17 @@ def build_code_interpreter_middleware(
         ImportError: If the ``code-interpreter`` extra is not installed.
     """
     middleware_cls = _code_interpreter_middleware_cls()
-    exposed = [name for name in ptc_tool_names(tools) if name not in exclude_from_ptc]
+    by_name = {tool.name: tool for tool in tools}
+    aliases = {
+        sanitize_tool_name(name) for name in exclude_from_ptc if name not in by_name
+    }
+    exposed = [
+        name
+        for name in ptc_tool_names(tools)
+        if name not in exclude_from_ptc and sanitize_tool_name(name) not in aliases
+    ]
     copies: dict[str, BaseTool] = {}
     if ptc_tool_wrapper is not None:
-        by_name = {tool.name: tool for tool in tools}
         for name in exposed:
             wrapped = ptc_tool_wrapper(by_name[name])
             if wrapped is not by_name[name]:

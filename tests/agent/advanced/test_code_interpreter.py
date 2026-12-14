@@ -129,6 +129,7 @@ def _run_js(
     tools: Sequence[BaseTool] = (),
     subagents: Sequence[SubAgent | CompiledSubAgent] = (),
     middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    exclude_from_ptc: Sequence[str] = (),
 ) -> str:
     """Run one ``eval`` call through a real advanced agent, return the tool output.
 
@@ -152,7 +153,11 @@ def _run_js(
         subagents=list(subagents),
         middleware=[
             *middleware,
-            *build_code_interpreter_middleware(list(tools), subagents=list(subagents)),
+            *build_code_interpreter_middleware(
+                list(tools),
+                subagents=list(subagents),
+                exclude_from_ptc=exclude_from_ptc,
+            ),
         ],
     )
     result = asyncio.run(
@@ -740,6 +745,26 @@ async def test_c9_sequential_evals_warm_once_before_js_and_keep_the_user_deadlin
 def test_computation_runs_in_the_sandbox(tmp_path: Path) -> None:
     """The plain arithmetic case: one eval call, no tools, a value back."""
     assert "<result>320</result>" in _run_js("10 * 32", tmp_path)
+
+
+@pytest.mark.parametrize(
+    "names,expected",
+    [
+        (["read_invoice"], "undefined"),
+        (["read invoice", "read_invoice"], "function"),
+    ],
+)
+def test_ptc_exclusions_prefer_registered_names_before_normalizing(
+    tmp_path: Path, names: list[str], expected: str
+) -> None:
+    output = _run_js(
+        "typeof tools.readInvoice",
+        tmp_path,
+        [_tool(name) for name in names],
+        exclude_from_ptc=["read invoice"],
+    )
+
+    assert f"<result>{expected}</result>" in output
 
 
 def test_programmatic_tool_calling_collapses_round_trips(tmp_path: Path) -> None:
