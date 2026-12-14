@@ -23,7 +23,9 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.platform.entities import DataFabricEntityItem
+from uipath.runtime.errors import UiPathErrorCategory
 
+from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
 from .models import DataFabricQueryInput
 
@@ -48,6 +50,40 @@ class _DataFabricToolConfig:
     entities: tuple[DataFabricEntityItem, ...]
     resource_description: str = ""
     base_system_prompt: str = ""
+
+
+def _entities_unavailable_error(
+    entity_set: Sequence[DataFabricEntityItem],
+) -> AgentRuntimeError:
+    """Explain an entity set of which no entity could be fetched.
+
+    The SDK skips every entity it cannot fetch: one that was deleted, or that the
+    run's identity cannot see in its folder (Data Fabric answers 204, 403 or 404).
+    When none is left the agent's entity binding is at fault, not the platform,
+    so the error is a Deployment one rather than an uncategorized failure.
+    """
+    if entity_set:
+        entities = ", ".join(
+            f"'{entity.name}' (key '{entity.entity_key or entity.id}', "
+            f"bound folder '{entity.folder_key}')"
+            for entity in entity_set
+        )
+        bound = f"The context binds: {entities}."
+    else:
+        bound = "The context binds no entity."
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.DATAFABRIC_ENTITIES_UNAVAILABLE,
+        title="No Data Fabric entity of this context could be fetched",
+        detail=(
+            "No Data Fabric entity schemas could be fetched. "
+            "Check entity identifiers and permissions. "
+            f"{bound} An entity is skipped when it was deleted or is not visible "
+            "to this run in the folder it is bound to; the run's log names the "
+            "reason for each skipped entity. Bind entities that exist and that "
+            "the robot can read."
+        ),
+        category=UiPathErrorCategory.DEPLOYMENT,
+    )
 
 
 class DataFabricTextQueryHandler:
@@ -101,10 +137,7 @@ class DataFabricTextQueryHandler:
                     self._entity_set
                 )
             if not resolution.entities:
-                raise ValueError(
-                    "No Data Fabric entity schemas could be fetched. "
-                    "Check entity identifiers and permissions."
-                )
+                raise _entities_unavailable_error(self._entity_set)
             self._compiled = DataFabricGraph.create(
                 llm=self._llm,
                 entities=resolution.entities,
