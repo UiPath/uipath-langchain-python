@@ -233,7 +233,7 @@ def test_5xx_maps_to_system_http_error():
 
 @pytest.mark.parametrize("status_code", [408, 413, 422, 429])
 def test_unclassified_4xx_remains_unknown(status_code: int):
-    """Only 400, 403 and 404 are classified; the rest of 4xx stays UNKNOWN."""
+    """A 4xx the body does not name stays UNKNOWN (400, 403 and 404 aside)."""
     err = _api_error(status_code, {"status": status_code, "detail": "nope"})
     info = _raise(err).error_info
 
@@ -256,6 +256,158 @@ def test_429_prefers_the_gateway_detail_over_the_canned_text():
     err = _api_error(429, {"status": 429, "detail": "Tenant quota exceeded."})
 
     assert "Tenant quota exceeded." in _raise(err).error_info.detail
+
+
+# --------------------------------------------------------------------------
+# 429: Deployment only when the provider account itself is out of balance
+# --------------------------------------------------------------------------
+
+# The relayed body of the BYO GLM5 429s behind SRE-692936 (PC-5365): "insufficient
+# balance or no resource package, please top up".
+_GLM_NO_BALANCE_BODY: dict[str, object] = {
+    "error": {"message": "余额不足或无可用资源包,请充值。"}
+}
+
+_OPENAI_INSUFFICIENT_QUOTA_BODY: dict[str, object] = {
+    "error": {
+        "message": (
+            "You exceeded your current quota, please check your plan and billing "
+            "details."
+        ),
+        "type": "insufficient_quota",
+        "param": None,
+        "code": "insufficient_quota",
+    }
+}
+
+_ANTHROPIC_LOW_CREDIT_BODY: dict[str, object] = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "message": "Your credit balance is too low to access the Anthropic API.",
+    },
+}
+
+_ZAI_NO_BALANCE_BODY: dict[str, object] = {
+    "error": {
+        "code": "1113",
+        "message": "Insufficient balance or no resource package. Please recharge.",
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _GLM_NO_BALANCE_BODY,
+        _OPENAI_INSUFFICIENT_QUOTA_BODY,
+        _ANTHROPIC_LOW_CREDIT_BODY,
+        _ZAI_NO_BALANCE_BODY,
+        {"error": {"code": "insufficient_quota"}},
+    ],
+)
+def test_429_from_an_account_out_of_balance_maps_to_deployment(
+    body: dict[str, object],
+):
+    """The customer has to top up the provider account: not a platform fault."""
+    err = _raise(_api_error(429, body))
+    info = err.error_info
+
+    assert info.status == 429
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(
+        AgentRuntimeErrorCode.LLM_PROVIDER_INSUFFICIENT_BALANCE.value
+    )
+    assert info.title == "The model provider account has no remaining balance or quota"
+    assert "top up that account" in info.detail
+    # Deployment is not wrapped in the generic "unexpected error" prefix.
+    assert "Error Details" not in info.detail
+
+
+def test_429_out_of_balance_marker_is_matched_in_a_non_json_body():
+    info = _raise(_api_error_text(429, "余额不足或无可用资源包,请充值。")).error_info
+
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+
+
+def test_429_out_of_balance_does_not_quote_the_provider_body():
+    detail = _raise(_api_error(429, _GLM_NO_BALANCE_BODY)).error_info.detail
+
+    assert "余额不足" not in detail
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        # Azure OpenAI's own rate limit.
+        _api_error(
+            429,
+            {
+                "error": {
+                    "code": "429",
+                    "message": ("Rate limit is exceeded. Try again in 6 seconds."),
+                }
+            },
+        ),
+        # OpenAI's rate limit, as opposed to its insufficient_quota.
+        _api_error(
+            429,
+            {
+                "error": {
+                    "message": "Rate limit reached for gpt-4o on tokens per min.",
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        ),
+        # Vertex AI's per-minute quota: it clears on its own.
+        _api_error(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "message": (
+                        "Quota exceeded for aiplatform.googleapis.com/"
+                        "generate_content_requests_per_minute_per_project."
+                    ),
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        ),
+        _api_error(429, {}),
+        _api_error_text(429, "Too Many Requests"),
+    ],
+)
+def test_429_rate_limits_keep_the_unknown_http_error(err: UiPathAPIError):
+    info = _raise(err).error_info
+
+    assert info.category == UiPathErrorCategory.UNKNOWN
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
+    assert info.title == "LLM provider returned HTTP 429"
+    assert "refused as too many requests" in info.detail
+
+
+def test_gateway_429_is_never_read_as_an_account_out_of_balance():
+    """LLM Gateway's and LLMOps' own 429s carry a ProblemDetails ``detail``."""
+    err = _api_error(
+        429,
+        {
+            "status": 429,
+            "title": "Too Many Requests",
+            "detail": "Insufficient balance for this tenant's requests.",
+        },
+    )
+    info = _raise(err).error_info
+
+    assert info.category == UiPathErrorCategory.UNKNOWN
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
+
+
+def test_out_of_balance_marker_on_another_status_is_not_relabelled():
+    info = _raise(_api_error(422, _GLM_NO_BALANCE_BODY)).error_info
+
+    assert info.category == UiPathErrorCategory.UNKNOWN
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
 
 
 # --------------------------------------------------------------------------

@@ -128,6 +128,35 @@ _NOT_FOUND_SIGNATURES: tuple[_ResponseSignature, ...] = (
     ),
 )
 
+# A 429 whose provider body says the provider account itself has run out of
+# balance, credit or quota. Waiting or retrying does not help: whoever owns the
+# account has to top it up. Plain rate limits ("Rate limit is exceeded", OpenAI
+# "rate_limit_exceeded", Vertex "Quota exceeded for ...") are deliberately not
+# listed: they clear on their own and keep the HTTP_ERROR verdict.
+_INSUFFICIENT_BALANCE_VERDICT: _Verdict = (
+    AgentRuntimeErrorCode.LLM_PROVIDER_INSUFFICIENT_BALANCE,
+    UiPathErrorCategory.DEPLOYMENT,
+    "The model provider account has no remaining balance or quota",
+    "The model provider refused the call because the provider account that "
+    "serves this model has run out of balance, credit or quota. If the model "
+    "uses your own provider account (bring your own model), top up that account "
+    "or check its plan and billing with the provider, or use a different model, "
+    "then run the agent again. Otherwise, contact your administrator.",
+)
+
+_TOO_MANY_REQUESTS_SIGNATURES: tuple[_ResponseSignature, ...] = (
+    # OpenAI: error.code "insufficient_quota", "You exceeded your current quota,
+    # please check your plan and billing details."
+    (re.compile(r"insufficient_quota"), _INSUFFICIENT_BALANCE_VERDICT),
+    (re.compile(r"exceeded your current quota"), _INSUFFICIENT_BALANCE_VERDICT),
+    # Anthropic: "Your credit balance is too low to access the Anthropic API."
+    (re.compile(r"credit balance is too low"), _INSUFFICIENT_BALANCE_VERDICT),
+    # Zhipu GLM (code 1113): "余额不足或无可用资源包,请充值。" ("insufficient
+    # balance or no resource package, please top up"), and its English wording.
+    (re.compile(r"余额不足|无可用资源包"), _INSUFFICIENT_BALANCE_VERDICT),
+    (re.compile(r"insufficient balance"), _INSUFFICIENT_BALANCE_VERDICT),
+)
+
 _GUARDRAIL_BLOCK_ERROR_CODE = "3040"
 _GUARDRAIL_BLOCK_ERROR_CODE_HEADER = "X-UiPath-LlmGateway-ErrorCode"
 _GUARDRAIL_BLOCK_DETAIL = (
@@ -503,15 +532,17 @@ def _forbidden_verdict(body: object) -> _Verdict:
 def _status_verdict(status_code: int, body: object) -> _Verdict:
     """The verdict this mapping decides for a status, before the gateway's detail.
 
-    Only 400, 403 and 404 are classified beyond the 5xx/other split; 429 keeps
-    that split and gains a canned detail.
+    Only 400, 403, 404 and 429 are classified beyond the 5xx/other split; a 429
+    the body does not name keeps that split and gains a canned detail.
 
-    400, 403 and 404 are the statuses whose meaning depends on the body; keeping the
-    code, category, title and detail decided in one place stops them drifting
-    apart. They name a cause only for a body that names its own --
+    400, 403, 404 and 429 are the statuses whose meaning depends on the body;
+    keeping the code, category, title and detail decided in one place stops them
+    drifting apart. They name a cause only for a body that names its own --
     ``_is_license_error`` for 403, ``_BAD_REQUEST_SIGNATURES`` for 400,
-    ``_NOT_FOUND_SIGNATURES`` for 404 -- and leave the rest unnamed rather than
-    guessing.
+    ``_NOT_FOUND_SIGNATURES`` for 404, ``_TOO_MANY_REQUESTS_SIGNATURES`` for 429
+    -- and leave the rest unnamed rather than guessing. A 429 carrying the
+    gateway's own ProblemDetails ``detail`` is the gateway's (or LLMOps') limit,
+    not the provider account's, so it is never matched.
     """
     if status_code == 403:
         return _forbidden_verdict(body)
@@ -532,6 +563,14 @@ def _status_verdict(status_code: int, body: object) -> _Verdict:
     if (
         status_code == 404
         and (verdict := _match_signature(_NOT_FOUND_SIGNATURES, body)) is not None
+    ):
+        return verdict
+
+    if (
+        status_code == 429
+        and _gateway_detail(body) is None
+        and (verdict := _match_signature(_TOO_MANY_REQUESTS_SIGNATURES, body))
+        is not None
     ):
         return verdict
 
