@@ -6,11 +6,15 @@ import os
 import shutil
 import tempfile
 import threading
+import weakref
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_SCOPE_KEY = "__uipath_fallback_scope"
+
+# One fork hook for all live owners, without extending their lifetimes.
+_owners: "weakref.WeakSet[FallbackFolders | FallbackScope]" = weakref.WeakSet()
 
 
 class _ExitSweep:
@@ -24,6 +28,9 @@ class _ExitSweep:
         # The child needs the exit hook, but the parent still owns its folders.
         self._lock = threading.Lock()
         self._pending = set()
+        # A thread holding an inherited lock may only exist in the parent.
+        for owner in _owners:
+            owner._lock = threading.Lock()
 
     def owns(self, folder: Path) -> bool:
         with self._lock:
@@ -81,6 +88,7 @@ class FallbackFolders:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._folders: dict[tuple["FallbackScope | None", str], Path] = {}
+        _owners.add(self)
 
     def folder(self, thread_id: str, scope: "FallbackScope | None") -> Path:
         """Return the folder for ``scope`` and ``thread_id``, creating it on first use.
@@ -130,6 +138,7 @@ class FallbackScope:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._created: list[tuple[FallbackFolders, str, Path]] = []
+        _owners.add(self)
 
     def add(self, owner: FallbackFolders, thread_id: str, folder: Path) -> None:
         with self._lock:

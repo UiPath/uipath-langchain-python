@@ -469,6 +469,57 @@ assert not worker.exists(), "worker left its own folder behind"
     assert not list(tmp_path.glob("uipath-workspace-*"))
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork workers")
+@pytest.mark.parametrize("reuse_key", [False, True])
+def test_releasing_an_inherited_scope_only_deletes_child_folders(
+    tmp_path: Path, reuse_key: bool
+) -> None:
+    script = """
+import os
+import sys
+import tempfile
+import threading
+from uipath_langchain._utils._fallback_workspace import FallbackFolders, FallbackScope
+
+tempfile.tempdir = sys.argv[1]
+reuse_key = sys.argv[2] == "True"
+backend = FallbackFolders()
+scope = FallbackScope()
+parent = backend.folder("run", scope)
+
+# Model locks left held across fork without starting threads in the template.
+with backend._lock, scope._lock:
+    pid = os.fork()
+    if pid == 0:
+        assert not backend._lock.locked(), "worker inherited the backend lock"
+        assert not scope._lock.locked(), "worker inherited the scope lock"
+        if reuse_key:
+            worker = backend.folder("run", scope)
+            assert worker != parent and worker.is_dir()
+        scope.release()
+        for thread in threading.enumerate():
+            if thread.name == "uipath-workspace-cleanup":
+                thread.join(5)
+        assert parent.is_dir(), "scope release deleted a template folder"
+        if reuse_key:
+            assert not worker.exists(), "scope release left the worker folder behind"
+        sys.exit(0)
+
+assert os.waitpid(pid, 0) == (pid, 0)
+assert parent.is_dir() and backend.folder("run", scope) == parent
+scope.release()
+"""
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(reuse_key)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    assert not list(tmp_path.glob("uipath-workspace-*"))
+
+
 def test_a_folder_that_cannot_be_deleted_at_exit_is_reported(tmp_path: Path) -> None:
     script = (
         "import sys, tempfile\n"
