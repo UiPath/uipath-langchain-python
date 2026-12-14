@@ -1744,6 +1744,82 @@ class TestIntegrationToolErrorHandling:
         assert "Invalid connection" in exc_info.value.error_info.detail
         assert exc_info.value.__cause__ is original
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param(
+                {"message": "Response content too large : 12000000 < 12000959"},
+                id="message",
+            ),
+            pytest.param(
+                {
+                    "providerMessage": (
+                        "Response content too large : 12000000 < 12001009"
+                    ),
+                    "requestId": "req-1",
+                },
+                id="provider-message",
+            ),
+        ],
+    )
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_response_over_size_cap_raises_user_error(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+        body: dict[str, str],
+    ) -> None:
+        original = make_enriched_exception(
+            422,
+            json.dumps(body),
+            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/ListEmails",
+        )
+        assert original.error_info is not None
+        assert original.error_info.error_code is None
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=original
+        )
+
+        tool = create_integration_tool(resource)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool.ainvoke(tool_call)
+        assert exc_info.value.error_info.category == UiPathErrorCategory.USER
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.HTTP_ERROR
+        )
+        assert exc_info.value.error_info.status == 422
+        detail = exc_info.value.error_info.detail
+        assert "test_tool" in detail
+        assert "Response content too large : 12000000 <" in detail
+        assert "page size or limit" in detail
+        assert exc_info.value.__cause__ is original
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_other_422_without_error_code_still_propagates(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+    ) -> None:
+        original = make_enriched_exception(
+            422,
+            json.dumps({"message": "Unprocessable request"}),
+            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/test",
+        )
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=original
+        )
+
+        tool = create_integration_tool(resource)
+
+        with pytest.raises(EnrichedException) as enriched_info:
+            await tool.ainvoke(tool_call)
+        assert enriched_info.value is original
+
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     async def test_timeout_raises_agent_runtime_error_with_system_category(
