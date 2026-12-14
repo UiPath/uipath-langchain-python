@@ -18,6 +18,7 @@ def create_route_agent(
     valid_targets: Container[str] | None = None,
     verify_output_files: bool = False,
     tool_names: Container[str] | None = None,
+    validate_output: bool = False,
 ):
     """Create the conditional-edge routing function.
 
@@ -27,6 +28,9 @@ def create_route_agent(
             verification node instead of straight to TERMINATE.
         tool_names: Names of the tools given to the model. A call to another
             name routes to UNKNOWN_TOOL, which answers it with a tool error.
+        validate_output: Send ``end_execution`` through the output validation
+            node instead of straight to TERMINATE. Output-file verification,
+            when enabled, still runs first and hands on to validation.
 
     Returns:
         Routing function for LangGraph conditional edges
@@ -91,8 +95,11 @@ def create_route_agent(
         if current_tool_name in FLOW_CONTROL_TOOLS and (
             tool_names is None or current_tool_name in tool_names
         ):
-            if verify_output_files and current_tool_name == END_EXECUTION_TOOL.name:
-                return AgentGraphNode.VERIFY_OUTPUT_FILES
+            if current_tool_name == END_EXECUTION_TOOL.name:
+                if verify_output_files:
+                    return AgentGraphNode.VERIFY_OUTPUT_FILES
+                if validate_output:
+                    return AgentGraphNode.VALIDATE_OUTPUT
             return AgentGraphNode.TERMINATE
 
         if tool_names is not None and current_tool_name not in tool_names:

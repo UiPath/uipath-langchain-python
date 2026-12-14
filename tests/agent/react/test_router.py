@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel
-from uipath.agent.react import END_EXECUTION_TOOL
+from uipath.agent.react import END_EXECUTION_TOOL, RAISE_ERROR_TOOL
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import (
@@ -191,6 +191,48 @@ class TestRouteAgentBasicFunctionality:
         """Should route to TERMINATE for flow control tools."""
         result = route_function_no_limit(state_flow_control_tool)
         assert result == AgentGraphNode.TERMINATE
+
+
+def _ending_with(tool_name: str) -> AgentGraphState:
+    return AgentGraphState(
+        messages=[
+            HumanMessage(content="query"),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": tool_name, "args": {}, "id": "c1"}],
+            ),
+        ]
+    )
+
+
+class TestRouteAgentOutputGates:
+    """end_execution passes the output gates before TERMINATE; raise_error never."""
+
+    @pytest.mark.parametrize(
+        ("verify_output_files", "validate_output", "expected"),
+        [
+            (False, False, AgentGraphNode.TERMINATE),
+            (False, True, AgentGraphNode.VALIDATE_OUTPUT),
+            (True, False, AgentGraphNode.VERIFY_OUTPUT_FILES),
+            # file verification runs first and hands on to validation
+            (True, True, AgentGraphNode.VERIFY_OUTPUT_FILES),
+        ],
+    )
+    def test_end_execution(
+        self, verify_output_files: bool, validate_output: bool, expected: str
+    ) -> None:
+        route_func = create_route_agent(
+            verify_output_files=verify_output_files, validate_output=validate_output
+        )
+
+        assert route_func(_ending_with(END_EXECUTION_TOOL.name)) == expected
+
+    def test_raise_error_goes_straight_to_terminate(self) -> None:
+        route_func = create_route_agent(verify_output_files=True, validate_output=True)
+
+        assert route_func(_ending_with(RAISE_ERROR_TOOL.name)) == (
+            AgentGraphNode.TERMINATE
+        )
 
 
 class TestRouteAgentToolLessTurns:

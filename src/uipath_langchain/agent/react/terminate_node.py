@@ -19,6 +19,32 @@ from .constants import UIPATH_CONVERSATIONAL_AGENT_RESPONSE_MESSAGES_FIELD
 from .types import AgentGraphState
 
 
+def output_validation_error(
+    error: ValidationError, corrections: int = 0
+) -> AgentRuntimeError:
+    """The error that faults a run whose end_execution output fails the schema.
+
+    Args:
+        error: Why the output does not satisfy the output schema.
+        corrections: How many times the model was shown the error and asked to
+            correct its output before the run gave up.
+    """
+    attempts = (
+        f" The agent was given {corrections} chance(s) to correct it and did not."
+        if corrections
+        else ""
+    )
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.OUTPUT_VALIDATION_ERROR,
+        title="Agent output did not match the expected schema",
+        detail=(
+            f"The agent's output does not satisfy the configured output schema.{attempts} "
+            f"Verify the output, and adjust the schema or the prompt. Details:\n{error}"
+        ),
+        category=UiPathErrorCategory.USER,
+    )
+
+
 def _handle_end_execution(
     args: dict[str, Any], response_schema: type[BaseModel] | None
 ) -> dict[str, Any]:
@@ -27,15 +53,7 @@ def _handle_end_execution(
     try:
         validated = output_schema.model_validate(args)
     except ValidationError as e:
-        raise AgentRuntimeError(
-            code=AgentRuntimeErrorCode.OUTPUT_VALIDATION_ERROR,
-            title="Agent output did not match the expected schema",
-            detail=(
-                "The agent's output does not satisfy the configured output schema."
-                f"Verify the output, and adjust the schema or the prompt. Details:\n{e}"
-            ),
-            category=UiPathErrorCategory.USER,
-        ) from e
+        raise output_validation_error(e) from e
     return validated.model_dump()
 
 
