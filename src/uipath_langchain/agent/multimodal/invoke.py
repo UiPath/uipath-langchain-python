@@ -149,7 +149,9 @@ async def _tiff_content_blocks(
     file_info: FileInfo, max_size: int
 ) -> list[DataContentBlock]:
     with _download_errors(file_info), _tiff_errors(file_info):
-        pages = await stream_tiff_to_content_blocks(file_info.url, max_size=max_size)
+        pages = await stream_tiff_to_content_blocks(
+            file_info.url, headers=file_info.headers, max_size=max_size
+        )
     if not pages:
         raise _empty_file_error(file_info)
     return _tagged_tiff_pages(file_info, pages)
@@ -243,7 +245,9 @@ async def _build_file_content_blocks(
         return await _tiff_content_blocks(file_info, max_size), mime_type
 
     with _download_errors(file_info):
-        base64_file = await download_file_base64(file_info.url, max_size=max_size)
+        base64_file = await download_file_base64(
+            file_info.url, headers=file_info.headers, max_size=max_size
+        )
 
     if not base64_file:
         raise _empty_file_error(file_info)
