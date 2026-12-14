@@ -23,7 +23,9 @@ from uipath.platform.common import CreateBatchTransform
 from uipath.platform.context_grounding.context_grounding_index import (
     ContextGroundingIndex,
 )
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.tools.internal_tools.batch_transform_tool import (
     create_batch_transform_tool,
 )
@@ -748,3 +750,175 @@ class TestCreateBatchTransformTool:
 
         # The two-step ephemeral path is skipped entirely.
         mock_uipath.context_grounding.create_ephemeral_index_async.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("file_name", "mime_type"),
+        [
+            (
+                "report.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("report.xlsx", "application/octet-stream"),
+            ("report.xlsm", ""),
+            ("legacy.xls", "application/vnd.ms-excel"),
+            (
+                "report",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("scan.pdf", "application/pdf"),
+            ("photo.png", "image/png"),
+        ],
+    )
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.batch_transform_tool.UiPathConfig"
+    )
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.UiPath")
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.interrupt")
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.batch_transform_tool.mockable",
+        lambda **kwargs: lambda f: f,
+    )
+    async def test_from_attachment_rejects_non_csv_file_as_user_error(
+        self,
+        mock_interrupt,
+        mock_uipath_class,
+        mock_uipath_config,
+        mock_get_wrapper,
+        file_name,
+        mime_type,
+        resource_config_static,
+        mock_llm,
+    ):
+        """A file known not to be CSV fails as a USER error before the run suspends."""
+        mock_uipath_class.return_value = AsyncMock()
+        mock_get_wrapper.return_value = Mock()
+
+        tool = create_batch_transform_tool(resource_config_static, mock_llm)
+        mock_attachment = MockAttachment(
+            ID=str(uuid.uuid4()), FullName=file_name, MimeType=mime_type
+        )
+
+        assert tool.coroutine is not None
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool.coroutine(attachment=mock_attachment)
+
+        error = exc_info.value.error_info
+        assert error.category == UiPathErrorCategory.USER
+        assert error.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.FILE_ERROR
+        )
+        assert "reads CSV files only" in error.detail
+        assert file_name in error.detail
+        # Nothing is sent to ECS: no task is created and the run does not suspend.
+        mock_interrupt.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("file_name", "mime_type"),
+        [
+            ("data.csv", "text/csv"),
+            # Windows labels .csv as a legacy workbook when Excel is installed.
+            ("data.csv", "application/vnd.ms-excel"),
+            ("data.csv", ""),
+            ("data.tsv", "text/tab-separated-values"),
+            ("data.txt", "text/plain"),
+            ("data", "application/vnd.ms-excel"),
+            ("data", "application/octet-stream"),
+            ("", ""),
+        ],
+    )
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.batch_transform_tool.UiPathConfig"
+    )
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.UiPath")
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.interrupt")
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.batch_transform_tool.mockable",
+        lambda **kwargs: lambda f: f,
+    )
+    async def test_from_attachment_sends_text_or_unknown_file_to_ecs(
+        self,
+        mock_interrupt,
+        mock_uipath_class,
+        mock_uipath_config,
+        mock_get_wrapper,
+        file_name,
+        mime_type,
+        resource_config_static,
+        mock_llm,
+    ):
+        """A CSV, other text, or a file of unknown type still goes to ECS."""
+        mock_uipath = AsyncMock()
+        mock_uipath_class.return_value = mock_uipath
+        mock_uipath_config.job_key = "test-job-key"
+        mock_uipath_config.folder_key = "test-folder-key"
+        mock_uipath.jobs.create_attachment_async = AsyncMock(return_value=uuid.uuid4())
+        mock_get_wrapper.return_value = Mock()
+
+        tool = create_batch_transform_tool(resource_config_static, mock_llm)
+        attachment_id = str(uuid.uuid4())
+        mock_attachment = MockAttachment(
+            ID=attachment_id, FullName=file_name, MimeType=mime_type
+        )
+
+        assert tool.coroutine is not None
+        await tool.coroutine(attachment=mock_attachment)
+
+        assert mock_interrupt.call_count == 1
+        create_payload = mock_interrupt.call_args.args[0]
+        assert isinstance(create_payload, CreateBatchTransform)
+        assert create_payload.attachment == attachment_id
+
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.batch_transform_tool.UiPathConfig"
+    )
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.UiPath")
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.batch_transform_tool.mockable",
+        lambda **kwargs: lambda f: f,
+    )
+    @patch.dict(os.environ, {"UIPATH_FEATURE_DisableBatchTransformFromAttachment": "1"})
+    async def test_ephemeral_index_path_does_not_check_file_type(
+        self,
+        mock_interrupt,
+        mock_uipath_class,
+        mock_uipath_config,
+        mock_get_wrapper,
+        resource_config_static,
+        mock_llm,
+    ):
+        """With the kill switch on, ingestion into an index decides what it reads."""
+        mock_uipath = AsyncMock()
+        mock_uipath_class.return_value = mock_uipath
+        mock_uipath.context_grounding.create_ephemeral_index_async = AsyncMock(
+            return_value=ContextGroundingIndex(
+                id="ephemeral-index-id",
+                name="ephemeral-index",
+                last_ingestion_status="Successful",
+            )
+        )
+        mock_uipath.jobs.create_attachment_async = AsyncMock(return_value=uuid.uuid4())
+        mock_interrupt.side_effect = [{"file_path": "output.csv"}]
+        mock_get_wrapper.return_value = Mock()
+
+        tool = create_batch_transform_tool(resource_config_static, mock_llm)
+        mock_attachment = MockAttachment(
+            ID=str(uuid.uuid4()),
+            FullName="report.xlsx",
+            MimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        assert tool.coroutine is not None
+        await tool.coroutine(attachment=mock_attachment)
+
+        mock_uipath.context_grounding.create_ephemeral_index_async.assert_called_once()
+        assert mock_interrupt.call_count == 1
