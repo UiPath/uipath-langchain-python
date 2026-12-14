@@ -861,6 +861,8 @@ class TestAcceptsOnlyPdfDocuments:
         model = ChatBedrockConverse(
             model_id="anthropic.claude-sonnet-4-5-20250929-v1:0",
             region_name="us-east-1",
+            aws_access_key_id="key",
+            aws_secret_access_key="secret",
         )
         assert not accepts_only_pdf_documents(model)
 

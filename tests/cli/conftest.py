@@ -19,7 +19,7 @@ def _restore_environ() -> Iterator[None]:
 
 
 @pytest.fixture
-def mock_env_vars():
+def mock_env_vars(empty_llm_discovery):
     return {
         "UIPATH_URL": "http://example.com",
         "UIPATH_ACCESS_TOKEN": "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAidGVzdCIsICJpc3MiOiAidGVzdCJ9.signature",
