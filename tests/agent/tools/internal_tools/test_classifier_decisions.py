@@ -496,6 +496,47 @@ async def test_each_tiff_page_reaches_decisions_as_a_png(
     ]
 
 
+def _one_page_tiff() -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, format="TIFF")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type", "content"),
+    [
+        ("receipt.png", "image/png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16),
+        ("scan.tiff", "image/tiff", _one_page_tiff()),
+    ],
+    ids=["image", "tiff"],
+)
+async def test_sends_the_attachment_headers(
+    decisions_client: Any,
+    httpx_mock: HTTPXMock,
+    name: str,
+    mime_type: str,
+    content: bytes,
+) -> None:
+    headers = {"Authorization": "Bearer token", "x-ms-version": "2021-08-06"}
+    url = f"https://blob/{name}"
+    httpx_mock.add_response(url=url, match_headers=headers, content=content)
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=url, name=name, mime_type=mime_type, headers=headers)
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        await tool.ainvoke(
+            _args(tool, {"input": "", "images": [{**ATTACHMENT, "FullName": name}]})
+        )
+
+    sent_input, _ = decisions_client.acreate.await_args.args
+    assert len(sent_input[0]["content"]) == 1
+
+
 async def test_an_empty_tiff_is_a_tool_error(decisions_client: Any) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(
