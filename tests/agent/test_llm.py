@@ -25,6 +25,10 @@ dominate that bucket now carry real text that is still free of provider content.
 The tests below pin all of that down as the current contract.
 """
 
+from collections.abc import Sequence
+from typing import Any
+from unittest.mock import patch
+
 import httpx
 import pytest
 from uipath.llm_client import UiPathAPIError
@@ -76,9 +80,11 @@ def _api_error_text(status_code: int, text: str) -> UiPathAPIError:
     return UiPathAPIError.from_response(response)
 
 
-def _raise(err: UiPathAPIError) -> AgentRuntimeError:
+def _raise(
+    err: UiPathAPIError, *, gemini_tools: Sequence[dict[str, Any]] = ()
+) -> AgentRuntimeError:
     with pytest.raises(AgentRuntimeError) as exc_info:
-        raise_for_provider_http_error(err)
+        raise_for_provider_http_error(err, gemini_tools=gemini_tools)
     return exc_info.value
 
 
@@ -345,6 +351,96 @@ def test_raw_vendor_detail_is_never_displayed(
         assert error.error_info.detail.endswith(expected_detail)
     for rendered in (error.error_info.detail, str(error), repr(error)):
         assert "jane.doe" not in rendered
+
+
+def _function_tool(name: str, depth: int) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "string", "default": "private value"}
+    for i in range(depth):
+        schema = {"type": "object", "properties": {f"private_field_{i}": schema}}
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": "private description",
+            "parameters": schema,
+        },
+    }
+
+
+@pytest.mark.parametrize("gateway_detail", ["", "  ", "Model not enabled."])
+def test_gemini_deep_tool_hint_preserves_gateway_detail(gateway_detail: str) -> None:
+    err = _api_error(400, {"detail": gateway_detail, "message": "private request"})
+    error = _raise(err, gemini_tools=[_function_tool("Insert_Record", 9)])
+    info = error.error_info
+
+    assert error.__cause__ is err
+    assert info.status == 400
+    assert info.code == "AGENT_RUNTIME.LLM_PROVIDER_BAD_REQUEST"
+    assert info.category == UiPathErrorCategory.USER
+    assert info.title == "LLM provider rejected the request"
+    hint = (
+        "Gemini rejected the request. The input of tool 'Insert_Record' is nested "
+        "9 levels deep, which Gemini may not accept. Use another model for this "
+        "agent, or remove fields from that tool."
+    )
+    assert info.detail == (gateway_detail.strip() + " " + hint).strip()
+    assert "private" not in str(error)
+
+
+def test_gemini_names_only_deep_tools_in_binding_order() -> None:
+    deep = _function_tool("Update", 5)
+    parameters = deep["function"]["parameters"]
+    shallow = _function_tool("Short", 2)["function"]["parameters"]
+    deep["function"]["parameters"] = {"allOf": [{"oneOf": [shallow, parameters]}]}
+    tools = [
+        deep,
+        {"type": "function", "function": {}},
+        _function_tool("Search", 4),
+        _function_tool("Insert_Record", 9),
+    ]
+    info = _raise(_api_error(400, {}), gemini_tools=tools).error_info
+
+    assert info.detail == (
+        "Gemini rejected the request. The inputs for 'Update' (5 levels) "
+        "and 'Insert_Record' (9 levels) may be nested too deeply for Gemini. "
+        "Use another model for this agent, or remove fields from those tools."
+    )
+
+
+@pytest.mark.parametrize("depth", [0, 1, 4])
+def test_gemini_shallow_tools_keep_the_generic_detail(depth: int) -> None:
+    tool = _function_tool("Search", depth)
+    schema = tool["function"]["parameters"]
+    schema["examples"] = [_function_tool("Example", 9)["function"]["parameters"]]
+    err = _api_error(400, {})
+    assert _raise(err, gemini_tools=[tool]).error_info == _raise(err).error_info
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (403, {}),
+        (429, {}),
+        (503, {}),
+        (400, {"ErrorCode": 3040}),
+        (400, {"error": {"code": "content_filter"}}),
+        (400, {"message": "content management policy"}),
+        (400, {"message": "Too many images in request"}),
+        (400, {"message": "Image exceeds 5 MB"}),
+        (400, {"message": "Maximum document size is 10 MB"}),
+    ],
+)
+def test_gemini_deep_tools_do_not_override_specific_errors(
+    status: int, body: dict[str, object]
+) -> None:
+    err = _api_error(status, body)
+    expected = _raise(err).error_info
+    with patch(
+        "uipath_langchain.agent.exceptions.llm.convert_to_openai_tool"
+    ) as convert:
+        actual = _raise(err, gemini_tools=[_function_tool("Insert_Record", 9)])
+    convert.assert_not_called()
+    assert actual.error_info == expected
 
 
 def test_400_prefers_the_gateway_detail_over_the_canned_text():

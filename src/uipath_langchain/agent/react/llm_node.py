@@ -150,13 +150,18 @@ def _gemini_replay(message: AnyMessage) -> AnyMessage:
 
 
 async def _ainvoke(
-    llm: Runnable[Sequence[AnyMessage], BaseMessage], messages: Sequence[AnyMessage]
+    llm: Runnable[Sequence[AnyMessage], BaseMessage],
+    messages: Sequence[AnyMessage],
+    handler: ModelPayloadHandler,
+    tools: Sequence[BaseTool],
 ) -> BaseMessage:
     try:
         return await llm.ainvoke(messages)
     except UiPathAPIError as e:
         # New LLM clients surface provider HTTP errors as a normalized UiPathAPIError directly.
-        raise_for_provider_http_error(e)
+        raise_for_provider_http_error(
+            e, gemini_tools=tools if isinstance(handler, GeminiPayloadHandler) else ()
+        )
     except UiPathError as e:
         raise_for_llm_client_error(e)
         raise
@@ -165,7 +170,10 @@ async def _ainvoke(
         # Normalize via as_uipath_error and apply the same mapping when the error is HTTP-shaped; non-HTTP errors propagate.
         uipath_error = as_uipath_error(e)
         if isinstance(uipath_error, UiPathAPIError):
-            raise_for_provider_http_error(uipath_error)
+            raise_for_provider_http_error(
+                uipath_error,
+                gemini_tools=tools if isinstance(handler, GeminiPayloadHandler) else (),
+            )
         raise
 
 
@@ -303,7 +311,7 @@ class LLMNode(ABC, Generic[StateT]):
             binding_kwargs.update(caching_kwargs)
         llm = call.model.bind_tools(tools, **binding_kwargs)
 
-        response = await _ainvoke(llm, messages)
+        response = await _ainvoke(llm, messages, call.handler, tools)
         if not isinstance(response, AIMessage):
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.LLM_INVALID_RESPONSE,

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import openai
@@ -13,6 +14,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_google_genai import ChatGoogleGenerativeAI
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -203,6 +205,38 @@ def test_an_error_already_mapped_below_is_not_mapped_again() -> None:
         _run(_model(mapped))
 
     assert error.value is mapped
+
+
+@pytest.mark.parametrize("sync", [True, False])
+async def test_gemini_400_names_the_offered_tool(sync: bool) -> None:
+    schema: dict[str, Any] = {"type": "string"}
+    for i in range(9):
+        schema = {"type": "object", "properties": {f"group{i}": schema}}
+    request = ModelRequest(
+        model=ChatGoogleGenerativeAI.model_construct(model="gemini-2.5-pro"),
+        messages=[],
+        tools=[
+            {
+                "type": "function",
+                "function": {"name": "Insert_Record", "parameters": schema},
+            }
+        ],
+    )
+    middleware = _ProviderErrorMiddleware()
+    response = _http_400()
+    with pytest.raises(AgentRuntimeError) as error:
+        if sync:
+            middleware.wrap_model_call(
+                request, Mock(side_effect=UiPathAPIError.from_response(response))
+            )
+        else:
+            raw = httpx.HTTPStatusError(
+                "Bad Request", request=response.request, response=response
+            )
+            await middleware.awrap_model_call(request, AsyncMock(side_effect=raw))
+
+    assert "'Insert_Record' is nested 9 levels deep" in error.value.error_info.detail
+    assert "u0060" not in error.value.error_info.detail
 
 
 def test_the_sync_path_maps_too() -> None:

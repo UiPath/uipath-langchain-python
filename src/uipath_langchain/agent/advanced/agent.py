@@ -88,7 +88,7 @@ from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
     CreateFileTool,
     create_file_tool_name,
 )
-from uipath_langchain.chat.handlers import get_payload_handler
+from uipath_langchain.chat.handlers import GeminiPayloadHandler, get_payload_handler
 from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
 
 from .built_in_tools import (
@@ -649,6 +649,11 @@ class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
     subagent too. Errors with no mapping propagate unchanged.
     """
 
+    @staticmethod
+    def _map_error(request: ModelRequest[Any], error: Exception) -> None:
+        is_gemini = isinstance(get_payload_handler(request.model), GeminiPayloadHandler)
+        raise_for_llm_call_error(error, gemini_tools=request.tools if is_gemini else ())
+
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
@@ -657,7 +662,7 @@ class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
         try:
             return handler(request)
         except Exception as error:
-            raise_for_llm_call_error(error)
+            self._map_error(request, error)
             raise
 
     async def awrap_model_call(
@@ -668,7 +673,7 @@ class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
         try:
             return await handler(request)
         except Exception as error:
-            raise_for_llm_call_error(error)
+            self._map_error(request, error)
             raise
 
 
