@@ -36,8 +36,8 @@ from uipath_langchain._utils.durable_interrupt import (
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 from uipath_langchain.agent.tools.internal_tools.query_setting import (
-    empty_query_error,
     is_query_empty,
+    raise_empty_query_error,
 )
 from uipath_langchain.agent.tools.internal_tools.schema_utils import (
     BATCH_TRANSFORM_OUTPUT_SCHEMA,
@@ -124,7 +124,7 @@ def create_batch_transform_tool(
     async def batch_transform_tool_fn(**kwargs: Any) -> dict[str, Any]:
         query = kwargs.get("query") if not is_query_static else static_query
         if is_query_empty(query):
-            raise empty_query_error(
+            raise_empty_query_error(
                 resource.name,
                 query_setting,
                 argument_properties,

@@ -35,8 +35,8 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_output_model,
 )
 from uipath_langchain.agent.tools.internal_tools.query_setting import (
-    empty_query_error,
     is_query_empty,
+    raise_empty_query_error,
 )
 from uipath_langchain.agent.tools.internal_tools.schema_utils import (
     add_query_field_to_schema,
@@ -110,7 +110,7 @@ def create_deeprag_tool(
     async def deeprag_tool_fn(**kwargs: Any) -> dict[str, Any]:
         query = kwargs.get("query") if not is_query_static else static_query
         if is_query_empty(query):
-            raise empty_query_error(
+            raise_empty_query_error(
                 resource.name,
                 query_setting,
                 argument_properties,
