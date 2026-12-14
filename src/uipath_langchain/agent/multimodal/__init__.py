@@ -9,6 +9,7 @@ from .types import IMAGE_MIME_TYPES, TIFF_MIME_TYPES, FileInfo
 from .utils import (
     accepts_only_pdf_documents,
     download_file_base64,
+    fit_images_to_request,
     is_image,
     is_pdf,
     is_tiff,
@@ -24,6 +25,7 @@ __all__ = [
     "build_file_content_blocks_for",
     "download_file_base64",
     "file_part_filename",
+    "fit_images_to_request",
     "is_image",
     "is_pdf",
     "is_tiff",

@@ -80,6 +80,17 @@ _BAD_REQUEST_SIGNATURES: tuple[_ResponseSignature, ...] = (
         ),
     ),
     (
+        re.compile(r"image dimensions exceed max allowed size"),
+        (
+            AgentRuntimeErrorCode.FILE_ERROR,
+            UiPathErrorCategory.USER,
+            "An image sent to the model is too large",
+            "The model limits the width and height of each image, and lowers the "
+            "limit when one request holds many images. Reduce the image's "
+            "resolution, or analyze fewer images in one call.",
+        ),
+    ),
+    (
         re.compile(r"maximum document size is (?P<limit>\d+(?:\.\d+)?) mb"),
         (
             AgentRuntimeErrorCode.FILE_ERROR,
