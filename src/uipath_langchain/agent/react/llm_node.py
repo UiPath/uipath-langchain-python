@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Container
+from copy import deepcopy
 from typing import Generic, Literal, NamedTuple, Sequence, TypeVar
 
 from langchain_core.language_models import BaseChatModel
@@ -19,7 +20,7 @@ from uipath.llm_client import UiPathAPIError, UiPathError
 from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathErrorCategory
 
-from uipath_langchain.chat.handlers import get_payload_handler
+from uipath_langchain.chat.handlers import GeminiPayloadHandler, get_payload_handler
 from uipath_langchain.chat.handlers.base import ModelPayloadHandler
 from uipath_langchain.chat.thinking import thinking_rejects_forced_tool_choice
 
@@ -32,8 +33,13 @@ from ..exceptions.llm import (
     raise_for_llm_client_error,
     raise_for_provider_http_error,
 )
-from ..messages.message_utils import replace_tool_calls
-from ..tools.static_args import StaticArgsHandler
+from ..messages.message_utils import (
+    GEMINI_ORIGINAL_ARGS,
+    has_gemini_call_signature,
+    json_values_equal,
+    replace_tool_calls,
+)
+from ..tools.static_args import StaticArgsHandler, StaticArgsResolution
 from .constants import DEFAULT_MAX_LLM_MESSAGES
 from .forced_extraction import build_extraction_call
 from .no_forced_tool_choice import (
@@ -43,7 +49,10 @@ from .no_forced_tool_choice import (
     should_skip_forced_tool_choice,
 )
 from .types import FLOW_CONTROL_TOOLS, AgentGraphState
-from .utils import count_consecutive_tool_less_turns
+from .utils import (
+    count_consecutive_tool_less_turns,
+    should_defer_control_calls,
+)
 
 
 def filter_control_flow_tool_calls(
@@ -85,6 +94,59 @@ def filter_control_flow_tool_calls(
         return raise_error_calls[:1] if raise_error_calls else tool_calls
 
     return non_control_flow_tool_calls
+
+
+def _omit_invalid_tool_calls(message: AIMessage) -> AIMessage:
+    """Drop malformed calls that the graph cannot answer."""
+    content = message.content
+    if isinstance(content, list):
+        invalid_ids = {call["id"] for call in message.invalid_tool_calls} - {None}
+        # OpenAI Responses also replays raw function calls from content.
+        content = [
+            block
+            for block in content
+            if not (
+                isinstance(block, dict)
+                and block.get("type") in ("function_call", "invalid_tool_call")
+                and block.get("call_id", block.get("id")) in invalid_ids
+            )
+        ]
+    return message.model_copy(update={"content": content, "invalid_tool_calls": []})
+
+
+def _bind_gemini_batch(
+    message: AIMessage, static_args: StaticArgsResolution
+) -> AIMessage:
+    """Bind execution inputs while retaining only arguments changed by binding."""
+    # JSONPath bindings can update nested objects in place.
+    bound = deepcopy(message.tool_calls)
+    static_args.apply_to_response(bound)
+    originals = {
+        call["id"]: call["args"]
+        for call, applied in zip(message.tool_calls, bound, strict=True)
+        if call["id"] is not None
+        and not json_values_equal(call["args"], applied["args"])
+    }
+    kwargs = message.additional_kwargs
+    if originals:
+        kwargs = {**kwargs, GEMINI_ORIGINAL_ARGS: originals}
+    return message.model_copy(update={"tool_calls": bound, "additional_kwargs": kwargs})
+
+
+def _gemini_replay(message: AnyMessage) -> AnyMessage:
+    """Send Gemini its original call parts without changing graph state."""
+    if (
+        not isinstance(message, AIMessage)
+        or GEMINI_ORIGINAL_ARGS not in message.additional_kwargs
+    ):
+        return message
+    kwargs = dict(message.additional_kwargs)
+    originals = kwargs.pop(GEMINI_ORIGINAL_ARGS)
+    calls = [
+        {**call, "args": originals[call["id"]]} if call["id"] in originals else call
+        for call in message.tool_calls
+    ]
+    return message.model_copy(update={"tool_calls": calls, "additional_kwargs": kwargs})
 
 
 async def _ainvoke(
@@ -148,6 +210,8 @@ class LLMCall(NamedTuple):
 class LLMNode(ABC, Generic[StateT]):
     """One LLM turn. Subclasses decide the tool_choice."""
 
+    defer_control_calls = True
+
     def __init__(
         self,
         model: BaseChatModel,
@@ -181,18 +245,42 @@ class LLMNode(ABC, Generic[StateT]):
             state, self.input_schema or type(state)
         )
 
+        preserve_gemini_args = self.defer_control_calls and isinstance(
+            self.payload_handler, GeminiPayloadHandler
+        )
+        if preserve_gemini_args:
+            messages = [_gemini_replay(message) for message in messages]
         response = await self.get_response(messages, static_args.pin(self.tools))
 
-        # filter out flow control tools when multiple tool calls exist
-        if response.tool_calls:
+        defer_control_calls = self.defer_control_calls and should_defer_control_calls(
+            response
+        )
+        response = self._filter_response_tool_calls(
+            response, defer_control_calls=defer_control_calls
+        )
+
+        if preserve_gemini_args and (
+            defer_control_calls or has_gemini_call_signature(response)
+        ):
+            response = _bind_gemini_batch(response, static_args)
+        else:
+            static_args.apply_to_response(response.tool_calls)
+        return {"messages": [response]}
+
+    def _filter_response_tool_calls(
+        self, response: AIMessage, *, defer_control_calls: bool
+    ) -> AIMessage:
+        """Filter tool calls while preserving every valid call in deferred batches."""
+        if defer_control_calls:
+            if response.invalid_tool_calls:
+                return _omit_invalid_tool_calls(response)
+        elif response.tool_calls:
             filtered_tool_calls = filter_control_flow_tool_calls(
                 response.tool_calls, {tool.name for tool in self.tools}
             )
             if len(filtered_tool_calls) != len(response.tool_calls):
-                response = replace_tool_calls(response, filtered_tool_calls)
-
-        static_args.apply_to_response(response.tool_calls)
-        return {"messages": [response]}
+                return replace_tool_calls(response, filtered_tool_calls)
+        return response
 
     async def get_response(
         self, messages: list[AnyMessage], tools: Sequence[BaseTool]
@@ -235,6 +323,8 @@ class LLMNode(ABC, Generic[StateT]):
 
 class ConversationalLLMNode(LLMNode[StateT]):
     """Never forces a tool call. For conversational agents and agents without tools."""
+
+    defer_control_calls = False
 
     def __init__(
         self,

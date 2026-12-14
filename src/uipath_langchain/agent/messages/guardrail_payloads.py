@@ -22,6 +22,8 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from .message_utils import review_values_equal, tool_call_metadata
+
 logger = logging.getLogger(__name__)
 
 MessageT = TypeVar("MessageT", bound=BaseMessage)
@@ -488,9 +490,11 @@ def with_tool_calls(message: AIMessage, tool_calls: Sequence[ToolCall]) -> AIMes
     of the calls is dropped, so no copy keeps the original arguments. The rest
     of the message is kept as it was.
     """
-    if [call["args"] for call in tool_calls] == [
-        call["args"] for call in message.tool_calls
-    ]:
+    if review_values_equal(
+        message,
+        [call["args"] for call in tool_calls],
+        [call["args"] for call in message.tool_calls],
+    ):
         return message.model_copy(update={"tool_calls": list(tool_calls)})
     args = {
         str(call["id"]): call["args"]
@@ -501,8 +505,7 @@ def with_tool_calls(message: AIMessage, tool_calls: Sequence[ToolCall]) -> AIMes
     if isinstance(content, list):
         blocks = (_block_with_args(block, args) for block in content)
         content = [block for block in blocks if block is not None]
-    kwargs = dict(message.additional_kwargs)
-    kwargs.pop("function_call", None)
+    kwargs = tool_call_metadata(message, tool_calls)
     raw_calls = kwargs.get("tool_calls")
     if isinstance(raw_calls, list):
         raws = (_raw_call_with_args(raw, args) for raw in raw_calls)
@@ -536,7 +539,7 @@ def _edited_tool_calls(
     tool_calls: list[ToolCall] = list(answer.tool_calls)
     for node in nodes:
         new = edited[node.key]
-        if new is None or new == node.args:
+        if new is None or review_values_equal(answer, new, node.args):
             continue
         if not node.editable or not isinstance(new, dict):
             return None
@@ -553,7 +556,7 @@ def apply_answer_edit(answer: AIMessage, edited: Payload) -> AIMessage | None:
     call as it was. None when the edit can't be mapped back.
     """
     current = answer_payload(answer)
-    if edited == current:
+    if review_values_equal(answer, edited, current):
         return answer
     nodes = _call_nodes(answer)
     if not nodes:
@@ -568,6 +571,6 @@ def apply_answer_edit(answer: AIMessage, edited: Payload) -> AIMessage | None:
     tool_calls = _edited_tool_calls(reviewed, nodes, edited)
     if tool_calls is None:
         return None
-    if tool_calls == reviewed.tool_calls:
+    if review_values_equal(reviewed, tool_calls, reviewed.tool_calls):
         return reviewed
     return with_tool_calls(reviewed, tool_calls)
