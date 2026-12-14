@@ -15,7 +15,9 @@ Note on ``detail``: the mapper quotes only the gateway's ProblemDetails
 passthrough provider body is therefore *not* quoted back to the customer
 whatever it contained. 404 reads the envelope to *classify* -- a body that names
 a missing model, deployment or relay is Deployment, and anything else keeps the
-5xx/other split -- but still emits its own text.
+5xx/other split -- but still emits its own text. 429 reads the gateway's
+response headers instead: only a vendor 429 on a bring-your-own-model call is
+Deployment, and every other 429 keeps the split.
 Where the gateway supplied no ``detail``, 400 and a named 404 fall back to a canned,
 actionable message and everything else falls back to ``UiPathAPIError.message``,
 the HTTP reason phrase (an unmarked 403 reports "Forbidden"). The reason-phrase
@@ -256,6 +258,126 @@ def test_429_prefers_the_gateway_detail_over_the_canned_text():
     err = _api_error(429, {"status": 429, "detail": "Tenant quota exceeded."})
 
     assert "Tenant quota exceeded." in _raise(err).error_info.detail
+
+
+# --------------------------------------------------------------------------
+# 429 from the customer's own BYO provider: Deployment (PC-5392)
+# --------------------------------------------------------------------------
+
+# The headers the LLM gateway sent on the vendor 429s of SRE-696210: a BYO
+# Azure OpenAI deployment refused the calls for its token rate limit.
+_BYO_VENDOR_429_HEADERS = {
+    "X-UiPath-LlmGateway-IsByoExecution": "True",
+    "X-RateLimit-Source": "vendor",
+    "X-UiPath-LlmGateway-ErrorSource": "llm",
+}
+_LITELLM_RATE_LIMIT_BODY: dict[str, object] = {
+    "error": {"message": "litellm.RateLimitError: AzureException RateLimitError"}
+}
+
+
+def _byo_vendor_429(**overrides: str | None) -> UiPathAPIError:
+    """A 429 carrying the BYO vendor headers, each overridable (None drops it)."""
+    headers = {**_BYO_VENDOR_429_HEADERS, **overrides}
+    return _api_error_with_headers(
+        429,
+        _LITELLM_RATE_LIMIT_BODY,
+        {name: value for name, value in headers.items() if value is not None},
+    )
+
+
+def test_429_from_the_customers_byo_provider_maps_to_deployment():
+    info = _raise(_byo_vendor_429()).error_info
+
+    assert info.status == 429
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_RATE_LIMITED.value)
+    assert info.title == "The model provider rate-limited the request"
+    assert "bring-your-own-model deployment" in info.detail
+    assert "Raise the deployment's quota" in info.detail
+    assert "litellm" not in info.detail
+
+
+def test_byo_provider_429_headers_are_read_case_insensitively():
+    err = _api_error_with_headers(
+        429,
+        {},
+        {
+            "x-uipath-llmgateway-isbyoexecution": "true",
+            "x-ratelimit-source": " Vendor ",
+            "x-uipath-llmgateway-errorsource": "LLM",
+        },
+    )
+
+    assert _raise(err).error_info.category == UiPathErrorCategory.DEPLOYMENT
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"X-UiPath-LlmGateway-IsByoExecution": "False"}, id="managed"),
+        pytest.param({"X-UiPath-LlmGateway-IsByoExecution": None}, id="byo-absent"),
+        pytest.param({"X-RateLimit-Source": "llm-gateway"}, id="gateway-limit"),
+        pytest.param({"X-RateLimit-Source": "short-circuit"}, id="short-circuit"),
+        pytest.param({"X-RateLimit-Source": None}, id="source-absent"),
+        pytest.param(
+            {"X-UiPath-LlmGateway-ErrorSource": "internal-service"},
+            id="uipath-hop",
+        ),
+        pytest.param({"X-UiPath-LlmGateway-ErrorSource": None}, id="errsrc-absent"),
+    ],
+)
+def test_other_429s_keep_the_generic_verdict(overrides: dict[str, str | None]):
+    """Managed models and the gateway's or LLMOps' own limits are not the
+    customer's to fix, and a 429 without every marker is not shown to be."""
+    info = _raise(_byo_vendor_429(**overrides)).error_info
+
+    assert info.category == UiPathErrorCategory.UNKNOWN
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
+    assert info.title == "LLM provider returned HTTP 429"
+    assert "refused as too many requests" in info.detail
+
+
+def test_429_without_headers_keeps_the_generic_verdict():
+    info = _raise(_api_error(429, _LITELLM_RATE_LIMIT_BODY)).error_info
+
+    assert info.category == UiPathErrorCategory.UNKNOWN
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
+
+
+@pytest.mark.parametrize("status_code", [408, 500, 503])
+def test_byo_vendor_headers_on_another_status_are_not_a_rate_limit(status_code: int):
+    err = _api_error_with_headers(status_code, {}, _BYO_VENDOR_429_HEADERS)
+    info = _raise(err).error_info
+
+    assert info.code.endswith(AgentRuntimeErrorCode.HTTP_ERROR.value)
+    assert info.category != UiPathErrorCategory.DEPLOYMENT
+
+
+def test_byo_provider_429_from_a_raw_provider_error_maps_to_deployment():
+    # Chat models outside uipath_langchain_client raise raw provider SDK errors;
+    # the normalized error keeps the response, and so the gateway's headers.
+    import openai
+
+    from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
+
+    request = httpx.Request("POST", "http://gateway/")
+    response = httpx.Response(
+        429,
+        request=request,
+        json=_LITELLM_RATE_LIMIT_BODY,
+        headers=_BYO_VENDOR_429_HEADERS,
+    )
+    raw = openai.RateLimitError(
+        "Too Many Requests", response=response, body=_LITELLM_RATE_LIMIT_BODY
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        raise_for_llm_call_error(raw)
+
+    info = exc_info.value.error_info
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_RATE_LIMITED.value)
 
 
 # --------------------------------------------------------------------------
