@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -133,6 +133,25 @@ class GeminiPayloadHandler(ModelPayloadHandler):
                 }
             }
         }
+
+    def fails_before_sending(self, messages: Sequence[BaseMessage]) -> bool:
+        """Whether no message is left to send once Gemini sets aside the rest.
+
+        ChatGoogleGenerativeAI drops human messages with empty content and moves
+        system messages to the system instruction. With nothing else left,
+        google-genai raises ValueError('contents are required.') before sending.
+
+        Args:
+            messages: The messages of the model call.
+
+        Returns:
+            True when only system messages and empty human messages remain.
+        """
+        return all(
+            isinstance(message, SystemMessage)
+            or (isinstance(message, HumanMessage) and not message.content)
+            for message in messages
+        )
 
     def check_stop_reason(self, response: AIMessage) -> None:
         """Check Vertex Gemini finishReason and raise exception for faulty terminations.
