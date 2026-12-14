@@ -425,6 +425,128 @@ def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None
     assert not folder.exists()
 
 
+def test_after_fork_resets_live_locks_and_forgets_parent_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Isolate the simulated child from the real exit hook and any other backends.
+    sweep = _fallback_workspace._ExitSweep()
+    monkeypatch.setattr(_fallback_workspace, "_sweep", sweep)
+    monkeypatch.setattr(_fallback_workspace, "_owners", weakref.WeakSet())
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    backend = _fallback_workspace.FallbackFolders()
+    scope = _fallback_workspace.FallbackScope()
+    parent = backend.folder("run", scope)
+    assert sweep.owns(parent)
+
+    with sweep._lock, backend._lock, scope._lock:
+        sweep.after_fork()
+        assert not sweep._lock.locked()
+        assert not backend._lock.locked()
+        assert not scope._lock.locked()
+
+    assert not sweep.owns(parent)
+    child = backend.folder("run", scope)
+    assert child != parent and sweep.owns(child)
+    sweep.delete_all()
+    assert parent.is_dir()
+    assert not child.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork workers")
+def test_forked_worker_uses_and_cleans_only_its_own_folders(tmp_path: Path) -> None:
+    # Fork in a fresh interpreter, away from pytest's threads and exit hooks.
+    script = """
+import os
+import sys
+import tempfile
+from pathlib import Path
+from uipath_langchain._utils._fallback_workspace import FallbackFolders
+
+root = Path(sys.argv[1])
+tempfile.tempdir = str(root)
+backend = FallbackFolders()
+other = FallbackFolders()
+parent = backend.folder("", None)
+untouched = backend.folder("untouched", None)
+released = other.folder("", None)
+
+pid = os.fork()
+if pid == 0:
+    other.release()
+    worker = backend.folder("", None)
+    (root / "worker.txt").write_text(str(worker))
+    sys.exit(0)
+
+assert os.waitpid(pid, 0) == (pid, 0)
+worker = Path((root / "worker.txt").read_text())
+assert untouched.is_dir(), "worker exit deleted a template folder"
+assert released.is_dir(), "worker release deleted a template folder"
+assert parent.is_dir() and backend.folder("", None) == parent
+assert worker != parent, "worker reused the template folder"
+assert not worker.exists(), "worker left its own folder behind"
+"""
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    assert not list(tmp_path.glob("uipath-workspace-*"))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork workers")
+@pytest.mark.parametrize("reuse_key", [False, True])
+def test_releasing_an_inherited_scope_only_deletes_child_folders(
+    tmp_path: Path, reuse_key: bool
+) -> None:
+    script = """
+import os
+import sys
+import tempfile
+import threading
+from uipath_langchain._utils._fallback_workspace import FallbackFolders, FallbackScope
+
+tempfile.tempdir = sys.argv[1]
+reuse_key = sys.argv[2] == "True"
+backend = FallbackFolders()
+scope = FallbackScope()
+parent = backend.folder("run", scope)
+
+# Model locks left held across fork without starting threads in the template.
+with backend._lock, scope._lock:
+    pid = os.fork()
+    if pid == 0:
+        assert not backend._lock.locked(), "worker inherited the backend lock"
+        assert not scope._lock.locked(), "worker inherited the scope lock"
+        if reuse_key:
+            worker = backend.folder("run", scope)
+            assert worker != parent and worker.is_dir()
+        scope.release()
+        for thread in threading.enumerate():
+            if thread.name == "uipath-workspace-cleanup":
+                thread.join(5)
+        assert parent.is_dir(), "scope release deleted a template folder"
+        if reuse_key:
+            assert not worker.exists(), "scope release left the worker folder behind"
+        sys.exit(0)
+
+assert os.waitpid(pid, 0) == (pid, 0)
+assert parent.is_dir() and backend.folder("run", scope) == parent
+scope.release()
+"""
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(reuse_key)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    assert not list(tmp_path.glob("uipath-workspace-*"))
+
+
 def test_a_folder_that_cannot_be_deleted_at_exit_is_reported(tmp_path: Path) -> None:
     script = (
         "import sys, tempfile\n"
