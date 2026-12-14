@@ -27,6 +27,7 @@ from uipath.agent.react import (
     END_EXECUTION_TOOL,
     RAISE_ERROR_TOOL,
     SET_CONVERSATIONAL_OUTPUT_TOOL,
+    get_forced_answer_prompt,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
@@ -42,7 +43,7 @@ from uipath_langchain.agent.react.llm_node import (
     create_llm_node,
 )
 from uipath_langchain.agent.react.tools import create_flow_control_tools
-from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.react.types import AgentGraphState, InnerAgentGraphState
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
@@ -1193,6 +1194,229 @@ class TestConversationalLLMNode:
             await node(AgentGraphState(messages=[HumanMessage("hi")]))
 
             assert model.bind_tools.call_args.kwargs["tool_choice"] == tool_choice
+
+
+class TestConversationalCallLimit:
+    """A conversational turn's last call answers instead of raising."""
+
+    ANSWER = "Here's where I got to."
+
+    @staticmethod
+    def _model(answer: Any = None) -> Any:
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.bind_tools = Mock(return_value=model)
+        model.ainvoke = AsyncMock(
+            return_value=answer or AIMessage(content=TestConversationalCallLimit.ANSWER)
+        )
+        return model
+
+    @staticmethod
+    def _tools() -> list[BaseTool]:
+        return [
+            StructuredTool(
+                name="search",
+                description="search",
+                args_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                func=lambda **_: None,
+            )
+        ]
+
+    @staticmethod
+    def _state(turns: int) -> AgentGraphState:
+        """An exchange in which the agent has already taken `turns` turns."""
+        messages: list[Any] = [HumanMessage("hi")]
+        for index in range(turns):
+            messages.append(
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"name": "search", "args": {"q": "x"}, "id": f"c{index}"}
+                    ],
+                )
+            )
+            messages.append(ToolMessage(content="{}", tool_call_id=f"c{index}"))
+        return AgentGraphState(
+            messages=messages,
+            inner_state=InnerAgentGraphState(initial_message_count=1),
+        )
+
+    def _node(self, model: Any, **kwargs: Any) -> Any:
+        return create_llm_node(
+            model,
+            self._tools(),
+            is_conversational=True,
+            llm_messages_limit=3,
+            **kwargs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_last_allowed_call_still_binds_the_tools(self) -> None:
+        """Dropping them would change the cached prefix."""
+        model = self._model()
+
+        await self._node(model)(self._state(turns=2))
+
+        sent = model.ainvoke.call_args.args[0]
+        assert sent[-1].content == get_forced_answer_prompt(), "not the answer turn"
+        bound_tools = model.bind_tools.call_args.args[0]
+        assert [tool.name for tool in bound_tools] == ["search"]
+
+    @pytest.mark.asyncio
+    async def test_the_last_allowed_call_appends_the_instruction(self) -> None:
+        model = self._model()
+        state = self._state(turns=2)
+
+        await self._node(model)(state)
+
+        sent = model.ainvoke.call_args.args[0]
+        assert sent[-1].content == get_forced_answer_prompt()
+        assert sent[:-1] == state.messages
+
+    @pytest.mark.asyncio
+    async def test_the_instruction_is_not_persisted(self) -> None:
+        """A persisted instruction would reach the user as a turn nobody sent."""
+        model = self._model()
+
+        result = await self._node(model)(self._state(turns=2))
+
+        sent = model.ainvoke.call_args.args[0]
+        assert sent[-1].content == get_forced_answer_prompt(), "not the answer turn"
+        assert [message.content for message in result["messages"]] == [self.ANSWER]
+
+    @pytest.mark.asyncio
+    async def test_earlier_calls_are_untouched(self) -> None:
+        model = self._model(AIMessage(content="", tool_calls=[]))
+
+        await self._node(model)(self._state(turns=1))
+
+        sent = model.ainvoke.call_args.args[0]
+        assert get_forced_answer_prompt() not in [m.content for m in sent]
+
+    @pytest.mark.asyncio
+    async def test_a_saturated_exchange_ends_with_an_answer(self) -> None:
+        """The last call answers rather than leaving the loop to raise."""
+        model = self._model()
+
+        async def respond(messages: list[Any]) -> AIMessage:
+            if messages[-1].content == get_forced_answer_prompt():
+                return AIMessage(content=self.ANSWER)
+            return AIMessage(
+                content="",
+                tool_calls=[{"name": "search", "args": {"q": "x"}, "id": "t"}],
+            )
+
+        model.ainvoke = AsyncMock(side_effect=respond)
+        node = self._node(model)
+        state = self._state(turns=0)
+
+        for _ in range(3):  # llm_messages_limit
+            message = (await node(state))["messages"][0]
+            state.messages.append(message)
+            if message.tool_calls:
+                state.messages.append(ToolMessage(content="{}", tool_call_id="t"))
+
+        assert model.ainvoke.await_count == 3
+        assert state.messages[-1].text == self.ANSWER
+        assert state.messages[-1].tool_calls == []
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agents_never_reach_the_answer_turn(self) -> None:
+        """At `limit` the budget check raises first, so assert at `limit - 1`."""
+        model = self._model(AIMessage(content="", tool_calls=[]))
+        node = create_llm_node(
+            model, self._tools(), is_conversational=False, llm_messages_limit=3
+        )
+
+        await node(self._state(turns=2))
+
+        sent = model.ainvoke.call_args.args[0]
+        assert get_forced_answer_prompt() not in [message.content for message in sent]
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agents_still_raise_when_spent(self) -> None:
+        model = self._model()
+        node = create_llm_node(
+            model, self._tools(), is_conversational=False, llm_messages_limit=3
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await node(self._state(turns=3))
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_tool_less_autonomous_agent_never_answers(self) -> None:
+        """Gating on the node class or an empty tool list would let it answer."""
+        model = self._model(AIMessage(content="", tool_calls=[]))
+        node = create_llm_node(model, [], is_conversational=False, llm_messages_limit=1)
+
+        await node(self._state(turns=0))
+
+        sent = model.ainvoke.call_args.args[0]
+        assert get_forced_answer_prompt() not in [message.content for message in sent]
+
+    @pytest.mark.asyncio
+    async def test_tool_calls_on_the_answer_turn_are_dropped(self) -> None:
+        """A surviving call would route to a tool node and return to a spent loop."""
+        model = self._model(
+            AIMessage(
+                content="Still working on it.",
+                tool_calls=[{"name": "search", "args": {"q": "x"}, "id": "late"}],
+            )
+        )
+
+        result = await self._node(model)(self._state(turns=2))
+
+        assert result["messages"][0].tool_calls == []
+        # replace_tool_calls rebuilds content as blocks, so read it back as text.
+        assert result["messages"][0].text == "Still working on it."
+
+    @pytest.mark.asyncio
+    async def test_an_answer_with_nothing_to_say_reports_the_spent_budget(
+        self,
+    ) -> None:
+        """The old error beats a blank reply."""
+        model = self._model(
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "search", "args": {"q": "x"}, "id": "late"}],
+            )
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await self._node(model)(self._state(turns=2))
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_limit_of_one_answers_on_its_only_call(self) -> None:
+        model = self._model()
+        node = create_llm_node(
+            model, self._tools(), is_conversational=True, llm_messages_limit=1
+        )
+
+        result = await node(self._state(turns=0))
+
+        sent = model.ainvoke.call_args.args[0]
+        assert sent[-1].content == get_forced_answer_prompt()
+        assert result["messages"][0].content == self.ANSWER
+
+    @pytest.mark.asyncio
+    async def test_the_decision_is_recomputed_from_state(self) -> None:
+        """No marker is kept, so a resumed turn re-derives it from state."""
+        model = self._model()
+        state = self._state(turns=2)
+        state.messages = [HumanMessage("earlier exchange"), *state.messages]
+        state.inner_state.initial_message_count = 2
+
+        await self._node(model)(state)
+
+        sent = model.ainvoke.call_args.args[0]
+        assert sent[-1].content == get_forced_answer_prompt()
 
 
 class TestCreateLlmNode:
