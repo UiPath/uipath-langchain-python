@@ -5,7 +5,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from mcp.shared.exceptions import MCPError
 from mcp.types import ListToolsResult, Tool
 from uipath.agent.models.agent import (
@@ -530,6 +530,43 @@ class TestMcpToolErrorHandling:
 
         with pytest.raises(RuntimeError, match="boom"):
             await tool_fn()
+
+    @pytest.mark.asyncio
+    async def test_output_schema_error_of_another_tool_propagates(self, mcp_tool):
+        """Only the SDK's check on this tool's own result becomes a tool error."""
+        client = MagicMock(spec=McpClient)
+        client.server_slug = "my-mcp-server"
+        client.call_tool = AsyncMock(
+            side_effect=RuntimeError(
+                "Invalid structured content returned by tool other_tool: bad"
+            )
+        )
+
+        tool_fn = build_mcp_tool(mcp_tool, client)
+
+        with pytest.raises(RuntimeError, match="other_tool"):
+            await tool_fn()
+
+    @pytest.mark.asyncio
+    async def test_output_schema_error_detail_is_cut_short(self, mcp_tool):
+        """A huge offending value or schema does not reach the model whole."""
+        error = RuntimeError(
+            "Invalid structured content returned by tool test_tool: " + "x" * 5000
+        )
+        client = MagicMock(spec=McpClient)
+        client.server_slug = "my-mcp-server"
+        client.call_tool = AsyncMock(side_effect=error)
+
+        tool_fn = build_mcp_tool(mcp_tool, client)
+
+        with pytest.raises(ToolException) as exc_info:
+            await tool_fn()
+        message = str(exc_info.value)
+        assert "my-mcp-server" in message
+        assert "test_tool" in message
+        assert "output schema" in message
+        assert len(message) < 1000
+        assert exc_info.value.__cause__ is error
 
 
 class TestMcpToolNameSanitization:

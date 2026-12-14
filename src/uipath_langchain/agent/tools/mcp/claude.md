@@ -407,7 +407,24 @@ anything else — a bare `TimeoutError`, a pydantic `ValidationError` from a
 `completed` task carrying no usable result — walks straight past it and leaves
 the tool as an uncategorized exception. That is why budget exhaustion is
 `MCPError(REQUEST_TIMEOUT)` rather than `TimeoutError`, and why
-`_completed_result` converts a validation failure.
+`_completed_result` converts a validation failure. The one other type `tool_fn`
+recognizes is the SDK's own output-schema check (next paragraph).
+
+**A result that breaks the tool's `outputSchema` is a tool error, not a failed
+run.** The SDK's `ClientSession.validate_tool_result` (run by `call_tool`, and by
+`resolve_claimed_result` / `peek_claimed_task` for a task's result) raises a plain
+`RuntimeError` when a successful result's `structuredContent` does not fit the
+schema the server declared, is missing, or the schema itself is invalid; its
+message embeds the whole schema. `tool_fn` matches those messages for its own
+tool name (`_OUTPUT_SCHEMA_ERROR_PREFIXES`, on both the durable and the plain
+path), logs the full message, and raises a `ToolException` carrying only the
+violation and its JSON path (`_output_schema_violation`, capped at
+`_MAX_OUTPUT_SCHEMA_ERROR_DETAIL`). The tool is built with
+`handle_tool_error=True`, so the model gets an error `ToolMessage` and the run
+goes on, for standard agents too — they have no error handler around their tool
+nodes. Any other `RuntimeError` still propagates. (PC-5792: a Test Manager log
+entry with `testCase: null` against a non-nullable `testCase` ended the run as
+`AGENT_RUNTIME.UNEXPECTED_ERROR`.)
 
 **Cancellation is never sent.** Not on budget exhaustion, and not when the run
 itself is cancelled or killed mid-poll: the task is a real Orchestrator job, and

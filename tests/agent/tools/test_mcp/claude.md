@@ -148,6 +148,14 @@ tests/agent/tools/test_mcp/
 │   ├── test_initialize_cannot_choose_a_protocol_version
 │   └── test_the_two_eras_share_no_protocol_version
 │
+├── test_mcp_tool_output_schema.py  # A result breaking the tool's outputSchema (real HTTP)
+│   ├── SchemaBreakingServer   # PinnedVersionServer declaring an outputSchema it breaks
+│   ├── test_a_result_that_breaks_the_output_schema_is_a_tool_error
+│   ├── test_a_result_without_structured_content_is_a_tool_error
+│   ├── test_a_result_that_fits_the_output_schema_is_returned
+│   └── test_a_standard_agent_carries_on_after_a_schema_breaking_result
+│       [durable-call-path, plain-call-path]  ← create_agent, is_conversational=False
+│
 └── test_mcp_tool.py           # Tool factory tests (17 tests)
     ├── TestMcpToolMetadata (class)
     │   ├── test_mcp_tool_has_metadata
@@ -173,6 +181,11 @@ tests/agent/tools/test_mcp/
     │
     ├── TestMcpToolResultSerialization (class)
     ├── TestMcpToolErrorHandling (class)
+    │   ├── test_session_terminated_raises_system_error_with_retry_hint
+    │   ├── test_non_session_mcp_error_includes_server_message
+    │   ├── test_non_mcp_error_propagates_unchanged
+    │   ├── test_output_schema_error_of_another_tool_propagates
+    │   └── test_output_schema_error_detail_is_cut_short
     │
     ├── TestMcpToolNameSanitization (class)
     │   ├── test_tool_name_with_spaces
