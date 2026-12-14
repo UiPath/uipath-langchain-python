@@ -41,6 +41,11 @@ from .utils import sanitize_dict_for_serialization, sanitize_tool_name
 
 _ACTIVITY_PATH = re.compile(r"/elements_/v3/element/instances/[^/]+(?:/|$)")
 
+# Integration Service does not follow redirects for custom connectors. When the
+# connection's upstream answers a redirect, it answers 406 with this message and
+# no error code: the connection's base URL needs fixing, not the platform.
+_CUSTOM_CONNECTOR_REDIRECT = "Redirects are unsupported for custom connectors"
+
 _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory]] = {
     (400, None): (
         "Integration service returned an error for tool '{tool}': {message}",
@@ -324,6 +329,26 @@ def _raise_for_integration_error(e: EnrichedException, tool_name: str) -> None:
         raise ToolException(
             f"Integration service returned an error for tool "
             f"'{tool_name}': {info.message}"
+        ) from e
+
+    if (
+        e.status_code == 406
+        and info
+        and info.message
+        and _CUSTOM_CONNECTOR_REDIRECT in info.message
+    ):
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.HTTP_ERROR,
+            title=f"Failed to execute tool '{tool_name}'",
+            detail=(
+                f"Integration service returned an error for tool '{tool_name}': "
+                f"{info.message}. The tool's connection points at a URL that "
+                "redirects. Update the custom connector's base URL to the final "
+                "address, or bind the tool to a connection that does not redirect."
+            ),
+            category=UiPathErrorCategory.DEPLOYMENT,
+            status=e.status_code,
+            should_wrap=False,
         ) from e
 
     raise_for_enriched(

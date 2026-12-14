@@ -1744,6 +1744,68 @@ class TestIntegrationToolErrorHandling:
         assert "Invalid connection" in exc_info.value.error_info.detail
         assert exc_info.value.__cause__ is original
 
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_custom_connector_redirect_raises_deployment_error(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+    ) -> None:
+        original = make_enriched_exception(
+            406,
+            json.dumps(
+                {
+                    "requestId": "req-1",
+                    "message": "Redirects are unsupported for custom connectors",
+                }
+            ),
+            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/search",
+        )
+        assert original.error_info is not None
+        assert original.error_info.error_code is None
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=original
+        )
+
+        tool = create_integration_tool(resource)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool.ainvoke(tool_call)
+        assert exc_info.value.error_info.category == UiPathErrorCategory.DEPLOYMENT
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.HTTP_ERROR
+        )
+        assert exc_info.value.error_info.status == 406
+        detail = exc_info.value.error_info.detail
+        assert "test_tool" in detail
+        assert "Redirects are unsupported for custom connectors" in detail
+        assert "base URL" in detail
+        assert exc_info.value.__cause__ is original
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    async def test_other_406_still_propagates(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource: AgentIntegrationToolResourceConfig,
+        make_enriched_exception,
+        tool_call: ToolCall,
+    ) -> None:
+        original = make_enriched_exception(
+            406,
+            json.dumps({"message": "Not Acceptable"}),
+            "https://cloud.uipath.com/test/elements_/v3/element/instances/1/search",
+        )
+        mock_uipath_cls.return_value.connections.invoke_activity_async = AsyncMock(
+            side_effect=original
+        )
+
+        tool = create_integration_tool(resource)
+
+        with pytest.raises(EnrichedException) as enriched_info:
+            await tool.ainvoke(tool_call)
+        assert enriched_info.value is original
+
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     async def test_timeout_raises_agent_runtime_error_with_system_category(
