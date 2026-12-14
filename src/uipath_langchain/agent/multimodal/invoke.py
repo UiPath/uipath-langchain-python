@@ -97,12 +97,16 @@ async def build_file_content_blocks_for(
 
     if is_tiff(mime_type):
         try:
-            return await stream_tiff_to_content_blocks(file_info.url, max_size=max_size)
+            return await stream_tiff_to_content_blocks(
+                file_info.url, headers=file_info.headers, max_size=max_size
+            )
         except ValueError as exc:
             raise ValueError(f"File '{file_info.name}': {exc}") from exc
 
     try:
-        base64_file = await download_file_base64(file_info.url, max_size=max_size)
+        base64_file = await download_file_base64(
+            file_info.url, headers=file_info.headers, max_size=max_size
+        )
     except ValueError as exc:
         raise ValueError(f"File '{file_info.name}': {exc}") from exc
 
