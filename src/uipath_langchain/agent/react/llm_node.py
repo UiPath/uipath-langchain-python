@@ -35,7 +35,7 @@ from ..exceptions.llm import (
 from ..messages.message_utils import replace_tool_calls
 from ..tools.static_args import StaticArgsHandler
 from .constants import DEFAULT_MAX_LLM_MESSAGES
-from .forced_extraction import build_extraction_call
+from .forced_extraction import build_extraction_call, build_tool_call_retry
 from .no_forced_tool_choice import (
     finish_without_forcing,
     finishing_tool_call,
@@ -124,8 +124,8 @@ def _tool_less_turns_error() -> AgentRuntimeError:
     return AgentRuntimeError(
         code=AgentRuntimeErrorCode.THINKING_LIMIT_EXCEEDED,
         title="Agent kept responding without calling a tool.",
-        detail="The model produced consecutive responses without tool calls "
-        "even after the forced extraction retry. If you are using a BYOM "
+        detail="The model produced consecutive responses without tool calls, "
+        "even after a retry that asked it to call a tool. If you are using a BYOM "
         "configuration, verify your model deployment respects tool_choice.",
         category=UiPathErrorCategory.SYSTEM,
     )
@@ -268,14 +268,19 @@ class ConversationalLLMNode(LLMNode[StateT]):
 class ForcedToolChoiceLLMNode(LLMNode[StateT]):
     """Forces tool_choice any every turn.
 
-    Thinking models retry one stall with thinking off; a second stall fails the run.
+    One stall is retried: thinking models with thinking off, every other model with a
+    nudge to call a tool. A second stall fails the run.
     """
 
     def prepare_call(self, messages: list[AnyMessage]) -> LLMCall:
         consecutive_tool_less = count_consecutive_tool_less_turns(messages)
         if consecutive_tool_less > 1:
             raise _tool_less_turns_error()
-        if thinking_rejects_forced_tool_choice(self.model) and consecutive_tool_less:
+        if not consecutive_tool_less:
+            return LLMCall(
+                self.model, messages, self.payload_handler, tool_choice="any"
+            )
+        if thinking_rejects_forced_tool_choice(self.model):
             call_model, call_messages = build_extraction_call(self.model, messages)
             return LLMCall(
                 call_model,
@@ -284,7 +289,13 @@ class ForcedToolChoiceLLMNode(LLMNode[StateT]):
                 tool_choice="any",
                 cacheable=False,
             )
-        return LLMCall(self.model, messages, self.payload_handler, tool_choice="any")
+        return LLMCall(
+            self.model,
+            build_tool_call_retry(messages),
+            self.payload_handler,
+            tool_choice="any",
+            cacheable=False,
+        )
 
 
 class AutoToolChoiceLLMNode(LLMNode[StateT]):

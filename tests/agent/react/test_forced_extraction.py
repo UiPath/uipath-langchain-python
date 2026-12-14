@@ -16,8 +16,10 @@ from langchain_core.messages.content import create_tool_call
 from pydantic import BaseModel, ConfigDict
 
 from uipath_langchain.agent.react.forced_extraction import (
+    TOOL_CALL_NUDGE,
     _ensure_trailing_user_turn,
     _strip_reasoning_blocks,
+    build_tool_call_retry,
 )
 from uipath_langchain.chat.thinking import strip_thinking
 
@@ -216,3 +218,54 @@ class TestEnsureTrailingUserTurn:
         out = _ensure_trailing_user_turn(msgs)
         assert len(out) == 2
         assert isinstance(out[-1], HumanMessage)
+
+
+class TestBuildToolCallRetry:
+    """build_tool_call_retry: re-ask a model that honors forcing but stalled anyway."""
+
+    @staticmethod
+    def _after_tool_call() -> list[AnyMessage]:
+        return [
+            HumanMessage(content="q"),
+            AIMessage(
+                content=[{"type": "reasoning", "id": "rs_1", "summary": []}],
+                tool_calls=[create_tool_call(name="t", args={}, id="c1")],
+            ),
+            ToolMessage(content="result", tool_call_id="c1"),
+        ]
+
+    def test_drops_reasoning_only_stall_and_nudges(self) -> None:
+        history = self._after_tool_call()
+        stalled = AIMessage(
+            content=[{"type": "reasoning", "id": "rs_2", "summary": []}]
+        )
+        out = build_tool_call_retry([*history, stalled])
+        assert out == [*history, HumanMessage(content=TOOL_CALL_NUDGE)]
+
+    def test_keeps_earlier_reasoning(self) -> None:
+        history = self._after_tool_call()
+        out = build_tool_call_retry([*history, AIMessage(content=[])])
+        assert out[1].content == [{"type": "reasoning", "id": "rs_1", "summary": []}]
+
+    def test_keeps_stall_with_text_and_nudges(self) -> None:
+        history = self._after_tool_call()
+        stalled = AIMessage(
+            content=[
+                {"type": "reasoning", "id": "rs_2", "summary": []},
+                {"type": "text", "text": "the answer"},
+            ]
+        )
+        out = build_tool_call_retry([*history, stalled])
+        assert out == [*history, stalled, HumanMessage(content=TOOL_CALL_NUDGE)]
+
+    def test_keeps_string_answer(self) -> None:
+        stalled = AIMessage(content="the answer")
+        out = build_tool_call_retry([HumanMessage(content="q"), stalled])
+        assert out[-2] is stalled
+        assert out[-1] == HumanMessage(content=TOOL_CALL_NUDGE)
+
+    def test_does_not_change_the_given_list(self) -> None:
+        msgs = [*self._after_tool_call(), AIMessage(content=[])]
+        before = list(msgs)
+        build_tool_call_retry(msgs)
+        assert msgs == before
