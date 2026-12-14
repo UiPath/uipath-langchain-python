@@ -259,6 +259,71 @@ def test_429_prefers_the_gateway_detail_over_the_canned_text():
 
 
 # --------------------------------------------------------------------------
+# 402: Deployment -- the provider account requires payment
+# --------------------------------------------------------------------------
+
+# The BYO Mistral model behind SRE-718475 (PC-5889): the provider account has no
+# subscription.
+_MISTRAL_SUBSCRIPTION_BODY: dict[str, object] = {
+    "object": "error",
+    "message": "You need a subscription to access this API",
+    "type": "invalid_request_error",
+    "param": None,
+    "code": None,
+}
+
+# DeepSeek answers 402 when the account has run out of balance.
+_DEEPSEEK_NO_BALANCE_BODY: dict[str, object] = {
+    "error": {
+        "message": "Insufficient Balance",
+        "type": "unknown_error",
+        "param": None,
+        "code": "invalid_request_error",
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "err_factory",
+    [
+        pytest.param(lambda: _api_error(402, _MISTRAL_SUBSCRIPTION_BODY), id="mistral"),
+        pytest.param(lambda: _api_error(402, _DEEPSEEK_NO_BALANCE_BODY), id="deepseek"),
+        pytest.param(lambda: _api_error(402, {}), id="empty-json"),
+        pytest.param(lambda: _api_error_text(402, "Payment Required"), id="text"),
+    ],
+)
+def test_402_maps_to_deployment_payment_required(err_factory):
+    """Only the tenant can pay for its provider account: not a platform fault."""
+    info = _raise(err_factory()).error_info
+
+    assert info.status == 402
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_PAYMENT_REQUIRED.value)
+    assert info.title == "The model provider account requires payment"
+    # Advice instead of the bare reason phrase "Payment Required".
+    assert info.detail != "Payment Required"
+    assert "active subscription, plan or credit" in info.detail
+    # Deployment is not wrapped in the generic "unexpected error" prefix.
+    assert "Error Details" not in info.detail
+
+
+def test_402_does_not_quote_the_provider_body():
+    error = _raise(_api_error(402, _MISTRAL_SUBSCRIPTION_BODY))
+
+    for rendered in (error.error_info.detail, str(error)):
+        assert "You need a subscription" not in rendered
+
+
+def test_402_prefers_the_gateway_detail_and_stays_deployment():
+    err = _api_error(402, {"status": 402, "detail": "Add credit to continue."})
+    info = _raise(err).error_info
+
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_PAYMENT_REQUIRED.value)
+    assert "Add credit to continue." in info.detail
+
+
+# --------------------------------------------------------------------------
 # 400: User, with a canned detail instead of the reason phrase
 # --------------------------------------------------------------------------
 
