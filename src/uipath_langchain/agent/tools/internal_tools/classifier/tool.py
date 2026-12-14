@@ -527,7 +527,7 @@ async def _read_images(
         if is_tiff(mime_type):
             try:
                 pages = await stream_tiff_to_content_blocks(
-                    file.url, max_size=MAX_FILE_SIZE_BYTES
+                    file.url, headers=file.headers, max_size=MAX_FILE_SIZE_BYTES
                 )
             except FileTooLargeError as exc:
                 raise _input_error(
@@ -546,7 +546,9 @@ async def _read_images(
         if not (is_image(mime_type) or is_unlabeled(mime_type)):
             raise _unsupported_image_error(provider, config, file.name, mime_type)
         try:
-            data = await download_file_base64(file.url, max_size=MAX_FILE_SIZE_BYTES)
+            data = await download_file_base64(
+                file.url, headers=file.headers, max_size=MAX_FILE_SIZE_BYTES
+            )
         except ValueError as exc:
             raise _input_error(
                 config.llm_writes_images,

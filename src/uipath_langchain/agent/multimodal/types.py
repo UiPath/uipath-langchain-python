@@ -1,6 +1,6 @@
 """Types and constants for multimodal LLM input handling."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 MAX_FILE_SIZE_BYTES: int = 30 * 1024 * 1024  # 30MB
 
@@ -29,3 +29,4 @@ class FileInfo:
     masked_attachment_id: str | None = None
     sent_mime_type: str | None = None
     """The type the file was sent to the model as, once it has been."""
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
