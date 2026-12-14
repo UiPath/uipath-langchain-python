@@ -275,6 +275,90 @@ class TestRouteAgentErrorHandling:
         )
 
 
+class TestRouteAgentEmptyResponseCategory:
+    """PC-5667: an empty answer from the tenant's own (BYO) model is Deployment."""
+
+    @staticmethod
+    def _route_empty(
+        route: Any, response_metadata: dict[str, Any]
+    ) -> AgentRuntimeError:
+        state = MockAgentGraphState(
+            messages=[
+                HumanMessage(content="query"),
+                AIMessage(content="", response_metadata=response_metadata),
+            ]
+        )
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            route(state)
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.ROUTING_ERROR
+        )
+        return exc_info.value
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"x-uipath-llmgateway-isbyoexecution": "True"},
+            {"X-UiPath-LlmGateway-IsByoExecution": "true"},
+            {"X-UIPATH-LLMGATEWAY-ISBYOEXECUTION": " TRUE "},
+            {
+                "x-uipath-llmgateway-executiondeploymenttype": "Custom",
+                "x-uipath-llmgateway-isbyoexecution": "True",
+            },
+        ],
+    )
+    def test_byo_empty_response_is_deployment_error(
+        self, route_function_no_limit: Any, headers: dict[str, str]
+    ) -> None:
+        """The customer's model answered 200 with an empty turn: their deployment."""
+        error = self._route_empty(route_function_no_limit, {"headers": headers})
+
+        assert error.error_info.category == UiPathErrorCategory.DEPLOYMENT
+        assert "returned no content and no tool calls" in error.error_info.detail
+
+    @pytest.mark.parametrize(
+        "response_metadata",
+        [
+            {},
+            {"headers": {}},
+            {"headers": {"x-uipath-llmgateway-isbyoexecution": "False"}},
+            {"headers": {"x-uipath-llmgateway-isbyoexecution": ""}},
+            {"headers": {"x-uipath-llmgateway-ispiimasked": "true"}},
+            {"headers": None},
+            {"headers": "x-uipath-llmgateway-isbyoexecution: true"},
+        ],
+    )
+    def test_managed_empty_response_stays_system_error(
+        self, route_function_no_limit: Any, response_metadata: dict[str, Any]
+    ) -> None:
+        """Not marked BYO (e.g. a managed Gemini empty answer): a platform fault."""
+        error = self._route_empty(route_function_no_limit, response_metadata)
+
+        assert error.error_info.category == UiPathErrorCategory.SYSTEM
+
+    def test_byo_header_on_earlier_message_does_not_apply(
+        self, route_function_no_limit: Any
+    ) -> None:
+        """Only the empty message's own call decides the category."""
+        state = MockAgentGraphState(
+            messages=[
+                HumanMessage(content="query"),
+                AIMessage(
+                    content="thinking",
+                    response_metadata={
+                        "headers": {"x-uipath-llmgateway-isbyoexecution": "True"}
+                    },
+                ),
+                HumanMessage(content="go on"),
+                AIMessage(content=""),
+            ]
+        )
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            route_function_no_limit(state)
+
+        assert exc_info.value.error_info.category == UiPathErrorCategory.SYSTEM
+
+
 class TestRouteAgentTargetValidation:
     """Test guarding of router return values against valid graph targets."""
 
