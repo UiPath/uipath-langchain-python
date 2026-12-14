@@ -56,6 +56,7 @@ from uipath_langchain.agent.multimodal import (
     file_part_filename,
     is_pdf,
     normalize_mime_type,
+    raise_for_oversized_files,
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_model,
@@ -686,6 +687,12 @@ async def add_files_to_message(
         New message of the same type with file content blocks appended. An image
         part names, in its extras, the Orchestrator attachment its bytes came from.
         Each file's ``sent_mime_type`` is set to the type it is sent as.
+
+    Raises:
+        AgentRuntimeError: A ``FILE_ERROR`` if a file cannot be sent (see
+            :func:`build_file_content_blocks_for`) or the files together are
+            too large for one model call (see
+            :func:`~uipath_langchain.agent.multimodal.raise_for_oversized_files`).
     """
     if not files:
         return message
@@ -715,6 +722,7 @@ async def add_files_to_message(
                     extras = cast(dict[str, Any], block).setdefault("extras", {})
                     extras[_SENT_ATTACHMENT_ID_EXTRA] = sent_id
         file_content_blocks.extend(blocks)
+    raise_for_oversized_files(file_content_blocks, len(files))
     return append_content_blocks_to_message(
         message, cast(list[ContentBlock], file_content_blocks)
     )

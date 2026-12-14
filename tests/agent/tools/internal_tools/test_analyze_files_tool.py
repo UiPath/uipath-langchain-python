@@ -2636,3 +2636,90 @@ class TestLlmCallAttachmentIds:
         assert len(seen[0]) == 2
         assert seen[0][1].startswith("attachmentIds=")
         assert trace_baggage("source=agents") == ["source=agents"]
+
+
+class TestRequestSizeLimit:
+    """Files that each fit but together exceed one LLM request (PC-5796)."""
+
+    # A 1.9 MiB PDF: about 2.5 MiB once base64-encoded.
+    _ENCODED_PDF = base64.b64encode(b"%PDF-1.7\n" + b"x" * (19 * 1024 * 1024 // 10))
+    _DOWNLOAD = "uipath_langchain.agent.multimodal.invoke.download_file_base64"
+
+    @staticmethod
+    def _pdfs(count: int) -> list[FileInfo]:
+        return [
+            FileInfo(
+                url=f"https://blob/{i}",
+                name=f"invoice-{i}.pdf",
+                mime_type="application/pdf",
+                attachment_id=str(uuid.uuid4()),
+            )
+            for i in range(count)
+        ]
+
+    async def test_files_under_the_limit_are_all_sent(self) -> None:
+        with patch(self._DOWNLOAD, AsyncMock(return_value=self._ENCODED_PDF.decode())):
+            message = await add_files_to_message(
+                HumanMessage(content="task"), self._pdfs(17)
+            )
+
+        files = [block for block in message.content_blocks if block["type"] == "file"]
+        assert len(files) == 17
+
+    @patch(
+        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
+    )
+    @patch(
+        "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments"
+    )
+    async def test_too_many_files_fail_as_a_user_file_error_before_the_model_call(
+        self, mock_resolve_attachments: AsyncMock, mock_get_wrapper: Mock
+    ) -> None:
+        # SRE-713915: 21 PDFs under 30 MB each, over Agent Hub's 50 MiB body limit
+        # together; the oversized request was retried on a bare 503 and paged.
+        mock_resolve_attachments.return_value = self._pdfs(21)
+        llm = AsyncMock()
+        llm.model_copy = Mock(return_value=llm)
+        resource = AgentInternalToolResourceConfig(
+            name="Analyze_Files",
+            description="Analyze files with AI",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "analysisTask": {"type": "string"},
+                    "attachments": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["analysisTask", "attachments"],
+            },
+            output_schema={
+                "type": "object",
+                "properties": {"analysis": {"type": "string"}},
+            },
+            properties=AgentInternalAnalyzeFilesToolProperties(
+                tool_type=AgentInternalToolType.ANALYZE_FILES
+            ),
+        )
+        tool = create_analyze_file_tool(resource, llm)
+        assert tool.coroutine is not None
+
+        with (
+            patch(self._DOWNLOAD, AsyncMock(return_value=self._ENCODED_PDF.decode())),
+            pytest.raises(AgentRuntimeError) as exc_info,
+        ):
+            await tool.coroutine(
+                analysisTask="Extract the totals",
+                attachments=[
+                    MockAttachment(
+                        ID=str(uuid.uuid4()),
+                        FullName="invoice.pdf",
+                        MimeType="application/pdf",
+                    )
+                ],
+            )
+
+        info = exc_info.value.error_info
+        assert info.code == f"AGENT_RUNTIME.{AgentRuntimeErrorCode.FILE_ERROR.value}"
+        assert info.category == UiPathErrorCategory.USER
+        assert "The 21 files sent in one model call" in info.detail
+        assert "45 MB limit" in info.detail
+        llm.ainvoke.assert_not_called()
