@@ -2,7 +2,10 @@
 
 import asyncio
 import multiprocessing
+import queue
 import threading
+import traceback
+from collections.abc import Iterator
 from multiprocessing.queues import Queue
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -220,8 +223,8 @@ _OverlapResult = tuple[int, list[int], ToolMessage | Command[Any] | BaseExceptio
 
 
 def _exercise_overlapping_evals(
-    hooks: tuple[str, str], fail_first: bool, results: "Queue[_OverlapResult]"
-) -> None:
+    hooks: tuple[str, str], fail_first: bool
+) -> _OverlapResult:
     import quickjs_rs
 
     compiling = threading.Event()
@@ -275,31 +278,73 @@ def _exercise_overlapping_evals(
 
     code_interpreter.warm_code_interpreter.cache_clear()
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(code_interpreter, "_WARMED_UP", threading.Event())
         patch.setattr(quickjs_rs, "transform_source", transform)
         first = asyncio.run(run_pair())
-    results.put((len(attempts), sorted(handled), first))
+    return len(attempts), sorted(handled), first
 
 
-def _overlapping_evals(
-    hooks: tuple[str, str], *, fail_first: bool = False
-) -> _OverlapResult:
-    # A worker stuck on a leaked lock can also hang event-loop executor shutdown.
-    context = multiprocessing.get_context("spawn")
-    results: Queue[_OverlapResult] = context.Queue()
-    process = context.Process(
-        target=_exercise_overlapping_evals, args=(hooks, fail_first, results)
-    )
-    process.start()
-    try:
-        process.join(timeout=30)
-        assert not process.is_alive(), "overlapping evals deadlocked"
-        assert process.exitcode == 0
-        return results.get(timeout=2)
-    finally:
-        if process.is_alive():
-            process.kill()
-            process.join(timeout=5)
-        results.close()
+def _serve_overlapping_evals(
+    requests: "Queue[tuple[tuple[str, str], bool] | None]",
+    results: "Queue[tuple[bool, _OverlapResult | str]]",
+) -> None:
+    for hooks, fail_first in iter(requests.get, None):
+        try:
+            results.put((True, _exercise_overlapping_evals(hooks, fail_first)))
+        except BaseException:
+            results.put((False, traceback.format_exc()))
+
+
+class _OverlapWorker:
+    """Runs overlap scenarios in one spawned process.
+
+    A worker stuck on a leaked lock can also hang event-loop executor shutdown,
+    so a scenario that does not answer in time replaces the process.
+    """
+
+    def __init__(self) -> None:
+        self._start()
+
+    def _start(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        self._requests: Queue[tuple[tuple[str, str], bool] | None] = context.Queue()
+        self._results: Queue[tuple[bool, _OverlapResult | str]] = context.Queue()
+        self._process = context.Process(
+            target=_serve_overlapping_evals,
+            args=(self._requests, self._results),
+            daemon=True,
+        )
+        self._process.start()
+
+    def run(self, hooks: tuple[str, str], fail_first: bool) -> _OverlapResult:
+        self._requests.put((hooks, fail_first))
+        try:
+            succeeded, outcome = self._results.get(timeout=30)
+        except queue.Empty:
+            self.close()
+            self._start()
+            pytest.fail("overlapping evals deadlocked")
+        if not succeeded:
+            assert isinstance(outcome, str)
+            pytest.fail(outcome)
+        assert not isinstance(outcome, str)
+        return outcome
+
+    def close(self) -> None:
+        self._requests.put(None)
+        self._process.join(timeout=5)
+        if self._process.is_alive():
+            self._process.kill()
+            self._process.join(timeout=5)
+        self._requests.close()
+        self._results.close()
+
+
+@pytest.fixture(scope="module")
+def overlap_worker() -> Iterator[_OverlapWorker]:
+    worker = _OverlapWorker()
+    yield worker
+    worker.close()
 
 
 @pytest.mark.parametrize(
@@ -308,17 +353,19 @@ def _overlapping_evals(
     ids=["sync-sync", "async-async", "sync-async"],
 )
 def test_c15_overlapping_cold_evals_compile_once_before_both_handlers(
-    hooks: tuple[str, str],
+    hooks: tuple[str, str], overlap_worker: _OverlapWorker
 ) -> None:
-    compiles, handled, first = _overlapping_evals(hooks)
+    compiles, handled, first = overlap_worker.run(hooks, fail_first=False)
     assert compiles == 1
     assert handled == [0, 1]
     assert isinstance(first, ToolMessage), repr(first)
 
 
 @pytest.mark.parametrize("hook", ["sync", "async"])
-def test_c15_waiting_eval_can_retry_after_the_first_compile_fails(hook: str) -> None:
-    compiles, handled, first = _overlapping_evals((hook, hook), fail_first=True)
+def test_c15_waiting_eval_can_retry_after_the_first_compile_fails(
+    hook: str, overlap_worker: _OverlapWorker
+) -> None:
+    compiles, handled, first = overlap_worker.run((hook, hook), fail_first=True)
     assert compiles == 2
     assert handled == [1]
     assert isinstance(first, RuntimeError)
