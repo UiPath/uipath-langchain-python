@@ -856,6 +856,7 @@ async def handle(self, request: httpx2.Request):
 | `test_session_info.py` | Async session ID store and factory |
 | `test_protocol_version_support.py` | Guards the SDK version constraints that dictate what `McpClient` can negotiate; each failure names the follow-up it unblocks |
 | `test_mcp_tool.py` | Tool factories, schemas, result/error mapping, metadata |
+| `test_http_error_capture.py` | `FailingGateway` answers chosen requests the way AgentHub does (plain-text 5xx): the status and body reach the caller as `McpHttpError` in every era, per concurrent call, and the upstream-unreachable 502 maps to DEPLOYMENT |
 | `src/.../mcp/mcp_client.py` | McpClient implementation |
 | `src/.../mcp/mcp_tool.py` | Tool factory implementation |
 | `src/.../mcp/claude.md` | Implementation documentation |
