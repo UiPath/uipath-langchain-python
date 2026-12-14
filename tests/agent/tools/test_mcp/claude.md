@@ -142,6 +142,11 @@ tests/agent/tools/test_mcp/
 │
 ├── test_session_tools.py      # load_mcp_tools discovery/invocation/errors
 │
+├── test_mcp_start_job_refusal.py  # AgentHub 409 start-job refusal → DEPLOYMENT (PC-5723)
+│   ├── TestAttachTo / TestFolderRobotRefusal / TestMapMcpError (pure)
+│   └── AgentHubGateway in front of build_sdk_app(): status and body kept per era
+│       and per concurrent call; refused handshake, listing and tool call
+│
 ├── test_protocol_version_support.py  # SDK facts the strategies depend on (tripwires)
 │   ├── test_the_auto_probe_builds_on_public_session_methods
 │   ├── test_the_low_level_session_reaches_the_modern_era
@@ -856,6 +861,7 @@ async def handle(self, request: httpx2.Request):
 | `test_session_info.py` | Async session ID store and factory |
 | `test_protocol_version_support.py` | Guards the SDK version constraints that dictate what `McpClient` can negotiate; each failure names the follow-up it unblocks |
 | `test_mcp_tool.py` | Tool factories, schemas, result/error mapping, metadata |
+| `test_mcp_start_job_refusal.py` | `AgentHubGateway` answers chosen requests the way AgentHub does (problem-details 409 for an Orchestrator start-job refusal, plain-text 5xx): the status and body reach the caller as `McpHttpError` in every era, per concurrent call; codes 1671/1230/1251 map to DEPLOYMENT at startup and at a tool call, anything else stays SYSTEM (PC-5723) |
 | `src/.../mcp/mcp_client.py` | McpClient implementation |
 | `src/.../mcp/mcp_tool.py` | Tool factory implementation |
 | `src/.../mcp/claude.md` | Implementation documentation |
