@@ -42,8 +42,23 @@ from uipath_langchain.runtime.graph import LangGraphLoader
 from uipath_langchain.runtime.review_tasks import UiPathReviewTaskRuntime
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 from uipath_langchain.runtime.storage import SqliteResumableStorage
+from uipath_langchain.runtime.trace_root import (
+    RunRootSpan,
+    RunRootSpanCallback,
+    RunRootTriggerManager,
+    UiPathRunRootRuntime,
+)
+from uipath_langchain.runtime.trace_root import (
+    is_exported as is_exported_outside_resumed_roots,
+)
 
 _AGENT_TYPE_CODED = "uipath_coded"
+
+
+def _is_exported(span: Any) -> bool:
+    return is_exported(span) and is_exported_outside_resumed_roots(span)
+
+
 _AGENT_FRAMEWORK = "langchain"
 
 
@@ -264,7 +279,7 @@ class UiPathLangGraphRuntimeFactory:
         return UiPathRuntimeFactorySettings(
             agent_type=_AGENT_TYPE_CODED,
             agent_framework=_AGENT_FRAMEWORK,
-            trace_settings=UiPathTraceSettings(span_filter=is_exported),
+            trace_settings=UiPathTraceSettings(span_filter=_is_exported),
             managed_workspace=True,
         )
 
@@ -302,10 +317,14 @@ class UiPathLangGraphRuntimeFactory:
         """
         memory = await self._get_memory()
         storage = SqliteResumableStorage(memory)
-        trigger_manager = UiPathResumeTriggerHandler()
+        run_root = RunRootSpan(storage, runtime_id)
+        trigger_manager = RunRootTriggerManager(UiPathResumeTriggerHandler(), run_root)
 
         # Inherited by every chat model in the graph, including ones built directly.
-        callbacks: list[BaseCallbackHandler] = [_TraceContextHeadersCallback()]
+        callbacks: list[BaseCallbackHandler] = [
+            _TraceContextHeadersCallback(),
+            RunRootSpanCallback(run_root),
+        ]
 
         evaluator: EvaluatorProtocol | None = kwargs.get("evaluator")
         if evaluator is not None:
@@ -333,11 +352,12 @@ class UiPathLangGraphRuntimeFactory:
 
         return UiPathReviewTaskRuntime(
             UiPathResumableRuntime(
-                delegate=base_runtime,
+                delegate=UiPathRunRootRuntime(base_runtime, run_root),
                 storage=storage,
                 trigger_manager=trigger_manager,
                 runtime_id=runtime_id,
-            )
+            ),
+            run_root,
         )
 
     async def new_runtime(
