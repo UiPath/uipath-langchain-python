@@ -32,9 +32,11 @@ from uipath.platform.action_center.tasks import Task
 from uipath.runtime import UiPathExecuteOptions, UiPathRuntimeResult
 from uipath.runtime.events import UiPathRuntimeStateEvent
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.guardrails import (
     EscalateAction,
     GuardrailAction,
+    GuardrailBlockException,
     GuardrailExecutionStage,
 )
 from uipath_langchain.guardrails import escalate_action as escalate_module
@@ -478,3 +480,36 @@ def test_a_streamed_run_never_outputs_the_guardrail_state_a_node_wrote() -> None
 
     assert GUARDRAIL_STATE_KEY not in (result.output or {})
     assert _texts(result.output or {}) == ["done"]
+
+
+async def _run(
+    runtime: UiPathLangGraphRuntime, streamed: bool, graph_input: Any, options: Any
+) -> UiPathRuntimeResult:
+    if streamed:
+        return await _streamed(runtime, graph_input, options)
+    return await runtime.execute(graph_input, options=options)
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["stream", "execute"])
+def test_a_rejected_escalation_ends_the_run_with_a_guardrail_violation(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool
+) -> None:
+    _service(monkeypatch, {"all done"})
+    runtime = _runtime(GuardrailScope.AGENT, _POST)
+    asyncio.run(_run(runtime, streamed, {"messages": [("user", "hi")]}, None))
+    reject = Task(action="Reject", data={"Reason": "AL-771 reviewer reason"})
+
+    resume = _run(
+        runtime,
+        streamed,
+        {_pending_interrupt(runtime): reject},
+        UiPathExecuteOptions(resume=True),
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        asyncio.run(resume)
+
+    error = exc_info.value.error_info
+    assert error.code == "AGENT_RUNTIME.TERMINATION_GUARDRAIL_VIOLATION"
+    assert "AL-771 reviewer reason" in error.detail
+    assert isinstance(exc_info.value.__cause__, GuardrailBlockException)

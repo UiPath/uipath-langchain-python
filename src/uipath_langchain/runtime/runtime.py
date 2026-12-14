@@ -206,7 +206,10 @@ class UiPathLangGraphRuntime:
             return result
 
         except Exception as e:
-            raise self.create_runtime_error(e) from e
+            error = self.create_runtime_error(e)
+            if error is e:
+                raise
+            raise error from e
         finally:
             ReferenceContextAccessor.reset(ref_ctx_token)
 
@@ -362,7 +365,10 @@ class UiPathLangGraphRuntime:
             yield result
 
         except Exception as e:
-            raise self.create_runtime_error(e) from e
+            error = self.create_runtime_error(e)
+            if error is e:
+                raise
+            raise error from e
         finally:
             ReferenceContextAccessor.reset(ref_ctx_token)
 
@@ -381,8 +387,11 @@ class UiPathLangGraphRuntime:
 
     # This can be overriden by subclasses working with custom exception hierarchies
     def create_runtime_error(self, e: Exception) -> UiPathBaseRuntimeError:
-        """Handle execution errors and create appropriate LangGraphRuntimeError."""
-        if isinstance(e, LangGraphRuntimeError):
+        """Return a UiPath runtime error unchanged.
+
+        Any other exception is wrapped in a LangGraphRuntimeError.
+        """
+        if isinstance(e, UiPathBaseRuntimeError):
             return e
 
         detail = f"Error: {str(e)}"
