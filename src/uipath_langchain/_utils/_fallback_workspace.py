@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import os
 import shutil
 import tempfile
 import threading
@@ -19,11 +20,23 @@ class _ExitSweep:
         self._lock = threading.Lock()
         self._pending: set[Path] = set()
 
+    def after_fork(self) -> None:
+        # The child needs the exit hook, but the parent still owns its folders.
+        self._lock = threading.Lock()
+        self._pending = set()
+
+    def owns(self, folder: Path) -> bool:
+        with self._lock:
+            return folder in self._pending
+
     def track(self, folder: Path) -> None:
         with self._lock:
             self._pending.add(folder)
 
     def delete_later(self, folders: list[Path]) -> None:
+        # A backend or scope inherited across fork may still name parent folders.
+        with self._lock:
+            folders = [folder for folder in folders if folder in self._pending]
         if folders:
             threading.Thread(
                 target=self.delete,
@@ -51,6 +64,8 @@ class _ExitSweep:
 
 _sweep = _ExitSweep()
 atexit.register(_sweep.delete_all)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_sweep.after_fork)
 
 
 class FallbackFolders:
@@ -77,11 +92,11 @@ class FallbackFolders:
         key = (scope, thread_id)
         with self._lock:
             folder = self._folders.get(key)
-            if folder is not None:
+            if folder is not None and _sweep.owns(folder):
                 return folder
             folder = Path(tempfile.mkdtemp(prefix="uipath-workspace-")).resolve()
+            _sweep.track(folder)
             self._folders[key] = folder
-        _sweep.track(folder)
         if scope is not None:
             scope.add(self, thread_id, folder)
         if thread_id:

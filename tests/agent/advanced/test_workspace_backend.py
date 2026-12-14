@@ -425,6 +425,50 @@ def test_temp_folders_are_deleted_when_the_process_exits(tmp_path: Path) -> None
     assert not folder.exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork workers")
+def test_forked_worker_uses_and_cleans_only_its_own_folders(tmp_path: Path) -> None:
+    # Fork in a fresh interpreter, away from pytest's threads and exit hooks.
+    script = """
+import os
+import sys
+import tempfile
+from pathlib import Path
+from uipath_langchain._utils._fallback_workspace import FallbackFolders
+
+root = Path(sys.argv[1])
+tempfile.tempdir = str(root)
+backend = FallbackFolders()
+other = FallbackFolders()
+parent = backend.folder("", None)
+untouched = backend.folder("untouched", None)
+released = other.folder("", None)
+
+pid = os.fork()
+if pid == 0:
+    other.release()
+    worker = backend.folder("", None)
+    (root / "worker.txt").write_text(str(worker))
+    sys.exit(0)
+
+assert os.waitpid(pid, 0) == (pid, 0)
+worker = Path((root / "worker.txt").read_text())
+assert untouched.is_dir(), "worker exit deleted a template folder"
+assert released.is_dir(), "worker release deleted a template folder"
+assert parent.is_dir() and backend.folder("", None) == parent
+assert worker != parent, "worker reused the template folder"
+assert not worker.exists(), "worker left its own folder behind"
+"""
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert finished.returncode == 0, finished.stderr
+    assert not list(tmp_path.glob("uipath-workspace-*"))
+
+
 def test_a_folder_that_cannot_be_deleted_at_exit_is_reported(tmp_path: Path) -> None:
     script = (
         "import sys, tempfile\n"
