@@ -380,11 +380,53 @@ def test_coerce_static_parameter(
         field_variant=field_variant,
     )
 
-    actual = _coerce_static_parameter(parameter).value
+    schema = {
+        "type": "object",
+        "properties": {"field": {"type": parameter_type.lower()}},
+    }
+    actual = _coerce_static_parameter(parameter, schema).value
 
     assert type(actual) is type(expected)
     assert actual == expected
     assert parameter.value is stored
+
+
+@pytest.mark.parametrize(
+    "field, expected",
+    [
+        ({"type": ["integer", "null"]}, 2),
+        ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, 2),
+        ({"oneOf": [{"type": "integer"}, {"type": "null"}]}, 2),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "02"),
+        ({"type": ["string", "null"]}, "02"),
+        ({}, "02"),
+        (None, "02"),
+    ],
+)
+def test_fixed_parameter_checks_nested_schema_type(
+    field: dict[str, object] | None, expected: int | str
+) -> None:
+    parameter = AgentIntegrationToolParameter(
+        name="rows[*].code",
+        type="integer",
+        value="02",
+        field_location="body",
+        field_variant="static",
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "rows": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"code": field} if field is not None else {},
+                },
+            }
+        },
+    }
+
+    assert _coerce_static_parameter(parameter, schema).value == expected
 
 
 class TestConvertIntegrationParametersToArgumentProperties:
@@ -1033,6 +1075,63 @@ class TestCreateIntegrationToolWithArgumentProperties:
             "class": "standard",
             "X-Elements-Service-Profile": 2,
         }
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.parametrize("referenced", [False, True])
+    @pytest.mark.parametrize(
+        "parameter_type, stored",
+        [("Boolean", "true"), ("integer", "00123"), ("number", "1.50")],
+    )
+    async def test_fixed_text_survives_conflicting_parameter_type(
+        self,
+        mock_uipath_cls,
+        resource_factory,
+        referenced: bool,
+        parameter_type: str,
+        stored: str,
+    ) -> None:
+        code = {"type": "string"}
+        resource = resource_factory(
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "code": {"$ref": "#/$defs/Code"} if referenced else code
+                },
+                "required": ["code"],
+                "$defs": {"Code": code} if referenced else {},
+            },
+            parameters=[
+                AgentIntegrationToolParameter(
+                    name="code",
+                    type=parameter_type,
+                    value=stored,
+                    field_location="body",
+                    field_variant="static",
+                )
+            ],
+        )
+        original_resource = resource.model_dump()
+        invoke_activity = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke_activity
+        tool = create_integration_tool(resource)
+        resolution = StaticArgsResolution({})
+        [offered_tool] = resolution.pin([tool])
+        call: ToolCall = {
+            "name": tool.name,
+            "args": {"code": "other"},
+            "id": "call",
+            "type": "tool_call",
+        }
+        resolution.apply_to_response([call])
+        await tool.ainvoke(call)
+
+        declaration = convert_to_openai_tool(offered_tool)["function"]["parameters"]
+        assert declaration["properties"]["code"]["enum"] == [stored]
+        assert call["args"]["code"] == stored
+        invoke_activity.assert_awaited_once()
+        assert invoke_activity.await_args is not None
+        assert invoke_activity.await_args.kwargs["activity_input"] == {"code": stored}
+        assert resource.model_dump() == original_resource
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.parametrize("parameter_type", ["boolean", "Boolean"])

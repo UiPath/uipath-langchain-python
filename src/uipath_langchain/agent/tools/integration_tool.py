@@ -35,7 +35,11 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_output_model,
 )
 
-from .schema_editing import handle_enum
+from .schema_editing import (
+    SchemaNavigationError,
+    _navigate_schema_inlining_refs,
+    handle_enum,
+)
 from .structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
@@ -57,14 +61,42 @@ _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory
 }
 
 
+def _field_declares_type(schema: dict[str, Any], name: str, expected: str) -> bool:
+    """Check the input field before trusting the connector's parameter type."""
+    try:
+        field = _navigate_schema_inlining_refs(
+            schema, _param_name_to_segments(name), preserve_ref_description=True
+        )
+    except SchemaNavigationError:
+        return False
+
+    def matches(node: dict[str, Any]) -> bool:
+        declared = node.get("type")
+        if isinstance(declared, list):
+            return expected in declared
+        if declared is not None:
+            return declared == expected
+        return any(
+            matches(branch)
+            for keyword in ("anyOf", "oneOf")
+            for branch in node.get(keyword, [])
+            if isinstance(branch, dict)
+        )
+
+    return matches(field)
+
+
 def _coerce_static_parameter(
-    parameter: AgentIntegrationToolParameter,
+    parameter: AgentIntegrationToolParameter, schema: dict[str, Any]
 ) -> AgentIntegrationToolParameter:
     """Restore scalar types for fixed values stored as text by older flows."""
     if parameter.field_variant != "static" or not isinstance(parameter.value, str):
         return parameter
 
     parameter_type = parameter.type.lower()
+    if not _field_declares_type(schema, parameter.name, parameter_type):
+        return parameter
+
     text = parameter.value.strip()
     if parameter_type == "boolean":
         text = text.casefold()
@@ -198,23 +230,24 @@ def _is_param_name_to_jsonpath(param_name: str) -> str:
 def strip_enums_from_schema(
     schema: dict[str, Any],
     parameters: list[AgentIntegrationToolParameter],
+    *,
+    in_place: bool = False,
 ) -> dict[str, Any]:
     """Remove enum constraints from fields in the schema that were configured with static args.
 
     We strip them so that the tool's args_schema does not enforce them at
     validation time; we add our own enum constraints only visible to the LLM.
 
-    The function deep-copies the schema so the original is never mutated.
-
     Args:
         schema: A JSON-schema-style dictionary (the tool's inputSchema).
         parameters: List of integration tool parameters from resource.properties.
+        in_place: Update a private working schema instead of making another copy.
 
     Returns:
-        A cleaned copy of the schema with enum constraints removed
-        from configured fields.
+        The schema with enum constraints removed from configured fields.
     """
-    schema = copy.deepcopy(schema)
+    if not in_place:
+        schema = copy.deepcopy(schema)
 
     for param in parameters:
         segments = _param_name_to_segments(param.name)
@@ -403,12 +436,14 @@ def create_integration_tool(
 
     activity_metadata = convert_to_activity_metadata(resource)
 
+    # Schema navigation inlines references, so work on a copy of the resource schema.
+    input_schema = copy.deepcopy(resource.input_schema)
     parameters = [
-        _coerce_static_parameter(parameter)
+        _coerce_static_parameter(parameter, input_schema)
         for parameter in resource.properties.parameters
     ]
-    cleaned_input_schema = strip_enums_from_schema(resource.input_schema, parameters)
-    input_model = create_model(cleaned_input_schema)
+    strip_enums_from_schema(input_schema, parameters, in_place=True)
+    input_model = create_model(input_schema)
     # note: IS tools output schemas were recently added and are most likely not present in all resources
     output_model: Any = (
         create_output_model(
