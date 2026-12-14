@@ -3,22 +3,35 @@
 import base64
 import io
 import json
-from typing import Any
-from unittest.mock import patch
+from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from langchain_core.messages import HumanMessage, convert_to_openai_data_block
+from langchain_core.messages import (
+    AIMessage,
+    DataContentBlock,
+    HumanMessage,
+    convert_to_openai_data_block,
+)
+from langchain_core.messages.content import create_file_block, create_image_block
 from PIL import Image
 from pytest_httpx import HTTPXMock
 from uipath.runtime.errors import UiPathErrorCategory
 
-from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.multimodal.invoke import (
+    build_file_content_blocks,
     build_file_content_blocks_for,
     file_part_filename,
+    llm_call_with_files,
+    raise_for_oversized_files,
 )
-from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES, FileInfo
+from uipath_langchain.agent.multimodal.types import (
+    MAX_FILE_SIZE_BYTES,
+    MAX_REQUEST_FILES_SIZE_BYTES,
+    FileInfo,
+)
 from uipath_langchain.agent.multimodal.utils import (
     accepts_only_pdf_documents,
     base64_head,
@@ -1492,3 +1505,122 @@ class TestAttachmentTagsForPdfOnlyModels:
         payload = json.dumps(formatted)
         assert "uipath_" not in payload
         assert _ATTACHMENT_ID not in payload
+
+
+_MIB = 1024 * 1024
+
+
+def _pdf_block(encoded_size: int) -> DataContentBlock:
+    return create_file_block(
+        base64="A" * encoded_size, mime_type="application/pdf", filename="doc-pdf"
+    )
+
+
+def _text_document(text: str) -> DataContentBlock:
+    document = {
+        "type": "document",
+        "source": {"type": "text", "media_type": "text/plain", "data": text},
+        "title": "notes.txt",
+    }
+    return cast(DataContentBlock, document)
+
+
+class TestRaiseForOversizedFiles:
+    """The files of one model call must fit in one LLM proxy request body."""
+
+    def test_the_limit_fits_one_file_at_the_per_file_limit(self) -> None:
+        encoded_max_file = 4 * -(-MAX_FILE_SIZE_BYTES // 3)
+        assert encoded_max_file <= MAX_REQUEST_FILES_SIZE_BYTES
+        # Agent Hub rejects LLM request bodies over 50 MiB.
+        assert MAX_REQUEST_FILES_SIZE_BYTES < 50 * _MIB
+
+    def test_files_at_the_limit_pass(self) -> None:
+        blocks = [
+            _pdf_block(MAX_REQUEST_FILES_SIZE_BYTES - _MIB),
+            create_image_block(base64="A" * _MIB, mime_type="image/png"),
+        ]
+
+        raise_for_oversized_files(blocks, 2)
+
+    def test_many_files_each_under_the_file_limit_are_a_user_file_error(
+        self,
+    ) -> None:
+        # SRE-713915: 21 PDFs, each well under 30 MB, over 50 MiB once encoded.
+        blocks = [_pdf_block(int(2.5 * _MIB)) for _ in range(21)]
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            raise_for_oversized_files(blocks, 21)
+
+        info = exc_info.value.error_info
+        assert info.code == f"AGENT_RUNTIME.{AgentRuntimeErrorCode.FILE_ERROR.value}"
+        assert info.category == UiPathErrorCategory.USER
+        assert info.title == "File attachments too large for one model call"
+        assert "The 21 files sent in one model call come to 52.5 MB" in info.detail
+        assert "over the 45 MB limit" in info.detail
+
+    def test_images_count_toward_the_limit(self) -> None:
+        image = create_image_block(base64="A" * (16 * _MIB), mime_type="image/png")
+
+        with pytest.raises(AgentRuntimeError, match="The 3 files"):
+            raise_for_oversized_files([image, image, image], 3)
+
+    def test_a_text_document_counts_its_json_escapes(self) -> None:
+        # 15 MiB of quotes is 30 MiB as a JSON string.
+        text = _text_document('"' * (15 * _MIB))
+
+        raise_for_oversized_files([text], 1)
+        with pytest.raises(AgentRuntimeError, match="The 2 files"):
+            raise_for_oversized_files([text, text], 2)
+
+    def test_a_single_file_is_named_in_the_singular(self) -> None:
+        with pytest.raises(AgentRuntimeError, match="The 1 file sent"):
+            raise_for_oversized_files([_pdf_block(10)], 1, max_size=5)
+
+    def test_blocks_without_inline_content_count_as_nothing(self) -> None:
+        url_block = cast(
+            DataContentBlock, {"type": "file", "url": "https://blob/doc.pdf"}
+        )
+
+        raise_for_oversized_files([url_block], 1, max_size=0)
+
+
+class TestMultimodalCallSizeLimit:
+    """llm_call_with_files and build_file_content_blocks check the total."""
+
+    _FILES = [
+        FileInfo(url=f"https://blob/{i}", name=f"{i}.pdf", mime_type="application/pdf")
+        for i in range(21)
+    ]
+    _ENCODED_PDF = "JVBERi0" + "A" * int(2.5 * _MIB)
+
+    async def test_llm_call_with_too_many_files_never_calls_the_model(
+        self,
+    ) -> None:
+        model = AsyncMock()
+
+        with (
+            patch(_DOWNLOAD, AsyncMock(return_value=self._ENCODED_PDF)),
+            pytest.raises(AgentRuntimeError, match="The 21 files"),
+        ):
+            await llm_call_with_files([], self._FILES, model)
+
+        model.ainvoke.assert_not_called()
+
+    async def test_llm_call_with_files_under_the_limit_calls_the_model(
+        self,
+    ) -> None:
+        model = AsyncMock()
+        model.ainvoke = AsyncMock(return_value=AIMessage(content="ok"))
+
+        with patch(_DOWNLOAD, AsyncMock(return_value=self._ENCODED_PDF)):
+            response = await llm_call_with_files([], self._FILES[:17], model)
+
+        assert response.content == "ok"
+        model.ainvoke.assert_called_once()
+
+    async def test_build_file_content_blocks_refuses_too_many_files(self) -> None:
+        with (
+            patch(_DOWNLOAD, AsyncMock(return_value=self._ENCODED_PDF)),
+            pytest.raises(AgentRuntimeError, match="The 21 files"),
+        ):
+            await build_file_content_blocks(self._FILES)

@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,9 +26,10 @@ from uipath_langchain._utils._attachments import (
 )
 
 from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from .types import MAX_FILE_SIZE_BYTES, FileInfo
+from .types import MAX_FILE_SIZE_BYTES, MAX_REQUEST_FILES_SIZE_BYTES, FileInfo
 from .utils import (
     FileTooLargeError,
+    _format_mb,
     base64_head,
     base_mime_type,
     content_mime_type,
@@ -80,6 +82,55 @@ def _file_error(
 def _empty_file_error(file_info: FileInfo) -> AgentRuntimeError:
     return _file_error(
         "Attachment is empty", f"File '{file_info.name}' has no content."
+    )
+
+
+def _encoded_size(block: DataContentBlock) -> int:
+    """The bytes ``block``'s file content takes in the request body."""
+    part = cast(dict[str, Any], block)
+    data = part.get("base64")
+    if isinstance(data, str):
+        return len(data)
+    source = part.get("source")
+    text = source.get("data") if isinstance(source, dict) else None
+    # A text document is sent as a JSON string: count its escapes too.
+    return len(json.dumps(text)) if isinstance(text, str) else 0
+
+
+def raise_for_oversized_files(
+    blocks: list[DataContentBlock],
+    file_count: int,
+    *,
+    max_size: int = MAX_REQUEST_FILES_SIZE_BYTES,
+) -> None:
+    """Refuse file blocks that together are too large for one model call.
+
+    Each file is checked against :data:`MAX_FILE_SIZE_BYTES` as it is
+    downloaded, but many files under that limit can still add up to a request
+    body the LLM proxy rejects: with a ``400 Request body too large`` or, when
+    the connection is reset during the upload, a bare ``503`` that the client
+    retries with the same body. Checking the total first fails the call once,
+    before anything is sent, with an error that names the limit.
+
+    Args:
+        blocks: The content blocks built for the files of one model call.
+        file_count: How many files the blocks were built from.
+        max_size: The most encoded file content one call may carry, in bytes.
+
+    Raises:
+        AgentRuntimeError: A user ``FILE_ERROR`` if the blocks' encoded content
+            is over ``max_size``.
+    """
+    total = sum(_encoded_size(block) for block in blocks)
+    if total <= max_size:
+        return
+    files = "1 file" if file_count == 1 else f"{file_count} files"
+    raise _file_error(
+        "File attachments too large for one model call",
+        f"The {files} sent in one model call come to {_format_mb(total)} once "
+        f"encoded, over the {_format_mb(max_size, decimals=0)} limit for one "
+        "LLM request. Send fewer or smaller files in each call, for example by "
+        "splitting them across several calls.",
     )
 
 
@@ -331,6 +382,11 @@ async def build_file_content_blocks(files: list[FileInfo]) -> list[DataContentBl
 
     Returns:
         List of DataContentBlock instances for the files
+
+    Raises:
+        AgentRuntimeError: A ``FILE_ERROR`` if a file cannot be sent (see
+            :func:`build_file_content_blocks_for`) or the files together are
+            too large for one model call (see :func:`raise_for_oversized_files`).
     """
     if not files:
         return []
@@ -339,6 +395,7 @@ async def build_file_content_blocks(files: list[FileInfo]) -> list[DataContentBl
     for file in files:
         blocks = await build_file_content_blocks_for(file)
         file_content_blocks.extend(blocks)
+    raise_for_oversized_files(file_content_blocks, len(files))
     return file_content_blocks
 
 
@@ -361,6 +418,9 @@ async def llm_call_with_files(
         The AIMessage response from the LLM.
 
     Raises:
+        AgentRuntimeError: A ``FILE_ERROR`` if a file cannot be sent or the
+            files together are too large for one model call, before the model
+            is called (see :func:`raise_for_oversized_files`).
         TypeError: If the LLM returns something other than AIMessage.
     """
     if not files:
@@ -375,6 +435,7 @@ async def llm_call_with_files(
     for file_info in files:
         blocks = await build_file_content_blocks_for(file_info)
         content_blocks.extend(blocks)
+    raise_for_oversized_files(content_blocks, len(files))
 
     file_message = HumanMessage(content_blocks=content_blocks)
     all_messages = list(messages) + [file_message]

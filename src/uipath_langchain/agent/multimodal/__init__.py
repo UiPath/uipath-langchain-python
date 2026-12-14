@@ -4,6 +4,7 @@ from .invoke import (
     build_file_content_blocks_for,
     file_part_filename,
     llm_call_with_files,
+    raise_for_oversized_files,
 )
 from .types import IMAGE_MIME_TYPES, TIFF_MIME_TYPES, FileInfo
 from .utils import (
@@ -29,5 +30,6 @@ __all__ = [
     "is_tiff",
     "llm_call_with_files",
     "normalize_mime_type",
+    "raise_for_oversized_files",
     "sanitize_filename",
 ]

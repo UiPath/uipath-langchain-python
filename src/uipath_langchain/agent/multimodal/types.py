@@ -4,6 +4,14 @@ from dataclasses import dataclass, field
 
 MAX_FILE_SIZE_BYTES: int = 30 * 1024 * 1024  # 30MB
 
+MAX_REQUEST_FILES_SIZE_BYTES: int = 45 * 1024 * 1024
+"""The most encoded file content one model call may carry, in bytes.
+
+Agent Hub rejects an LLM request body over 50 MiB (``LlmProxyMaxRequestBodySize``);
+this leaves 5 MiB for the prompt and the JSON around the files. A single file of
+:data:`MAX_FILE_SIZE_BYTES` (40 MiB once base64-encoded) fits on its own.
+"""
+
 IMAGE_MIME_TYPES: set[str] = {
     "image/png",
     "image/jpeg",
