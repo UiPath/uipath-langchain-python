@@ -6,12 +6,12 @@ so circular imports that module caching would hide show up.
 
 import importlib.util
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 PACKAGE = "uipath_langchain"
+PROCESS_COUNT = 4
 
 EXCLUDED = {
     "uipath_langchain.chat.bedrock",
@@ -48,8 +48,7 @@ def _all_modules() -> list[str]:
 
 def test_each_module_imports_first_without_circular_imports() -> None:
     modules = _all_modules()
-    chunk_count = min(os.cpu_count() or 1, 8)
-    chunks = [modules[i::chunk_count] for i in range(chunk_count)]
+    chunks = [modules[i::PROCESS_COUNT] for i in range(PROCESS_COUNT)]
     processes = [
         subprocess.Popen(
             [sys.executable, "-c", IMPORT_EACH_MODULE, *chunk],
