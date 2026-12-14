@@ -6,7 +6,6 @@ from langchain_core.messages import (
     AIMessage,
     AnyMessage,
     BaseMessage,
-    ToolCall,
     ToolMessage,
 )
 from pydantic import BaseModel
@@ -190,11 +189,24 @@ def find_latest_ai_message(messages: list[AnyMessage]) -> AIMessage | None:
     return None
 
 
-def has_premature_end_execution(tool_calls: list[ToolCall]) -> bool:
-    """Return whether end_execution arrived alongside a regular tool call."""
-    return any(call["name"] == END_EXECUTION_TOOL.name for call in tool_calls) and any(
-        call["name"] not in FLOW_CONTROL_TOOLS for call in tool_calls
+def has_gemini_call_signature(message: AIMessage) -> bool:
+    """Check both signature formats supported by the Gemini adapter."""
+    if message.additional_kwargs.get("__gemini_function_call_thought_signatures__"):
+        return True
+    return isinstance(message.content, list) and any(
+        isinstance(block, dict) and block.get("type") == "function_call_signature"
+        for block in message.content
     )
+
+
+def should_defer_control_calls(message: AIMessage) -> bool:
+    """Keep mixed batches with end_execution or a Gemini call signature intact."""
+    names = {call["name"] for call in message.tool_calls}
+    controls = names.intersection(FLOW_CONTROL_TOOLS)
+    if not controls or controls == names:
+        return False
+    # Any control call, including raise_error, can carry the batch signature.
+    return END_EXECUTION_TOOL.name in controls or has_gemini_call_signature(message)
 
 
 def extract_current_tool_call_index(

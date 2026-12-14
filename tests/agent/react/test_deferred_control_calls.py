@@ -46,6 +46,7 @@ from .test_output_files_node import ATTACHMENT_ID, output_schema, ticket
 
 _CONNECTOR = "List_records"
 _END = "end_execution"
+_RAISE = "raise_error"
 _RESULT = {"records": ["Invoice 42"]}
 _SIGNATURE = base64.b64encode(b"gemini signature for the first call").decode()
 _SKIP_SIGNATURE = base64.b64encode(b"skip_thought_signature_validator").decode()
@@ -106,10 +107,22 @@ def connector(monkeypatch: pytest.MonkeyPatch) -> tuple[BaseTool, AsyncMock]:
     return tool, activity
 
 
-@pytest.fixture(params=[True, False], ids=["end-first", "connector-first"])
-def batch(request: pytest.FixtureRequest) -> list[tuple[str, dict[str, Any]]]:
+@pytest.fixture(params=[_END, _RAISE])
+def control_name(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+@pytest.fixture(params=[True, False], ids=["control-first", "connector-first"])
+def batch(
+    request: pytest.FixtureRequest, control_name: str
+) -> list[tuple[str, dict[str, Any]]]:
+    control_args = (
+        {"summary": "Premature output"}
+        if control_name == _END
+        else {"message": "Premature error"}
+    )
     calls = [
-        (_END, {"summary": "Premature output"}),
+        (control_name, control_args),
         (_CONNECTOR, {"query": "invoices", "mode": "model"}),
     ]
     return calls if request.param else calls[::-1]
@@ -143,6 +156,7 @@ async def test_gemini_replays_signed_batch(
     monkeypatch: pytest.MonkeyPatch,
     httpx_mock: HTTPXMock,
     gemini: BaseChatModel,
+    control_name: str,
     batch: list[tuple[str, dict[str, Any]]],
     connector: tuple[BaseTool, AsyncMock],
 ) -> None:
@@ -200,7 +214,7 @@ async def test_gemini_replays_signed_batch(
     responses_by_name = {
         response["name"]: response["response"] for response in responses
     }
-    assert "Deferred:" in json.dumps(responses_by_name[_END])
+    assert "Deferred:" in json.dumps(responses_by_name[control_name])
     assert responses_by_name[_CONNECTOR] == _RESULT
     activity.assert_awaited_once()
     assert activity.await_args is not None
@@ -331,7 +345,8 @@ async def test_gpt_and_claude_replay_matching_results(
     provider: str,
 ) -> None:
     tool, activity = connector
-    call_ids = [f"call_{name}" for name, _ in batch]
+    # Unsigned raise_error batches still filter out the premature error.
+    call_ids = [f"call_{name}" for name, _ in batch if name != _RAISE]
     final = [(_END, {"summary": "Final output"})]
     model: BaseChatModel
     if provider == "gpt":

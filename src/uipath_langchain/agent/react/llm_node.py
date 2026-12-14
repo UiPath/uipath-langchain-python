@@ -44,7 +44,11 @@ from .no_forced_tool_choice import (
     should_skip_forced_tool_choice,
 )
 from .types import FLOW_CONTROL_TOOLS, AgentGraphState
-from .utils import count_consecutive_tool_less_turns, has_premature_end_execution
+from .utils import (
+    count_consecutive_tool_less_turns,
+    has_gemini_call_signature,
+    should_defer_control_calls,
+)
 
 
 def filter_control_flow_tool_calls(
@@ -104,16 +108,6 @@ def _omit_invalid_tool_calls(message: AIMessage) -> AIMessage:
             )
         ]
     return message.model_copy(update={"content": content, "invalid_tool_calls": []})
-
-
-def _has_gemini_call_signature(message: AIMessage) -> bool:
-    """Check both signature formats supported by the Gemini adapter."""
-    if message.additional_kwargs.get("__gemini_function_call_thought_signatures__"):
-        return True
-    return isinstance(message.content, list) and any(
-        isinstance(block, dict) and block.get("type") == "function_call_signature"
-        for block in message.content
-    )
 
 
 def _bind_gemini_batch(
@@ -253,8 +247,8 @@ class LLMNode(ABC, Generic[StateT]):
             messages = [_gemini_replay(message) for message in messages]
         response = await self.get_response(messages, static_args.pin(self.tools))
 
-        defer_control_calls = self.defer_control_calls and has_premature_end_execution(
-            response.tool_calls
+        defer_control_calls = self.defer_control_calls and should_defer_control_calls(
+            response
         )
         if defer_control_calls:
             if response.invalid_tool_calls:
@@ -267,7 +261,7 @@ class LLMNode(ABC, Generic[StateT]):
                 response = replace_tool_calls(response, filtered_tool_calls)
 
         if preserve_gemini_args and (
-            defer_control_calls or _has_gemini_call_signature(response)
+            defer_control_calls or has_gemini_call_signature(response)
         ):
             response = _bind_gemini_batch(response, static_args)
         else:
