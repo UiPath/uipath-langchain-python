@@ -2542,8 +2542,8 @@ def _cas_message(
 
 @pytest.mark.parametrize(
     "resource_name",
-    ["Support Agent", "Support (EU) / Agent v2!", "  Support   Agent  "],
-    ids=["spaces", "special-characters", "padded"],
+    ["Support Agent", "Support (EU) / Agent v2!", "  Support   Agent  ", "2nd Support"],
+    ids=["spaces", "special-characters", "padded", "leading-digit"],
 )
 @pytest.mark.parametrize("mode", [None, "multiple"])
 async def test_history_survives_the_chat_message_mapper_round_trip(

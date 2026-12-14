@@ -37,6 +37,7 @@ from uipath_langchain.agent.advanced import (
     build_static_args_middleware,
     create_advanced_agent,
 )
+from uipath_langchain.agent.advanced.code_interpreter import ptc_tool_names
 from uipath_langchain.agent.advanced.guardrails._sandbox import (
     _SCOPE_KEY,
     _chain,
@@ -56,7 +57,6 @@ from uipath_langchain.agent.exceptions import (
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
@@ -340,9 +340,16 @@ async def test_every_checked_tool_is_wrapped_or_kept_out(
 ) -> None:
     display = _lookup_tool([], name="Create_File")
     display.metadata = {"display_name": "Create File"}
-    tools = [_lookup_tool([]), display, _lookup_tool([], name="other")]
+    tools = [
+        _lookup_tool([]),
+        display,
+        _lookup_tool([], name="2nd_lookup"),
+        _lookup_tool([], name="_2nd_lookup"),
+        _lookup_tool([], name="other"),
+    ]
     converted = build_advanced_agent_guardrails(
-        [_tool_guardrail("g", action, tools=["lookup", "Create File"])], tools
+        [_tool_guardrail("g", action, tools=["lookup", "Create File", "2nd_lookup"])],
+        tools,
     )
 
     for tool in tools:
@@ -351,12 +358,29 @@ async def test_every_checked_tool_is_wrapped_or_kept_out(
         checked = any(scope == "Tool" for scope, _ in evaluated)
         copy = converted.sandbox_tool(tool)
         wrapped = isinstance(copy, _GuardedSandboxTool)
-        kept_out = sanitize_tool_name(tool.name) in converted.escalated_tools
+        kept_out = tool.name in converted.escalated_tools
         assert checked == (wrapped or kept_out), tool.name
         assert not (wrapped and kept_out), tool.name
-        assert checked == (tool.name != "other"), tool.name
+        assert checked == (tool.name not in {"other", "_2nd_lookup"}), tool.name
         if not wrapped:
             assert isinstance(copy, _LatchedSandboxTool), tool.name
+
+
+@pytest.mark.parametrize(
+    "name,selector",
+    [("read.invoice", "readinvoice"), ("-lookup", "-lookup"), ("_-lookup", "-lookup")],
+)
+async def test_without_a_tool_list_guardrails_keep_normalized_matching(
+    evaluated: list[tuple[str, str]], name: str, selector: str
+) -> None:
+    converted = build_advanced_agent_guardrails(
+        [_tool_guardrail("check", _BLOCK, tools=[selector])]
+    )
+    tool = _lookup_tool([], name=name)
+    await _direct_call(converted.main, tool)
+    assert evaluated
+    if name in ptc_tool_names([tool]):
+        assert isinstance(converted.sandbox_tool(tool), _GuardedSandboxTool)
 
 
 async def test_escalated_tool_cannot_be_called_from_eval(
@@ -390,14 +414,22 @@ async def test_unguarded_tool_is_called_from_eval_unchanged(
     assert evaluated == []
 
 
+@pytest.mark.parametrize(
+    "name,selector,js_name",
+    [("lookup", "lookup", "lookup"), ("_2nd_lookup", "2nd lookup", "_2ndLookup")],
+)
 async def test_checked_tool_from_eval_runs_each_check_once(
-    evaluated: list[tuple[str, str]], tmp_path: Path
+    evaluated: list[tuple[str, str]],
+    tmp_path: Path,
+    name: str,
+    selector: str,
+    js_name: str,
 ) -> None:
     calls: list[str] = []
     result = await _arun_eval(
-        [_tool_guardrail("block", _BLOCK)],
-        [_eval('await tools.lookup({ query: "weather" })')],
-        [_lookup_tool(calls)],
+        [_tool_guardrail("block", _BLOCK, tools=[selector])],
+        [_eval(f'await tools.{js_name}({{ query: "weather" }})')],
+        [_lookup_tool(calls, name=name)],
         tmp_path,
     )
 

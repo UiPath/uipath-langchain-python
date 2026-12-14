@@ -346,10 +346,13 @@ async def test_tool_send_coroutine_sends_message(
     assert "pong" in result
 
 
+@pytest.mark.parametrize(
+    "label,key", [("remote-agent", "remote-agent"), ("2nd Agent", "_2nd_Agent")]
+)
 async def test_tool_wrapper_persists_conversation(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, label: str, key: str
 ) -> None:
-    resource = _make_resource(cached_agent_card=_cached_card())
+    resource = _make_resource(name=label, cached_agent_card=_cached_card())
     tools, clients = create_a2a_tools_and_clients([resource])
     tool = cast(A2aStructuredToolWithWrapper, tools[0])
     fake = _FakeA2aClient([_agent_message("pong", context_id="ctx-9")])
@@ -364,7 +367,10 @@ async def test_tool_wrapper_persists_conversation(
     call = {"name": tool.name, "args": {"message": "ping"}, "id": "call-1"}
     command = await wrapper(tool, call, AgentGraphState())
 
-    stored = command.update["inner_state"]["tools_storage"][tool.name]
+    assert tool.name == key
+    assert tool.metadata is not None
+    assert tool.metadata["resource_name"] == label
+    stored = command.update["inner_state"]["tools_storage"][key]
     assert stored["context_id"] == "ctx-9"
     assert "pong" in command.update["messages"][0].content
 

@@ -4,6 +4,7 @@ import types
 from typing import Sequence
 from unittest.mock import MagicMock
 
+import pytest
 from uipath.core.guardrails import BaseGuardrail, GuardrailSelector
 from uipath.platform.guardrails import GuardrailScope
 
@@ -74,18 +75,28 @@ class TestToolGuardrailsSubgraph:
 
         assert result != inner[1]
 
-    def test_selector_matches_a_sanitized_display_name(self):
+    @pytest.mark.parametrize(
+        "label,selector",
+        [
+            ("Search Tool!", "Search_Tool"),
+            ("2nd search", "2nd_search"),
+            ("2nd search", "_2nd_search"),
+        ],
+    )
+    def test_selector_matches_a_sanitized_display_name(
+        self, label: str, selector: str
+    ) -> None:
         """Selectors arrive sanitized, so a display name with spaces still matches."""
         inner = ("mcp-sales_mcp-tool-search_tool", lambda s: s)
         guardrail = MagicMock()
         guardrail.selector = types.SimpleNamespace(
-            scopes=[GuardrailScope.TOOL], match_names=["Search_Tool"]
+            scopes=[GuardrailScope.TOOL], match_names=[selector]
         )
 
         result = mod.create_tool_guardrails_subgraph(
             tool_node=inner,
             guardrails=[(guardrail, MagicMock())],
-            display_name="Search Tool!",
+            display_name=label,
         )
 
         assert result != inner[1]

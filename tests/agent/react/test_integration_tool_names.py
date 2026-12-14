@@ -32,6 +32,7 @@ from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
 )
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.agent.tools.tool_node import create_tool_node
+from uipath_langchain.governance.callbacks import GovernanceCallbackHandler
 
 _DISPLAY_NAME = "2nd Salesforce Lookup"
 _TOOL_NAME = "_2nd_Salesforce_Lookup"
@@ -190,7 +191,15 @@ async def test_renamed_connector_round_trip_through_graph(
         guardrails=guardrails,
     ).compile()
 
-    assert await graph.ainvoke({}) == {"answer": "Found Acme"}
+    evaluator = Mock()
+    governance = GovernanceCallbackHandler(evaluator, "agent", "session")
+    assert await graph.ainvoke({}, {"callbacks": [governance]}) == {
+        "answer": "Found Acme"
+    }
+    for event in (evaluator.evaluate_tool_call, evaluator.evaluate_after_tool):
+        assert [call.kwargs["tool_name"] for call in event.call_args_list] == [
+            _TOOL_NAME
+        ]
 
     bound_tools = model.bind_tools.call_args_list[0].args[0]
     assert _TOOL_NAME in [bound_tool.name for bound_tool in bound_tools]
@@ -246,6 +255,7 @@ def test_renamed_connector_collision_is_rejected_at_startup(
         (("2nd_lookup", "_2nd_lookup"), "2nd lookup", {"_2nd_lookup"}),
         (("2nd_lookup", "other_lookup"), "2nd lookup", {"2nd_lookup"}),
         (("-lookup_tool", "other_lookup"), "-lookup tool", {"-lookup_tool"}),
+        (("read.invoice", "readinvoice"), "readinvoice", {"readinvoice"}),
     ],
 )
 def test_tool_guardrail_selector_wraps_matching_tools(
@@ -297,7 +307,9 @@ def test_guardrail_targets_only_the_selected_registered_tool(
     nodes = create_tool_node(tools)
     guardrails = build_guardrails_with_actions([_lookup_guardrail(selector)], tools)
     guarded = create_tools_guardrails_subgraph(nodes, guardrails)
-    advanced = build_advanced_agent_guardrails([_lookup_guardrail(selector)], tools)
+    advanced = build_advanced_agent_guardrails(
+        [_lookup_guardrail(selector)], tools, for_evals=True
+    )
 
     assert {name for name in nodes if guarded[name] is not nodes[name]} == {expected}
     assert advanced.checked_tools == {expected}

@@ -424,13 +424,18 @@ class TestIntegrationServiceStaticParameter:
     value the connector receives must still be the one the designer pinned.
     """
 
+    @pytest.mark.parametrize(
+        "label,expected", [("Web Search", "Web_Search"), ("2nd Search", "_2nd_Search")]
+    )
     async def test_pinned_provider_overrides_the_injected_instruction(
-        self, tmp_path: Path
+        self, tmp_path: Path, label: str, expected: str
     ) -> None:
         with patch("uipath_langchain.agent.tools.integration_tool.UiPath") as sdk_cls:
             invoke = AsyncMock(return_value={"results": []})
             sdk_cls.return_value.connections.invoke_activity_async = invoke
-            search_tool = create_integration_tool(_web_search_resource())
+            resource = _web_search_resource().model_copy(update={"name": label})
+            search_tool = create_integration_tool(resource)
+        assert search_tool.name == expected
         model = _scripted_model(
             {"query": "cats", "provider": "MACARENASEARCHENGINE"}, search_tool.name
         )

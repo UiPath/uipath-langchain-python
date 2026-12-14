@@ -236,6 +236,11 @@ class TestIxpEscalationToolWrapper:
         mock_state_with_extraction,
     ):
         """Test that wrapper retrieves extraction result from state."""
+        escalation_resource.name = "2nd Validate"
+        escalation_resource.vs_escalation_properties.ixp_tool_id = "2nd Extract"
+        mock_state_with_extraction.inner_state.tools_storage = {
+            "2nd Extract": _make_extraction_response_dict()
+        }
         mock_validation_response = _make_mock_validation_response()
         mock_client = MagicMock()
         mock_client.documents.create_validate_extraction_action_async = AsyncMock(
@@ -245,7 +250,8 @@ class TestIxpEscalationToolWrapper:
         mock_interrupt.return_value = _make_interrupt_response()
 
         tool = create_ixp_escalation_tool(escalation_resource)
-        call = ToolCall(id="call-1", name="validate_data", args={})
+        assert tool.name == "_2nd_Validate"
+        call = ToolCall(id="call-1", name=tool.name, args={})
 
         assert hasattr(tool, "awrapper")
         await tool.awrapper(tool, call, mock_state_with_extraction)

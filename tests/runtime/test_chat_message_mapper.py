@@ -453,6 +453,8 @@ class TestMapMessages:
         [
             ("search database", "search_database"),
             ("Slack.Notifier", "SlackNotifier"),
+            ("2nd_lookup", "_2nd_lookup"),
+            ("-lookup", "_-lookup"),
             ("検索", "unknown_tool"),
             ("!!!", "unknown_tool"),
         ],
@@ -500,7 +502,9 @@ class TestMapMessages:
         from uipath.core.chat import UiPathConversationToolCall
 
         mapper = UiPathChatMessagesMapper("test-runtime", None)
-        mapper.registered_tool_names = frozenset({"github.search"})
+        mapper.registered_tool_names = frozenset(
+            {"github.search", "2nd_lookup", "_2nd_lookup"}
+        )
         uipath_msg = UiPathConversationMessage(
             message_id="msg-1",
             role="assistant",
@@ -516,7 +520,9 @@ class TestMapMessages:
                     created_at=TEST_TIMESTAMP,
                     updated_at=TEST_TIMESTAMP,
                 )
-                for index, name in enumerate(["github.search", "Slack.Notifier"])
+                for index, name in enumerate(
+                    ["github.search", "Slack.Notifier", "2nd_lookup", "_2nd_lookup"]
+                )
             ],
             interrupts=[],
         )
@@ -526,16 +532,22 @@ class TestMapMessages:
         assert [call["name"] for call in result[0].tool_calls] == [
             "github.search",
             "SlackNotifier",
+            "2nd_lookup",
+            "_2nd_lookup",
         ]
 
+    @pytest.mark.parametrize(
+        "raw,registered",
+        [("get weather", "get_weather"), ("2nd_lookup", "_2nd_lookup")],
+    )
     def test_map_messages_does_not_replay_unknown_name_as_registered_tool(
-        self,
+        self, raw: str, registered: str
     ) -> None:
         """Should not replay an unknown name under the name of a registered tool."""
         from uipath.core.chat import UiPathConversationToolCall
 
         mapper = UiPathChatMessagesMapper("test-runtime", None)
-        mapper.registered_tool_names = frozenset({"get_weather"})
+        mapper.registered_tool_names = frozenset({registered})
         uipath_msg = UiPathConversationMessage(
             message_id="msg-1",
             role="assistant",
@@ -545,7 +557,7 @@ class TestMapMessages:
             tool_calls=[
                 UiPathConversationToolCall(
                     tool_call_id="call-1",
-                    name="get weather",
+                    name=raw,
                     input={},
                     timestamp=TEST_TIMESTAMP,
                     created_at=TEST_TIMESTAMP,
@@ -2392,17 +2404,20 @@ class TestToolCallConfirmation:
     """Tests for requireConfirmation flag on startToolCall events."""
 
     @pytest.mark.asyncio
-    async def test_confirmation_tool_has_requires_confirmation_metadata(self):
+    @pytest.mark.parametrize("name", ["confirm_tool", "_2nd_lookup"])
+    async def test_confirmation_tool_has_requires_confirmation_metadata(
+        self, name: str
+    ) -> None:
         """startToolCall for confirmation tools includes requiresConfirmation in metadata."""
         storage = create_mock_storage()
         storage.get_value.return_value = {}
         mapper = UiPathChatMessagesMapper("test-runtime", storage)
-        mapper.tools_requiring_confirmation = {"confirm_tool": {}}
+        mapper.tools_requiring_confirmation = {name: {}}
 
         first_chunk = AIMessageChunk(
             content="",
             id="msg-1",
-            tool_calls=[{"id": "tc-1", "name": "confirm_tool", "args": {"x": 1}}],
+            tool_calls=[{"id": "tc-1", "name": name, "args": {"x": 1}}],
         )
         await mapper.map_event(first_chunk)
 
@@ -2420,7 +2435,7 @@ class TestToolCallConfirmation:
         event = tool_start_events[0]
         assert event.tool_call is not None
         assert event.tool_call.start is not None
-        assert event.tool_call.start.tool_name == "confirm_tool"
+        assert event.tool_call.start.tool_name == name
         assert event.tool_call.start.require_confirmation is True
 
     @pytest.mark.asyncio

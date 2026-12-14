@@ -133,12 +133,20 @@ def test_parallel_unknown_calls_all_get_valid_names() -> None:
                 ("Slack Notifier", {}, "c1"),
                 ("get_weather", {"city": "Paris"}, "c2"),
                 ("Jira Bot", {}, "c3"),
+                ("2nd lookup", {}, "c4"),
             )
         ]
     )
 
     answers = _tool_messages(result)
-    assert _ai_names(result) == ["Slack_Notifier", "get_weather", "Jira_Bot"]
+    assert _ai_names(result) == [
+        "Slack_Notifier",
+        "get_weather",
+        "Jira_Bot",
+        "_2nd_lookup",
+    ]
+    assert answers["c4"].name == "_2nd_lookup"
+    assert answers["c4"].status == "error"
     assert [answers[i].status for i in ("c1", "c2", "c3")] == [
         "error",
         "success",

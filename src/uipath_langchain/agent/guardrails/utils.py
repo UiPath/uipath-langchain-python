@@ -228,6 +228,15 @@ def _resolve_tool_selector(name: str, tools: Sequence[BaseTool]) -> list[str]:
     legacy_name = sanitize_tool_name(name, is_fragment=True)
     if legacy_name in registered:
         return [legacy_name]
+    if not tools and legacy_name != model_name:
+        return [legacy_name, model_name]
+    matches = [
+        tool.name
+        for tool in tools
+        if sanitize_tool_name(tool.name, is_fragment=True) == legacy_name
+    ]
+    if matches:
+        return matches
     return [
         key for key, label in labels.items() if sanitize_tool_name(label) == model_name
     ] or [model_name]

@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Any, Mapping, Protocol, Sequence, TypeVar
+from typing import Any, Collection, Mapping, Protocol, Sequence, TypeVar
 
 from langgraph._internal._runnable import RunnableCallable
 from langgraph.constants import END, START
@@ -328,17 +328,13 @@ def create_tools_guardrails_subgraph(
     result: dict[str, RunnableCallable] = {}
     for tool_name, tool_node in tool_nodes.items():
         metadata = _tool_metadata(tool_node)
-        display_name = metadata.get("display_name") if metadata else None
-        # Direct callers can supply aliases without the factory. Never treat a
-        # registered identity as another tool's alias.
-        if display_name and sanitize_tool_name(display_name) in tool_nodes:
-            display_name = None
         subgraph = create_tool_guardrails_subgraph(
             (tool_name, tool_node),
             guardrails,
             input_schema=input_schema,
             tool_type=metadata.get("tool_type") if metadata else None,
-            display_name=display_name,
+            display_name=metadata.get("display_name") if metadata else None,
+            registered_names=tool_nodes.keys(),
         )
         result[tool_name] = subgraph
 
@@ -445,6 +441,7 @@ def create_tool_guardrails_subgraph(
     input_schema: type[BaseModel] | None = None,
     tool_type: str | None = None,
     display_name: str | None = None,
+    registered_names: Collection[str] = (),
 ):
     """Create a guarded tool node.
 
@@ -454,6 +451,7 @@ def create_tool_guardrails_subgraph(
         input_schema: Optional input schema to include in state.
         tool_type: Optional type of the tool (e.g., "process", "escalation", "mcp").
         display_name: Optional alias for a standalone node with unresolved selectors.
+        registered_names: Identities that must never match another tool's alias.
 
     Returns:
         Either the original tool node callable (if no matching guardrails) or a compiled
@@ -462,7 +460,11 @@ def create_tool_guardrails_subgraph(
     tool_name, _ = tool_node
     selector_names = {tool_name}
     if display_name:
-        selector_names.add(sanitize_tool_name(display_name))
+        aliases = {
+            sanitize_tool_name(display_name),
+            sanitize_tool_name(display_name, is_fragment=True),
+        }
+        selector_names.update(aliases.difference(registered_names))
     applicable_guardrails = [
         (guardrail, action)
         for (guardrail, action) in (guardrails or [])

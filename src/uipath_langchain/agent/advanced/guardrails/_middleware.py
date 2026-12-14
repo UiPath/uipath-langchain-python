@@ -63,6 +63,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         self.scopes = list(scopes)
         self.enabled_for_evals = guardrail.enabled_for_evals
         self._tool_stage = _stage_for(getattr(guardrail, "validator_type", ""))
+        self._tool_names_resolved = tool_names is not None
         if tool_names is None:
             selector = guardrail.selector
             self._tool_names = self._resolve_tool_names(
@@ -83,6 +84,8 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         return iter(self._middleware_instances)
 
     def _checks_tool(self, tool_name: str) -> bool:
+        if not self._tool_names_resolved:
+            return super()._checks_tool(tool_name)
         return self._tool_names is not None and tool_name in self._tool_names
 
     def _attachments_for(

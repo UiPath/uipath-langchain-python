@@ -33,9 +33,14 @@ def spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
     provider.shutdown()
 
 
-async def _call_weather(action: GuardrailAction, city: str) -> None:
+async def _call_weather(
+    action: GuardrailAction,
+    city: str,
+    selector: str = "get_weather",
+    name: str = "get_weather",
+) -> None:
     rule = UiPathDeterministicGuardrailMiddleware(
-        tools=["get_weather"],
+        tools=[selector],
         rules=[lambda args: args.get("city") == "London"],
         action=action,
         stage=GuardrailExecutionStage.PRE,
@@ -44,7 +49,7 @@ async def _call_weather(action: GuardrailAction, city: str) -> None:
     )
     [wrapper] = list(rule)
     request = ToolCallRequest(
-        tool_call={"id": "tc1", "name": "get_weather", "args": {"city": city}},
+        tool_call={"id": "tc1", "name": name, "args": {"city": city}},
         tool=MagicMock(),
         state={},
         runtime=MagicMock(),
@@ -91,11 +96,19 @@ async def test_a_passing_rule_records_its_evaluation_only(
     assert [s.name for s in spans.get_finished_spans()] == ["London Rule"]
 
 
+@pytest.mark.parametrize(
+    "selector,name",
+    [
+        ("get_weather", "get_weather"),
+        ("2nd Weather", "_2nd_Weather"),
+        ("-weather", "-weather"),
+    ],
+)
 async def test_a_blocking_rule_marks_its_action_as_failed(
-    spans: InMemorySpanExporter,
+    spans: InMemorySpanExporter, selector: str, name: str
 ) -> None:
     with pytest.raises(AgentRuntimeError):
-        await _call_weather(BlockAction(), "London")
+        await _call_weather(BlockAction(), "London", selector, name)
 
     assert _named(spans, "Block").status.status_code == StatusCode.ERROR
     assert _named(spans, "London Rule").status.status_code == StatusCode.OK

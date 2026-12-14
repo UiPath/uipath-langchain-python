@@ -50,10 +50,14 @@ class TestUnknownToolNode:
         assert isinstance(messages[0], ToolMessage)
         assert messages[0].name == "other_tool"
 
-    def test_name_sanitized_to_a_given_tool_uses_fallback(self) -> None:
-        messages = unknown_tool_node(_state("get weather"), tool_names={"get_weather"})[
-            "messages"
-        ]
+    @pytest.mark.parametrize(
+        "raw,registered",
+        [("get weather", "get_weather"), ("2nd_lookup", "_2nd_lookup")],
+    )
+    def test_name_sanitized_to_a_given_tool_uses_fallback(
+        self, raw: str, registered: str
+    ) -> None:
+        messages = unknown_tool_node(_state(raw), tool_names={registered})["messages"]
 
         ai_message, tool_message = messages
         assert isinstance(ai_message, AIMessage)

@@ -734,13 +734,19 @@ def test_an_mcp_tool_selected_by_display_name_is_checked(
     assert calls == []
 
 
-def test_legacy_tool_is_checked_when_selected_by_display_name(
+@pytest.mark.parametrize(
+    "name,selector",
+    [("2FA_Verify", "2FA Verify"), ("read.invoice", "readinvoice")],
+)
+def test_tool_is_checked_when_selected_by_normalized_name(
+    name: str,
+    selector: str,
     evaluated: list[tuple[str, str]],
 ) -> None:
     calls: list[str] = []
     tool = _lookup_tool(calls)
-    tool.name = "2FA_Verify"
-    guardrail = _guardrail("tool", ["Tool"], _BLOCK, match_names=["2FA Verify"])
+    tool.name = name
+    guardrail = _guardrail("tool", ["Tool"], _BLOCK, match_names=[selector])
     call = AIMessage(
         content="",
         tool_calls=[{"name": tool.name, "args": {"query": _FLAG}, "id": "c1"}],

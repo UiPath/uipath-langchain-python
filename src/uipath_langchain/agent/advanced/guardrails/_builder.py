@@ -180,7 +180,8 @@ def _convert_guardrail(
     def hooks(on: list[GuardrailScope]) -> list[Middleware]:
         if not on:
             return []
-        return list(middleware_class(checked, action, on, hook_name, tool_names))
+        resolved = tool_names if tools else None
+        return list(middleware_class(checked, action, on, hook_name, resolved))
 
     guarded = (
         frozenset(tool_names or ())

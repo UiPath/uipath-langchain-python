@@ -411,11 +411,15 @@ class TestExtractionToolWrapper:
             ),
         )
 
+    @pytest.mark.parametrize(
+        "label,expected",
+        [("test_extraction", "test_extraction"), ("2nd Extract", "_2nd_Extract")],
+    )
     @pytest.mark.asyncio
     @patch("uipath.platform.UiPath")
     @patch("uipath_langchain.agent.tools.extraction_tool.interrupt")
     async def test_wrapper_enriches_the_attachment_from_state(
-        self, mock_interrupt, mock_uipath_class, extraction_resource
+        self, mock_interrupt, mock_uipath_class, extraction_resource, label, expected
     ):
         """The model passes only the id; the rest comes from state."""
         mock_client = MagicMock()
@@ -425,9 +429,9 @@ class TestExtractionToolWrapper:
         )
         mock_interrupt.return_value = {"dataProjection": {"total": "42"}}
 
-        tool = cast(
-            StructuredToolWithWrapper, create_ixp_extraction_tool(extraction_resource)
-        )
+        resource = extraction_resource.model_copy(update={"name": label})
+        tool = cast(StructuredToolWithWrapper, create_ixp_extraction_tool(resource))
+        assert tool.name == expected
         attachment = Attachment(
             id=UUID(_ATTACHMENT_ID),
             full_name="document.pdf",
@@ -451,8 +455,9 @@ class TestExtractionToolWrapper:
         update = result.update
         assert isinstance(update, dict)
         assert update["messages"][0].content == str({"total": "42"})
+        assert update["messages"][0].name == expected
         assert update["inner_state"]["tools_storage"] == {
-            "test_extraction": {"dataProjection": {"total": "42"}}
+            label: {"dataProjection": {"total": "42"}}
         }
 
     @pytest.mark.asyncio

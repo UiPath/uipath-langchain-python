@@ -748,20 +748,22 @@ def test_computation_runs_in_the_sandbox(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "names,expected",
+    "names,selector,js_name,expected",
     [
-        (["read_invoice"], "undefined"),
-        (["read invoice", "read_invoice"], "function"),
+        (["read_invoice"], "read invoice", "readInvoice", "undefined"),
+        (["read invoice", "read_invoice"], "read invoice", "readInvoice", "function"),
+        (["_2nd_lookup"], "2nd_lookup", "_2ndLookup", "undefined"),
+        (["2nd_lookup", "_2nd_lookup"], "2nd_lookup", "_2ndLookup", "function"),
     ],
 )
 def test_ptc_exclusions_prefer_registered_names_before_normalizing(
-    tmp_path: Path, names: list[str], expected: str
+    tmp_path: Path, names: list[str], selector: str, js_name: str, expected: str
 ) -> None:
     output = _run_js(
-        "typeof tools.readInvoice",
+        f"typeof tools.{js_name}",
         tmp_path,
         [_tool(name) for name in names],
-        exclude_from_ptc=["read invoice"],
+        exclude_from_ptc=[selector],
     )
 
     assert f"<result>{expected}</result>" in output
