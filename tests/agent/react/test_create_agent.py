@@ -653,6 +653,37 @@ async def test_autonomous_agent_retries_rejected_integration_call(
     assert contact_message.content == '{"id": "42", "name": "Ada"}'
 
 
+@pytest.mark.asyncio
+async def test_run_survives_one_empty_model_answer() -> None:
+    """PC-5490: one answer with no content and no tool calls is asked for again
+    instead of failing the run with ROUTING_ERROR."""
+    model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+    model.model_details = {}
+    model.bind_tools = Mock(return_value=model)
+    model.ainvoke = AsyncMock(
+        side_effect=[
+            AIMessage(content=""),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    create_tool_call(
+                        name="end_execution", args={"answer": "Lisbon"}, id="c1"
+                    )
+                ],
+            ),
+        ]
+    )
+    graph: Any = create_agent(
+        model,
+        [],
+        [SystemMessage(content="system")],
+        output_schema=_AnswerOutput,
+    ).compile()
+
+    assert await graph.ainvoke({}) == {"answer": "Lisbon"}
+    assert model.ainvoke.await_count == 2
+
+
 class TestCreateAgentUnknownTool:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

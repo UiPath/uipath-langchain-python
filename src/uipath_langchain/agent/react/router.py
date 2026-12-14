@@ -74,7 +74,8 @@ def create_route_agent(
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.ROUTING_ERROR,
                 title="Agent produced empty response without tool calls.",
-                detail="The model returned no content and no tool calls. "
+                detail="The model returned no content and no tool calls, "
+                "also when asked again. "
                 "If you are using a BYOM configuration, verify your model deployment.",
                 category=UiPathErrorCategory.SYSTEM,
             )
