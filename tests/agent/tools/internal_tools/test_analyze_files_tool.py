@@ -28,6 +28,7 @@ from uipath.agent.models.agent import (
     AgentToolStaticArgumentProperties,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError
+from uipath.platform.attachments import BlobFileAccessInfo
 from uipath.platform.errors import EnrichedException
 from uipath.platform.pii_detection import (
     PiiDetectionResponse,
@@ -904,9 +905,11 @@ class TestResolveJobAttachmentArguments:
     async def test_resolved_attachment_keeps_the_download_headers(
         self, mock_uipath_client
     ):
+        # The real SDK type, so the test breaks if the SDK drops the field.
         headers = {"Authorization": "Bearer token"}
         mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
-            return_value=MockBlobInfo(
+            return_value=BlobFileAccessInfo(
+                id=uuid.uuid4(),
                 uri="https://orchestrator.example/offload",
                 name="scan.pdf",
                 headers=headers,
