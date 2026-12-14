@@ -17,6 +17,7 @@ from uipath.agent.models.agent import (
     AgentInternalToolType,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError
+from uipath.platform.attachments import BlobFileAccessInfo
 from uipath.platform.errors import EnrichedException
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -88,6 +89,7 @@ class MockBlobInfo(BaseModel):
 
     uri: str
     name: str
+    headers: dict[str, str] = {}
 
 
 _TEST_PDF = FileInfo(
@@ -735,6 +737,32 @@ class TestResolveJobAttachmentArguments:
         mock_uipath_client.attachments.get_blob_file_access_uri_async.assert_called_once_with(
             key=attachment_id
         )
+
+    async def test_resolved_attachment_keeps_the_download_headers(
+        self, mock_uipath_client
+    ):
+        # The real SDK type, so the test breaks if the SDK drops the field.
+        headers = {"Authorization": "Bearer token"}
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=BlobFileAccessInfo(
+                id=uuid.uuid4(),
+                uri="https://orchestrator.example/offload",
+                name="scan.pdf",
+                headers=headers,
+            )
+        )
+
+        result = await resolve_attachments_to_file_infos(
+            [
+                MockAttachment(
+                    ID=str(uuid.uuid4()),
+                    FullName="scan.pdf",
+                    MimeType="application/pdf",
+                )
+            ]
+        )
+
+        assert result[0].headers == headers
 
     async def test_resolve_multiple_attachments(self, mock_uipath_client):
         """Test resolving multiple attachments."""
