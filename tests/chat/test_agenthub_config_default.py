@@ -12,16 +12,7 @@ keeps it ``None`` and omits the ``x-uipath-agenthub-config`` header. An explicit
 
 import pytest
 
-from uipath_langchain.chat import (
-    UiPathAzureChatOpenAI,
-    UiPathChat,
-    UiPathChatAnthropicBedrock,
-    UiPathChatBedrock,
-    UiPathChatBedrockConverse,
-    UiPathChatGoogleGenerativeAI,
-    UiPathChatOpenAI,
-    UiPathChatVertex,
-)
+import uipath_langchain.chat as chat
 
 _FAKE_JWT = (
     "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9."
@@ -46,18 +37,23 @@ def _platform_env(monkeypatch, empty_llm_discovery):
 
 
 _DIRECT_CTOR_CASES = [
-    UiPathChat,
-    UiPathAzureChatOpenAI,
-    UiPathChatOpenAI,
-    UiPathChatBedrock,
-    UiPathChatBedrockConverse,
-    UiPathChatAnthropicBedrock,
-    UiPathChatGoogleGenerativeAI,
-    UiPathChatVertex,
+    "UiPathChat",
+    "UiPathAzureChatOpenAI",
+    "UiPathChatOpenAI",
+    "UiPathChatBedrock",
+    "UiPathChatBedrockConverse",
+    "UiPathChatAnthropicBedrock",
+    "UiPathChatGoogleGenerativeAI",
+    "UiPathChatVertex",
 ]
 
 
-@pytest.mark.parametrize("cls", _DIRECT_CTOR_CASES)
+@pytest.fixture
+def cls(name: str) -> type:
+    return getattr(chat, name)
+
+
+@pytest.mark.parametrize("name", _DIRECT_CTOR_CASES)
 class TestDirectConstructorAgentHubConfig:
     def test_default_is_coded_playground_at_design_time(self, cls):
         """No job key -> design-time -> codedagentsplayground."""
