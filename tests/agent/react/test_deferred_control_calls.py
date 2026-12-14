@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
@@ -321,6 +321,29 @@ async def test_gemini_replay_preserves_json_types(
     [replayed] = contents[-2]["parts"]
     assert replayed["thoughtSignature"] == _SIGNATURE
     assert json.dumps(replayed["functionCall"]["args"]) == '{"mode": 1}'
+
+
+def test_gemini_review_accepts_equivalent_json_numbers() -> None:
+    """An unchanged approval can return the number 2.0 as 2."""
+    answer = AIMessage(
+        content="",
+        tool_calls=[{"name": _CONNECTOR, "args": {"mode": 2.0}, "id": "call"}],
+        additional_kwargs={
+            "__gemini_function_call_thought_signatures__": {"call": _SIGNATURE}
+        },
+    )
+    reviewed = {_CONNECTOR: {"mode": 2}}
+    update = _process_llm_escalation_response(
+        AgentGuardrailsGraphState(messages=[answer]),
+        {
+            "Outputs": json.dumps({_CONNECTOR: {"mode": 2.0}}),
+            "ReviewedOutputs": json.dumps(reviewed),
+        },
+        ExecutionStage.POST_EXECUTION,
+    )
+
+    assert update == {}
+    assert apply_answer_edit(answer, reviewed) is answer
 
 
 @pytest.mark.parametrize("edit", ["filter", "tool-review", "llm-review"])

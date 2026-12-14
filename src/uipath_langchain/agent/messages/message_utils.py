@@ -29,7 +29,9 @@ def json_values_equal(left: object, right: object) -> bool:
         return len(left) == len(right) and all(
             json_values_equal(a, b) for a, b in zip(left, right, strict=True)
         )
-    return type(left) is type(right) and left == right
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    return left == right
 
 
 def review_values_equal(message: AIMessage | None, left: object, right: object) -> bool:
