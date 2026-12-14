@@ -173,14 +173,17 @@ def _convert_guardrail(
     if action is None:
         return None
 
-    scopes = list(selector.scopes) if selector else []
+    scopes: list[GuardrailScope] = []
+    tool_names = None
+    if selector:
+        scopes = list(selector.scopes)
+        tool_names = selector.match_names
+    resolved = tool_names if tools else None
     hook_name = f"{_node_safe(guardrail.name)}_{index}"
-    tool_names = selector.match_names if selector else None
 
     def hooks(on: list[GuardrailScope]) -> list[Middleware]:
         if not on:
             return []
-        resolved = tool_names if tools else None
         return list(middleware_class(checked, action, on, hook_name, resolved))
 
     guarded = (
