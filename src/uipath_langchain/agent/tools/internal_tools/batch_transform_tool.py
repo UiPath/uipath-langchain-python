@@ -35,6 +35,10 @@ from uipath_langchain._utils.durable_interrupt import (
 )
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
+from uipath_langchain.agent.tools.internal_tools.query_setting import (
+    is_query_empty,
+    raise_empty_query_error,
+)
 from uipath_langchain.agent.tools.internal_tools.schema_utils import (
     BATCH_TRANSFORM_OUTPUT_SCHEMA,
     add_query_field_to_schema,
@@ -119,8 +123,13 @@ def create_batch_transform_tool(
 
     async def batch_transform_tool_fn(**kwargs: Any) -> dict[str, Any]:
         query = kwargs.get("query") if not is_query_static else static_query
-        if not query:
-            raise ValueError("Query is required for Batch Transform tool")
+        if is_query_empty(query):
+            raise_empty_query_error(
+                resource.name,
+                query_setting,
+                argument_properties,
+                task_hint="Describe what to research and what to synthesize.",
+            )
 
         if "attachment" not in kwargs:
             raise ValueError("Argument 'attachment' is not available")
@@ -228,6 +237,7 @@ def create_batch_transform_tool(
         coroutine=batch_transform_tool_fn,
         output_type=output_model,
         argument_properties=argument_properties,
+        handle_tool_error=True,
         metadata={
             "tool_type": "context_grounding",
             "display_name": tool_name,

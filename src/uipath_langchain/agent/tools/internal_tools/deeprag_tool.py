@@ -34,6 +34,10 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_model,
     create_output_model,
 )
+from uipath_langchain.agent.tools.internal_tools.query_setting import (
+    is_query_empty,
+    raise_empty_query_error,
+)
 from uipath_langchain.agent.tools.internal_tools.schema_utils import (
     add_query_field_to_schema,
 )
@@ -105,8 +109,16 @@ def create_deeprag_tool(
 
     async def deeprag_tool_fn(**kwargs: Any) -> dict[str, Any]:
         query = kwargs.get("query") if not is_query_static else static_query
-        if not query:
-            raise ValueError("Query is required for DeepRAG tool")
+        if is_query_empty(query):
+            raise_empty_query_error(
+                resource.name,
+                query_setting,
+                argument_properties,
+                task_hint=(
+                    "Describe what to research across the documents, "
+                    "what to synthesize and how to cite sources."
+                ),
+            )
 
         if "attachment" not in kwargs:
             raise ValueError("Argument 'attachment' is not available")
@@ -189,6 +201,7 @@ def create_deeprag_tool(
         coroutine=deeprag_tool_fn,
         output_type=output_model,
         argument_properties=argument_properties,
+        handle_tool_error=True,
         metadata={
             "tool_type": resource.type.lower(),
             "display_name": tool_name,

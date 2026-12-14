@@ -5,7 +5,8 @@ import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from langchain_core.messages import ToolCall
+from langchain_core.messages import ToolCall, ToolMessage
+from langchain_core.messages.tool import tool_call
 from pydantic import BaseModel, ConfigDict, Field, create_model
 from uipath.agent.models.agent import (
     AgentContextOutputColumn,
@@ -23,11 +24,19 @@ from uipath.platform.common import CreateBatchTransform
 from uipath.platform.context_grounding.context_grounding_index import (
     ContextGroundingIndex,
 )
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.tools.internal_tools.batch_transform_tool import (
     create_batch_transform_tool,
 )
 from uipath_langchain.agent.tools.static_args import StaticArgsHandler
+
+_ATTACHMENT_ARG = {
+    "ID": "6f1d2c3b-0a9e-4b8c-9d7e-5f4a3b2c1d0e",
+    "FullName": "data.csv",
+    "MimeType": "text/csv",
+}
 
 
 class MockAttachment(BaseModel):
@@ -641,27 +650,79 @@ class TestCreateBatchTransformTool:
         with pytest.raises(ValueError, match="Argument 'attachment' is not available"):
             await tool.coroutine()
 
-    @patch(
-        "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
-    )
-    async def test_create_batch_transform_tool_missing_query_dynamic(
-        self, mock_get_wrapper, resource_config_dynamic, mock_llm
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.interrupt")
+    @pytest.mark.parametrize("query", ["", "  \n"])
+    async def test_empty_llm_query_is_a_tool_error(
+        self, mock_interrupt, resource_config_dynamic, mock_llm, query
     ):
-        """Test tool execution fails when query is missing (dynamic mode)."""
-        mock_wrapper = Mock()
-        mock_get_wrapper.return_value = mock_wrapper
-
         tool = create_batch_transform_tool(resource_config_dynamic, mock_llm)
 
-        mock_attachment = MockAttachment(
-            ID=str(uuid.uuid4()), FullName="data.csv", MimeType="text/csv"
+        result = await tool.ainvoke(
+            tool_call(
+                name=tool.name,
+                args={"query": query, "attachment": _ATTACHMENT_ARG},
+                id="call-1",
+            )
         )
 
-        assert tool.coroutine is not None
-        with pytest.raises(
-            ValueError, match="Query is required for Batch Transform tool"
-        ):
-            await tool.coroutine(attachment=mock_attachment)
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert "Argument 'query' is empty" in result.content
+        assert "call the tool again" in result.content
+        mock_interrupt.assert_not_called()
+
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.interrupt")
+    async def test_empty_static_query_is_a_user_error(
+        self, mock_interrupt, resource_config_static, mock_llm
+    ):
+        resource_config_static.properties.settings.query = AgentContextQuerySetting(
+            variant="static", value=""
+        )
+        tool = create_batch_transform_tool(resource_config_static, mock_llm)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool.ainvoke(
+                tool_call(
+                    name=tool.name, args={"attachment": _ATTACHMENT_ARG}, id="call-1"
+                )
+            )
+
+        error = exc_info.value.error_info
+        assert error.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT
+        )
+        assert error.category == UiPathErrorCategory.USER
+        assert "'batch_transform_static'" in error.detail
+        assert "tool settings" in error.detail
+        mock_interrupt.assert_not_called()
+
+    @patch("uipath_langchain.agent.tools.internal_tools.batch_transform_tool.interrupt")
+    async def test_query_bound_to_empty_input_is_a_user_error(
+        self, mock_interrupt, resource_config_static, mock_llm
+    ):
+        resource_config_static.properties.settings.query = AgentContextQuerySetting(
+            variant="argument", value="{{task}}"
+        )
+        tool = create_batch_transform_tool(resource_config_static, mock_llm)
+        input_model = create_model("Input", task=(str, ...))
+        handler = StaticArgsHandler()
+        handler.initialize([tool], input_model(task="  "), input_model)
+        call = ToolCall(
+            name=tool.name,
+            args={"query": "model query", "attachment": _ATTACHMENT_ARG},
+            id="call-1",
+        )
+        handler.apply_to_response([call])
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await tool.ainvoke(
+                tool_call(name=call["name"], args=call["args"], id=call["id"])
+            )
+
+        error = exc_info.value.error_info
+        assert error.category == UiPathErrorCategory.USER
+        assert "agent input 'task'" in error.detail
+        mock_interrupt.assert_not_called()
 
     @patch(
         "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
