@@ -151,8 +151,8 @@ class BedrockConversePayloadHandler(ModelPayloadHandler):
         # Converse does not support a "none" value
         if tool_choice == "none":
             logger.info(
-                "Bedrock Converse has no tool_choice 'none'; omitting tool_choice; "
-                "model may call a tool."
+                "Bedrock Converse has no tool_choice 'none'; omitting tool_choice, "
+                "so the model may call a tool."
             )
         else:
             kwargs["tool_choice"] = tool_choice
