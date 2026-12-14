@@ -35,6 +35,7 @@ from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
+from uipath_langchain.agent.react.forced_extraction import TOOL_CALL_NUDGE
 from uipath_langchain.agent.react.llm_node import (
     AutoToolChoiceLLMNode,
     ConversationalLLMNode,
@@ -626,9 +627,10 @@ class TestForcedExtractionEscalation:
     by the handler so they reason), so their first stall retries via a thinking-off
     extraction call; every other provider forces from turn 1 and is never extracted
     (forcing works for it, and the extraction's reasoning-strip would break it, e.g.
-    OpenAI 400s on a continuation with its reasoning removed). A second stall fails
-    deterministically. Not gated on tool_choice='auto', since forcing can be downgraded
-    on the wire (Bedrock handlers, langchain_anthropic)."""
+    OpenAI 400s on a continuation with its reasoning removed), so its first stall is
+    re-asked with a nudge instead. A second stall fails deterministically. Not gated
+    on tool_choice='auto', since forcing can be downgraded on the wire (Bedrock
+    handlers, langchain_anthropic)."""
 
     def _thinking_model(self) -> Any:
         model: Any = _StubAzureChatOpenAI.model_construct()
@@ -688,26 +690,20 @@ class TestForcedExtractionEscalation:
         assert isinstance(msgs[-1], HumanMessage)
 
     @pytest.mark.asyncio
-    async def test_plain_model_stall_is_forced_not_extracted(self) -> None:
-        """A non-Anthropic model that stalls is plain-forced, never extracted: forcing
-        works for it directly, and the extraction's reasoning-strip would break it."""
+    async def test_plain_model_stall_is_nudged_not_extracted(self) -> None:
+        """A non-Anthropic model that stalls is never extracted (the extraction's
+        reasoning-strip would break it): it is re-asked, forced, with a nudge after
+        its stalled turn, which keeps its reasoning and text."""
         model = self._plain_model()
-        model.ainvoke = AsyncMock(
-            return_value=AIMessage(
-                content="",
-                tool_calls=[
-                    create_tool_call(name=END_EXECUTION_TOOL.name, args={}, id="c1")
-                ],
-            )
-        )
-        tool = Mock(spec=BaseTool)
-        tool.name = "t"
         with patch(
             "uipath_langchain.agent.react.llm_node.build_extraction_call"
         ) as spy:
-            await create_llm_node(model, [tool])(self._stalled_state())
+            msgs = await self._run_capture(model)
         spy.assert_not_called()
         assert model.bind_tools.call_args.kwargs["tool_choice"] == "any"
+        assert msgs[:-1] == self._stalled_state().messages
+        assert isinstance(msgs[-1], HumanMessage)
+        assert msgs[-1].content == TOOL_CALL_NUDGE
 
     @pytest.mark.asyncio
     async def test_escalates_when_tool_choice_configured_any(self) -> None:
@@ -766,6 +762,137 @@ class TestForcedExtractionEscalation:
         node = create_llm_node(model, [tool])
         await node(AgentGraphState(messages=[HumanMessage(content="q")]))
         assert model.bind_tools.call_args.kwargs["tool_choice"] == "any"
+
+
+class TestOpenAIReasoningOnlyStall:
+    """PC-5177: under tool_choice="required", GPT-5.6 reasoning models sometimes
+    return a turn with only reasoning. OpenAI tolerates forcing, so it never got the
+    thinking-off extraction retry: the next call replayed the stalled turn under the
+    same forcing and a second stall raised THINKING_LIMIT_EXCEEDED. The first stall
+    now gets a forced retry with the stalled turn dropped and a nudge appended."""
+
+    _EARLIER_REASONING: dict[str, Any] = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "encrypted_content": "e1",
+    }
+
+    def _model(self, *replies: AIMessage) -> Any:
+        model: Any = _StubAzureChatOpenAI.model_construct()
+        model.bind_tools = Mock(return_value=model)
+        model.bind = Mock(return_value=model)
+        model.ainvoke = AsyncMock(side_effect=list(replies))
+        return model
+
+    def _history(self) -> list[BaseMessage]:
+        return [
+            SystemMessage(content="system"),
+            HumanMessage(content="q"),
+            AIMessage(
+                content=[self._EARLIER_REASONING],
+                tool_calls=[create_tool_call(name="t", args={}, id="call_1")],
+            ),
+            ToolMessage(content="tool result", tool_call_id="call_1", name="t"),
+        ]
+
+    @staticmethod
+    def _reasoning_only() -> AIMessage:
+        return AIMessage(
+            content=[
+                {
+                    "type": "reasoning",
+                    "id": "rs_2",
+                    "summary": [],
+                    "encrypted_content": "e2",
+                }
+            ]
+        )
+
+    @staticmethod
+    def _end_execution() -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[
+                create_tool_call(name=END_EXECUTION_TOOL.name, args={}, id="c1")
+            ],
+        )
+
+    @staticmethod
+    def _tool() -> BaseTool:
+        tool = Mock(spec=BaseTool)
+        tool.name = "t"
+        return tool
+
+    @pytest.mark.asyncio
+    async def test_reasoning_only_stall_is_retried_with_a_nudge(self) -> None:
+        """The retry sends the request that stalled plus the nudge: the reasoning-only
+        turn is not replayed, earlier reasoning is kept, the call stays forced."""
+        model = self._model(self._end_execution())
+        node = create_llm_node(model, [self._tool()], prompt_caching=True)
+        history = self._history()
+        state = AgentGraphState(messages=[*history, self._reasoning_only()])
+
+        result = await node(state)
+
+        sent = model.ainvoke.await_args.args[0]
+        assert sent == [*history, HumanMessage(content=TOOL_CALL_NUDGE)]
+        assert sent[2].content == [self._EARLIER_REASONING]
+        assert model.bind_tools.call_args.kwargs["tool_choice"] == "any"
+        assert result["messages"][0].tool_calls[0]["name"] == END_EXECUTION_TOOL.name
+
+    @pytest.mark.asyncio
+    async def test_the_retry_is_not_marked_for_prompt_caching(self) -> None:
+        model = self._model(self._end_execution())
+        node = create_llm_node(model, [self._tool()], prompt_caching=True)
+        state = AgentGraphState(messages=[*self._history(), self._reasoning_only()])
+
+        with patch.object(
+            node.payload_handler,
+            "apply_prompt_caching",
+            wraps=node.payload_handler.apply_prompt_caching,
+        ) as caching:
+            await node(state)
+
+        caching.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stall_then_recovery_across_turns(self) -> None:
+        """The failing runs' sequence: a stall, then the retry answers with a tool
+        call, so the run goes on instead of raising THINKING_LIMIT_EXCEEDED."""
+        model = self._model(self._reasoning_only(), self._end_execution())
+        node = create_llm_node(model, [self._tool()])
+        state = AgentGraphState(messages=self._history())
+
+        first = await node(state)
+        state = AgentGraphState(messages=[*state.messages, *first["messages"]])
+        second = await node(state)
+
+        assert model.ainvoke.await_count == 2
+        retry = model.ainvoke.await_args_list[1].args[0]
+        assert retry[-1] == HumanMessage(content=TOOL_CALL_NUDGE)
+        assert self._reasoning_only() not in retry
+        assert second["messages"][0].tool_calls[0]["name"] == END_EXECUTION_TOOL.name
+
+    @pytest.mark.asyncio
+    async def test_second_stall_raises_thinking_limit(self) -> None:
+        """A model that stalls on the retry too fails the run without another call,
+        and the error says a retry ran."""
+        model = self._model()
+        node = create_llm_node(model, [self._tool()])
+        state = AgentGraphState(
+            messages=[*self._history(), self._reasoning_only(), self._reasoning_only()]
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await node(state)
+
+        info = exc_info.value.error_info
+        assert info.code.endswith(AgentRuntimeErrorCode.THINKING_LIMIT_EXCEEDED.value)
+        assert info.category == UiPathErrorCategory.SYSTEM
+        assert "retry that asked it to call a tool" in info.detail
+        assert "forced extraction" not in info.detail
+        model.ainvoke.assert_not_awaited()
 
 
 class _StubChatAnthropic(ChatAnthropic):

@@ -34,8 +34,9 @@ def thinking_rejects_forced_tool_choice(model: Any) -> bool:
         so our handler leaves tool_choice as-is.
     Either way llm_node uses this to run the thinking-off extraction retry
     (agent/react/forced_extraction.py) for the tool-less turn that results. OpenAI/Gemini
-    reasoning tolerate forcing, so they return False. `{"type": "disabled"}` is thinking
-    off. Extend here if another provider shows the same conflict.
+    reasoning tolerate forcing, so they return False; a tool-less turn from them gets
+    llm_node's nudge retry instead. `{"type": "disabled"}` is thinking off. Extend here
+    if another provider shows the same conflict.
     """
     for thinking in _thinking_configs(model):
         if isinstance(thinking.get("type"), str):
