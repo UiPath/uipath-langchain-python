@@ -33,7 +33,12 @@ from ..exceptions.llm import (
     raise_for_llm_client_error,
     raise_for_provider_http_error,
 )
-from ..messages.message_utils import GEMINI_ORIGINAL_ARGS, replace_tool_calls
+from ..messages.message_utils import (
+    GEMINI_ORIGINAL_ARGS,
+    has_gemini_call_signature,
+    json_values_equal,
+    replace_tool_calls,
+)
 from ..tools.static_args import StaticArgsHandler, StaticArgsResolution
 from .constants import DEFAULT_MAX_LLM_MESSAGES
 from .forced_extraction import build_extraction_call
@@ -46,7 +51,6 @@ from .no_forced_tool_choice import (
 from .types import FLOW_CONTROL_TOOLS, AgentGraphState
 from .utils import (
     count_consecutive_tool_less_turns,
-    has_gemini_call_signature,
     should_defer_control_calls,
 )
 
@@ -120,7 +124,8 @@ def _bind_gemini_batch(
     originals = {
         call["id"]: call["args"]
         for call, applied in zip(message.tool_calls, bound, strict=True)
-        if call["id"] is not None and call["args"] != applied["args"]
+        if call["id"] is not None
+        and not json_values_equal(call["args"], applied["args"])
     }
     kwargs = message.additional_kwargs
     if originals:

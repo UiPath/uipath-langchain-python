@@ -21,6 +21,7 @@ from uipath.agent.models.agent import (
 from uipath.core.guardrails.guardrails import FieldReference, FieldSource
 
 from uipath_langchain.agent.guardrails.actions.escalate_action import (
+    _process_llm_escalation_response,
     _process_tool_escalation_response,
 )
 from uipath_langchain.agent.guardrails.actions.filter_action import (
@@ -196,7 +197,9 @@ async def test_gemini_replays_signed_batch(
     call_parts = [
         part for item in contents for part in item["parts"] if "functionCall" in part
     ]
-    assert call_parts == original_parts
+    assert json.dumps(call_parts, sort_keys=True) == json.dumps(
+        original_parts, sort_keys=True
+    )
     assert _SKIP_SIGNATURE not in json.dumps(contents)
     assert "skip_thought_signature_validator" not in json.dumps(contents)
 
@@ -258,6 +261,66 @@ async def test_gemini_replays_standalone_signed_call(
     contents = json.loads(follow_up.content)["contents"]
     assert contents[-2]["parts"] == [original]
     assert contents[-1]["parts"][0]["functionResponse"]["response"] == _RESULT
+
+
+@pytest.mark.parametrize("review", [None, "tool", "llm"])
+async def test_gemini_replay_preserves_json_types(
+    httpx_mock: HTTPXMock,
+    gemini: BaseChatModel,
+    connector: tuple[BaseTool, AsyncMock],
+    review: str | None,
+) -> None:
+    """A signed or reviewed 1 must not be confused with a bound true."""
+    tool, _ = connector
+    assert isinstance(tool, StructuredToolWithArgumentProperties)
+    tool.args_schema = {"type": "object", "properties": {"mode": {"type": "boolean"}}}
+    tool.argument_properties["$['mode']"] = AgentToolStaticArgumentProperties(
+        value=True, is_sensitive=False
+    )
+    node = create_llm_node(gemini, [tool])
+    # A reviewer replaces true with 1. Replaying the saved 2 would lose the edit.
+    original = {"mode": 1 if review is None else 2}
+    part = {
+        "functionCall": {"name": _CONNECTOR, "args": original},
+        "thoughtSignature": _SIGNATURE,
+    }
+    httpx_mock.add_response(json=_vertex_reply([part]))
+    httpx_mock.add_response(json=_vertex_reply([{"text": "done"}]))
+    state = AgentGuardrailsGraphState(messages=[HumanMessage("List records.")])
+    answer = (await node(state))["messages"][0]
+    state.messages.append(answer)
+    assert answer.tool_calls[0]["args"]["mode"] is True
+
+    if review is not None:
+        if review == "tool":
+            update = _process_tool_escalation_response(
+                state,
+                {"ReviewedInputs": json.dumps({"mode": 1})},
+                ExecutionStage.PRE_EXECUTION,
+                _CONNECTOR,
+            )
+        else:
+            update = _process_llm_escalation_response(
+                state,
+                {
+                    "Outputs": json.dumps({_CONNECTOR: {"mode": True}}),
+                    "ReviewedOutputs": json.dumps({_CONNECTOR: {"mode": 1}}),
+                },
+                ExecutionStage.POST_EXECUTION,
+            )
+        assert isinstance(update, Command)
+        assert update.update is not None
+        state.messages[-1] = update.update["messages"][-1]
+        assert "function_call" not in state.messages[-1].additional_kwargs
+
+    call_id = answer.tool_calls[0]["id"]
+    assert call_id is not None
+    state.messages.append(ToolMessage("ok", tool_call_id=call_id, name=_CONNECTOR))
+    await node(state)
+    contents = json.loads(httpx_mock.get_requests()[1].content)["contents"]
+    [replayed] = contents[-2]["parts"]
+    assert replayed["thoughtSignature"] == _SIGNATURE
+    assert json.dumps(replayed["functionCall"]["args"]) == '{"mode": 1}'
 
 
 @pytest.mark.parametrize("edit", ["filter", "tool-review", "llm-review"])

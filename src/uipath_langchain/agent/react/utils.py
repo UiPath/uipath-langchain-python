@@ -17,6 +17,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
+from uipath_langchain.agent.messages.message_utils import has_gemini_call_signature
 from uipath_langchain.agent.react.constants import (
     UIPATH_CONVERSATIONAL_AGENT_RESPONSE_MESSAGES_FIELD,
 )
@@ -187,16 +188,6 @@ def find_latest_ai_message(messages: list[AnyMessage]) -> AIMessage | None:
         if isinstance(message, AIMessage):
             return message
     return None
-
-
-def has_gemini_call_signature(message: AIMessage) -> bool:
-    """Check both signature formats supported by the Gemini adapter."""
-    if message.additional_kwargs.get("__gemini_function_call_thought_signatures__"):
-        return True
-    return isinstance(message.content, list) and any(
-        isinstance(block, dict) and block.get("type") == "function_call_signature"
-        for block in message.content
-    )
 
 
 def should_defer_control_calls(message: AIMessage) -> bool:
