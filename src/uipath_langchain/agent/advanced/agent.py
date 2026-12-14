@@ -33,6 +33,7 @@ from langchain.agents.middleware import (
 )
 from langchain.agents.middleware.types import ExtendedModelResponse, PrivateStateAttr
 from langchain.agents.structured_output import (
+    OutputToolBinding,
     ResponseFormat,
     StructuredOutputValidationError,
     ToolStrategy,
@@ -80,6 +81,9 @@ from uipath_langchain.agent.react.conversational_output_node import (
 )
 from uipath_langchain.agent.react.llm_node import filter_control_flow_tool_calls
 from uipath_langchain.agent.react.memory_node import recall_memory_injection
+from uipath_langchain.agent.react.no_forced_tool_choice import (
+    should_skip_forced_tool_choice,
+)
 from uipath_langchain.agent.react.types import MemoryConfig
 from uipath_langchain.agent.react.utils import (
     has_custom_conversational_output_fields,
@@ -649,10 +653,39 @@ class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
     subagent too. Errors with no mapping propagate unchanged.
     """
 
-    @staticmethod
-    def _map_error(request: ModelRequest[Any], error: Exception) -> None:
+    def __init__(self, *, unforced_tool_choice: bool = False) -> None:
+        self.unforced_tool_choice = unforced_tool_choice
+
+    def _gemini_tools(
+        self, request: ModelRequest[Any]
+    ) -> Iterator[BaseTool | dict[str, Any]]:
+        """Rebuild the active output tools only when a generic 400 needs a hint."""
+        strategy = request.response_format
+        if not isinstance(strategy, ToolStrategy):
+            yield from request.tools
+            return
+
+        outputs: dict[str, BaseTool] = {}
+        for spec in strategy.schema_specs:
+            try:
+                outputs[spec.name] = OutputToolBinding.from_schema_spec(spec).tool
+            except Exception:
+                # A diagnostic must not replace the original provider error.
+                continue
+
+        # ToolChoiceMiddleware prepends output tools. LangChain appends them.
+        if self.unforced_tool_choice and should_skip_forced_tool_choice(request.model):
+            yield from outputs.values()
+            yield from request.tools
+        else:
+            yield from request.tools
+            yield from outputs.values()
+
+    def _map_error(self, request: ModelRequest[Any], error: Exception) -> None:
         is_gemini = isinstance(get_payload_handler(request.model), GeminiPayloadHandler)
-        raise_for_llm_call_error(error, gemini_tools=request.tools if is_gemini else ())
+        raise_for_llm_call_error(
+            error, gemini_tools=self._gemini_tools(request) if is_gemini else ()
+        )
 
     def wrap_model_call(
         self,
@@ -1166,7 +1199,11 @@ def create_advanced_agent(
     ]
     shared_middleware: list[AgentMiddleware[Any, Any]] = [
         ToolErrorMiddleware(_tool_error_content),
-        *([_ProviderErrorMiddleware()] if map_provider_errors else []),
+        *(
+            [_ProviderErrorMiddleware(unforced_tool_choice=unforced_tool_choice)]
+            if map_provider_errors
+            else []
+        ),
         _PayloadHandlerMiddleware(),
         JobAttachmentsMiddleware(),
     ]

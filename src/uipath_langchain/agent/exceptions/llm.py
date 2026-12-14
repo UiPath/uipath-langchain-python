@@ -13,11 +13,12 @@ this to any exception an LLM call raised.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any, NoReturn
 
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_core.utils.json_schema import dereference_refs
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathBaseRuntimeError, UiPathErrorCategory
@@ -45,7 +46,7 @@ _RATE_LIMIT_DETAIL = (
     "your administrator to check the rate limits that apply to this model."
 )
 
-_GeminiTools = Sequence[BaseTool | dict[str, Any]]
+_GeminiTools = Iterable[BaseTool | dict[str, Any]]
 _Verdict = tuple[AgentRuntimeErrorCode, UiPathErrorCategory, str, str | None]
 _ResponseSignature = tuple[re.Pattern[str], _Verdict]
 
@@ -575,7 +576,11 @@ def _gemini_tool_hint(tools: _GeminiTools) -> str | None:
             if not isinstance(function["name"], str):
                 continue
             name = _printable(function["name"])
-            depth = _property_depth(function["parameters"])
+            parameters = function["parameters"]
+            if isinstance(tool, dict):
+                # OpenAI function dictionaries pass through conversion unchanged.
+                parameters = dereference_refs(parameters)
+            depth = _property_depth(parameters)
         except Exception:
             # An unsupported declaration must not mask the provider error.
             continue

@@ -46,6 +46,7 @@ from uipath_langchain.agent.react.llm_node import (
     AutoToolChoiceLLMNode,
     ConversationalLLMNode,
     ForcedToolChoiceLLMNode,
+    _ainvoke,
     create_llm_node,
 )
 from uipath_langchain.agent.react.tools import create_flow_control_tools
@@ -447,6 +448,13 @@ class TestLLMNodeProviderErrorHandling:
         self.tool = Mock(spec=BaseTool)
         self.tool.name = "regular_tool"
         self.state = AgentGraphState(messages=[HumanMessage(content="Test")])
+
+    async def test_ainvoke_without_tool_context(self) -> None:
+        reply = AIMessage(content="done")
+        self.mock_model.ainvoke = AsyncMock(return_value=reply)
+
+        assert await _ainvoke(self.mock_model, self.state.messages) is reply
+        self.mock_model.ainvoke.assert_awaited_once_with(self.state.messages)
 
     def _node_raising(self, exc: BaseException):
         self.mock_model.ainvoke = AsyncMock(side_effect=exc)

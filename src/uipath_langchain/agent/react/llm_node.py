@@ -152,8 +152,8 @@ def _gemini_replay(message: AnyMessage) -> AnyMessage:
 async def _ainvoke(
     llm: Runnable[Sequence[AnyMessage], BaseMessage],
     messages: Sequence[AnyMessage],
-    handler: ModelPayloadHandler,
-    tools: Sequence[BaseTool],
+    handler: ModelPayloadHandler | None = None,
+    tools: Sequence[BaseTool] = (),
 ) -> BaseMessage:
     try:
         return await llm.ainvoke(messages)

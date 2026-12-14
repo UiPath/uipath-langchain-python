@@ -26,6 +26,7 @@ The tests below pin all of that down as the current contract.
 """
 
 from collections.abc import Sequence
+from copy import deepcopy
 from typing import Any
 from unittest.mock import patch
 
@@ -385,6 +386,28 @@ def test_gemini_deep_tool_hint_preserves_gateway_detail(gateway_detail: str) -> 
     )
     assert info.detail == (gateway_detail.strip() + " " + hint).strip()
     assert "private" not in str(error)
+
+
+@pytest.mark.parametrize("row_depth", [3, 8])
+def test_gemini_counts_only_referenced_array_items(row_depth: int) -> None:
+    tool = _function_tool("Insert_Record", 1)
+    tool["function"]["parameters"] = {
+        "type": "object",
+        "properties": {"rows": {"type": "array", "items": {"$ref": "#/$defs/Row"}}},
+        "$defs": {
+            "Row": _function_tool("Row", row_depth)["function"]["parameters"],
+            "Unused": _function_tool("Unused", 12)["function"]["parameters"],
+        },
+    }
+    original = deepcopy(tool)
+    err = _api_error(400, {})
+    info = _raise(err, gemini_tools=[tool]).error_info
+
+    assert tool == original
+    if row_depth == 8:
+        assert "'Insert_Record' is nested 9 levels deep" in info.detail
+    else:
+        assert info == _raise(err).error_info
 
 
 def test_gemini_names_only_deep_tools_in_binding_order() -> None:

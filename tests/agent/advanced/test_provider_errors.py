@@ -3,17 +3,18 @@
 import asyncio
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import openai
 import pytest
 from langchain.agents.middleware import ModelRequest, ModelResponse
-from langchain.agents.structured_output import ToolStrategy
+from langchain.agents.structured_output import OutputToolBinding, ToolStrategy
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import StructuredTool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
@@ -26,6 +27,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
+from uipath_langchain.chat.vertex import UiPathChatGoogleGenerativeAI
 
 OUTPUT_SCHEMA = {
     "title": "end_execution",
@@ -207,11 +209,86 @@ def test_an_error_already_mapped_below_is_not_mapped_again() -> None:
     assert error.value is mapped
 
 
+def _nested_schema(depth: int) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "string"}
+    for i in range(depth):
+        schema = {"type": "object", "properties": {f"group{i}": schema}}
+    return schema
+
+
+@pytest.mark.parametrize("unforced", [False, True])
+@pytest.mark.parametrize("include_record", [False, True])
+async def test_gemini_400_includes_bound_output_tools(
+    unforced: bool, include_record: bool
+) -> None:
+    model = UiPathChatGoogleGenerativeAI.model_construct(
+        model="gemini-2.5-pro",
+        model_name="gemini-2.5-pro",
+        model_details={"shouldSkipForcedToolChoice": unforced},
+        client_settings=Mock(),
+    )
+    record = StructuredTool(
+        name="Insert_Record",
+        description="Insert a record.",
+        args_schema=_nested_schema(9),
+    )
+    graph = create_advanced_agent(
+        model=model,
+        tools=[record] if include_record else [],
+        response_format=ToolStrategy({"title": "end_execution", **_nested_schema(6)}),
+        unforced_tool_choice=unforced,
+        map_provider_errors=True,
+    )
+    with (
+        patch.object(
+            type(model),
+            "ainvoke",
+            side_effect=UiPathAPIError.from_response(_http_400()),
+        ) as invoke,
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        await graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+
+    invoke.assert_awaited_once()
+    kwargs = invoke.call_args.kwargs
+    assert kwargs["tool_choice"] == ("auto" if unforced else "any")
+    names = [tool["function"]["name"] for tool in kwargs["tools"]]
+    detail = error.value.error_info.detail
+    assert names.count("end_execution") == 1
+    assert detail.count("'end_execution'") == 1
+    if include_record:
+        assert "'Insert_Record' (9 levels)" in detail
+        assert "'end_execution' (6 levels)" in detail
+        assert (detail.index("Insert_Record") < detail.index("end_execution")) == (
+            names.index("Insert_Record") < names.index("end_execution")
+        )
+    else:
+        assert "'end_execution' is nested 6 levels deep" in detail
+
+
+def test_specific_gemini_400_does_not_rebuild_output_tools() -> None:
+    request = ModelRequest(
+        model=ChatGoogleGenerativeAI.model_construct(model="gemini-2.5-pro"),
+        messages=[],
+        response_format=ToolStrategy(OUTPUT_SCHEMA),
+    )
+    with (
+        patch.object(OutputToolBinding, "from_schema_spec") as bind,
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        _ProviderErrorMiddleware().wrap_model_call(
+            request, Mock(side_effect=_guardrail_block())
+        )
+
+    bind.assert_not_called()
+    assert error.value.error_info.code.endswith(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION.value
+    )
+
+
 @pytest.mark.parametrize("sync", [True, False])
 async def test_gemini_400_names_the_offered_tool(sync: bool) -> None:
-    schema: dict[str, Any] = {"type": "string"}
-    for i in range(9):
-        schema = {"type": "object", "properties": {f"group{i}": schema}}
+    schema = _nested_schema(9)
     request = ModelRequest(
         model=ChatGoogleGenerativeAI.model_construct(model="gemini-2.5-pro"),
         messages=[],
