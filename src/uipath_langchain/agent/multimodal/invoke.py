@@ -181,9 +181,9 @@ async def build_file_content_blocks_for(
     labeled ``application/vnd.ms-excel`` by a Windows uploader is sent as
     ``text/csv`` instead of being parsed by the provider as a corrupt binary
     workbook, and for a file declared with no useful type, the PDF or image
-    type its bytes name, as for an image declared as another image type. One
-    whose type is still unknown (``client.ovpn``) is
-    sent as ``text/plain`` if its bytes are text.
+    type its bytes name. An image declared as another image type is sent as
+    the image type its bytes name. One whose type is still unknown
+    (``client.ovpn``) is sent as ``text/plain`` if its bytes are text.
     Images then become image blocks, TIFFs are split into per-page PNG blocks
     (a file whose type after extension normalization is TIFF is streamed; a
     TIFF found only by its bytes is converted from the downloaded copy),
