@@ -46,6 +46,23 @@ _RATE_LIMIT_DETAIL = (
 _Verdict = tuple[AgentRuntimeErrorCode, UiPathErrorCategory, str, str | None]
 _ResponseSignature = tuple[re.Pattern[str], _Verdict]
 
+# A 402 is the provider's billing refusal: the account that serves the model has
+# no active subscription, plan or credit (e.g. a BYO Mistral model: "You need a
+# subscription to access this API"). Its meaning is in the status, so the body
+# is neither read nor quoted. Retrying does not help: whoever owns the account
+# has to pay for it.
+_PAYMENT_REQUIRED_VERDICT: _Verdict = (
+    AgentRuntimeErrorCode.LLM_PROVIDER_PAYMENT_REQUIRED,
+    UiPathErrorCategory.DEPLOYMENT,
+    "The model provider account requires payment",
+    "The model provider refused the call (HTTP 402 Payment Required): the "
+    "provider account that serves this model needs an active subscription, plan "
+    "or credit. If the model uses your own provider account (bring your own "
+    "model), activate a subscription or add credit with the provider, or use a "
+    "different model, then run the agent again. Otherwise, contact your "
+    "administrator.",
+)
+
 _CONTENT_FILTER_VERDICT: _Verdict = (
     AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST,
     UiPathErrorCategory.USER,
@@ -503,8 +520,9 @@ def _forbidden_verdict(body: object) -> _Verdict:
 def _status_verdict(status_code: int, body: object) -> _Verdict:
     """The verdict this mapping decides for a status, before the gateway's detail.
 
-    Only 400, 403 and 404 are classified beyond the 5xx/other split; 429 keeps
-    that split and gains a canned detail.
+    Only 400, 402, 403 and 404 are classified beyond the 5xx/other split; 429
+    keeps that split and gains a canned detail. A 402 always names its cause, a
+    provider account that requires payment, whatever the body says.
 
     400, 403 and 404 are the statuses whose meaning depends on the body; keeping the
     code, category, title and detail decided in one place stops them drifting
@@ -513,6 +531,9 @@ def _status_verdict(status_code: int, body: object) -> _Verdict:
     ``_NOT_FOUND_SIGNATURES`` for 404 -- and leave the rest unnamed rather than
     guessing.
     """
+    if status_code == 402:
+        return _PAYMENT_REQUIRED_VERDICT
+
     if status_code == 403:
         return _forbidden_verdict(body)
 
