@@ -328,12 +328,17 @@ def create_tools_guardrails_subgraph(
     result: dict[str, RunnableCallable] = {}
     for tool_name, tool_node in tool_nodes.items():
         metadata = _tool_metadata(tool_node)
+        display_name = metadata.get("display_name") if metadata else None
+        # Direct callers can supply aliases without the factory. Never treat a
+        # registered identity as another tool's alias.
+        if display_name and sanitize_tool_name(display_name) in tool_nodes:
+            display_name = None
         subgraph = create_tool_guardrails_subgraph(
             (tool_name, tool_node),
             guardrails,
             input_schema=input_schema,
             tool_type=metadata.get("tool_type") if metadata else None,
-            display_name=metadata.get("display_name") if metadata else None,
+            display_name=display_name,
         )
         result[tool_name] = subgraph
 
@@ -448,19 +453,13 @@ def create_tool_guardrails_subgraph(
         guardrails: Optional sequence of (guardrail, action) tuples.
         input_schema: Optional input schema to include in state.
         tool_type: Optional type of the tool (e.g., "process", "escalation", "mcp").
-        display_name: The tool's own name, where it differs from the node key. A
-            selector naming an MCP tool holds that name sanitized, not the qualified
-            key, and ``guardrails_factory`` accepts it when validating the same
-            selector.
+        display_name: Optional alias for a standalone node with unresolved selectors.
 
     Returns:
         Either the original tool node callable (if no matching guardrails) or a compiled
         LangGraph subgraph that enforces the matching tool guardrails.
     """
     tool_name, _ = tool_node
-    # Tool-scope selectors are sanitized before they reach here
-    # (_sanitize_selector_tool_names), so the display name is normalized the same
-    # way before being matched against them.
     selector_names = {tool_name}
     if display_name:
         selector_names.add(sanitize_tool_name(display_name))

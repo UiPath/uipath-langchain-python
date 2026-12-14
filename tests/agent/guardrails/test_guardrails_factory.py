@@ -1459,7 +1459,13 @@ class TestToolScopeMatchNames:
                 "Search Tool!",
                 {"display_name": "Search Tool!"},
             ),
+            (
+                "mcp-sales_mcp-tool-search",
+                "Search_Tool",
+                {"display_name": "Search Tool!"},
+            ),
             ("2FA_Verify", "2FA Verify", {}),
+            ("_2nd_lookup", "2nd lookup", {"display_name": "2nd lookup"}),
         ],
     )
     def test_all_fields_rule_resolves_a_tool_by_its_display_name(
@@ -1496,9 +1502,15 @@ class TestToolScopeMatchNames:
             }
         )
 
-        [(converted, _)] = build_guardrails_with_actions([guardrail], [tool])
+        legacy = Mock(spec=BaseTool)
+        legacy.name = "2nd_lookup"
+        legacy.metadata = None
+        legacy.args_schema = None
+        [(converted, _)] = build_guardrails_with_actions([guardrail], [legacy, tool])
 
         assert isinstance(converted, DeterministicGuardrail)
+        assert converted.selector is not None
+        assert converted.selector.match_names == [name]
         [rule] = converted.rules
         assert isinstance(rule, WordRule)
         assert isinstance(rule.field_selector, AllFieldsSelector)

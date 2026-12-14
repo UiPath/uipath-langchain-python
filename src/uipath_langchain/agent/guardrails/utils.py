@@ -1,6 +1,6 @@
 import json
 import logging
-from collections.abc import Collection
+from collections.abc import Sequence
 from typing import Any
 
 from langchain_core.messages import (
@@ -10,6 +10,9 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.tools import BaseTool
+from uipath.core.guardrails import GuardrailSelector
+from uipath.platform.guardrails import GuardrailScope
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.guardrails.types import ExecutionStage
@@ -203,40 +206,42 @@ def get_message_content(msg: AnyMessage) -> str:
     return str(getattr(msg, "content", "")) if hasattr(msg, "content") else ""
 
 
-def _tool_selector_candidates(
-    name: str, registered_names: Collection[str]
-) -> list[str]:
-    """Resolve an exact identity or the normalized forms of a display selector."""
-    if name in registered_names:
+def _resolve_tool_selector(name: str, tools: Sequence[BaseTool]) -> list[str]:
+    """Prefer registered identities and literal display labels over sanitized aliases."""
+    registered = {tool.name for tool in tools}
+    if name in registered:
         return [name]
+
+    labels = {
+        tool.name: tool.metadata["display_name"]
+        for tool in tools
+        if isinstance(tool.metadata, dict)
+        and isinstance(tool.metadata.get("display_name"), str)
+    }
+    matches = [key for key, label in labels.items() if label == name]
+    if matches:
+        return matches
+
     model_name = sanitize_tool_name(name)
+    if model_name in registered:
+        return [model_name]
     legacy_name = sanitize_tool_name(name, is_fragment=True)
-    if legacy_name != model_name and legacy_name in registered_names:
-        return [legacy_name, model_name]
-    return [model_name]
+    if legacy_name in registered:
+        return [legacy_name]
+    return [
+        key for key, label in labels.items() if sanitize_tool_name(label) == model_name
+    ] or [model_name]
 
 
-def _sanitize_selector_tool_names(selector, tool_names: Collection[str] = ()):
-    """Sanitize tool names in the selector's match_names for Tool scope guardrails.
-
-    This ensures that the tool names in the selector match the sanitized tool names
-    used in the actual tool nodes.
-
-    Args:
-        selector: The guardrail selector object.
-        tool_names: Registered tool names, including tools that retain the legacy spelling.
-
-    Returns:
-        The selector with sanitized match_names (if applicable).
-    """
-    from uipath.platform.guardrails import GuardrailScope
-
-    # Only sanitize for Tool scope guardrails
+def _sanitize_selector_tool_names(
+    selector: GuardrailSelector, tools: Sequence[BaseTool] = ()
+) -> GuardrailSelector:
+    """Resolve Tool-scope selectors to the identities used for dispatch."""
     if GuardrailScope.TOOL in selector.scopes and selector.match_names is not None:
         selector.match_names = [
-            candidate
+            tool_name
             for name in selector.match_names
-            for candidate in _tool_selector_candidates(name, tool_names)
+            for tool_name in _resolve_tool_selector(name, tools)
         ]
 
     return selector

@@ -38,7 +38,6 @@ from langgraph.types import Command
 
 from uipath_langchain._utils.durable_interrupt import suspends_run
 from uipath_langchain.agent.tools.static_args import ToolWithBoundArguments
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -258,12 +257,7 @@ def build_code_interpreter_middleware(
         ImportError: If the ``code-interpreter`` extra is not installed.
     """
     middleware_cls = _code_interpreter_middleware_cls()
-    excluded = {sanitize_tool_name(name, is_fragment=True) for name in exclude_from_ptc}
-    exposed = [
-        name
-        for name in ptc_tool_names(tools)
-        if sanitize_tool_name(name, is_fragment=True) not in excluded
-    ]
+    exposed = [name for name in ptc_tool_names(tools) if name not in exclude_from_ptc]
     copies: dict[str, BaseTool] = {}
     if ptc_tool_wrapper is not None:
         by_name = {tool.name: tool for tool in tools}

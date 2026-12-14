@@ -43,10 +43,7 @@ from uipath_langchain.agent.guardrails.actions import (
     GuardrailAction,
     LogAction,
 )
-from uipath_langchain.agent.guardrails.utils import (
-    _sanitize_selector_tool_names,
-    _tool_selector_candidates,
-)
+from uipath_langchain.agent.guardrails.utils import _sanitize_selector_tool_names
 
 
 def _has_schema(tool: BaseTool, attribute_name: str) -> bool:
@@ -293,26 +290,6 @@ def _create_boolean_rule_func(
             )
 
 
-def _find_guardrail_tool(match_name: str, tools: list[BaseTool]) -> BaseTool | None:
-    matching_tool = next((tool for tool in tools if tool.name == match_name), None)
-    if matching_tool is not None:
-        return matching_tool
-
-    candidates = _tool_selector_candidates(match_name, {tool.name for tool in tools})
-    return next(
-        (
-            tool
-            for tool in tools
-            if tool.name in candidates
-            or (
-                isinstance(tool.metadata, dict)
-                and tool.metadata.get("display_name") == match_name
-            )
-        ),
-        None,
-    )
-
-
 def _compute_field_sources_for_guardrail(
     guardrail: AgentCustomGuardrail,
     tools: list[BaseTool],
@@ -343,7 +320,7 @@ def _compute_field_sources_for_guardrail(
         and len(guardrail.selector.match_names) > 0
     ):
         match_name = guardrail.selector.match_names[0]
-        matching_tool = _find_guardrail_tool(match_name, tools)
+        matching_tool = next((tool for tool in tools if tool.name == match_name), None)
 
         if matching_tool:
             has_input = _tool_has_input_schema(matching_tool)
@@ -492,22 +469,20 @@ def _convert_agent_custom_guardrail_to_deterministic(
     Returns:
         A DeterministicGuardrail with converted rules and sanitized selector.
     """
+    # Field sources and execution must refer to the same registered tool.
+    if guardrail.selector is not None:
+        _sanitize_selector_tool_names(guardrail.selector, tools)
     converted_rules = [
         _convert_agent_rule_to_deterministic(rule, guardrail, tools)
         for rule in guardrail.rules
     ]
-
-    # Sanitize tool names in selector for Tool scope guardrails
-    sanitized_selector = _sanitize_selector_tool_names(
-        guardrail.selector, {tool.name for tool in tools}
-    )
 
     return DeterministicGuardrail(
         id=guardrail.id,
         name=guardrail.name,
         description=guardrail.description,
         enabled_for_evals=guardrail.enabled_for_evals,
-        selector=sanitized_selector,
+        selector=guardrail.selector,
         guardrail_type="custom",
         rules=converted_rules,
     )
@@ -574,9 +549,8 @@ def build_guardrails_with_actions(
             _require_tool_scope(converted_guardrail)
         else:
             converted_guardrail = guardrail
-            _sanitize_selector_tool_names(
-                converted_guardrail.selector, {tool.name for tool in tools}
-            )
+            if converted_guardrail.selector is not None:
+                _sanitize_selector_tool_names(converted_guardrail.selector, tools)
 
         action = guardrail.action
 

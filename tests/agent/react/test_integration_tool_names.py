@@ -23,6 +23,7 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.connections import Connection
 
+from uipath_langchain.agent.advanced import build_advanced_agent_guardrails
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.guardrails import build_guardrails_with_actions
 from uipath_langchain.agent.react.agent import create_agent
@@ -242,6 +243,7 @@ def test_renamed_connector_collision_is_rejected_at_startup(
     "names,selector,expected",
     [
         (("2nd_lookup", "_2nd_lookup"), "2nd_lookup", {"2nd_lookup"}),
+        (("2nd_lookup", "_2nd_lookup"), "2nd lookup", {"_2nd_lookup"}),
         (("2nd_lookup", "other_lookup"), "2nd lookup", {"2nd_lookup"}),
         (("-lookup_tool", "other_lookup"), "-lookup tool", {"-lookup_tool"}),
     ],
@@ -262,3 +264,41 @@ def test_tool_guardrail_selector_wraps_matching_tools(
     guarded = create_tools_guardrails_subgraph(nodes, guardrails)
 
     assert {name for name in nodes if guarded[name] is not nodes[name]} == expected
+
+
+@pytest.mark.parametrize(
+    "selector,expected",
+    [
+        ("2nd lookup", "_2nd_lookup"),
+        ("_2nd_lookup", "_2nd_lookup"),
+        ("2nd_lookup", "2nd_lookup"),
+        ("mcp-sales_mcp-tool-2nd_lookup", "mcp-sales_mcp-tool-2nd_lookup"),
+    ],
+)
+def test_guardrail_targets_only_the_selected_registered_tool(
+    selector: str,
+    expected: str,
+    resource: AgentIntegrationToolResourceConfig,
+    invoke_activity: AsyncMock,
+) -> None:
+    legacy = StructuredTool.from_function(
+        lambda query: query, name="2nd_lookup", description="Legacy"
+    )
+    mcp = legacy.model_copy(
+        update={
+            "name": "mcp-sales_mcp-tool-2nd_lookup",
+            "metadata": {"display_name": "2nd_lookup", "tool_type": "mcp"},
+        }
+    )
+    connector = create_integration_tool(
+        resource.model_copy(update={"name": "2nd lookup"})
+    )
+    tools: list[BaseTool] = [legacy, mcp, connector]
+    nodes = create_tool_node(tools)
+    guardrails = build_guardrails_with_actions([_lookup_guardrail(selector)], tools)
+    guarded = create_tools_guardrails_subgraph(nodes, guardrails)
+    advanced = build_advanced_agent_guardrails([_lookup_guardrail(selector)], tools)
+
+    assert {name for name in nodes if guarded[name] is not nodes[name]} == {expected}
+    assert advanced.checked_tools == {expected}
+    invoke_activity.assert_not_awaited()

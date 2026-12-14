@@ -27,8 +27,7 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
     _require_tool_scope,
     log_severity_level,
 )
-from uipath_langchain.agent.guardrails.utils import _tool_selector_candidates
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.agent.guardrails.utils import _sanitize_selector_tool_names
 from uipath_langchain.guardrails.escalate_action import EscalateAction
 
 from ._block import AgentJsonBlockAction
@@ -79,10 +78,7 @@ class AdvancedAgentGuardrails(NamedTuple):
     def sandbox_tool(self, tool: BaseTool) -> BaseTool:
         """``tool`` as ``eval`` calls it: a guarded copy when a guardrail checks it,
         else, with any guardrail, a copy that is refused after a Block."""
-        if (
-            tool.name in self.checked_tools
-            or sanitize_tool_name(tool.name, is_fragment=True) in self.checked_tools
-        ):
+        if tool.name in self.checked_tools:
             return guarded_sandbox_tool(tool, self.main)
         if self.sandbox_middleware:
             return latched_sandbox_tool(tool)
@@ -157,12 +153,18 @@ def _convert_guardrail(
     middleware_class: type[AgentJsonGuardrailMiddleware]
     if isinstance(guardrail, AgentBuiltInValidatorGuardrail):
         checked, middleware_class = guardrail, AgentJsonGuardrailMiddleware
+        selector = (
+            _sanitize_selector_tool_names(guardrail.selector.model_copy(), tools)
+            if guardrail.selector
+            else None
+        )
     elif isinstance(guardrail, AgentCustomGuardrail):
         checked = _convert_agent_custom_guardrail_to_deterministic(
             guardrail, list(tools)
         )
         _require_tool_scope(checked)
         middleware_class = AgentJsonCustomGuardrailMiddleware
+        selector = checked.selector
     else:
         logger.warning("Guardrail has an unknown type; skipped.")
         return None
@@ -171,9 +173,9 @@ def _convert_guardrail(
     if action is None:
         return None
 
-    scopes = list(checked.selector.scopes) if checked.selector else []
+    scopes = list(selector.scopes) if selector else []
     hook_name = f"{_node_safe(guardrail.name)}_{index}"
-    tool_names = _tool_names(checked, tools)
+    tool_names = selector.match_names if selector else None
 
     def hooks(on: list[GuardrailScope]) -> list[Middleware]:
         if not on:
@@ -229,32 +231,6 @@ def _reads_agent_input(guardrail: AgentGuardrail) -> bool:
     return isinstance(action, AgentGuardrailEscalateAction) and isinstance(
         action.recipient, (ArgumentEmailRecipient, ArgumentGroupNameRecipient)
     )
-
-
-def _tool_names(
-    guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
-    tools: Sequence[BaseTool],
-) -> list[str] | None:
-    """The selector's tool names, with MCP display names mapped to the tools' names."""
-    names = guardrail.selector.match_names if guardrail.selector else None
-    if names is None:
-        return None
-    registered = {tool.name for tool in tools}
-    aliases = {
-        candidate
-        for name in names
-        if name not in registered
-        for candidate in _tool_selector_candidates(name, registered)
-    }
-    wanted = (set(names) & registered) | aliases
-    by_display_name = {
-        tool.name
-        for tool in tools
-        if isinstance(tool.metadata, dict)
-        and isinstance(tool.metadata.get("display_name"), str)
-        and sanitize_tool_name(tool.metadata["display_name"]) in aliases
-    }
-    return sorted(wanted | by_display_name)
 
 
 def _node_safe(name: str) -> str:

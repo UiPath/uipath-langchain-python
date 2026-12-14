@@ -26,7 +26,6 @@ from uipath_langchain.agent.messages.guardrail_payloads import ForkTask, Payload
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     _VALIDATOR_ALLOWED_STAGES,
 )
-from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
     _get_tool_message_content,
@@ -70,9 +69,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
                 selector.match_names if selector else None
             )
         else:
-            self._tool_names = [
-                sanitize_tool_name(name, is_fragment=True) for name in tool_names
-            ]
+            self._tool_names = list(tool_names)
         if GuardrailScope.TOOL in self.scopes and not self._tool_names:
             logger.warning(
                 "Guardrail '%s' has Tool scope but names no tool; skipping that scope.",
@@ -84,6 +81,9 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
     def __iter__(self) -> Iterator[AgentMiddleware[Any, Any]]:
         """Iterate over the hooks, so the instance can be unpacked into a list."""
         return iter(self._middleware_instances)
+
+    def _checks_tool(self, tool_name: str) -> bool:
+        return self._tool_names is not None and tool_name in self._tool_names
 
     def _attachments_for(
         self,

@@ -45,8 +45,7 @@ class TestSanitizeSelectorToolNames:
 
         result = _sanitize_selector_tool_names(selector)
 
-        assert len(result.match_names[0]) == 64
-        assert result.match_names[0] == "a" * 64
+        assert result.match_names == ["a" * 64]
 
     def test_does_not_sanitize_when_tool_scope_not_present(self) -> None:
         """Tool names are not sanitized when TOOL scope is not in the scopes list."""
