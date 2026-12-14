@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import uipath.platform as _uipath_platform
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.constants import TAG_HIDDEN, TAG_NOSTREAM
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.core.feature_flags import FeatureFlags
 
@@ -453,6 +454,18 @@ async def test_call_collapses_terminal_tool_messages(monkeypatch):
 async def test_call_returns_ai_message_content(monkeypatch):
     handler = _handler_with_state(monkeypatch, [AIMessage(content="the answer")])
     assert await handler("q") == "the answer"
+
+
+async def test_call_hides_inner_graph_from_the_chat(monkeypatch):
+    """The inner execute_sql calls must not stream as the agent's (PC-5248)."""
+    handler = _handler_with_state(monkeypatch, [AIMessage(content="the answer")])
+    await handler("q")
+
+    graph = await handler._ensure_graph()
+    assert graph.ainvoke.await_args.kwargs["config"]["tags"] == [
+        TAG_NOSTREAM,
+        TAG_HIDDEN,
+    ]
 
 
 async def test_call_fallback_when_no_answer(monkeypatch):

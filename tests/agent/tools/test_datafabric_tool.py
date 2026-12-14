@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.constants import TAG_HIDDEN, TAG_NOSTREAM
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.core.feature_flags import FeatureFlags
 from uipath.platform.entities import DataFabricEntityItem
@@ -23,8 +24,10 @@ from uipath_langchain.agent.tools.datafabric_tool.datafabric_tool import (
 class _FakeCompiledGraph:
     def __init__(self, result_state):
         self._result_state = result_state
+        self.configs: list[Any] = []
 
-    async def ainvoke(self, _state):
+    async def ainvoke(self, _state, config=None):
+        self.configs.append(config)
         return self._result_state
 
 
@@ -159,6 +162,22 @@ async def test_datafabric_handler_returns_single_terminal_tool_message():
     result = await handler("count rows")
 
     assert result == "{'records': [1], 'total_count': 1}"
+
+
+@pytest.mark.asyncio
+async def test_datafabric_handler_hides_inner_graph_from_the_chat():
+    """The inner execute_sql calls must not stream as the agent's (PC-5248)."""
+    handler = DataFabricTextQueryHandler(
+        entity_set=[],
+        llm=MagicMock(),
+    )
+    compiled = _FakeCompiledGraph({"messages": [AIMessage(content="3 rows")]})
+    handler._compiled = compiled  # type: ignore[assignment]
+
+    await handler("count rows")
+
+    (config,) = compiled.configs
+    assert config["tags"] == [TAG_NOSTREAM, TAG_HIDDEN]
 
 
 @pytest.mark.asyncio
