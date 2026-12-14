@@ -745,6 +745,186 @@ class TestApplyStaticArgs:
         }
         assert result == expected
 
+    def test_apply_static_args_decodes_json_encoded_object_parent(self):
+        """A parent object the model sent as a JSON string is decoded, then patched."""
+        static_args = {"$['message']['from']": "agent@example.com"}
+        kwargs = {
+            "message": '{"subject": "Hi", "from": "someone@example.com"}',
+            "saveToSentItems": True,
+        }
+
+        result = apply_static_args(static_args, kwargs)
+
+        assert result == {
+            "message": {"subject": "Hi", "from": "agent@example.com"},
+            "saveToSentItems": True,
+        }
+
+    def test_apply_static_args_decodes_nested_json_encoded_parents(self):
+        """JSON strings at several levels of the path are all decoded."""
+        static_args = {"$['message']['body']['contentType']": "html"}
+        kwargs = {"message": '{"body": "{\\"content\\": \\"Hello\\"}"}'}
+
+        result = apply_static_args(static_args, kwargs)
+
+        assert result == {
+            "message": {"body": {"content": "Hello", "contentType": "html"}}
+        }
+
+    def test_apply_static_args_decodes_json_encoded_array_parent(self):
+        """An array the model sent as a JSON string is decoded before [*] paths."""
+        static_args = {"users[*].profile.verified": True}
+        kwargs = {"users": '[{"id": 1, "profile": {"verified": false}}]'}
+
+        result = apply_static_args(static_args, kwargs)
+
+        assert result == {"users": [{"id": 1, "profile": {"verified": True}}]}
+
+    def test_apply_static_args_leaves_json_string_leaf_unchanged(self):
+        """Only ancestors of a static path are decoded, never other arguments."""
+        static_args = {"$['config']['mode']": "fast"}
+        kwargs = {"config": {"mode": "slow"}, "payload": '{"a": 1}'}
+
+        result = apply_static_args(static_args, kwargs)
+
+        assert result == {"config": {"mode": "fast"}, "payload": '{"a": 1}'}
+
+    @pytest.mark.parametrize(
+        ("message", "type_name"),
+        [
+            ("Hello, please send this", "str"),
+            ('"a JSON string, not an object"', "str"),
+            (42, "int"),
+        ],
+    )
+    def test_apply_static_args_non_object_parent_raises_typed_error(
+        self, message: Any, type_name: str
+    ):
+        """A parent that is not an object raises INVALID_INPUT_ARGUMENT, not TypeError."""
+        static_args = {"$['message']['from']": "agent@example.com"}
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            apply_static_args(static_args, {"message": message}, tool_name="Send_Email")
+
+        error = exc_info.value.error_info
+        assert error.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT
+        )
+        assert error.category == UiPathErrorCategory.USER
+        assert "Send_Email" in error.title
+        assert "$['message']['from']" in error.detail
+        assert f"'message' as {type_name}" in error.detail
+        assert isinstance(exc_info.value.__cause__, TypeError)
+
+    def test_apply_static_args_array_parent_of_field_raises_typed_error(self):
+        """A field path into an array raises INVALID_INPUT_ARGUMENT, not TypeError."""
+        static_args = {"$['message']['from']": "agent@example.com"}
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            apply_static_args(static_args, {"message": '["a", "b"]'})
+
+        error = exc_info.value.error_info
+        assert error.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT
+        )
+        assert error.category == UiPathErrorCategory.USER
+
+    def test_apply_static_args_to_missing_array_sets_static_value(self):
+        """A [*] path whose array the model left out gets a single static value."""
+        static_args = {"$['files'][*]": {"id": "uuid-123"}}
+
+        result = apply_static_args(static_args, {"name": "report"})
+
+        assert result == {"name": "report", "files": [{"id": "uuid-123"}]}
+
+    def test_apply_static_args_to_null_array_sets_static_value(self):
+        """A [*] path whose array the model sent as null gets a single static value."""
+        static_args = {"$['files'][*]": {"id": "uuid-123"}}
+
+        result = apply_static_args(static_args, {"files": None})
+
+        assert result == {"files": [{"id": "uuid-123"}]}
+
+    def test_apply_static_args_to_json_encoded_array_replaces_elements(self):
+        """A [*] path whose array the model sent as a JSON string is decoded first."""
+        static_args = {"$['files'][*]": {"id": "uuid-123"}}
+
+        result = apply_static_args(static_args, {"files": '[{"id": "a"}]'})
+
+        assert result == {"files": [{"id": "uuid-123"}]}
+
+    def test_apply_static_args_to_text_array_raises_typed_error(self):
+        """A [*] path whose array the model sent as plain text raises a typed error."""
+        static_args = {"$['files'][*]": {"id": "uuid-123"}}
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            apply_static_args(static_args, {"files": "report.pdf"})
+
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT
+        )
+
+
+class SendEmailMessage(BaseModel):
+    subject: str
+    sender: str = Field(alias="from")
+
+
+class SendEmailInput(BaseModel):
+    message: SendEmailMessage
+
+
+class TestStaticArgsInStringToolArguments:
+    """A model's tool call that sends an object argument as a string (PC-5455)."""
+
+    def _resolution(self) -> tuple[StaticArgsResolution, Any]:
+        tool = _create_tool(
+            "Send_Email",
+            {
+                "$['message']['from']": AgentToolStaticArgumentProperties(
+                    is_sensitive=False, value="agent@example.com"
+                ),
+            },
+            args_schema=SendEmailInput,
+        )
+        resolution = StaticArgsResolution({})
+        resolution.pin([tool])
+        return resolution, tool
+
+    def test_apply_to_response_decodes_json_encoded_object(self):
+        resolution, _ = self._resolution()
+        call = _make_tool_call(
+            "Send_Email", {"message": '{"subject": "Hi", "from": "x@example.com"}'}
+        )
+
+        resolution.apply_to_response([call])
+
+        assert call["args"] == {
+            "message": {"subject": "Hi", "from": "agent@example.com"}
+        }
+
+    def test_apply_to_response_plain_text_raises_typed_error_naming_tool(self):
+        resolution, _ = self._resolution()
+        call = _make_tool_call("Send_Email", {"message": "Hi there"})
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            resolution.apply_to_response([call])
+
+        error = exc_info.value.error_info
+        assert error.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT
+        )
+        assert error.category == UiPathErrorCategory.USER
+        assert error.title == "Invalid input for tool 'Send_Email'"
+
+    async def test_bound_tool_runs_with_decoded_object(self):
+        resolution, tool = self._resolution()
+        [bound] = resolution.bind([tool])
+
+        result = await bound.arun({"message": '{"subject": "Hi", "from": "x"}'})
+
+        assert result == "ok"
+
 
 class TestResolveStaticArgs:
     """Test cases for resolve_static_args function."""

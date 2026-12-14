@@ -1,6 +1,7 @@
 """Handles static arguments for tool calls."""
 
 import copy
+import json
 import logging
 import re
 from typing import (
@@ -14,6 +15,7 @@ from typing import (
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
 from jsonpath_ng.exceptions import JsonPathParserError  # type: ignore[import-untyped]
+from jsonpath_ng.jsonpath import Child, JSONPath  # type: ignore[import-untyped]
 from langchain_core.messages import ToolCall
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.tools.base import ArgsSchema
@@ -328,37 +330,120 @@ def resolve_static_args(
     }
 
 
+def _ancestor_paths(expr: JSONPath) -> list[JSONPath]:
+    """The expressions selecting each ancestor of ``expr``'s target, outermost first."""
+    ancestors: list[JSONPath] = []
+    node = expr
+    while isinstance(node, Child):
+        node = node.left
+        ancestors.append(node)
+    return ancestors[::-1]
+
+
+def _decode_json_encoded_ancestors(expr: JSONPath, args: dict[str, Any]) -> None:
+    """Decodes, in place, ancestors of ``expr``'s target that the model sent as JSON text.
+
+    A static argument at a nested path sits inside an object or array of the
+    tool's schema. Models sometimes send that object as a JSON-encoded string
+    instead, which no write into it can handle. Such a string is replaced by the
+    object or array it encodes; any other value is left for the write to reject.
+    """
+    for ancestor in _ancestor_paths(expr):
+        for match in ancestor.find(args):
+            if not isinstance(match.value, str):
+                continue
+            try:
+                decoded = json.loads(match.value)
+            except ValueError:
+                continue
+            if isinstance(decoded, (dict, list)):
+                match.full_path.update(args, decoded)
+
+
+def _non_container_ancestor(
+    expr: JSONPath, args: dict[str, Any]
+) -> tuple[str, str] | None:
+    """The path and type of the first ancestor of ``expr``'s target that is not an object or array."""
+    for ancestor in _ancestor_paths(expr):
+        for match in ancestor.find(args):
+            if match.value is not None and not isinstance(match.value, (dict, list)):
+                return str(match.full_path), type(match.value).__name__
+    return None
+
+
+def _static_arg_write_error(
+    json_path: str,
+    expr: JSONPath,
+    args: dict[str, Any],
+    tool_name: str | None,
+    error: Exception,
+) -> AgentRuntimeError:
+    tool_ref = f" '{tool_name}'" if tool_name else ""
+    ancestor = _non_container_ancestor(expr, args)
+    if ancestor is not None:
+        path, type_name = ancestor
+        found = f"the tool call has '{path}' as {type_name}, not as an object or array"
+    else:
+        found = f"the generated arguments do not have the expected shape ({error})"
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.INVALID_INPUT_ARGUMENT,
+        title=f"Invalid input for tool{tool_ref}",
+        detail=(
+            f"The configured argument '{json_path}' of tool{tool_ref} could not be "
+            f"set: {found}. Revise the agent prompt or tool configuration so the "
+            "generated arguments match the tool input schema."
+        ),
+        category=UiPathErrorCategory.USER,
+    )
+
+
 def apply_static_args(
     static_args: dict[str, Any],
     kwargs: dict[str, Any],
+    *,
+    tool_name: str | None = None,
 ) -> dict[str, Any]:
     """Applies static arguments to the given input arguments.
+
+    An object or array on the way to a static argument's path that the model
+    sent as a JSON-encoded string is decoded first, so the value can be set in it.
 
     Args:
         static_args: Dictionary of static arguments {json_path: value} to apply.
         kwargs: Original input arguments to the tool.
+        tool_name: The tool the arguments are for, named in errors.
 
     Returns:
         Merged input arguments with static arguments applied.
+
+    Raises:
+        AgentRuntimeError: INVALID_INPUT_ARGUMENT when a value on the way to a
+            static argument's path is neither an object nor an array, so the
+            static argument cannot be set in it.
     """
 
     sanitized_args = sanitize_dict_for_serialization(kwargs)
     for json_path, value in static_args.items():
         expr = parse(json_path)
+        _decode_json_encoded_ancestors(expr, sanitized_args)
 
-        if json_path.endswith("[*]"):
-            # This targets the array itself
-            array_json_path = json_path[:-3]
-            array_expr = parse(array_json_path)
-            actual_array = array_expr.find(sanitized_args)
-            actual_value = actual_array[0].value
-            if isinstance(actual_value, list) and len(actual_value) == 0:
-                # The array is empty. Updating it with jsonpath will leave it empty.
-                # We instead replace the empty array with a single static value
-                array_expr.update_or_create(sanitized_args, [value])
-                continue
+        try:
+            if json_path.endswith("[*]"):
+                # This targets the array itself
+                array_expr = parse(json_path[:-3])
+                actual_array = array_expr.find(sanitized_args)
+                actual_value = actual_array[0].value if actual_array else None
+                if actual_value is None or actual_value == []:
+                    # The array is missing or empty. Updating it with jsonpath would
+                    # leave it so. We instead set it to a single static value.
+                    array_expr.update_or_create(sanitized_args, [value])
+                    continue
 
-        expr.update_or_create(sanitized_args, value)
+            expr.update_or_create(sanitized_args, value)
+        except (TypeError, AttributeError) as e:
+            raise _static_arg_write_error(
+                json_path, expr, sanitized_args, tool_name, e
+            ) from e
 
     return sanitized_args
 
@@ -392,7 +477,7 @@ class ToolWithBoundArguments(BaseTool):
                 ),
                 category=UiPathErrorCategory.USER,
             )
-        return apply_static_args(self.bound_values, tool_input)
+        return apply_static_args(self.bound_values, tool_input, tool_name=self.name)
 
     def run(self, tool_input: str | dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         return self.original.run(self._with_bound_values(tool_input), *args, **kwargs)
@@ -497,7 +582,9 @@ class StaticArgsResolution:
         for tool_call in tool_calls:
             static_values = self._sanitized_static_values.get(tool_call["name"])
             if static_values:
-                tool_call["args"] = apply_static_args(static_values, tool_call["args"])
+                tool_call["args"] = apply_static_args(
+                    static_values, tool_call["args"], tool_name=tool_call["name"]
+                )
 
 
 class StaticArgsHandler:
