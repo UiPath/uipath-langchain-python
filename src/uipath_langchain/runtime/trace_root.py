@@ -8,8 +8,10 @@ A resumed pass's own root ``LangGraph`` span is hidden, and its children are
 started under the first pass's root, so the job shows one ``LangGraph`` with a
 child per pass. A pass that fails shows its own root, with the error.
 
-A run inside a recording span, such as an eval's execution span, already has a
-root: it is left as it is.
+A run inside an eval's execution span is left as it is: that span is its root,
+and the evaluators group spans by the ``execution.id`` it carries. Another host
+span, such as governance's ``uipath.governance.run``, opens before the run and
+stays a root of its own pass, while the run's spans join the first pass's root.
 """
 
 import threading
@@ -76,8 +78,10 @@ def _from_openinference(span: ReadableSpan) -> bool:
 
 
 def _enclosed() -> bool:
-    """The run is inside a span of its host, which is its root."""
-    return trace.get_current_span().is_recording()
+    """The run is inside an eval's execution span, which is its root."""
+    span = trace.get_current_span()
+    attributes = getattr(span, "attributes", None) or {}
+    return span.is_recording() and bool(attributes.get("execution.id"))
 
 
 class RunRootSpan:

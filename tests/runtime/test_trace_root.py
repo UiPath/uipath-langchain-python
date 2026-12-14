@@ -1,7 +1,7 @@
 """A suspended job's resumed passes and task spans nest under its first pass's root."""
 
 from collections.abc import Collection, Iterator
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, TypedDict
 from uuid import UUID, uuid4
@@ -146,11 +146,13 @@ async def _run_pass(
     stream: bool = False,
     graph: StateGraph[Any] | None = None,
     execution_id: str | None = None,
+    governed: bool = False,
     checkpoint_read_fails: bool = False,
 ) -> UiPathRuntimeResult:
     """One process of the job: a fresh runtime over the job's state file.
 
     With an execution id, the pass runs inside a recording span carrying it, as in an eval.
+    A governed pass runs inside a governance span, with a rule span before and after it.
     A failing checkpoint read fails the graph run before its first node starts.
     """
     async with AsyncSqliteSaver.from_conn_string(str(db)) as memory:
@@ -178,26 +180,42 @@ async def _run_pass(
             ),
             runtime_id="job",
         )
-        execution = (
-            provider.get_tracer(__name__).start_as_current_span(
+        host = provider.get_tracer(__name__)
+        execution: AbstractContextManager[Any]
+        if execution_id:
+            execution = host.start_as_current_span(
                 "root", attributes={"execution.id": execution_id}
             )
-            if execution_id
-            else nullcontext()
-        )
+        elif governed:
+            execution = host.start_as_current_span("uipath.governance.run")
+        else:
+            execution = nullcontext()
         with execution:
-            if not stream:
-                return await runtime.execute(
-                    None if resume else {}, UiPathExecuteOptions(resume=resume)
-                )
-            result = None
-            async for event in runtime.stream(
-                None if resume else {}, UiPathStreamOptions(resume=resume)
-            ):
-                if isinstance(event, UiPathRuntimeResult):
-                    result = event
-            assert result is not None
+            if governed:
+                with host.start_as_current_span("rule.before_agent"):
+                    pass
+            result = await _run(runtime, resume=resume, stream=stream)
+            if governed:
+                with host.start_as_current_span("rule.after_agent"):
+                    pass
             return result
+
+
+async def _run(
+    runtime: UiPathResumableRuntime, *, resume: bool, stream: bool
+) -> UiPathRuntimeResult:
+    if not stream:
+        return await runtime.execute(
+            None if resume else {}, UiPathExecuteOptions(resume=resume)
+        )
+    result = None
+    async for event in runtime.stream(
+        None if resume else {}, UiPathStreamOptions(resume=resume)
+    ):
+        if isinstance(event, UiPathRuntimeResult):
+            result = event
+    assert result is not None
+    return result
 
 
 def _parent_id(span: ReadableSpan) -> int | None:
@@ -371,6 +389,47 @@ async def test_an_eval_keeps_its_execution_id_on_every_pass(
         if (span.attributes or {}).get("execution.id") != "e1"
     ]
     assert without_id == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_governed_job_runs_under_the_first_root_with_a_governance_root_per_pass(
+    tmp_path: Path, provider: TracerProvider, stream: bool
+) -> None:
+    db = tmp_path / "state.db"
+
+    await _run_pass(
+        db, provider, resume=False, approved=(), stream=stream, governed=True
+    )
+    await _run_pass(
+        db, provider, resume=True, approved=_BOTH, stream=stream, governed=True
+    )
+
+    spans = _spans(provider)
+    ids = {span.context.span_id for span in spans}
+    assert all(span.parent is None or span.parent.span_id in ids for span in spans)
+    graphs = [span for span in spans if span.name == "LangGraph"]
+    assert len(graphs) == 1
+    under_graph = sorted(
+        span.name for span in spans if _parent_id(span) == graphs[0].context.span_id
+    )
+    assert under_graph == [
+        "ask",
+        "ask",
+        "finish",
+        "tasks_create",
+        "tasks_retrieve",
+        "tasks_retrieve",
+    ]
+    roots = [span for span in spans if span.parent is None]
+    assert [span.name for span in roots] == ["uipath.governance.run"] * 2
+    under_roots = [
+        sorted(span.name for span in spans if _parent_id(span) == root.context.span_id)
+        for root in roots
+    ]
+    assert under_roots == [
+        ["LangGraph", "rule.after_agent", "rule.before_agent"],
+        ["rule.after_agent", "rule.before_agent"],
+    ]
 
 
 @pytest.mark.parametrize(
