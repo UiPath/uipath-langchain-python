@@ -6,7 +6,10 @@ Each pass of a job runs in its own process. Without this, the first pass's root
 
 A resumed pass's own root ``LangGraph`` span is hidden, and its children are
 started under the first pass's root, so the job shows one ``LangGraph`` with a
-child per pass.
+child per pass. A pass that fails shows its own root, with the error.
+
+A run inside a recording span, such as an eval's execution span, already has a
+root: it is left as it is.
 """
 
 import threading
@@ -17,6 +20,7 @@ from typing import Any
 from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
+from langgraph.errors import GraphBubbleUp
 from openinference.instrumentation.langchain import LangChainInstrumentor
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
@@ -24,6 +28,8 @@ from opentelemetry.trace import (
     NonRecordingSpan,
     Span,
     SpanContext,
+    Status,
+    StatusCode,
     TraceFlags,
     TraceState,
 )
@@ -69,6 +75,11 @@ def _from_openinference(span: ReadableSpan) -> bool:
     return "openinference" in (getattr(scope, "name", "") or "")
 
 
+def _enclosed() -> bool:
+    """The run is inside a span of its host, which is its root."""
+    return trace.get_current_span().is_recording()
+
+
 class RunRootSpan:
     """The root span of a job's first pass, kept across its resumes."""
 
@@ -95,7 +106,10 @@ class RunRootSpan:
 
     def begin_pass(self, resumed: bool) -> None:
         self._resuming = (
-            resumed and self._context is not None and _openinference_spans() is not None
+            resumed
+            and self._context is not None
+            and not _enclosed()
+            and _openinference_spans() is not None
         )
 
     def end_pass(self) -> None:
@@ -110,13 +124,26 @@ class RunRootSpan:
         self._hidden_spans.append(span)
         self._resuming = False
 
+    def fail(self, error: BaseException) -> None:
+        """Show the failed pass's root span, with the error."""
+        for span in self._hidden_spans:
+            span.record_exception(error)
+            span.set_status(
+                Status(StatusCode.ERROR, f"{type(error).__name__}: {error}")
+            )
+            self._hidden_ids.discard(span.get_span_context().span_id)
+
     def is_exported(self, span: ReadableSpan) -> bool:
         """False for a resumed pass's root span.
 
         The exporters ask when a span starts, before the callback hides it: the
         first LangGraph span a resumed pass starts under the root is its root.
+        A span started under a hidden root shows that root rather than orphaning
+        the span.
         """
         span_id = span.context.span_id if span.context else None
+        if span.parent is not None and span.parent.span_id in self._hidden_ids:
+            self._hidden_ids.discard(span.parent.span_id)
         if span_id in self._hidden_ids:
             return False
         if (
@@ -185,7 +212,7 @@ class RunRootSpan:
     @contextmanager
     def current(self) -> Iterator[None]:
         """Make the root the current span, so spans started here nest under it."""
-        if self._context is None:
+        if self._context is None or _enclosed():
             yield
             return
         with trace.use_span(NonRecordingSpan(self._context), end_on_exit=False):
@@ -239,6 +266,12 @@ class RunRootSpanCallback(BaseCallbackHandler):
             self._try_capture()
         elif self._root.resuming:
             self._stand_in_for_root_run()
+
+    def on_chain_error(
+        self, error: BaseException, *, run_id: UUID, **kwargs: Any
+    ) -> None:
+        if run_id == self._root_run_id and not isinstance(error, GraphBubbleUp):
+            self._root.fail(error)
 
 
 class UiPathRunRootRuntime:
