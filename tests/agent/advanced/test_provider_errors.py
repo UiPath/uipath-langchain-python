@@ -9,7 +9,11 @@ import httpx
 import openai
 import pytest
 from langchain.agents.middleware import ModelRequest, ModelResponse
-from langchain.agents.structured_output import OutputToolBinding, ToolStrategy
+from langchain.agents.structured_output import (
+    AutoStrategy,
+    OutputToolBinding,
+    ToolStrategy,
+)
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -216,10 +220,13 @@ def _nested_schema(depth: int) -> dict[str, Any]:
     return schema
 
 
+@pytest.mark.parametrize("strategy", [ToolStrategy, AutoStrategy])
 @pytest.mark.parametrize("unforced", [False, True])
 @pytest.mark.parametrize("include_record", [False, True])
 async def test_gemini_400_includes_bound_output_tools(
-    unforced: bool, include_record: bool
+    unforced: bool,
+    include_record: bool,
+    strategy: type[ToolStrategy[Any]] | type[AutoStrategy[Any]],
 ) -> None:
     model = UiPathChatGoogleGenerativeAI.model_construct(
         model="gemini-2.5-pro",
@@ -235,7 +242,7 @@ async def test_gemini_400_includes_bound_output_tools(
     graph = create_advanced_agent(
         model=model,
         tools=[record] if include_record else [],
-        response_format=ToolStrategy({"title": "end_execution", **_nested_schema(6)}),
+        response_format=strategy({"title": "end_execution", **_nested_schema(6)}),
         unforced_tool_choice=unforced,
         map_provider_errors=True,
     )
@@ -266,19 +273,69 @@ async def test_gemini_400_includes_bound_output_tools(
         assert "'end_execution' is nested 6 levels deep" in detail
 
 
+async def test_auto_strategy_native_output_is_not_a_gemini_tool() -> None:
+    model = UiPathChatGoogleGenerativeAI.model_construct(
+        model="gemini-3.1-pro-preview",
+        model_name="gemini-3.1-pro-preview",
+        profile={"structured_output": True},
+        client_settings=Mock(),
+    )
+    graph = create_advanced_agent(
+        model=model,
+        response_format=AutoStrategy({"title": "end_execution", **_nested_schema(6)}),
+        map_provider_errors=True,
+    )
+    with (
+        patch.object(
+            type(model),
+            "ainvoke",
+            side_effect=UiPathAPIError.from_response(_http_400()),
+        ) as invoke,
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        await graph.ainvoke({"messages": [{"role": "user", "content": "go"}]})
+
+    invoke.assert_awaited_once()
+    kwargs = invoke.call_args.kwargs
+    assert "response_format" in kwargs
+    assert all(t["function"]["name"] != "end_execution" for t in kwargs["tools"])
+    assert "Review the agent's model settings" in error.value.error_info.detail
+
+
+def test_auto_strategy_does_not_invent_a_tool_name_for_untitled_output() -> None:
+    request = ModelRequest(
+        model=ChatGoogleGenerativeAI.model_construct(model="gemini-2.5-pro"),
+        messages=[],
+        tools=[
+            StructuredTool(
+                name="Insert_Record",
+                description="Insert a record.",
+                args_schema=_nested_schema(9),
+            )
+        ],
+        response_format=AutoStrategy(_nested_schema(6)),
+    )
+    middleware = _ProviderErrorMiddleware()
+    handler = Mock(side_effect=UiPathAPIError.from_response(_http_400()))
+    with pytest.raises(AgentRuntimeError) as error:
+        middleware.wrap_model_call(request, handler)
+    assert "'Insert_Record' is nested 9 levels deep" in error.value.error_info.detail
+    assert "response_format_" not in error.value.error_info.detail
+
+
 def test_specific_gemini_400_does_not_rebuild_output_tools() -> None:
     request = ModelRequest(
         model=ChatGoogleGenerativeAI.model_construct(model="gemini-2.5-pro"),
         messages=[],
         response_format=ToolStrategy(OUTPUT_SCHEMA),
     )
+    middleware = _ProviderErrorMiddleware()
+    handler = Mock(side_effect=_guardrail_block())
     with (
         patch.object(OutputToolBinding, "from_schema_spec") as bind,
         pytest.raises(AgentRuntimeError) as error,
     ):
-        _ProviderErrorMiddleware().wrap_model_call(
-            request, Mock(side_effect=_guardrail_block())
-        )
+        middleware.wrap_model_call(request, handler)
 
     bind.assert_not_called()
     assert error.value.error_info.code.endswith(
@@ -301,16 +358,17 @@ async def test_gemini_400_names_the_offered_tool(sync: bool) -> None:
     )
     middleware = _ProviderErrorMiddleware()
     response = _http_400()
-    with pytest.raises(AgentRuntimeError) as error:
-        if sync:
-            middleware.wrap_model_call(
-                request, Mock(side_effect=UiPathAPIError.from_response(response))
-            )
-        else:
-            raw = httpx.HTTPStatusError(
-                "Bad Request", request=response.request, response=response
-            )
-            await middleware.awrap_model_call(request, AsyncMock(side_effect=raw))
+    if sync:
+        handler = Mock(side_effect=UiPathAPIError.from_response(response))
+        with pytest.raises(AgentRuntimeError) as error:
+            middleware.wrap_model_call(request, handler)
+    else:
+        raw = httpx.HTTPStatusError(
+            "Bad Request", request=response.request, response=response
+        )
+        async_handler = AsyncMock(side_effect=raw)
+        with pytest.raises(AgentRuntimeError) as error:
+            await middleware.awrap_model_call(request, async_handler)
 
     assert "'Insert_Record' is nested 9 levels deep" in error.value.error_info.detail
     assert "u0060" not in error.value.error_info.detail

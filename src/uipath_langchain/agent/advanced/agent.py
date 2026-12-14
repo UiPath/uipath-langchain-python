@@ -33,6 +33,7 @@ from langchain.agents.middleware import (
 )
 from langchain.agents.middleware.types import ExtendedModelResponse, PrivateStateAttr
 from langchain.agents.structured_output import (
+    AutoStrategy,
     OutputToolBinding,
     ResponseFormat,
     StructuredOutputValidationError,
@@ -107,7 +108,7 @@ from .job_attachments_middleware import (
     dump_attachments,
 )
 from .static_args import binds_agent_input, check_static_args_order
-from .tool_choice import ToolChoiceMiddleware
+from .tool_choice import ToolChoiceMiddleware, _auto_strategy_uses_a_tool
 from .types import (
     AdvancedAgentGraphState,
     ConversationalAdvancedAgentGraphState,
@@ -661,12 +662,26 @@ class _ProviderErrorMiddleware(AgentMiddleware[AgentState[Any], Any]):
     ) -> Iterator[BaseTool | dict[str, Any]]:
         """Rebuild the active output tools only when a generic 400 needs a hint."""
         strategy = request.response_format
+        if isinstance(strategy, AutoStrategy) and _auto_strategy_uses_a_tool(request):
+            try:
+                strategy = ToolStrategy(schema=strategy.schema)
+            except Exception:
+                # A failed reconstruction must leave the original tools available.
+                yield from request.tools
+                return
         if not isinstance(strategy, ToolStrategy):
             yield from request.tools
             return
 
         outputs: dict[str, BaseTool] = {}
         for spec in strategy.schema_specs:
+            # Reconstructing an untitled JSON schema generates a new random name.
+            if (
+                isinstance(request.response_format, AutoStrategy)
+                and isinstance(spec.schema, dict)
+                and "title" not in spec.schema
+            ):
+                continue
             try:
                 outputs[spec.name] = OutputToolBinding.from_schema_spec(spec).tool
             except Exception:

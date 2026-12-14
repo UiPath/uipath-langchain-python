@@ -603,7 +603,8 @@ class TestLLMNodeProviderErrorHandling:
         assert kwargs["tool_config"] == {"function_calling_config": {"mode": mode}}
         assert kwargs["tools"] == [expected]
         formatted = model._format_tools(kwargs["tools"])
-        assert formatted and formatted[0].function_declarations
+        assert formatted
+        assert formatted[0].function_declarations
         declaration = formatted[0].function_declarations[0]
         assert declaration.name == "Insert_Record"
         assert declaration.parameters_json_schema == expected["function"]["parameters"]
@@ -638,8 +639,9 @@ class TestLLMNodeProviderErrorHandling:
             await node(self.state)
 
         convert.assert_not_called()
+        original_node = self._node_raising(unsupported)
         with pytest.raises(AgentRuntimeError) as original:
-            await self._node_raising(unsupported)(self.state)
+            await original_node(self.state)
         assert error.value.error_info == original.value.error_info
 
     @pytest.mark.parametrize("depth", [4, 5])
