@@ -9,6 +9,15 @@ Orchestrator Timer trigger, holding no robot slot until it fires. When the
 message continues a task or a conversation, a poll that still shows the previous
 turn is not taken as the reply (see ``_TurnCheck``).
 
+The timer alone means a task that ends a minute into a thirty-minute wait is
+read twenty-nine minutes late. With ``EnableA2aTaskWatch`` on, the poll that
+suspends also asks AgentHub to watch the task (see ``_WatchAsk``): the job then
+suspends on an API trigger as well as the timer, and AgentHub fires the trigger
+once the agent is done with the task. The poll is not told whether a watch
+started, and does not need to be: the timer is unchanged, so without a watch
+the wait is what it was. A conversational run never asks: its runtime cannot be
+woken through an API trigger.
+
 On resume the node replays. Every step done earlier returns its saved value
 without running its body: the send is never repeated, and only the poll after
 the last saved one calls the remote agent. Each step yields exactly one
@@ -21,6 +30,7 @@ same reason: a failure is saved as a payload and raised after the step returns.
 """
 
 import asyncio
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
@@ -28,7 +38,7 @@ from typing import Any
 
 import a2a.utils.errors as a2a_errors
 import httpx
-from a2a.client import Client
+from a2a.client import Client, ClientCallContext
 from a2a.client.errors import A2AClientError, A2AClientTimeoutError
 from a2a.types import (
     GetTaskRequest,
@@ -41,7 +51,8 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToDict, ParseDict
 from langgraph._internal._constants import CONFIG_KEY_SCRATCHPAD
 from langgraph.config import get_config
-from uipath.platform.common import WaitUntil
+from uipath.core.feature_flags import FeatureFlags
+from uipath.platform.common import UiPathConfig, WaitUntil
 
 from uipath_langchain._utils.durable_interrupt import (
     SkipInterruptValue,
@@ -60,6 +71,27 @@ _WAITING_STATES = frozenset(
 
 # How long after the send a continued task may still show its previous turn.
 _PREVIOUS_TURN_WINDOW = timedelta(seconds=60)
+
+#: Opt-in; set it to ``true`` to ask AgentHub for a watch on a suspended task.
+TASK_WATCH_FLAG = "EnableA2aTaskWatch"
+
+#: The key of the watch's entry in the API trigger's request, and in the payload
+#: AgentHub delivers to it.
+UIPATH_TASK_KEY = "com.uipath/task"
+
+#: Under ``com.uipath/task``: the watch the run is suspended on. AgentHub
+#: delivers only to a trigger that carries it.
+WATCH_ID_KEY = "watchId"
+
+# The request headers of the ask. AgentHub reads them off the task read and never
+# forwards them to the agent.
+_WATCH_ID_HEADER = "X-UiPath-Task-Watch-Id"
+_WATCH_JOB_KEY_HEADER = "X-UiPath-Task-Watch-Job-Key"
+_WATCH_JOB_FOLDER_KEY_HEADER = "X-UiPath-Task-Watch-Job-Folder-Key"
+_WATCH_SECONDS_HEADER = "X-UiPath-Task-Watch-Seconds"
+
+# AgentHub starts no watch for less; the timer is about to fire anyway.
+_MIN_WATCH = timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -130,6 +162,108 @@ class _Saved(SkipInterruptValue):
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def task_watch_enabled() -> bool:
+    """Whether a suspended poll asks AgentHub for a watch (default: no).
+
+    Set the ``EnableA2aTaskWatch`` flag to ``true`` -- programmatically or via
+    ``UIPATH_FEATURE_EnableA2aTaskWatch``.
+    """
+    return FeatureFlags.is_flag_enabled(TASK_WATCH_FLAG, default=False)
+
+
+def _as_key(value: Any) -> str | None:
+    """``value`` as a canonical GUID string, or ``None`` when it is not one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return None
+
+
+def _own_job() -> tuple[str, str] | None:
+    """This run's own Orchestrator job and its folder, as GUID strings.
+
+    AgentHub wakes this job, in this folder. ``None`` outside a job (a local
+    run), where there is nothing to wake.
+    """
+    job_key = _as_key(UiPathConfig.job_key)
+    folder_key = _as_key(UiPathConfig.folder_key)
+    if job_key is None or folder_key is None:
+        return None
+    return job_key, folder_key
+
+
+def _is_conversational() -> bool:
+    """Whether this run is a conversational one.
+
+    A conversational run is not suspended in Orchestrator: its runtime holds an
+    API trigger open as a tool call waiting on the user, and has no way to be
+    woken by a delivery or a timer. So it is never given a watch to wait on.
+    """
+    return getattr(UiPathConfig, "conversation_id", None) is not None
+
+
+@dataclass(frozen=True)
+class _WatchAsk:
+    """One poll's ask that AgentHub watch the task while the run is suspended.
+
+    AgentHub repeats the poll in the background and, once the task is no longer
+    ``submitted`` or ``working``, delivers to the API trigger that carries
+    ``watch_id``. It watches for at most ``seconds``, which is how long the
+    run's own timer is set for, so two watches of one call never overlap.
+
+    Attributes:
+        watch_id: Names the watch; chosen here, new for every poll.
+        job_key: This run's job.
+        folder_key: That job's folder.
+        seconds: How long the run stays suspended before its timer fires.
+    """
+
+    watch_id: str
+    job_key: str
+    folder_key: str
+    seconds: int
+
+    @classmethod
+    def for_wait(cls, wait: timedelta) -> "_WatchAsk | None":
+        """The ask for a suspend of ``wait``, or ``None`` when none is made."""
+        if wait < _MIN_WATCH or not task_watch_enabled() or _is_conversational():
+            return None
+        owner = _own_job()
+        if owner is None:
+            return None
+        return cls(str(uuid.uuid4()), owner[0], owner[1], int(wait.total_seconds()))
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {
+            _WATCH_ID_HEADER: self.watch_id,
+            _WATCH_JOB_KEY_HEADER: self.job_key,
+            _WATCH_JOB_FOLDER_KEY_HEADER: self.folder_key,
+            _WATCH_SECONDS_HEADER: str(self.seconds),
+        }
+
+    def suspend_until(self, resume_time: datetime) -> list[Any]:
+        """The interrupt that suspends the run until the watch or the timer wakes it.
+
+        Two triggers, and the first to fire resumes the run. The API trigger's
+        request carries the watch id, which is how AgentHub finds this run's
+        trigger among a job's. The timer is the one the poll would have set
+        without a watch. Either way the next poll reads the task itself.
+
+        The timer comes first because of how the run is resumed: the runtime
+        reads the triggers in this order and takes the first that answers.
+        Reading the timer is local and always answers. Reading an API trigger
+        nobody delivered to is an error from Orchestrator, which would fail the
+        resume in exactly the case the timer is there for.
+        """
+        return [
+            WaitUntil(resume_time=resume_time),
+            {UIPATH_TASK_KEY: {WATCH_ID_KEY: self.watch_id}},
+        ]
 
 
 def is_waiting(task: Task) -> bool:
@@ -293,6 +427,16 @@ async def _send_nonblocking(client: Client, message: Message) -> Task | Message:
     raise a2a_errors.InvalidAgentResponseError("No response received.")
 
 
+async def _get_task(client: Client, task_id: str, ask: _WatchAsk | None) -> Task:
+    """Read the task, with the ask for a watch on the request when there is one."""
+    request = GetTaskRequest(id=task_id)
+    if ask is None:
+        return await client.get_task(request)
+    return await client.get_task(
+        request, context=ClientCallContext(service_parameters=ask.headers)
+    )
+
+
 async def _wait_inline(
     client: Client, task: Task, settings: A2aPollSettings, check: _TurnCheck
 ) -> Task:
@@ -388,10 +532,14 @@ async def send_and_wait(
     )
 
     @durable_interrupt
-    async def poll(index: int) -> _Saved | WaitUntil:
+    async def poll(index: int) -> _Saved | WaitUntil | list[Any]:
         now = _utcnow()
+        resume_time = min(now + settings.poll_interval(index), deadline)
+        # Asked on the poll itself: AgentHub watches only a task this very read
+        # shows still running, and repeats exactly this read.
+        ask = _WatchAsk.for_wait(resume_time - now)
         try:
-            task: Task | None = await client.get_task(GetTaskRequest(id=task_id))
+            task: Task | None = await _get_task(client, task_id, ask)
         except Exception as e:
             permanent = _permanent_poll_error(task_id, e)
             if permanent is not None:
@@ -412,7 +560,14 @@ async def send_and_wait(
             payload = _reply_payload(task or reply)
             payload["timed_out"] = True
             return _Saved(payload)
-        resume_time = min(now + settings.poll_interval(index), deadline)
+        if ask is not None and task is not None:
+            logger.info(
+                "A2A task %s still running; suspending until %s or watch %s",
+                task_id,
+                resume_time,
+                ask.watch_id,
+            )
+            return ask.suspend_until(resume_time)
         logger.info(
             "A2A task %s still running; suspending until %s", task_id, resume_time
         )
@@ -426,4 +581,5 @@ async def send_and_wait(
             return A2aCallOutcome(
                 _load_reply(polled), timed_out=bool(polled.get("timed_out"))
             )
-        # Woken by the timer (its resume value is ``{"resumeTime": ...}``): poll again.
+        # Woken by the timer (its resume value is ``{"resumeTime": ...}``) or by
+        # AgentHub's watch (``{"com.uipath/task": ...}``): poll again.
