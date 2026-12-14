@@ -49,6 +49,12 @@ class TestDefaultGetToolBindingKwargs:
         )
         assert result == {"tool_choice": "any"}
 
+    def test_tool_choice_none(self):
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none"
+        )
+        assert result == {"tool_choice": "none"}
+
     def test_extra_params_not_leaked(self):
         """parallel_tool_calls and strict_mode must not appear in the result."""
         result = self.handler.get_tool_binding_kwargs(
@@ -83,6 +89,12 @@ class TestOpenAIGetToolBindingKwargs:
             tools=self.tools, tool_choice="any"
         )
         assert result["tool_choice"] == "any"
+
+    def test_tool_choice_none(self):
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none"
+        )
+        assert result["tool_choice"] == "none"
 
     def test_parallel_tool_calls_true(self):
         result = self.handler.get_tool_binding_kwargs(
@@ -143,6 +155,13 @@ class TestAnthropicGetToolBindingKwargs:
         )
         assert result["tool_choice"] == "any"
 
+    def test_tool_choice_none(self):
+        """A bare string becomes {"type": "tool", "name": "none"} downstream."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none"
+        )
+        assert result["tool_choice"] == {"type": "none"}
+
     def test_parallel_tool_calls_true(self):
         result = self.handler.get_tool_binding_kwargs(
             tools=self.tools, tool_choice="auto", parallel_tool_calls=True
@@ -154,6 +173,13 @@ class TestAnthropicGetToolBindingKwargs:
             tools=self.tools, tool_choice="auto", parallel_tool_calls=False
         )
         assert result["parallel_tool_calls"] is False
+
+    def test_parallel_tool_calls_omitted_for_none(self):
+        """Folded into the tool_choice dict, which the "none" variant rejects."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none", parallel_tool_calls=True
+        )
+        assert "parallel_tool_calls" not in result
 
     def test_strict_mode_true(self):
         result = self.handler.get_tool_binding_kwargs(
@@ -222,6 +248,14 @@ class TestGeminiGetToolBindingKwargs:
         config = result["tool_config"]["function_calling_config"]
         assert config["mode"] == "ANY"
 
+    def test_mode_none(self):
+        """The documented mapping, though Gemini does not reliably honor it."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none"
+        )
+        config = result["tool_config"]["function_calling_config"]
+        assert config["mode"] == "NONE"
+
     def test_strict_mode_overrides_to_validated(self):
         result = self.handler.get_tool_binding_kwargs(
             tools=self.tools, tool_choice="auto", strict_mode=True
@@ -235,6 +269,14 @@ class TestGeminiGetToolBindingKwargs:
         )
         config = result["tool_config"]["function_calling_config"]
         assert config["mode"] == "VALIDATED"
+
+    def test_strict_mode_does_not_override_none(self):
+        """VALIDATED still permits a call, so it must not win over NONE."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none", strict_mode=True
+        )
+        config = result["tool_config"]["function_calling_config"]
+        assert config["mode"] == "NONE"
 
     def test_only_tool_config_key(self):
         """parallel_tool_calls and strict do not leak as top-level keys."""
@@ -271,6 +313,13 @@ class TestBedrockInvokeGetToolBindingKwargs:
         )
         assert result == {"tool_choice": "any"}
 
+    def test_tool_choice_none(self):
+        """ChatBedrock is Anthropic-shaped and has the same bare-string trap."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none"
+        )
+        assert result["tool_choice"] == {"type": "none"}
+
     def test_result_contains_tool_choice_key(self):
         """Regression: previously returned empty dict, losing tool_choice."""
         result = self.handler.get_tool_binding_kwargs(
@@ -284,6 +333,13 @@ class TestBedrockInvokeGetToolBindingKwargs:
             tools=self.tools, tool_choice="auto", parallel_tool_calls=True
         )
         assert "parallel_tool_calls" not in result
+
+    def test_disable_parallel_tool_use_omitted_for_none(self):
+        """Meaningless when no tool can be called."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none", parallel_tool_calls=False
+        )
+        assert "disable_parallel_tool_use" not in result
 
     def test_strict_mode_not_included(self):
         """Invoke API does not support strict mode."""
@@ -327,11 +383,24 @@ class TestBedrockConverseGetToolBindingKwargs:
         )
         assert result == {"tool_choice": "any"}
 
+    def test_tool_choice_none(self):
+        """Converse's toolChoice is auto/any/tool, so the key is left out."""
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none"
+        )
+        assert "tool_choice" not in result
+
     def test_strict_mode_included(self):
         result = self.handler.get_tool_binding_kwargs(
             tools=self.tools, tool_choice="auto", strict_mode=True
         )
         assert result == {"tool_choice": "auto", "strict": True}
+
+    def test_strict_mode_included_without_tool_choice_for_none(self):
+        result = self.handler.get_tool_binding_kwargs(
+            tools=self.tools, tool_choice="none", strict_mode=True
+        )
+        assert result == {"strict": True}
 
     def test_parallel_tool_calls_not_included(self):
         """Converse API does not support parallel_tool_calls."""
