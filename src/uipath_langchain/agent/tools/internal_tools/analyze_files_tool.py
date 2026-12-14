@@ -678,9 +678,10 @@ async def add_files_to_message(
         pdf_only_documents: The model accepts base64 documents only as PDF, so
             other files are sent as text documents (see
             :func:`build_file_content_blocks_for`).
-        content_typing: Type a file declared with no useful type by its
-            content. Off after PII masking, which typed it by declared type and
-            name (see :func:`build_file_content_blocks_for`).
+        content_typing: Type a file declared with no useful type, or an image
+            declared as another image type, by its content. Off after PII
+            masking, which typed it by declared type and name (see
+            :func:`build_file_content_blocks_for`).
 
     Returns:
         New message of the same type with file content blocks appended. An image
