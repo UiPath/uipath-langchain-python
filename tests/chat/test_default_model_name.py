@@ -33,7 +33,7 @@ _FAKE_JWT = (
 
 
 @pytest.fixture(autouse=True)
-def _platform_env(monkeypatch):
+def _platform_env(monkeypatch, empty_llm_discovery):
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", _FAKE_JWT)
     monkeypatch.setenv("UIPATH_URL", "https://example.com/org/tenant/orchestrator_/")
     monkeypatch.setenv("UIPATH_TENANT_ID", "tenant")
