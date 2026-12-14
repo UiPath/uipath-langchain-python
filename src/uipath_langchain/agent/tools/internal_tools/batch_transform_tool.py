@@ -33,7 +33,16 @@ from uipath_langchain._utils.durable_interrupt import (
     SkipInterruptValue,
     durable_interrupt,
 )
-from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
+)
+from uipath_langchain.agent.multimodal.utils import (
+    base_mime_type,
+    normalize_mime_type,
+)
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 from uipath_langchain.agent.tools.internal_tools.schema_utils import (
     BATCH_TRANSFORM_OUTPUT_SCHEMA,
@@ -45,6 +54,82 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 BATCH_TRANSFORM_FROM_ATTACHMENT_KILL_SWITCH = "DisableBatchTransformFromAttachment"
+
+# Batch Transform from an attachment reads the file as delimited text (CSV).
+# These files are known not to be: ECS cannot parse them, fails the task as a
+# system error and the run ends with an Unknown "Batch transform '<id>' failed."
+_NON_CSV_EXTENSIONS = frozenset(
+    {
+        "xlsx",
+        "xlsm",
+        "xlsb",
+        "xls",
+        "ods",
+        "numbers",
+        "docx",
+        "doc",
+        "odt",
+        "pdf",
+        "pptx",
+        "ppt",
+        "zip",
+    }
+)
+_NON_CSV_MIME_PREFIXES = (
+    "application/vnd.openxmlformats-officedocument.",
+    "application/vnd.oasis.opendocument.",
+    "application/vnd.ms-",
+    "image/",
+    "audio/",
+    "video/",
+)
+_NON_CSV_MIME_TYPES = frozenset(
+    {
+        "application/pdf",
+        "application/msword",
+        "application/zip",
+        "application/x-zip-compressed",
+    }
+)
+# Windows labels .csv files with this type when Excel is installed, so it marks
+# a non-CSV file only when the name says so (a .xls extension).
+_AMBIGUOUS_EXCEL_MIME_TYPE = "application/vnd.ms-excel"
+
+
+def _non_csv_attachment_error(attachment: Any) -> AgentRuntimeError | None:
+    """A user error when the attachment is known not to be a CSV file, else None.
+
+    The decision uses the file name's extension and the MIME type the upload
+    declared (corrected from the extension). A text file, or one whose type is
+    unknown, is left for the service to read.
+    """
+    file_name = str(getattr(attachment, "FullName", None) or "")
+    declared_mime_type = str(getattr(attachment, "MimeType", None) or "")
+    extension = file_name.rsplit(".", 1)[1].lower() if "." in file_name else ""
+    mime_type = base_mime_type(normalize_mime_type(declared_mime_type, file_name))
+
+    is_non_csv = extension in _NON_CSV_EXTENSIONS or (
+        mime_type != _AMBIGUOUS_EXCEL_MIME_TYPE
+        and (
+            mime_type in _NON_CSV_MIME_TYPES
+            or mime_type.startswith(_NON_CSV_MIME_PREFIXES)
+        )
+    )
+    if not is_non_csv:
+        return None
+
+    subject = f"'{file_name}'" if file_name else "the attachment"
+    kind = f" ({mime_type})" if mime_type else ""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.FILE_ERROR,
+        title="Batch Transform needs a CSV file",
+        detail=(
+            f"Batch Transform reads CSV files only, and {subject}{kind} is not "
+            "a CSV file. Save the data as CSV (for an Excel workbook, save the "
+            "sheet as 'CSV (Comma delimited)') and pass that file instead."
+        ),
+        category=UiPathErrorCategory.USER,
+    )
 
 
 class ReadyEphemeralIndex(SkipInterruptValue):
@@ -146,6 +231,11 @@ def create_batch_transform_tool(
             if not FeatureFlags.is_flag_enabled(
                 BATCH_TRANSFORM_FROM_ATTACHMENT_KILL_SWITCH, default=False
             ):
+                # Reject a file ECS cannot parse before the run suspends, so
+                # the failure is the user's input, not a failed task.
+                non_csv_error = _non_csv_attachment_error(attachment)
+                if non_csv_error is not None:
+                    raise non_csv_error
                 interrupt(
                     CreateBatchTransform(
                         name=f"task-{uuid.uuid4()}",
