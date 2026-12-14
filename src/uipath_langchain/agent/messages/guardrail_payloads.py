@@ -504,7 +504,6 @@ def with_tool_calls(message: AIMessage, tool_calls: Sequence[ToolCall]) -> AIMes
         blocks = (_block_with_args(block, args) for block in content)
         content = [block for block in blocks if block is not None]
     kwargs = tool_call_metadata(message, tool_calls)
-    kwargs.pop("function_call", None)
     raw_calls = kwargs.get("tool_calls")
     if isinstance(raw_calls, list):
         raws = (_raw_call_with_args(raw, args) for raw in raw_calls)

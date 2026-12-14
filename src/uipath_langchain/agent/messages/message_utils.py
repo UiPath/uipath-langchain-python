@@ -12,6 +12,9 @@ def tool_call_metadata(
 ) -> dict[str, Any]:
     """Keep replay arguments only for calls left untouched by a guardrail edit."""
     kwargs = dict(message.additional_kwargs)
+    # Gemini keeps a raw copy of the last call even without static bindings.
+    if "function_call" in kwargs and list(tool_calls) != message.tool_calls:
+        kwargs.pop("function_call")
     originals = kwargs.pop(GEMINI_ORIGINAL_ARGS, None)
     if originals:
         previous = {call["id"]: call for call in message.tool_calls}
@@ -20,9 +23,6 @@ def tool_call_metadata(
             for call in tool_calls
             if call["id"] in originals and call == previous.get(call["id"])
         }
-        if len(unchanged) != len(originals):
-            # Gemini also keeps a raw copy of the last function call.
-            kwargs.pop("function_call", None)
         if unchanged:
             kwargs[GEMINI_ORIGINAL_ARGS] = unchanged
     return kwargs

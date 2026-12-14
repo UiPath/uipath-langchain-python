@@ -2,6 +2,7 @@
 
 from typing import Any, Union
 
+import pytest
 from langchain.messages import AIMessage, HumanMessage, ToolCall
 from langchain_core.messages import BaseMessage
 from langchain_core.messages.content import (
@@ -11,7 +12,10 @@ from langchain_core.messages.content import (
 )
 from langgraph.graph.message import add_messages
 
-from uipath_langchain.agent.messages.message_utils import replace_tool_calls
+from uipath_langchain.agent.messages.message_utils import (
+    GEMINI_ORIGINAL_ARGS,
+    replace_tool_calls,
+)
 
 MessageItem = Union[
     BaseMessage,
@@ -73,6 +77,31 @@ class TestReplaceToolCalls:
         assert tool_call_blocks[0]["args"] == {"new_param": "new_value"}
         assert tool_call_blocks[0]["id"] == "new_id"
 
+    @pytest.mark.parametrize("bound_sibling", [False, True])
+    def test_edit_discards_raw_gemini_call_without_saved_args(
+        self, bound_sibling: bool
+    ) -> None:
+        raw = {"name": "lookup", "arguments": '{"query": "private"}'}
+        metadata: dict[str, Any] = {}
+        if bound_sibling:
+            metadata[GEMINI_ORIGINAL_ARGS] = {"first": {"mode": "model"}}
+        message = AIMessage(
+            content="",
+            tool_calls=[
+                ToolCall(name="lookup", args={"mode": "configured"}, id="first"),
+                ToolCall(name="lookup", args={"query": "private"}, id="last"),
+            ],
+            additional_kwargs={**metadata, "function_call": raw},
+        )
+
+        calls = list(message.tool_calls)
+        calls[1] = {**calls[1], "args": {}}
+        edited = replace_tool_calls(message, calls)
+
+        assert edited.additional_kwargs == metadata
+        unchanged = replace_tool_calls(message, message.tool_calls)
+        assert unchanged.additional_kwargs["function_call"] == raw
+
     def test_replace_tool_calls_empty_list(self):
         """Test replacing with empty tool calls list."""
         original_tool_calls = [ToolCall(name="tool", args={}, id="id")]
@@ -81,7 +110,9 @@ class TestReplaceToolCalls:
             create_tool_call(name="tool", args={}, id="id"),
         ]
         original_message = AIMessage(
-            content_blocks=original_content_blocks, tool_calls=original_tool_calls
+            content_blocks=original_content_blocks,
+            tool_calls=original_tool_calls,
+            additional_kwargs={"function_call": {"name": "tool", "arguments": "{}"}},
         )
 
         new_tool_calls: list[ToolCall] = []
@@ -89,6 +120,7 @@ class TestReplaceToolCalls:
         result = replace_tool_calls(original_message, new_tool_calls)
 
         assert result.tool_calls == []
+        assert "function_call" not in result.additional_kwargs
 
         # Check content blocks - should have no tool call blocks
         tool_call_blocks = [
