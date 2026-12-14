@@ -69,20 +69,26 @@ def raise_for_job_attachment_error(
 def get_job_attachments(
     schema: type[BaseModel],
     data: dict[str, Any] | BaseModel,
+    *,
+    skip_invalid: bool = False,
 ) -> list[Attachment]:
     """Extract job attachments from data based on schema and convert to Attachment objects.
 
     Args:
         schema: The Pydantic model class defining the data structure
         data: The data object (dict or Pydantic model) to extract attachments from
+        skip_invalid: Log and leave out an attachment that fails validation
+            instead of raising. Only for data that no real producer returned,
+            such as a simulated tool's output.
 
     Returns:
         List of Attachment objects.
 
     Raises:
         AgentRuntimeError: If a tool-output attachment fails validation (e.g. its
-            ID is not a valid UUID). This is unrecoverable invalid data and is
-            surfaced as a SYSTEM failure rather than silently skipped.
+            ID is not a valid UUID) and ``skip_invalid`` is false. This is
+            unrecoverable invalid data and is surfaced as a SYSTEM failure rather
+            than silently skipped.
     """
     job_attachment_paths = get_job_attachment_paths(schema)
     job_attachments = extract_values_by_paths(data, job_attachment_paths)
@@ -102,6 +108,12 @@ def get_job_attachments(
         try:
             attachment = Attachment.model_validate(att, from_attributes=True)
         except ValidationError as e:
+            if skip_invalid:
+                logger.warning(
+                    "Skipping an invalid job attachment: %s",
+                    _describe_validation_errors(e),
+                )
+                continue
             id_error = _attachment_id_uuid_error(e)
             if id_error:
                 raise AgentRuntimeError(

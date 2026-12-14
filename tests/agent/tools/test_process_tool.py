@@ -1,18 +1,39 @@
 """Tests for process_tool.py."""
 
+import json
 import os
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import ToolCall
+from langgraph.types import Command
 from uipath.agent.models.agent import (
     AgentProcessToolProperties,
     AgentProcessToolResourceConfig,
     AgentToolType,
 )
+from uipath.eval.mocks._mock_runtime import (
+    clear_execution_context,
+    set_execution_context,
+)
+from uipath.eval.mocks._types import (
+    LLMMockingStrategy,
+    MockingContext,
+    ToolSimulation,
+)
+from uipath.platform.attachments import Attachment
 from uipath.platform.common import WaitJob
 from uipath.platform.orchestrator import Job
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+)
+from uipath_langchain.agent.react.types import AgentGraphState, InnerAgentGraphState
 from uipath_langchain.agent.tools.process_tool import create_process_tool
+from uipath_langchain.agent.tools.tool_node import AsyncToolWrapperWithState
 
 
 @pytest.fixture
@@ -686,3 +707,158 @@ class TestProcessToolFunctionType:
         bts_context = tool.metadata["_bts_context"]
         assert bts_context.get("wait_for_job_key") == "function-job-key"
         assert "wait_for_agent_job_key" not in bts_context
+
+
+_VALID_ATTACHMENT_ID = "550e8400-e29b-41d4-a716-446655440000"
+_INVENTED_ATTACHMENT_ID = "att_rcgp_pdf_bmo10277993standard23p_001"
+
+_JOB_ATTACHMENT_DEFINITION: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ID": {"type": "string"},
+        "FullName": {"type": "string"},
+        "MimeType": {"type": "string"},
+    },
+    "required": ["ID", "FullName", "MimeType"],
+}
+
+
+@pytest.fixture
+def attachment_output_resource():
+    """A process tool whose output holds job attachments (PC-5881)."""
+    return AgentProcessToolResourceConfig(
+        type=AgentToolType.PROCESS,
+        name="RCGP Feed PDF",
+        description="Feed a PDF",
+        input_schema={"type": "object", "properties": {}},
+        output_schema={
+            "type": "object",
+            "properties": {
+                "pdf": {"$ref": "#/definitions/job-attachment"},
+                "pages": {
+                    "type": "array",
+                    "items": {"$ref": "#/definitions/job-attachment"},
+                },
+            },
+            "definitions": {"job-attachment": _JOB_ATTACHMENT_DEFINITION},
+        },
+        properties=AgentProcessToolProperties(
+            process_name="RCGPFeedPDF",
+            folder_path="/Shared",
+        ),
+    )
+
+
+def _attachment_output() -> dict[str, Any]:
+    """A tool output with one invented (non-UUID) and one valid attachment id."""
+    return {
+        "pdf": {
+            "ID": _INVENTED_ATTACHMENT_ID,
+            "FullName": "statement.pdf",
+            "MimeType": "application/pdf",
+        },
+        "pages": [
+            {
+                "ID": _VALID_ATTACHMENT_ID,
+                "FullName": "page1.pdf",
+                "MimeType": "application/pdf",
+            }
+        ],
+    }
+
+
+def _tool_call(tool_name: str) -> ToolCall:
+    return ToolCall(name=tool_name, args={}, id="call-1", type="tool_call")
+
+
+def _empty_state() -> AgentGraphState:
+    return AgentGraphState(messages=[], inner_state=InnerAgentGraphState())
+
+
+class TestProcessToolOutputAttachments:
+    """Output attachments a process tool returns, real or simulated (PC-5881)."""
+
+    @pytest.mark.asyncio
+    async def test_simulated_output_with_invented_attachment_id_does_not_fail_run(
+        self, attachment_output_resource
+    ):
+        """A simulated tool's non-UUID attachment id is left out, not fatal."""
+
+        async def fake_generate(llm: Any, messages: Any, **kwargs: Any) -> Any:
+            return _attachment_output()
+
+        tool = create_process_tool(attachment_output_resource)
+        set_execution_context(
+            MockingContext(
+                strategy=LLMMockingStrategy(
+                    prompt="simulate it",
+                    tools_to_simulate=[ToolSimulation(name="RCGP Feed PDF")],
+                ),
+                name="run",
+                inputs={},
+            ),
+            MagicMock(),
+            "exec-sim",
+        )
+        try:
+            with (
+                patch("uipath.eval.mocks._llm_mocker.UiPath", MagicMock()),
+                patch(
+                    "uipath.eval.mocks._llm_mocker.UiPathLlmChatService", MagicMock()
+                ),
+                patch(
+                    "uipath.eval.mocks._llm_mocker.generate_structured_output",
+                    fake_generate,
+                ),
+                # a simulated tool must not start a job
+                patch(
+                    "uipath_langchain.agent.tools.process_tool.UiPath",
+                    MagicMock(side_effect=AssertionError),
+                ),
+            ):
+                wrapper = cast(AsyncToolWrapperWithState, cast(Any, tool).awrapper)
+                result = await wrapper(tool, _tool_call(tool.name), _empty_state())
+        finally:
+            clear_execution_context()
+
+        assert isinstance(result, Command)
+        update = result.update
+        assert isinstance(update, dict)
+        assert _INVENTED_ATTACHMENT_ID in update["messages"][0].content
+        job_attachments = update["inner_state"]["job_attachments"]
+        assert list(job_attachments) == [_VALID_ATTACHMENT_ID]
+        assert isinstance(job_attachments[_VALID_ATTACHMENT_ID], Attachment)
+
+    @pytest.mark.asyncio
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_real_output_with_invalid_attachment_id_still_fails_as_system(
+        self, mock_uipath_class, mock_interrupt, attachment_output_resource
+    ):
+        """A real tool returning a non-UUID attachment id still fails the run."""
+        mock_job = MagicMock(spec=Job)
+        mock_job.key = "job-key"
+        mock_job.folder_key = "folder-key"
+        mock_resumed_job = MagicMock(spec=Job)
+        mock_resumed_job.state = "successful"
+
+        mock_client = MagicMock()
+        mock_client.processes.invoke_async = AsyncMock(return_value=mock_job)
+        mock_client.jobs.extract_output_async = AsyncMock(
+            return_value=json.dumps(_attachment_output())
+        )
+        mock_uipath_class.return_value = mock_client
+        mock_interrupt.return_value = mock_resumed_job
+
+        tool = create_process_tool(attachment_output_resource)
+        wrapper = cast(AsyncToolWrapperWithState, cast(Any, tool).awrapper)
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await wrapper(tool, _tool_call(tool.name), _empty_state())
+
+        error_info = exc_info.value.error_info
+        assert error_info.category == UiPathErrorCategory.SYSTEM
+        assert error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_ATTACHMENT_ID
+        )
+        assert _INVENTED_ATTACHMENT_ID in error_info.detail

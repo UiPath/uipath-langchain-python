@@ -597,6 +597,7 @@ class TestGetJobAttachmentWrapper:
 
         # Create a tool with output type
         mock_tool = MagicMock(spec=BaseTool)
+        mock_tool.name = "test_tool"
         mock_tool.args_schema = None
         tool_output = {
             "result_attachment": output_attachment.model_dump(),
@@ -618,7 +619,9 @@ class TestGetJobAttachmentWrapper:
             expected_content=None,
         )
         # Verify get_job_attachments was called with correct parameters
-        mock_get_job_attachments.assert_called_once_with(MockOutputSchema, tool_output)
+        mock_get_job_attachments.assert_called_once_with(
+            MockOutputSchema, tool_output, skip_invalid=False
+        )
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachments")
@@ -640,6 +643,7 @@ class TestGetJobAttachmentWrapper:
 
         # Create a tool with output type
         mock_tool = MagicMock(spec=BaseTool)
+        mock_tool.name = "test_tool"
         mock_tool.args_schema = None
         tool_output = {
             "result_attachment": attachment1.model_dump(),
@@ -679,6 +683,7 @@ class TestGetJobAttachmentWrapper:
 
         # Create a tool with output type
         mock_tool = MagicMock(spec=BaseTool)
+        mock_tool.name = "test_tool"
         mock_tool.args_schema = None
         tool_output: dict[str, Any] = {
             "result_attachment": None,
@@ -719,6 +724,7 @@ class TestGetJobAttachmentWrapper:
 
         # Create a tool with output type
         mock_tool = MagicMock(spec=BaseTool)
+        mock_tool.name = "test_tool"
         mock_tool.args_schema = None
         tool_output = {
             "result_attachment": attachment_with_id.model_dump(),

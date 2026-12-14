@@ -659,6 +659,47 @@ class TestGetJobAttachments:
         )
         assert "ID" in error_info.detail or "id" in error_info.detail
 
+    def test_skip_invalid_leaves_out_invalid_attachments(self, caplog):
+        """With skip_invalid, invalid attachments are logged and left out (PC-5881)."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "attachments": {
+                    "type": "array",
+                    "items": {"$ref": "#/definitions/job-attachment"},
+                }
+            },
+            "definitions": {
+                "job-attachment": {
+                    "type": "object",
+                    "properties": {
+                        "ID": {"type": "string"},
+                        "FullName": {"type": "string"},
+                        "MimeType": {"type": "string"},
+                    },
+                    "required": ["ID", "FullName", "MimeType"],
+                }
+            },
+        }
+        model = create_model(schema)
+        valid_uuid = "550e8400-e29b-41d4-a716-446655440500"
+        data = {
+            "attachments": [
+                {"ID": "att_x_001", "FullName": "a.pdf", "MimeType": "application/pdf"},
+                {"ID": valid_uuid, "FullName": "b.pdf", "MimeType": "application/pdf"},
+                {"ID": valid_uuid, "FullName": "c.pdf"},  # MimeType missing
+            ]
+        }
+
+        with caplog.at_level("WARNING"):
+            result = get_job_attachments(model, data, skip_invalid=True)
+
+        assert [(str(att.id), att.full_name) for att in result] == [
+            (valid_uuid, "b.pdf")
+        ]
+        skipped = [r for r in caplog.records if "invalid job attachment" in r.message]
+        assert len(skipped) == 2
+
     def test_filters_out_none_attachments_in_array(self):
         """Should filter out None items from attachment arrays."""
         schema = {
