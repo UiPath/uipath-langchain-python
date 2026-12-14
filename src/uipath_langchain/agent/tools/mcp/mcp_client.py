@@ -37,7 +37,12 @@ from .protocol_strategy import (
     is_session_rejected,
 )
 from .protocol_strategy import is_session_error as _is_session_error
-from .streamable_http import SessionInfo, streamable_http_client
+from .streamable_http import (
+    McpHttpError,
+    SessionInfo,
+    capture_http_errors,
+    streamable_http_client,
+)
 
 if TYPE_CHECKING:
     from uipath.agent.models.agent import AgentMcpResourceConfig
@@ -502,31 +507,45 @@ class McpClient(UiPathDisposableProtocol):
 
         while retry_count <= self._max_retries:
             session: ClientSession | None = None
-            try:
-                session = await self._ensure_session()
-                logger.debug(
-                    f"{operation_name} (attempt {retry_count + 1}/{self._max_retries + 1})"
-                )
-                return await operation(session)
-
-            except MCPError as e:
-                logger.info(f"MCPError during {operation_name}: {e}")
-
-                recoverable = await self._is_recoverable_session_error(e)
-                if recoverable and retry_count < self._max_retries:
-                    logger.warning(
-                        f"Session disconnected (error code: {e.code}), "
-                        f"reinitializing session"
+            # Per attempt, so a reply that failed an earlier attempt is never
+            # attached to the error of a later one.
+            with capture_http_errors() as http_errors:
+                try:
+                    session = await self._ensure_session()
+                    logger.debug(
+                        f"{operation_name} "
+                        f"(attempt {retry_count + 1}/{self._max_retries + 1})"
                     )
-                    await self._reinitialize_session(session, error=e)
-                    retry_count += 1
-                    continue
-                else:
+                    return await operation(session)
+
+                except MCPError as e:
+                    logger.info(f"MCPError during {operation_name}: {e}")
+
+                    recoverable = await self._is_recoverable_session_error(e)
+                    if recoverable and retry_count < self._max_retries:
+                        logger.warning(
+                            f"Session disconnected (error code: {e.code}), "
+                            f"reinitializing session"
+                        )
+                        await self._reinitialize_session(session, error=e)
+                        retry_count += 1
+                        continue
                     if retry_count >= self._max_retries:
                         logger.error(f"Max retries reached after session error: {e}")
                     else:
                         logger.error(f"Non-retryable MCP error: {e}")
-                    raise
+                    # The SDK drops the HTTP status and body of a failed reply;
+                    # the caller needs them to tell whose failure it was.
+                    detailed = http_errors.attach_to(e)
+                    if detailed is e:
+                        raise
+                    if isinstance(detailed, McpHttpError):
+                        logger.info(
+                            f"{operation_name} failed with HTTP "
+                            f"{detailed.response.status_code}: "
+                            f"{detailed.response.body[:200]}"
+                        )
+                    raise detailed from e
 
         raise RuntimeError("Exited retry loop unexpectedly")
 

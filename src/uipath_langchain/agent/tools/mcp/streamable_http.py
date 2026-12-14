@@ -17,8 +17,9 @@ difference as data.
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,6 +27,8 @@ import httpx2
 from mcp.client.streamable_http import (
     streamable_http_client as sdk_streamable_http_client,
 )
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 
 MCP_SESSION_ID = "mcp-session-id"
@@ -35,7 +38,102 @@ MCP_PROTOCOL_VERSION = "mcp-protocol-version"
 #: removed from the request, so a narrowing wire cannot leave a stale header on.
 _IDENTITY_HEADERS = (MCP_SESSION_ID,)
 
+#: The error the SDK transport puts in place of a non-2xx reply that carries no
+#: JSON-RPC error (``mcp/client/streamable_http.py``, ``_handle_post_request``).
+#: It drops the status and the body, which is all a caller could tell an MCP
+#: server's host being down from the gateway's own failure by.
+_SDK_HTTP_ERROR_MESSAGE = "Server returned an error response"
+
+#: How much of a non-2xx body is kept. Gateway error bodies are one line; this
+#: only bounds what an upstream error page can cost.
+_MAX_HTTP_ERROR_BODY = 1024
+
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HttpErrorResponse:
+    """The status and (truncated) body of a non-2xx reply to an MCP request."""
+
+    status_code: int
+    body: str
+
+
+class McpHttpError(MCPError):
+    """The SDK's stand-in error for a non-2xx reply, with that reply attached.
+
+    Raised in place of the SDK's ``MCPError`` so callers can categorize the
+    failure by the HTTP status and body. Code, message and data are unchanged,
+    so anything that handles an ``MCPError`` handles this one the same way.
+    """
+
+    def __init__(self, error: MCPError, response: HttpErrorResponse) -> None:
+        super().__init__(error.code, error.message, error.data)
+        self.response = response
+
+
+class HttpErrorCapture:
+    """Holds the last non-2xx reply to an MCP request made in one context."""
+
+    def __init__(self) -> None:
+        self.last: HttpErrorResponse | None = None
+
+    def attach_to(self, error: MCPError) -> MCPError:
+        """Return ``error`` with the captured reply, if the SDK made it from one.
+
+        Only the SDK's stand-in for a non-2xx reply gets it: a JSON-RPC error
+        the server itself returned already says what went wrong, and pairing it
+        with an earlier reply of the same operation could misdescribe it.
+        """
+        if (
+            self.last is None
+            or isinstance(error, McpHttpError)
+            or error.code != INTERNAL_ERROR
+            or error.message != _SDK_HTTP_ERROR_MESSAGE
+        ):
+            return error
+        return McpHttpError(error, self.last)
+
+
+_http_error_capture: ContextVar[HttpErrorCapture | None] = ContextVar(
+    "mcp_http_error_capture", default=None
+)
+
+
+@contextmanager
+def capture_http_errors() -> Iterator[HttpErrorCapture]:
+    """Record the non-2xx replies to MCP requests sent from this context.
+
+    The SDK hands each request's POST to its transport together with the
+    sender's ``contextvars`` context, so the transport's response hook sees the
+    capture of the operation that sent the request. Concurrent operations each
+    open their own capture and never see each other's replies.
+    """
+    capture = HttpErrorCapture()
+    token = _http_error_capture.set(capture)
+    try:
+        yield capture
+    finally:
+        _http_error_capture.reset(token)
+
+
+async def _record_http_error(response: httpx2.Response) -> None:
+    """Response hook: keep a failed POST's status and body for the capture."""
+    capture = _http_error_capture.get()
+    if (
+        capture is None
+        or response.status_code < 400
+        or response.request.method != "POST"
+    ):
+        return
+    try:
+        # Cached on the response, so the SDK can still read it afterwards.
+        await response.aread()
+        body = response.text[:_MAX_HTTP_ERROR_BODY]
+    except Exception as error:  # noqa: BLE001 - the status alone still helps
+        logger.debug("Could not read MCP error response body: %s", error)
+        body = ""
+    capture.last = HttpErrorResponse(status_code=response.status_code, body=body)
 
 
 class SessionInfo:
@@ -216,6 +314,7 @@ async def streamable_http_client(
 
     client.event_hooks["request"].append(apply_session_id)
     client.event_hooks["response"].append(capture_session_id)
+    client.event_hooks["response"].append(_record_http_error)
     try:
         if owns_client:
             async with client:
@@ -241,3 +340,4 @@ async def streamable_http_client(
     finally:
         client.event_hooks["request"].remove(apply_session_id)
         client.event_hooks["response"].remove(capture_session_id)
+        client.event_hooks["response"].remove(_record_http_error)

@@ -1,5 +1,7 @@
 import hashlib
+import json
 import logging
+import re
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, AsyncGenerator
 
@@ -39,6 +41,7 @@ from .mcp_task_suspension import (
 )
 from .mcp_tasks import McpTaskHandle, McpTaskPollBudgetExhausted
 from .protocol_strategy import ProtocolMode
+from .streamable_http import McpHttpError
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -52,6 +55,71 @@ _IDENTITY_SEPARATOR = "\x00"
 _SCAFFOLDING_LENGTH = 10
 # What a shortened resource keeps, enough to tell two servers apart by eye.
 _MIN_RESOURCE_LENGTH = 8
+
+# A UiPath-hosted MCP server runs as an Orchestrator job, which AgentHub starts on
+# the first request. When Orchestrator refuses the job, AgentHub answers with the
+# refusal's status and a problem-details body: errorCode OrchestratorError (10400)
+# and a detail that ends in "codes=<Orchestrator error codes>" (AgentHub's
+# PayloadSummary), e.g. "length=212; format=json; codes=1671".
+_START_JOB_REFUSED_STATUS = 409
+_AGENTHUB_ORCHESTRATOR_ERROR = {10400, "10400", "OrchestratorError"}
+_PAYLOAD_CODES = re.compile(r"(?:^|;)\s*codes=([^;]*)")
+# The Orchestrator codes that say the folder hosting the server has no robot to
+# run its job: tenant configuration, fixed by the tenant. Any other code stays a
+# platform failure until it is known to be the tenant's.
+_FOLDER_ROBOT_REFUSALS = {
+    "1671": "no user with unattended robot permissions in the folder",
+    "1230": "the user the job runs as has no robot",
+    "1251": "the unattended robot has no credentials",
+}
+
+
+def _http_status(error: MCPError) -> int | None:
+    """The HTTP status the MCP request failed with, when the transport kept it."""
+    return error.response.status_code if isinstance(error, McpHttpError) else None
+
+
+def _folder_robot_refusal(error: MCPError) -> tuple[str, str] | None:
+    """The Orchestrator code and reason, when AgentHub could not start the server.
+
+    Matches only AgentHub's 409 problem-details reply for an Orchestrator refusal
+    whose codes name a missing or unusable robot in the server's folder (PC-5723).
+    The message text is never used: the SDK gives every failed reply the same one.
+    """
+    if not isinstance(error, McpHttpError):
+        return None
+    response = error.response
+    if response.status_code != _START_JOB_REFUSED_STATUS:
+        return None
+    try:
+        problem = json.loads(response.body)
+    except ValueError:
+        return None
+    if not isinstance(problem, dict):
+        return None
+    if problem.get("errorCode") not in _AGENTHUB_ORCHESTRATOR_ERROR:
+        return None
+    detail = problem.get("detail")
+    if not isinstance(detail, str):
+        return None
+    match = _PAYLOAD_CODES.search(detail)
+    if match is None:
+        return None
+    for code in match.group(1).split(","):
+        reason = _FOLDER_ROBOT_REFUSALS.get(code.strip())
+        if reason is not None:
+            return code.strip(), reason
+    return None
+
+
+def _folder_robot_detail(server_slug: str, code: str, reason: str) -> str:
+    """What the tenant has to do when Orchestrator would not start the server."""
+    return (
+        f"Orchestrator refused to start UiPath-hosted MCP server '{server_slug}' "
+        f"(error code {code}: {reason}). Assign an unattended robot, or a user "
+        "with unattended robot permissions, to the folder that hosts the MCP "
+        "server, then retry the run."
+    )
 
 
 def mcp_tool_identity(resource_name: str, tool_name: str) -> str:
@@ -299,15 +367,27 @@ async def create_mcp_tools(
         except MCPError as e:
             # The MCP client reduces an HTTP error from the server to a generic
             # message, so say which server could not be reached.
-            raise AgentStartupError(
-                code=AgentStartupErrorCode.HTTP_ERROR,
-                title=f"Could not load tools from MCP server '{config.slug}'",
-                detail=(
+            refusal = _folder_robot_refusal(e)
+            if refusal is not None:
+                detail = (
+                    f"The agent could not list the tools of MCP server "
+                    f"'{config.slug}' at startup. "
+                    + _folder_robot_detail(config.slug, *refusal)
+                )
+                category = UiPathErrorCategory.DEPLOYMENT
+            else:
+                detail = (
                     f"The agent could not list the tools of MCP server "
                     f"'{config.slug}' at startup: {e}. Check that the server is "
                     "running and that the agent has access to it."
-                ),
-                category=UiPathErrorCategory.SYSTEM,
+                )
+                category = UiPathErrorCategory.SYSTEM
+            raise AgentStartupError(
+                code=AgentStartupErrorCode.HTTP_ERROR,
+                title=f"Could not load tools from MCP server '{config.slug}'",
+                detail=detail,
+                category=category,
+                status=_http_status(e),
                 should_wrap=False,
             ) from e
         server_tools = result.tools
@@ -384,14 +464,22 @@ def _map_mcp_error(
 
     MCP tool execution failures come back as ``CallToolResult.is_error`` results,
     so an MCPError raised during a call is a protocol/session/transport failure —
-    hence the SYSTEM category.
+    hence the SYSTEM category, unless Orchestrator refused to start a
+    UiPath-hosted server because its folder has no usable robot (DEPLOYMENT).
     """
+    category = UiPathErrorCategory.SYSTEM
+    refusal = _folder_robot_refusal(error)
     if McpClient.is_session_error(error):
         detail = (
             f"The connection to MCP server '{server_slug}' was terminated and "
             f"could not be re-established while calling tool '{tool_name}'. "
             "This is usually a transient issue; please retry the run later."
         )
+    elif refusal is not None:
+        detail = f"Tool '{tool_name}' could not run. " + _folder_robot_detail(
+            server_slug, *refusal
+        )
+        category = UiPathErrorCategory.DEPLOYMENT
     else:
         detail = (
             f"MCP server '{server_slug}' returned an error for tool "
@@ -401,7 +489,8 @@ def _map_mcp_error(
         code=AgentRuntimeErrorCode.HTTP_ERROR,
         title=f"MCP tool '{tool_name}' failed",
         detail=detail,
-        category=UiPathErrorCategory.SYSTEM,
+        category=category,
+        status=_http_status(error),
         should_wrap=False,
     )
 
