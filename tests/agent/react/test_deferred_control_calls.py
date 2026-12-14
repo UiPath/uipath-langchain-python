@@ -1,4 +1,4 @@
-"""Provider request regressions for a premature end_execution in a tool batch."""
+"""Provider request regressions for deferred control calls and Gemini replay."""
 
 import base64
 import json
@@ -14,7 +14,10 @@ from langchain_openai import ChatOpenAI
 from langgraph.types import Command
 from pydantic import BaseModel, SecretStr
 from pytest_httpx import HTTPXMock
-from uipath.agent.models.agent import AgentIntegrationToolResourceConfig
+from uipath.agent.models.agent import (
+    AgentIntegrationToolResourceConfig,
+    AgentToolStaticArgumentProperties,
+)
 from uipath.core.guardrails.guardrails import FieldReference, FieldSource
 
 from uipath_langchain.agent.guardrails.actions.escalate_action import (
@@ -33,6 +36,9 @@ from uipath_langchain.agent.react.types import (
     AgentGuardrailsGraphState,
 )
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
+from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
+    StructuredToolWithArgumentProperties,
+)
 from uipath_langchain.chat.vertex import UiPathChatGoogleGenerativeAI
 
 from ..attachments.fake_orchestrator import patch_orchestrator
@@ -205,6 +211,43 @@ async def test_gemini_replays_signed_batch(
     assert result["summary"] == "Final output"
     assert result["report"]["FullName"] == "verified.md"
     assert orchestrator.lookups == [ATTACHMENT_ID]
+
+
+async def test_gemini_replays_standalone_signed_call(
+    httpx_mock: HTTPXMock,
+    gemini: BaseChatModel,
+    connector: tuple[BaseTool, AsyncMock],
+) -> None:
+    tool, activity = connector
+    assert isinstance(tool, StructuredToolWithArgumentProperties)
+    tool.argument_properties["$['query']"] = AgentToolStaticArgumentProperties(
+        value="invoices", is_sensitive=False
+    )
+    original = {
+        "functionCall": {"name": _CONNECTOR, "args": {}},
+        "thoughtSignature": _SIGNATURE,
+    }
+    final = {"summary": "Final output"}
+    httpx_mock.add_response(json=_vertex_reply([original]))
+    httpx_mock.add_response(
+        json=_vertex_reply([{"functionCall": {"name": _END, "args": final}}])
+    )
+    agent: Any = create_agent(
+        gemini, [tool], [HumanMessage("List records.")], output_schema=Output
+    ).compile()
+
+    assert await agent.ainvoke({}) == final
+
+    activity.assert_awaited_once()
+    assert activity.await_args is not None
+    assert activity.await_args.kwargs["activity_input"] == {
+        "mode": "configured",
+        "query": "invoices",
+    }
+    _, follow_up = httpx_mock.get_requests()
+    contents = json.loads(follow_up.content)["contents"]
+    assert contents[-2]["parts"] == [original]
+    assert contents[-1]["parts"][0]["functionResponse"]["response"] == _RESULT
 
 
 @pytest.mark.parametrize("edit", ["filter", "tool-review", "llm-review"])
