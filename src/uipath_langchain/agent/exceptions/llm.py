@@ -46,6 +46,34 @@ _RATE_LIMIT_DETAIL = (
 _Verdict = tuple[AgentRuntimeErrorCode, UiPathErrorCategory, str, str | None]
 _ResponseSignature = tuple[re.Pattern[str], _Verdict]
 
+# Set by the LLM gateway (and forwarded by AgentHub) when a bring-your-own-model
+# endpoint, not a UiPath-managed deployment, answered the call.
+_BYO_EXECUTION_HEADER = "X-UiPath-LlmGateway-IsByoExecution"
+
+# A 2xx reaches this mapping only when the client could not read the body as a
+# model response: something other than the model answered, or the model's answer
+# is malformed. Behind a bring-your-own-model endpoint that is the tenant's
+# endpoint misbehaving (PC-5352: a fixed-size page answered 200 instead of the
+# model); on a UiPath-managed model it is a platform fault and stays visible.
+_BYO_UNREADABLE_SUCCESS_VERDICT: _Verdict = (
+    AgentRuntimeErrorCode.LLM_INVALID_RESPONSE,
+    UiPathErrorCategory.DEPLOYMENT,
+    "The model endpoint returned a response that is not a model completion",
+    "The bring-your-own-model endpoint this agent uses reported success, but its "
+    "response is not a model completion: something in front of the model, such "
+    "as a proxy, gateway, timeout or sign-in page, may have answered instead. "
+    "Check the model endpoint and the connection configured for this model, "
+    "then run the agent again.",
+)
+_UNREADABLE_SUCCESS_VERDICT: _Verdict = (
+    AgentRuntimeErrorCode.LLM_INVALID_RESPONSE,
+    UiPathErrorCategory.SYSTEM,
+    "The model returned a response that is not a model completion",
+    "The model call reported success, but its response could not be read as a "
+    "model completion. Run the agent again; if it keeps happening, contact "
+    "UiPath support.",
+)
+
 _CONTENT_FILTER_VERDICT: _Verdict = (
     AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST,
     UiPathErrorCategory.USER,
@@ -500,9 +528,21 @@ def _forbidden_verdict(body: object) -> _Verdict:
     )
 
 
-def _status_verdict(status_code: int, body: object) -> _Verdict:
+def _is_success(status_code: int) -> bool:
+    return 200 <= status_code < 300
+
+
+def _is_byo_execution(error: UiPathAPIError) -> bool:
+    """True when the gateway marked the response as a bring-your-own-model call."""
+    value = error.response.headers.get(_BYO_EXECUTION_HEADER)
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def _status_verdict(status_code: int, body: object, *, byo: bool = False) -> _Verdict:
     """The verdict this mapping decides for a status, before the gateway's detail.
 
+    A 2xx is a response the client could not read as a completion: Deployment
+    when a bring-your-own-model endpoint (``byo``) answered, System otherwise.
     Only 400, 403 and 404 are classified beyond the 5xx/other split; 429 keeps
     that split and gains a canned detail.
 
@@ -513,6 +553,9 @@ def _status_verdict(status_code: int, body: object) -> _Verdict:
     ``_NOT_FOUND_SIGNATURES`` for 404 -- and leave the rest unnamed rather than
     guessing.
     """
+    if _is_success(status_code):
+        return _BYO_UNREADABLE_SUCCESS_VERDICT if byo else _UNREADABLE_SUCCESS_VERDICT
+
     if status_code == 403:
         return _forbidden_verdict(body)
 
@@ -547,16 +590,20 @@ def _status_verdict(status_code: int, body: object) -> _Verdict:
     )
 
 
-def _classify(status_code: int, body: object) -> _Verdict:
+def _classify(status_code: int, body: object, *, byo: bool = False) -> _Verdict:
     """Map an LLM provider HTTP status onto (code, category, title, detail).
 
     The gateway's own ProblemDetails ``detail`` is first-party UiPath text and
     more specific, so it wins over the detail ``_status_verdict`` decided. A
-    ``detail`` of ``None`` means "fall back to the HTTP reason phrase" -- the
-    useless two-word message, so only statuses whose cause neither the gateway
-    nor this mapping can name are left with it.
+    2xx body is never the gateway's ProblemDetails -- it is whatever answered
+    instead of the model -- so nothing in it is quoted. A ``detail`` of ``None``
+    means "fall back to the HTTP reason phrase" -- the useless two-word message,
+    so only statuses whose cause neither the gateway nor this mapping can name
+    are left with it.
     """
-    code, category, title, own_detail = _status_verdict(status_code, body)
+    code, category, title, own_detail = _status_verdict(status_code, body, byo=byo)
+    if _is_success(status_code):
+        return code, category, title, own_detail
     return code, category, title, _gateway_detail(body) or own_detail
 
 
@@ -591,7 +638,9 @@ def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
 
     Reads the HTTP status code and ``error.body``, and re-raises as an
     ``AgentRuntimeError`` chained on the original. A centralized guardrail block
-    is recognised first (:func:`centralized_guardrail_error`). When
+    is recognised first (:func:`centralized_guardrail_error`). A 2xx -- the
+    client could not read the body as a completion -- is Deployment when the
+    gateway marked the call as bring-your-own-model, System otherwise. When
     ``_classify`` names no detail, the error's own message -- the HTTP reason
     phrase -- is all that is left.
     """
@@ -599,7 +648,9 @@ def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
         raise blocked from error
 
     status_code = error.status_code
-    code, category, title, detail = _classify(status_code, error.body)
+    code, category, title, detail = _classify(
+        status_code, error.body, byo=_is_byo_execution(error)
+    )
 
     raise AgentRuntimeError(
         code=code,
