@@ -1,5 +1,6 @@
 """Tests for multimodal — file download, size limits, and content block creation."""
 
+import asyncio
 import base64
 import io
 import json
@@ -49,7 +50,7 @@ def _make_tiff(num_pages: int = 1, width: int = 2, height: int = 2) -> bytes:
 
 @pytest.fixture
 def retry_sleep() -> Iterator[AsyncMock]:
-    with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep") as sleep:
+    with patch("uipath_langchain.agent.multimodal.utils._sleep") as sleep:
         yield sleep
 
 
@@ -218,6 +219,13 @@ class TestDownloadFileBase64:
         assert result == base64.b64encode(b"hello").decode("utf-8")
         retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
+
+    async def test_retry_sleep_fixture_does_not_patch_asyncio_globally(
+        self, retry_sleep: AsyncMock
+    ) -> None:
+        assert asyncio.sleep is not retry_sleep
+        await asyncio.sleep(0)
+        retry_sleep.assert_not_awaited()
 
     async def test_retries_once_after_connection_error(
         self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock

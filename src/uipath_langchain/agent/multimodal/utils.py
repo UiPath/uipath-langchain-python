@@ -377,6 +377,8 @@ async def encode_streamed_base64(
 
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _RETRY_DELAY_SECONDS = 1.0
+# Module-local seam so tests can patch the retry delay without patching asyncio.
+_sleep = asyncio.sleep
 _RETRYABLE_TRANSPORT_ERRORS = (
     httpx.TimeoutException,
     httpx.NetworkError,
@@ -433,7 +435,7 @@ async def _stream_download(
         except Exception as exc:
             if not _is_temporary_failure(exc):
                 raise
-            await asyncio.sleep(_RETRY_DELAY_SECONDS)
+            await _sleep(_RETRY_DELAY_SECONDS)
             response = await _open_stream(stack, url, headers)
 
         if max_size > 0:
