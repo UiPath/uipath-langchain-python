@@ -5,12 +5,16 @@ import operator
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from itertools import chain
-from typing import Annotated, Any, NotRequired, get_type_hints
+from typing import Annotated, Any, NotRequired, cast, get_type_hints
 from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware, AgentState
-from langchain.agents.middleware.types import ModelResponse, PrivateStateAttr
+from langchain.agents.middleware.types import (
+    ModelRequest,
+    ModelResponse,
+    PrivateStateAttr,
+)
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -23,10 +27,16 @@ from langgraph.graph import START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 from uipath.agent.models.agent import AdvancedAgentBuiltInToolSettings
+from uipath.agent.react import (
+    get_forced_answer_prompt,
+    get_subagent_forced_answer_prompt,
+)
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.advanced.agent import (
     _SUBAGENT_ITERATIONS_KEY,
+    _ConversationalSubagentIterationsMiddleware,
+    _forced_answer_request,
     _IterationBudget,
     _MaxIterationsMiddleware,
     _SubagentIterationsMiddleware,
@@ -39,7 +49,11 @@ from uipath_langchain.agent.advanced.built_in_tools import (
     ResolvedBuiltInTools,
     resolve_built_in_tools,
 )
-from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    llm_raised_error,
+    max_iterations_error,
+)
 
 
 class _Input(BaseModel):
@@ -156,10 +170,10 @@ async def test_conversational_budget_is_per_exchange() -> None:
         HumanMessage(content="keep going", id="u2"),
     ]
 
-    with pytest.raises(AgentRuntimeError):
-        await graph.ainvoke({"messages": history}, {"recursion_limit": 100})
+    await graph.ainvoke({"messages": history}, {"recursion_limit": 100})
 
-    assert len(calls) == 2
+    # Two tool-capable calls for this exchange, then the uncounted answer.
+    assert len(calls) == 3
 
 
 def _delegates_then_never_stops(calls: list[int]) -> _ToolCallingFakeModel:
@@ -691,3 +705,319 @@ async def test_resume_after_a_subagent_answer_still_charges_its_call() -> None:
 
     assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
     assert model.calls == ["delegate"]
+
+
+# ---------------------------------------------------------------------------
+# Spent conversational turns
+# ---------------------------------------------------------------------------
+
+
+class _RecordRequests(AgentMiddleware[AgentState[Any], Any]):
+    """Sees the request after the budget middleware overrides it."""
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> ModelResponse[Any]:
+        self.requests.append(request)
+        return await handler(request)
+
+
+def _conversational_graph(
+    model: BaseChatModel,
+    max_iterations: int,
+    middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+    subagents: Any = None,
+    checkpointer: InMemorySaver | None = None,
+    subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
+) -> Any:
+    return create_conversational_advanced_agent_graph(
+        model=model,
+        tools=[ping],
+        system_prompt="sys",
+        backend=None,
+        max_iterations=max_iterations,
+        middleware=middleware,
+        subagents=subagents,
+        subagent_middleware=subagent_middleware,
+    ).compile(checkpointer=checkpointer)
+
+
+@pytest.mark.asyncio
+async def test_a_spent_turn_answers_instead_of_raising() -> None:
+    calls: list[int] = []
+
+    result = await _conversational_graph(_never_stops(calls), 2).ainvoke(
+        {"messages": [HumanMessage("hi")]}, {"recursion_limit": 100}
+    )
+
+    assert len(calls) == 3
+    assert result["uipath__agent_response_messages"]
+
+
+@pytest.mark.asyncio
+async def test_the_answer_is_an_extra_uncounted_call() -> None:
+    """A limit of N buys N tool-capable calls, then the answer."""
+    for limit in (1, 2, 4):
+        calls: list[int] = []
+        await _conversational_graph(_never_stops(calls), limit).ainvoke(
+            {"messages": [HumanMessage("hi")]}, {"recursion_limit": 100}
+        )
+        assert len(calls) == limit + 1
+
+
+@pytest.mark.asyncio
+async def test_the_answer_call_asks_for_a_reply_without_tool_calling() -> None:
+    probe = _RecordRequests()
+    calls: list[int] = []
+
+    await _conversational_graph(_never_stops(calls), 2, [probe]).ainvoke(
+        {"messages": [HumanMessage("hi")]}, {"recursion_limit": 100}
+    )
+
+    answer = probe.requests[-1]
+    assert answer.messages[-1].text == get_forced_answer_prompt()
+    assert answer.tool_choice == "none"
+    # Same tools as the previous call.
+    bound = [t.name for t in answer.tools if isinstance(t, BaseTool)]
+    assert bound == [
+        t.name for t in probe.requests[-2].tools if isinstance(t, BaseTool)
+    ]
+    assert "ping" in bound
+    assert all(
+        get_forced_answer_prompt() not in request.messages[-1].text
+        for request in probe.requests[:-1]
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_instruction_is_not_persisted() -> None:
+    """transform_output emits the exchange, so the instruction must not be in it."""
+    calls: list[int] = []
+
+    result = await _conversational_graph(_never_stops(calls), 2).ainvoke(
+        {"messages": [HumanMessage("hi")]}, {"recursion_limit": 100}
+    )
+
+    emitted = str(result["uipath__agent_response_messages"])
+    assert get_forced_answer_prompt() not in emitted
+
+
+@pytest.mark.asyncio
+async def test_tool_calls_on_the_answer_are_dropped() -> None:
+    """_never_stops always calls a tool, as Converse can despite "none"."""
+    calls: list[int] = []
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "t"}, "recursion_limit": 100}
+    graph = _conversational_graph(_never_stops(calls), 2, checkpointer=saver)
+
+    await graph.ainvoke({"messages": [HumanMessage("hi")]}, config)
+
+    messages = graph.get_state(config).values["messages"]
+    last = [m for m in messages if isinstance(m, AIMessage)][-1]
+    assert not last.tool_calls
+
+
+@pytest.mark.asyncio
+async def test_autonomous_turns_never_answer() -> None:
+    calls: list[int] = []
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await _autonomous_graph(_never_stops(calls), 2).ainvoke({"task": "go"})
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+class _ReportsWhenAsked(_ToolCallingFakeModel):
+    """Delegates, then calls ping until an instruction says to reply in text."""
+
+    calls: list[str] = []
+
+    def _generate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        last = messages[-1]
+        said = last.text if isinstance(last, HumanMessage) else ""
+        if said == get_subagent_forced_answer_prompt():
+            self.calls.append("report")
+            reply = AIMessage("Checked vendors A and B; C is left.")
+        elif said == get_forced_answer_prompt():
+            self.calls.append("answer")
+            reply = AIMessage("A and B are checked. Want me to look at C?")
+        else:
+            delegating = said == "delegate"
+            self.calls.append("delegate" if delegating else "ping")
+            call: dict[str, Any] = (
+                {
+                    "name": "task",
+                    "args": {
+                        "description": "compare vendors",
+                        "subagent_type": "general-purpose",
+                    },
+                }
+                if delegating
+                else {"name": "ping", "args": {"value": "x"}}
+            )
+            reply = AIMessage(
+                content="", tool_calls=[{**call, "id": f"call-{len(self.calls)}"}]
+            )
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+_GENERAL_PURPOSE = [
+    {
+        "name": "general-purpose",
+        "description": "Delegate work.",
+        "system_prompt": "Do the work.",
+    }
+]
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_out_of_budget_reports_and_the_main_agent_answers() -> None:
+    """The refused subagent call becomes its report, and the main agent answers."""
+    model = _ReportsWhenAsked(messages=iter([]), calls=[])
+    saver = InMemorySaver()
+    config: Any = {"configurable": {"thread_id": "t"}, "recursion_limit": 100}
+    graph = _conversational_graph(
+        model, 2, subagents=_GENERAL_PURPOSE, checkpointer=saver
+    )
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, config)
+
+    # The subagent's report and the main answer are both uncounted extras.
+    assert model.calls == ["delegate", "ping", "report", "answer"]
+    messages = graph.get_state(config).values["messages"]
+    [report] = [m for m in messages if isinstance(m, ToolMessage)]
+    assert report.name == "task"
+    assert report.text == "Checked vendors A and B; C is left."
+    assert report.status != "error"
+    emitted = str(result["uipath__agent_response_messages"])
+    assert "Want me to look at C?" in emitted
+    assert get_subagent_forced_answer_prompt() not in emitted
+
+
+@pytest.mark.asyncio
+async def test_the_subagent_report_call_suppresses_tool_calling() -> None:
+    probe = _RecordRequests()
+    model = _ReportsWhenAsked(messages=iter([]), calls=[])
+
+    await _conversational_graph(
+        model, 2, subagents=_GENERAL_PURPOSE, subagent_middleware=[probe]
+    ).ainvoke({"messages": [HumanMessage("delegate")]}, {"recursion_limit": 100})
+
+    report = probe.requests[-1]
+    assert report.messages[-1].text == get_subagent_forced_answer_prompt()
+    assert report.tool_choice == "none"
+    bound = [t.name for t in report.tools if isinstance(t, BaseTool)]
+    assert bound == [
+        t.name for t in probe.requests[-2].tools if isinstance(t, BaseTool)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_report_that_calls_a_tool_still_ends_the_turn() -> None:
+    """A report that only calls tools is stripped, and the main agent answers."""
+    calls: list[int] = []
+
+    result = await _conversational_graph(
+        _delegates_then_never_stops(calls), 2, subagents=_GENERAL_PURPOSE
+    ).ainvoke({"messages": [HumanMessage("delegate")]}, {"recursion_limit": 100})
+
+    # The delegating call, the subagent's one call, its report, then the answer.
+    assert len(calls) == 4
+    assert result["uipath__agent_response_messages"]
+
+
+def _subagent_request() -> ModelRequest[Any]:
+    return ModelRequest(
+        model=GenericFakeChatModel(messages=iter([])),
+        messages=[HumanMessage("compare vendors")],
+        tools=[ping],
+        tool_choice=None,
+        response_format=None,
+        model_settings={},
+        state=cast(Any, {}),
+    )
+
+
+def test_a_refused_subagent_call_becomes_its_report() -> None:
+    """The sync path: the refused call is replaced, not retried, and uncounted."""
+    middleware = _ConversationalSubagentIterationsMiddleware(_IterationBudget(2))
+    sent: list[ModelRequest[Any]] = []
+
+    def handler(request: ModelRequest[Any]) -> ModelResponse[Any]:
+        sent.append(request)
+        # A tool call the strip must drop.
+        return ModelResponse(
+            result=[
+                AIMessage(
+                    content="Checked A; B is left.",
+                    tool_calls=[{"name": "ping", "args": {"value": "x"}, "id": "c1"}],
+                )
+            ]
+        )
+
+    with patch.object(middleware, "_spend", side_effect=max_iterations_error(2)):
+        response = middleware.wrap_model_call(_subagent_request(), handler)
+
+    [report] = sent
+    assert report.messages[-1].text == get_subagent_forced_answer_prompt()
+    assert report.tool_choice == "none"
+    [reply] = response.model_response.result
+    assert reply.text == "Checked A; B is left."
+    assert not reply.tool_calls
+    assert response.command is None
+
+
+def test_other_subagent_errors_are_not_turned_into_reports() -> None:
+    middleware = _ConversationalSubagentIterationsMiddleware(_IterationBudget(2))
+    calls: list[int] = []
+
+    def handler(request: ModelRequest[Any]) -> ModelResponse[Any]:
+        calls.append(1)
+        raise llm_raised_error("stop", "")
+
+    with pytest.raises(AgentRuntimeError) as error:
+        middleware.wrap_model_call(_subagent_request(), handler)
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_LLM_RAISED_ERROR"
+    assert calls == [1]
+
+
+def _answer_request_for(model: BaseChatModel) -> Any:
+    return _forced_answer_request(
+        ModelRequest(
+            model=model,
+            messages=[HumanMessage("hi")],
+            tools=[ping],
+            tool_choice=None,
+            response_format=None,
+            model_settings={},
+        ),
+        [HumanMessage("hi")],
+    )
+
+
+def test_the_answer_call_suppresses_tool_calling_per_provider() -> None:
+    """Most providers take tool_choice "none"."""
+    answer = _answer_request_for(GenericFakeChatModel(messages=iter([])))
+
+    assert answer.tool_choice == "none"
+    assert "tool_config" not in answer.model_settings
+
+
+def test_gemini_rides_in_model_settings_rather_than_tool_choice() -> None:
+    """Gemini takes a tool_config, which cannot be sent with a tool_choice."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    answer = _answer_request_for(
+        ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key="dummy")
+    )
+
+    assert answer.tool_choice is None
+    assert answer.model_settings["tool_config"] == {
+        "function_calling_config": {"mode": "NONE"}
+    }

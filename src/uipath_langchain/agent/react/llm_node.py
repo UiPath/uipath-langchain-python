@@ -21,7 +21,7 @@ from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.chat.handlers import GeminiPayloadHandler, get_payload_handler
-from uipath_langchain.chat.handlers.base import ModelPayloadHandler
+from uipath_langchain.chat.handlers.base import ModelPayloadHandler, ToolChoice
 from uipath_langchain.chat.thinking import thinking_rejects_forced_tool_choice
 
 from ..exceptions import (
@@ -41,6 +41,7 @@ from ..messages.message_utils import (
 )
 from ..tools.static_args import StaticArgsHandler, StaticArgsResolution
 from .constants import DEFAULT_MAX_LLM_MESSAGES
+from .conversational_forced_answer import with_answer_request
 from .forced_extraction import build_extraction_call
 from .no_forced_tool_choice import (
     finish_without_forcing,
@@ -203,7 +204,7 @@ class LLMCall(NamedTuple):
     model: BaseChatModel
     messages: list[AnyMessage]
     handler: ModelPayloadHandler
-    tool_choice: Literal["auto", "any"]
+    tool_choice: ToolChoice
     cacheable: bool = True
 
 
@@ -238,9 +239,6 @@ class LLMNode(ABC, Generic[StateT]):
         agent_ai_messages = sum(
             1 for msg in messages[initial_count:] if isinstance(msg, AIMessage)
         )
-        if agent_ai_messages >= self.llm_messages_limit:
-            raise max_iterations_error(self.llm_messages_limit)
-
         static_args = self.static_args_handler.resolution_from_state(
             state, self.input_schema or type(state)
         )
@@ -250,7 +248,15 @@ class LLMNode(ABC, Generic[StateT]):
         )
         if preserve_gemini_args:
             messages = [_gemini_replay(message) for message in messages]
-        response = await self.get_response(messages, static_args.pin(self.tools))
+        tools = static_args.pin(self.tools)
+
+        if agent_ai_messages > self.llm_messages_limit:
+            raise max_iterations_error(self.llm_messages_limit)
+
+        if agent_ai_messages == self.llm_messages_limit:
+            return await self._on_max_iterations_reached(messages, tools)
+
+        response = await self.get_response(messages, tools)
 
         defer_control_calls = self.defer_control_calls and should_defer_control_calls(
             response
@@ -316,13 +322,19 @@ class LLMNode(ABC, Generic[StateT]):
         self.payload_handler.check_stop_reason(response)
         return response
 
+    async def _on_max_iterations_reached(
+        self, messages: list[AnyMessage], tools: Sequence[BaseTool]
+    ) -> dict[str, list[AIMessage]]:
+        """What a turn does on reaching it the max-iteration limit. Defaults to throwing an error."""
+        raise max_iterations_error(self.llm_messages_limit)
+
     @abstractmethod
     def prepare_call(self, messages: list[AnyMessage]) -> LLMCall:
         """Model, messages, handler and tool_choice for this turn."""
 
 
-class ConversationalLLMNode(LLMNode[StateT]):
-    """Never forces a tool call. For conversational agents and agents without tools."""
+class ConfigurableToolChoiceLLMNode(LLMNode[StateT]):
+    """Allows configurable tool-choice. Used for autonomous agents without tools."""
 
     defer_control_calls = False
 
@@ -349,10 +361,34 @@ class ConversationalLLMNode(LLMNode[StateT]):
         self.tool_choice: Literal["auto", "any"] = tool_choice
 
     def prepare_call(self, messages: list[AnyMessage]) -> LLMCall:
-        # conversational need to be able to answer in text so we dont ForceToolChoice
         return LLMCall(
             self.model, messages, self.payload_handler, tool_choice=self.tool_choice
         )
+
+
+class ConversationalLLMNode(LLMNode[StateT]):
+    """Auto-decided tool-calling. When max-iterations are reached, forces a non-tool-calling response."""
+
+    defer_control_calls = False
+
+    def prepare_call(self, messages: list[AnyMessage]) -> LLMCall:
+        return LLMCall(self.model, messages, self.payload_handler, tool_choice="auto")
+
+    async def _on_max_iterations_reached(
+        self, messages: list[AnyMessage], tools: Sequence[BaseTool]
+    ) -> dict[str, list[AIMessage]]:
+        """One uncounted call for a reply, with the tools bound but not callable."""
+        call = LLMCall(
+            self.model,
+            with_answer_request(messages),
+            self.payload_handler,
+            tool_choice="none",
+        )
+        reply = await self._invoke_model(call, tools)
+        # Drop any potential tool-calls (some handlers may not support tool_choice "none").
+        if reply.tool_calls:
+            reply = replace_tool_calls(reply, [])
+        return {"messages": [reply]}
 
 
 class ForcedToolChoiceLLMNode(LLMNode[StateT]):
@@ -447,9 +483,9 @@ def create_llm_node(
 ) -> LLMNode[AgentGraphState]:
     """Pick the LLM node for the agent and model.
 
-    Conversational or no tools: ConversationalLLMNode. Discovery says
-    shouldSkipForcedToolChoice: true: AutoToolChoiceLLMNode. Otherwise:
-    ForcedToolChoiceLLMNode.
+    Conversational: ConversationalLLMNode. No tools, so nothing to force:
+    ConfigurableToolChoiceLLMNode. Discovery says shouldSkipForcedToolChoice: true:
+    AutoToolChoiceLLMNode. Otherwise: ForcedToolChoiceLLMNode.
 
     Args:
         model: The chat model to use
@@ -457,14 +493,25 @@ def create_llm_node(
         input_schema: Agent input schema
         is_conversational: Whether this is a conversational agent
         llm_messages_limit: Maximum number of LLM turns allowed per execution; the
-            AutoToolChoiceLLMNode's finish call is part of its turn
-        tool_choice: Tool choice for the ConversationalLLMNode
+            AutoToolChoiceLLMNode's finish call and the ConversationalLLMNode's
+            answer are part of their turn
+        tool_choice: Tool choice for the ConfigurableToolChoiceLLMNode
         parallel_tool_calls: Allow parallel tool calls
         strict_mode: Validate tool call arguments
         prompt_caching: Mark the prompt prefix for provider caching
     """
-    if is_conversational or not tools:
+    if is_conversational:
         return ConversationalLLMNode(
+            model,
+            tools,
+            input_schema=input_schema,
+            llm_messages_limit=llm_messages_limit,
+            parallel_tool_calls=parallel_tool_calls,
+            strict_mode=strict_mode,
+            prompt_caching=prompt_caching,
+        )
+    if not tools:
+        return ConfigurableToolChoiceLLMNode(
             model,
             tools,
             input_schema=input_schema,
