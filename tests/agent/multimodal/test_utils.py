@@ -3,8 +3,9 @@
 import base64
 import io
 import json
+from collections.abc import Iterator
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -44,6 +45,12 @@ def _make_tiff(num_pages: int = 1, width: int = 2, height: int = 2) -> bytes:
     buf = io.BytesIO()
     frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
     return buf.getvalue()
+
+
+@pytest.fixture
+def retry_sleep() -> Iterator[AsyncMock]:
+    with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep") as sleep:
+        yield sleep
 
 
 class _ChunkedStream(httpx.AsyncByteStream):
@@ -199,83 +206,112 @@ class TestDownloadFileBase64:
         with pytest.raises(httpx.HTTPStatusError):
             await download_file_base64(FILE_URL)
 
+    @pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503, 504])
     async def test_retries_once_after_temporary_status(
-        self, httpx_mock: HTTPXMock
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock, status_code: int
     ) -> None:
-        httpx_mock.add_response(url=FILE_URL, status_code=503)
+        httpx_mock.add_response(url=FILE_URL, status_code=status_code)
         httpx_mock.add_response(url=FILE_URL, content=b"hello")
 
-        with patch(
-            "uipath_langchain.agent.multimodal.utils.asyncio.sleep"
-        ) as mock_sleep:
-            result = await download_file_base64(FILE_URL)
+        result = await download_file_base64(FILE_URL)
 
         assert result == base64.b64encode(b"hello").decode("utf-8")
-        mock_sleep.assert_awaited_once()
+        retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
 
     async def test_retries_once_after_connection_error(
-        self, httpx_mock: HTTPXMock
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
     ) -> None:
         httpx_mock.add_exception(httpx.ConnectError("boom"))
         httpx_mock.add_response(url=FILE_URL, content=b"hello")
 
-        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
-            result = await download_file_base64(FILE_URL)
+        result = await download_file_base64(FILE_URL)
 
         assert result == base64.b64encode(b"hello").decode("utf-8")
+        retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
 
     async def test_fails_with_same_error_after_second_temporary_status(
-        self, httpx_mock: HTTPXMock
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
     ) -> None:
         httpx_mock.add_response(url=FILE_URL, status_code=503)
         httpx_mock.add_response(url=FILE_URL, status_code=503)
 
-        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
-            with pytest.raises(httpx.HTTPStatusError) as exc_info:
-                await download_file_base64(FILE_URL)
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await download_file_base64(FILE_URL)
 
         assert exc_info.value.response.status_code == 503
+        retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
 
     async def test_fails_with_same_error_after_second_connection_error(
-        self, httpx_mock: HTTPXMock
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
     ) -> None:
         httpx_mock.add_exception(httpx.ConnectError("boom"))
         httpx_mock.add_exception(httpx.ConnectError("boom"))
 
-        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
-            with pytest.raises(httpx.ConnectError):
-                await download_file_base64(FILE_URL)
+        with pytest.raises(httpx.ConnectError):
+            await download_file_base64(FILE_URL)
 
+        retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
 
     @pytest.mark.parametrize("status_code", [400, 401, 403, 404])
     async def test_does_not_retry_permanent_status(
-        self, httpx_mock: HTTPXMock, status_code: int
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock, status_code: int
     ) -> None:
         httpx_mock.add_response(url=FILE_URL, status_code=status_code)
 
-        with patch(
-            "uipath_langchain.agent.multimodal.utils.asyncio.sleep"
-        ) as mock_sleep:
-            with pytest.raises(httpx.HTTPStatusError):
-                await download_file_base64(FILE_URL)
+        with pytest.raises(httpx.HTTPStatusError):
+            await download_file_base64(FILE_URL)
 
-        mock_sleep.assert_not_awaited()
+        retry_sleep.assert_not_awaited()
         assert len(httpx_mock.get_requests()) == 1
 
-    async def test_does_not_retry_file_too_large(self, httpx_mock: HTTPXMock) -> None:
+    @pytest.mark.parametrize(
+        "error",
+        [
+            httpx.UnsupportedProtocol("bad scheme"),
+            httpx.LocalProtocolError("bad request"),
+            httpx.ProxyError("proxy refused"),
+        ],
+    )
+    async def test_does_not_retry_non_temporary_transport_error(
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock, error: Exception
+    ) -> None:
+        httpx_mock.add_exception(error)
+
+        with pytest.raises(type(error)):
+            await download_file_base64(FILE_URL)
+
+        retry_sleep.assert_not_awaited()
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_does_not_retry_error_while_reading_the_body(
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
+    ) -> None:
+        class _FailingStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> Any:
+                yield b"partial"
+                raise httpx.ReadError("connection reset")
+
+        httpx_mock.add_response(url=FILE_URL, stream=_FailingStream())
+
+        with pytest.raises(httpx.ReadError):
+            await download_file_base64(FILE_URL)
+
+        retry_sleep.assert_not_awaited()
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_does_not_retry_file_too_large(
+        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
+    ) -> None:
         httpx_mock.add_response(url=FILE_URL, content=b"x" * 100)
 
-        with patch(
-            "uipath_langchain.agent.multimodal.utils.asyncio.sleep"
-        ) as mock_sleep:
-            with pytest.raises(FileTooLargeError):
-                await download_file_base64(FILE_URL, max_size=10)
+        with pytest.raises(FileTooLargeError):
+            await download_file_base64(FILE_URL, max_size=10)
 
-        mock_sleep.assert_not_awaited()
+        retry_sleep.assert_not_awaited()
         assert len(httpx_mock.get_requests()) == 1
 
     async def test_rejects_via_content_length(self, httpx_mock: HTTPXMock) -> None:
@@ -511,6 +547,7 @@ class TestBuildFileContentBlocksFor:
     async def test_failed_download_is_a_file_error_with_the_status(
         self,
         httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
         status_code: int,
         category: UiPathErrorCategory,
         name: str,
@@ -524,9 +561,8 @@ class TestBuildFileContentBlocksFor:
         )
         file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
 
-        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
-            with pytest.raises(AgentRuntimeError) as exc_info:
-                await build_file_content_blocks_for(file_info)
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
 
         info = exc_info.value.error_info
         assert info.title == "Attachment could not be downloaded"
@@ -561,14 +597,18 @@ class TestBuildFileContentBlocksFor:
         "name, mime_type", [("doc.pdf", "application/pdf"), ("scan.tiff", "image/tiff")]
     )
     async def test_transport_failure_is_a_system_file_error(
-        self, httpx_mock: HTTPXMock, error: Exception, name: str, mime_type: str
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        error: Exception,
+        name: str,
+        mime_type: str,
     ) -> None:
         httpx_mock.add_exception(error, url=FILE_URL, is_reusable=True)
         file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
 
-        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
-            with pytest.raises(AgentRuntimeError) as exc_info:
-                await build_file_content_blocks_for(file_info)
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
 
         info = exc_info.value.error_info
         assert info.title == "Attachment could not be downloaded"
