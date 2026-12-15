@@ -8,10 +8,11 @@ import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrockConverse
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.content import create_tool_call
 from langchain_core.runnables.graph import Edge
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import StateGraph
 from pydantic import BaseModel, Field
 from uipath.agent.models.agent import (
@@ -22,6 +23,7 @@ from uipath.agent.models.agent import (
     AgentInternalToolResourceConfig,
     AgentInternalToolType,
 )
+from uipath.llm_client import UiPathAPIError
 from uipath.platform.connections import Connection
 from uipath.platform.errors import EnrichedException
 from uipath.runtime.errors import UiPathErrorCategory
@@ -905,37 +907,41 @@ def _file_error(category: UiPathErrorCategory) -> AgentRuntimeError:
     )
 
 
-def _tool_then_answer_model(tool_name: str) -> Any:
+def _model_replying(*replies: AIMessage) -> Any:
     model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
     model.model_details = {}
     model.bind_tools = Mock(return_value=model)
-    model.ainvoke = AsyncMock(
-        side_effect=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    create_tool_call(
-                        name=tool_name,
-                        args={
-                            "analysisTask": "Summarize",
-                            "attachments": [{"ID": "1"}],
-                            "task": "x",
-                        },
-                        id="c1",
-                    )
-                ],
-            ),
-            AIMessage(
-                content="",
-                tool_calls=[
-                    create_tool_call(
-                        name="end_execution", args={"answer": "done"}, id="c2"
-                    )
-                ],
-            ),
-        ]
-    )
+    model.ainvoke = AsyncMock(side_effect=list(replies))
     return model
+
+
+def _tool_call_reply(tool_name: str) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            create_tool_call(
+                name=tool_name,
+                args={
+                    "analysisTask": "Summarize",
+                    "attachments": [{"ID": "1"}],
+                    "task": "x",
+                },
+                id="c1",
+            )
+        ],
+    )
+
+
+def _tool_then_answer_model(tool_name: str) -> Any:
+    return _model_replying(
+        _tool_call_reply(tool_name),
+        AIMessage(
+            content="",
+            tool_calls=[
+                create_tool_call(name="end_execution", args={"answer": "done"}, id="c2")
+            ],
+        ),
+    )
 
 
 class TestCreateAgentAnalyzeFilesUserErrors:
@@ -954,7 +960,7 @@ class TestCreateAgentAnalyzeFilesUserErrors:
         ).compile()
 
     @staticmethod
-    def _patched_files(error: Exception) -> Any:
+    def _patched_files(error: Exception | None = None) -> Any:
         return patch.multiple(
             "uipath_langchain.agent.tools.internal_tools.analyze_files_tool",
             _resolve_job_attachment_arguments=AsyncMock(
@@ -966,37 +972,92 @@ class TestCreateAgentAnalyzeFilesUserErrors:
                     )
                 ]
             ),
-            add_files_to_message=AsyncMock(side_effect=error),
+            add_files_to_message=AsyncMock(
+                side_effect=error, return_value=HumanMessage(content="Summarize")
+            ),
             UiPath=Mock(),
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "category", [UiPathErrorCategory.USER, UiPathErrorCategory.UNKNOWN]
-    )
-    async def test_autonomous_agent_returns_only_user_file_errors_to_the_model(
-        self, category: UiPathErrorCategory
+    async def test_autonomous_agent_returns_user_file_errors_to_the_model(
+        self,
     ) -> None:
         tool = _analyze_files_tool(AsyncMock())
         model = _tool_then_answer_model(tool.name)
-        graph = self._graph(model, tool)
 
-        with self._patched_files(_file_error(category)):
-            if category is UiPathErrorCategory.USER:
-                assert await graph.ainvoke({}) == {"answer": "done"}
-            else:
-                with pytest.raises(AgentRuntimeError):
-                    await graph.ainvoke({})
+        with self._patched_files(_file_error(UiPathErrorCategory.USER)):
+            assert await self._graph(model, tool).ainvoke({}) == {"answer": "done"}
 
-        if category is UiPathErrorCategory.USER:
-            message = model.ainvoke.await_args_list[1].args[0][-1]
-            assert isinstance(message, ToolMessage)
-            assert message.status == "error"
-            assert message.tool_call_id == "c1"
-            assert message.content == (
-                "Attachment is empty: File 'report.pdf' has no content."
-            )
-            assert "secret" not in message.content
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert message.tool_call_id == "c1"
+        assert message.content == (
+            "Attachment is empty: File 'report.pdf' has no content."
+        )
+        assert "secret" not in message.content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "category",
+        [
+            UiPathErrorCategory.SYSTEM,
+            UiPathErrorCategory.DEPLOYMENT,
+            UiPathErrorCategory.UNKNOWN,
+        ],
+    )
+    async def test_autonomous_agent_still_faults_on_non_user_file_errors(
+        self, category: UiPathErrorCategory
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        graph = self._graph(_tool_then_answer_model(tool.name), tool)
+
+        with (
+            self._patched_files(_file_error(category)),
+            pytest.raises(AgentRuntimeError) as exc_info,
+        ):
+            await graph.ainvoke({})
+
+        assert exc_info.value.error_info.category == category
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_returns_provider_rejection_of_files_to_the_model(
+        self,
+    ) -> None:
+        request = httpx.Request("POST", "https://llm.example/chat")
+        rejection = UiPathAPIError(
+            "Bad Request",
+            request=request,
+            response=httpx.Response(400, request=request),
+            body={"error": {"message": "invalid file"}},
+        )
+        llm = MagicMock()
+        llm.model_copy.return_value.ainvoke = AsyncMock(side_effect=rejection)
+        tool = _analyze_files_tool(llm)
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files():
+            assert await self._graph(model, tool).ainvoke({}) == {"answer": "done"}
+
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert str(message.content).startswith(
+            "The model could not read the attached files: "
+        )
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_does_not_turn_an_interrupt_into_a_tool_message(
+        self,
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files(GraphInterrupt()):
+            result = await self._graph(model, tool).ainvoke({})
+
+        assert result is None
+        assert model.ainvoke.await_count == 1
 
     @pytest.mark.asyncio
     async def test_autonomous_agent_still_faults_on_other_user_errors_of_the_tool(
@@ -1027,11 +1088,9 @@ class TestCreateAgentAnalyzeFilesUserErrors:
         self,
     ) -> None:
         tool = _failing_tool("other_tool", _file_error(UiPathErrorCategory.SYSTEM))
-        model = _tool_then_answer_model("other_tool")
-        model.ainvoke.side_effect = [
-            model.ainvoke.side_effect.__next__(),
-            AIMessage(content="done"),
-        ]
+        model = _model_replying(
+            _tool_call_reply("other_tool"), AIMessage(content="done")
+        )
 
         await self._graph(model, tool, is_conversational=True).ainvoke({})
 

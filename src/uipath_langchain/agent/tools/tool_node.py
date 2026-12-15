@@ -218,14 +218,14 @@ class UiPathToolNode(RunnableCallable):
         return model_type.model_validate(state, from_attributes=True)
 
 
-ToolErrorMessage = Callable[[Exception], str | None]
+_ToolErrorMessage = Callable[[Exception], str | None]
 
 
 def _get_tool_error_result(
     e: Exception,
     state: AgentGraphState,
     tool_name: str,
-    error_message: ToolErrorMessage | None = None,
+    error_message: _ToolErrorMessage | None = None,
 ) -> OutputType | None:
     """Build an error ToolMessage for the current tool call, or return None to re-raise."""
     content = error_message(e) if error_message else str(e)
@@ -255,7 +255,7 @@ def _get_tool_error_result(
 
 def wrap_tools_with_error_handling(
     tool_nodes: Mapping[str, RunnableCallable],
-    error_message: ToolErrorMessage | None = None,
+    error_message: _ToolErrorMessage | None = None,
 ) -> dict[str, RunnableCallable]:
     """Wrap tool nodes to catch errors and return them as ToolMessages, rather than failing the entire graph execution.
 
@@ -270,7 +270,7 @@ def wrap_tools_with_error_handling(
 def _wrap_tool_error_handling(
     tool_node: RunnableCallable,
     tool_name: str,
-    error_message: ToolErrorMessage | None = None,
+    error_message: _ToolErrorMessage | None = None,
 ) -> RunnableCallable:
     """Wrap a tool node to catch errors and return them as ToolMessages, rather than failing the entire graph execution.
 

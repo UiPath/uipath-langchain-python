@@ -17,6 +17,7 @@ ARGS_MODIFIED_MESSAGE = "User has modified the tool arguments"
 IS_CONVERSATIONAL_CLIENT_SIDE_TOOL = "uipath_client_tool"
 CONVERSATIONAL_APPROVED_TOOL_ARGS = "conversational_approved_tool_args"
 REQUIRE_CONVERSATIONAL_CONFIRMATION = "require_conversational_confirmation"
+RETURN_FILE_ERRORS_TO_MODEL = "return_file_errors_to_model"
 
 
 def _wrap_with_args_modified_meta(result: Any, approved_args: dict[str, Any]) -> str:

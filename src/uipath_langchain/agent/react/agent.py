@@ -12,14 +12,22 @@ from uipath.platform.guardrails import BaseGuardrail
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.tools.client_side_tool import ClientSideToolInfo
-from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
+from uipath_langchain.chat.hitl import (
+    IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
+    RETURN_FILE_ERRORS_TO_MODEL,
+)
 
 from ...runtime._citations import cas_deep_rag_citation_wrapper
 from ..attachments.output_files import (
     DEFAULT_MAX_OUTPUT_FILE_RETRIES,
     get_output_file_fields,
 )
-from ..exceptions import AgentStartupError, AgentStartupErrorCode
+from ..exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
+)
 from ..guardrails.actions import GuardrailAction
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
 from ..tools.structured_tool_with_output_type import StructuredToolWithOutputType
@@ -63,6 +71,20 @@ from .utils import (
 
 InputT = TypeVar("InputT", bound=BaseModel)
 OutputT = TypeVar("OutputT", bound=BaseModel)
+
+
+def _user_file_error_message(error: Exception) -> str | None:
+    if (
+        isinstance(error, AgentRuntimeError)
+        and error.error_info.category == UiPathErrorCategory.USER
+        and error.error_info.code
+        in {
+            AgentRuntimeError.full_code(AgentRuntimeErrorCode.FILE_ERROR),
+            AgentRuntimeError.full_code(AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST),
+        }
+    ):
+        return f"{error.error_info.title}: {error.error_info.detail}"
+    return None
 
 
 def create_agent(
@@ -163,17 +185,16 @@ def create_agent(
             tool_nodes_with_guardrails
         )
     else:
-        for name, node in tool_nodes.items():
-            error_message = (getattr(node.tool, "metadata", None) or {}).get(
-                "error_message"
+        file_error_nodes = {
+            name: node
+            for name, node in tool_nodes_with_guardrails.items()
+            if (getattr(tool_nodes[name].tool, "metadata", None) or {}).get(
+                RETURN_FILE_ERRORS_TO_MODEL
             )
-            if error_message:
-                processed_tool_nodes.update(
-                    wrap_tools_with_error_handling(
-                        {name: tool_nodes_with_guardrails[name]},
-                        error_message,
-                    )
-                )
+        }
+        processed_tool_nodes.update(
+            wrap_tools_with_error_handling(file_error_nodes, _user_file_error_message)
+        )
 
     with_conversational_output_node = (
         config.is_conversational

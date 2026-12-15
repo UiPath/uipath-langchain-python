@@ -79,6 +79,7 @@ from uipath_langchain.chat.helpers import (
     append_content_blocks_to_message,
     extract_text_content,
 )
+from uipath_langchain.chat.hitl import RETURN_FILE_ERRORS_TO_MODEL
 
 logger = logging.getLogger("uipath")
 
@@ -127,21 +128,6 @@ def _empty_analysis_task_error(resource: AgentInternalToolResourceConfig) -> Exc
         ),
         category=UiPathErrorCategory.USER,
     )
-
-
-def analyze_files_error_message(error: Exception) -> str | None:
-    """The tool result for a user file error the model can recover from, else None."""
-    if (
-        isinstance(error, AgentRuntimeError)
-        and error.error_info.category == UiPathErrorCategory.USER
-        and error.error_info.code
-        in {
-            AgentRuntimeError.full_code(AgentRuntimeErrorCode.FILE_ERROR),
-            AgentRuntimeError.full_code(AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST),
-        }
-    ):
-        return f"{error.error_info.title}: {error.error_info.detail}"
-    return None
 
 
 def _original_attachment_id(file: FileInfo) -> str:
@@ -539,7 +525,7 @@ def create_analyze_file_tool(
         metadata={
             "tool_type": resource.type.lower(),
             "display_name": tool_name,
-            "error_message": analyze_files_error_message,
+            RETURN_FILE_ERRORS_TO_MODEL: True,
             "args_schema": input_model,
             "output_schema": output_model,
         },
