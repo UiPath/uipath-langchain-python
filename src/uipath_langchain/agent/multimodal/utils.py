@@ -1,11 +1,12 @@
 """Utility functions for multimodal file handling."""
 
+import asyncio
 import base64
 import codecs
 import io
 import re
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import httpx
@@ -374,6 +375,29 @@ async def encode_streamed_base64(
     return result
 
 
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_RETRY_DELAY_SECONDS = 1.0
+
+
+def _is_temporary_failure(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _RETRYABLE_STATUS_CODES
+    return isinstance(exc, httpx.TransportError)
+
+
+async def _open_stream(
+    stack: AsyncExitStack, url: str, headers: Mapping[str, str] | None
+) -> httpx.Response:
+    client = await stack.enter_async_context(
+        httpx.AsyncClient(**get_httpx_client_kwargs())
+    )
+    response = await stack.enter_async_context(
+        client.stream("GET", url, headers=headers)
+    )
+    response.raise_for_status()
+    return response
+
+
 @asynccontextmanager
 async def _stream_download(
     url: str, *, headers: Mapping[str, str] | None = None, max_size: int = 0
@@ -381,7 +405,8 @@ async def _stream_download(
     """Stream an HTTP download with size enforcement.
 
     Yields the validated response object. Checks Content-Length upfront
-    and raises ValueError if the file is known to exceed the limit.
+    and raises ValueError if the file is known to exceed the limit. Retries
+    once, before yielding, on a temporary transport or HTTP status failure.
 
     Args:
         url: The URL to download from.
@@ -395,28 +420,34 @@ async def _stream_download(
         FileTooLargeError: If the file exceeds max_size (Content-Length check).
         httpx.HTTPStatusError: If the HTTP request fails.
     """
-    async with httpx.AsyncClient(**get_httpx_client_kwargs()) as client:
-        async with client.stream("GET", url, headers=headers) as response:
-            response.raise_for_status()
+    async with AsyncExitStack() as stack:
+        for attempt in range(2):
+            async with AsyncExitStack() as attempt_stack:
+                try:
+                    response = await _open_stream(attempt_stack, url, headers)
+                except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                    if attempt == 1 or not _is_temporary_failure(exc):
+                        raise
+                else:
+                    stack.push_async_exit(attempt_stack.pop_all())
+                    break
+            await asyncio.sleep(_RETRY_DELAY_SECONDS)
 
-            if max_size > 0:
-                content_length = response.headers.get("content-length")
-                if content_length:
-                    try:
-                        content_length_value = int(content_length)
-                    except ValueError:
-                        content_length_value = None
-                    if (
-                        content_length_value is not None
-                        and content_length_value > max_size
-                    ):
-                        raise FileTooLargeError(
-                            f"File is {_format_mb(content_length_value)}"
-                            f" which exceeds the {_format_mb(max_size, decimals=0)}"
-                            f" limit for Agent LLM payloads"
-                        )
+        if max_size > 0:
+            content_length = response.headers.get("content-length")
+            if content_length:
+                try:
+                    content_length_value = int(content_length)
+                except ValueError:
+                    content_length_value = None
+                if content_length_value is not None and content_length_value > max_size:
+                    raise FileTooLargeError(
+                        f"File is {_format_mb(content_length_value)}"
+                        f" which exceeds the {_format_mb(max_size, decimals=0)}"
+                        f" limit for Agent LLM payloads"
+                    )
 
-            yield response
+        yield response
 
 
 async def stream_tiff_to_content_blocks(

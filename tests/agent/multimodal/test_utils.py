@@ -20,6 +20,7 @@ from uipath_langchain.agent.multimodal.invoke import (
 )
 from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES, FileInfo
 from uipath_langchain.agent.multimodal.utils import (
+    FileTooLargeError,
     accepts_only_pdf_documents,
     base64_head,
     content_mime_type,
@@ -197,6 +198,85 @@ class TestDownloadFileBase64:
 
         with pytest.raises(httpx.HTTPStatusError):
             await download_file_base64(FILE_URL)
+
+    async def test_retries_once_after_temporary_status(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, status_code=503)
+        httpx_mock.add_response(url=FILE_URL, content=b"hello")
+
+        with patch(
+            "uipath_langchain.agent.multimodal.utils.asyncio.sleep"
+        ) as mock_sleep:
+            result = await download_file_base64(FILE_URL)
+
+        assert result == base64.b64encode(b"hello").decode("utf-8")
+        mock_sleep.assert_awaited_once()
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_retries_once_after_connection_error(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("boom"))
+        httpx_mock.add_response(url=FILE_URL, content=b"hello")
+
+        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
+            result = await download_file_base64(FILE_URL)
+
+        assert result == base64.b64encode(b"hello").decode("utf-8")
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_fails_with_same_error_after_second_temporary_status(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, status_code=503)
+        httpx_mock.add_response(url=FILE_URL, status_code=503)
+
+        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await download_file_base64(FILE_URL)
+
+        assert exc_info.value.response.status_code == 503
+        assert len(httpx_mock.get_requests()) == 2
+
+    async def test_fails_with_same_error_after_second_connection_error(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_exception(httpx.ConnectError("boom"))
+        httpx_mock.add_exception(httpx.ConnectError("boom"))
+
+        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
+            with pytest.raises(httpx.ConnectError):
+                await download_file_base64(FILE_URL)
+
+        assert len(httpx_mock.get_requests()) == 2
+
+    @pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+    async def test_does_not_retry_permanent_status(
+        self, httpx_mock: HTTPXMock, status_code: int
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, status_code=status_code)
+
+        with patch(
+            "uipath_langchain.agent.multimodal.utils.asyncio.sleep"
+        ) as mock_sleep:
+            with pytest.raises(httpx.HTTPStatusError):
+                await download_file_base64(FILE_URL)
+
+        mock_sleep.assert_not_awaited()
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_does_not_retry_file_too_large(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(url=FILE_URL, content=b"x" * 100)
+
+        with patch(
+            "uipath_langchain.agent.multimodal.utils.asyncio.sleep"
+        ) as mock_sleep:
+            with pytest.raises(FileTooLargeError):
+                await download_file_base64(FILE_URL, max_size=10)
+
+        mock_sleep.assert_not_awaited()
+        assert len(httpx_mock.get_requests()) == 1
 
     async def test_rejects_via_content_length(self, httpx_mock: HTTPXMock) -> None:
         """Content-Length header triggers fast rejection before download."""
@@ -440,11 +520,13 @@ class TestBuildFileContentBlocksFor:
             url=FILE_URL,
             status_code=status_code,
             text="The specified blob does not exist.",
+            is_reusable=True,
         )
         file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
 
-        with pytest.raises(AgentRuntimeError) as exc_info:
-            await build_file_content_blocks_for(file_info)
+        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await build_file_content_blocks_for(file_info)
 
         info = exc_info.value.error_info
         assert info.title == "Attachment could not be downloaded"
@@ -481,11 +563,12 @@ class TestBuildFileContentBlocksFor:
     async def test_transport_failure_is_a_system_file_error(
         self, httpx_mock: HTTPXMock, error: Exception, name: str, mime_type: str
     ) -> None:
-        httpx_mock.add_exception(error, url=FILE_URL)
+        httpx_mock.add_exception(error, url=FILE_URL, is_reusable=True)
         file_info = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
 
-        with pytest.raises(AgentRuntimeError) as exc_info:
-            await build_file_content_blocks_for(file_info)
+        with patch("uipath_langchain.agent.multimodal.utils.asyncio.sleep"):
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await build_file_content_blocks_for(file_info)
 
         info = exc_info.value.error_info
         assert info.title == "Attachment could not be downloaded"
