@@ -393,14 +393,16 @@ def _is_temporary_failure(exc: Exception) -> bool:
 async def _open_stream(
     stack: AsyncExitStack, url: str, headers: Mapping[str, str] | None
 ) -> httpx.Response:
-    client = await stack.enter_async_context(
-        httpx.AsyncClient(**get_httpx_client_kwargs())
-    )
-    response = await stack.enter_async_context(
-        client.stream("GET", url, headers=headers)
-    )
-    response.raise_for_status()
-    return response
+    async with AsyncExitStack() as attempt_stack:
+        client = await attempt_stack.enter_async_context(
+            httpx.AsyncClient(**get_httpx_client_kwargs())
+        )
+        response = await attempt_stack.enter_async_context(
+            client.stream("GET", url, headers=headers)
+        )
+        response.raise_for_status()
+        stack.push_async_exit(attempt_stack.pop_all())
+        return response
 
 
 @asynccontextmanager
@@ -426,17 +428,13 @@ async def _stream_download(
         httpx.HTTPStatusError: If the HTTP request fails.
     """
     async with AsyncExitStack() as stack:
-        for attempt in range(2):
-            async with AsyncExitStack() as attempt_stack:
-                try:
-                    response = await _open_stream(attempt_stack, url, headers)
-                except (httpx.HTTPStatusError, httpx.TransportError) as exc:
-                    if attempt == 1 or not _is_temporary_failure(exc):
-                        raise
-                else:
-                    stack.push_async_exit(attempt_stack.pop_all())
-                    break
+        try:
+            response = await _open_stream(stack, url, headers)
+        except Exception as exc:
+            if not _is_temporary_failure(exc):
+                raise
             await asyncio.sleep(_RETRY_DELAY_SECONDS)
+            response = await _open_stream(stack, url, headers)
 
         if max_size > 0:
             content_length = response.headers.get("content-length")
