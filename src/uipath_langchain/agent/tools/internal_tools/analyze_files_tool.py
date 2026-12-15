@@ -70,6 +70,7 @@ from uipath_langchain.agent.tools.schema_editing import parse_jsonpath_segments
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
+from uipath_langchain.agent.tools.tool_node import RETURN_FILE_ERRORS_TO_MODEL
 from uipath_langchain.agent.tools.utils import (
     config_without_streaming,
     sanitize_tool_name,
@@ -79,7 +80,6 @@ from uipath_langchain.chat.helpers import (
     append_content_blocks_to_message,
     extract_text_content,
 )
-from uipath_langchain.chat.hitl import RETURN_FILE_ERRORS_TO_MODEL
 
 logger = logging.getLogger("uipath")
 

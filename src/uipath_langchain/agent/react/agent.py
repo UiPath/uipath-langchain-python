@@ -12,10 +12,7 @@ from uipath.platform.guardrails import BaseGuardrail
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.tools.client_side_tool import ClientSideToolInfo
-from uipath_langchain.chat.hitl import (
-    IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
-    RETURN_FILE_ERRORS_TO_MODEL,
-)
+from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
 from ...runtime._citations import cas_deep_rag_citation_wrapper
 from ..attachments.output_files import (
@@ -109,6 +106,7 @@ def create_agent(
     Control flow tools (end_execution, raise_error) are auto-injected alongside regular tools.
     """
     from ..tools import create_tool_node, wrap_tools_with_error_handling
+    from ..tools.tool_node import RETURN_FILE_ERRORS_TO_MODEL
 
     if config is None:
         config = AgentGraphConfig()

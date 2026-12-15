@@ -28,9 +28,10 @@ from uipath_langchain.agent.react.utils import (
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     REQUIRE_CONVERSATIONAL_CONFIRMATION,
-    RETURN_FILE_ERRORS_TO_MODEL,
     request_conversational_tool_confirmation,
 )
+
+RETURN_FILE_ERRORS_TO_MODEL = "return_file_errors_to_model"
 
 # the type safety can be improved with generics
 ToolWrapperReturnType = dict[str, Any] | Command[Any] | None
