@@ -1,11 +1,10 @@
 """Tests for multimodal — file download, size limits, and content block creation."""
 
-import asyncio
 import base64
 import io
 import json
 import logging
-from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -59,9 +58,13 @@ def _retry_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.fixture
-def retry_sleep() -> Iterator[AsyncMock]:
-    with patch("uipath_langchain.agent.multimodal.utils._sleep") as sleep:
-        yield sleep
+def retry_sleep(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        "uipath_langchain.agent.multimodal.utils.asyncio",
+        SimpleNamespace(sleep=sleep),
+    )
+    return sleep
 
 
 class _ChunkedStream(httpx.AsyncByteStream):
@@ -237,13 +240,6 @@ class TestDownloadFileBase64:
         assert _retry_warnings(caplog) == [
             f"Attachment download failed with HTTP {status_code}; retrying once in 1 s"
         ]
-
-    async def test_retry_sleep_fixture_does_not_patch_asyncio_globally(
-        self, retry_sleep: AsyncMock
-    ) -> None:
-        assert asyncio.sleep is not retry_sleep
-        await asyncio.sleep(0)
-        retry_sleep.assert_not_awaited()
 
     async def test_retries_once_after_connection_error(
         self,
