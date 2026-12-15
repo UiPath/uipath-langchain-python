@@ -218,10 +218,19 @@ class UiPathToolNode(RunnableCallable):
         return model_type.model_validate(state, from_attributes=True)
 
 
+ToolErrorMessage = Callable[[Exception], str | None]
+
+
 def _get_tool_error_result(
-    e: Exception, state: AgentGraphState, tool_name: str
+    e: Exception,
+    state: AgentGraphState,
+    tool_name: str,
+    error_message: ToolErrorMessage | None = None,
 ) -> OutputType | None:
     """Build an error ToolMessage for the current tool call, or return None to re-raise."""
+    content = error_message(e) if error_message else str(e)
+    if content is None:
+        return None
     latest_ai_message = find_latest_ai_message(state.messages)
     if latest_ai_message is None:
         return None
@@ -235,7 +244,7 @@ def _get_tool_error_result(
     return {
         "messages": [
             ToolMessage(
-                content=str(e),
+                content=content,
                 name=call["name"],
                 tool_call_id=call["id"],
                 status="error",
@@ -246,10 +255,14 @@ def _get_tool_error_result(
 
 def wrap_tools_with_error_handling(
     tool_nodes: Mapping[str, RunnableCallable],
+    error_message: ToolErrorMessage | None = None,
 ) -> dict[str, RunnableCallable]:
-    """Wrap tool nodes to catch errors and return them as ToolMessages, rather than failing the entire graph execution."""
+    """Wrap tool nodes to catch errors and return them as ToolMessages, rather than failing the entire graph execution.
+
+    error_message maps an error to the ToolMessage content, or to None to let the error fail the graph.
+    """
     return {
-        tool_name: _wrap_tool_error_handling(tool_node, tool_name)
+        tool_name: _wrap_tool_error_handling(tool_node, tool_name, error_message)
         for tool_name, tool_node in tool_nodes.items()
     }
 
@@ -257,6 +270,7 @@ def wrap_tools_with_error_handling(
 def _wrap_tool_error_handling(
     tool_node: RunnableCallable,
     tool_name: str,
+    error_message: ToolErrorMessage | None = None,
 ) -> RunnableCallable:
     """Wrap a tool node to catch errors and return them as ToolMessages, rather than failing the entire graph execution.
 
@@ -271,7 +285,7 @@ def _wrap_tool_error_handling(
         except GraphBubbleUp:
             raise
         except Exception as e:
-            result = _get_tool_error_result(e, state, tool_name)
+            result = _get_tool_error_result(e, state, tool_name, error_message)
             if result is None:
                 raise
             return result
@@ -282,7 +296,7 @@ def _wrap_tool_error_handling(
         except GraphBubbleUp:
             raise
         except Exception as e:
-            result = _get_tool_error_result(e, state, tool_name)
+            result = _get_tool_error_result(e, state, tool_name, error_message)
             if result is None:
                 raise
             return result

@@ -157,11 +157,23 @@ def create_agent(
         tool_nodes, guardrails, input_schema=input_schema
     )
 
-    processed_tool_nodes = tool_nodes_with_guardrails
+    processed_tool_nodes = dict(tool_nodes_with_guardrails)
     if config.is_conversational:
         processed_tool_nodes = wrap_tools_with_error_handling(
             tool_nodes_with_guardrails
         )
+    else:
+        for name, node in tool_nodes.items():
+            error_message = (getattr(node.tool, "metadata", None) or {}).get(
+                "error_message"
+            )
+            if error_message:
+                processed_tool_nodes.update(
+                    wrap_tools_with_error_handling(
+                        {name: tool_nodes_with_guardrails[name]},
+                        error_message,
+                    )
+                )
 
     with_conversational_output_node = (
         config.is_conversational

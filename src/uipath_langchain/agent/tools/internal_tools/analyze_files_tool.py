@@ -129,6 +129,21 @@ def _empty_analysis_task_error(resource: AgentInternalToolResourceConfig) -> Exc
     )
 
 
+def analyze_files_error_message(error: Exception) -> str | None:
+    """The tool result for a user file error the model can recover from, else None."""
+    if (
+        isinstance(error, AgentRuntimeError)
+        and error.error_info.category == UiPathErrorCategory.USER
+        and error.error_info.code
+        in {
+            AgentRuntimeError.full_code(AgentRuntimeErrorCode.FILE_ERROR),
+            AgentRuntimeError.full_code(AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST),
+        }
+    ):
+        return f"{error.error_info.title}: {error.error_info.detail}"
+    return None
+
+
 def _original_attachment_id(file: FileInfo) -> str:
     """Return the id to use for the original file in trace attachments.
 
@@ -524,6 +539,7 @@ def create_analyze_file_tool(
         metadata={
             "tool_type": resource.type.lower(),
             "display_name": tool_name,
+            "error_message": analyze_files_error_message,
             "args_schema": input_model,
             "output_schema": output_model,
         },
