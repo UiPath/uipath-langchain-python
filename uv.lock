@@ -5170,7 +5170,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.36"
+version = "0.22.37"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5274,12 +5274,12 @@ requires-dist = [
     { name = "uipath-core", specifier = ">=0.6.1,<0.7.0" },
     { name = "uipath-langchain", extras = ["code-interpreter"], marker = "extra == 'all'" },
     { name = "uipath-langchain", extras = ["video"], marker = "extra == 'all'" },
-    { name = "uipath-langchain-client", extras = ["all"], marker = "extra == 'all'", specifier = ">=1.24.1,<1.25.0" },
-    { name = "uipath-langchain-client", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=1.24.1,<1.25.0" },
-    { name = "uipath-langchain-client", extras = ["bedrock"], marker = "extra == 'bedrock'", specifier = ">=1.24.1,<1.25.0" },
-    { name = "uipath-langchain-client", extras = ["fireworks"], marker = "extra == 'fireworks'", specifier = ">=1.24.1,<1.25.0" },
-    { name = "uipath-langchain-client", extras = ["google"], marker = "extra == 'vertex'", specifier = ">=1.24.1,<1.25.0" },
-    { name = "uipath-langchain-client", extras = ["openai"], specifier = ">=1.24.1,<1.25.0" },
+    { name = "uipath-langchain-client", extras = ["all"], marker = "extra == 'all'", specifier = ">=1.24.3,<1.25.0" },
+    { name = "uipath-langchain-client", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=1.24.3,<1.25.0" },
+    { name = "uipath-langchain-client", extras = ["bedrock"], marker = "extra == 'bedrock'", specifier = ">=1.24.3,<1.25.0" },
+    { name = "uipath-langchain-client", extras = ["fireworks"], marker = "extra == 'fireworks'", specifier = ">=1.24.3,<1.25.0" },
+    { name = "uipath-langchain-client", extras = ["google"], marker = "extra == 'vertex'", specifier = ">=1.24.3,<1.25.0" },
+    { name = "uipath-langchain-client", extras = ["openai"], specifier = ">=1.24.3,<1.25.0" },
     { name = "uipath-llm-client", specifier = ">=1.24.1,<1.25.0" },
     { name = "uipath-platform", specifier = ">=0.3.40,<0.4.0" },
     { name = "uipath-runtime", specifier = ">=0.13.11,<0.14.0" },
@@ -5310,15 +5310,15 @@ dev = [
 
 [[package]]
 name = "uipath-langchain-client"
-version = "1.24.2"
+version = "1.24.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "langchain" },
     { name = "uipath-llm-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/64/87/728ed2bcafa475f456033d32f6f3bae16bdb5d445c457507fc0f913623b9/uipath_langchain_client-1.24.2.tar.gz", hash = "sha256:2f7adcbdfeb1d062eadd7afbc89d1377d5cb1a3bc4216c3ef1b9fc1e12c56184", size = 49503, upload-time = "2026-12-14T13:19:18.143Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6e/49/77dfa6d2af3d51f04e816cd7f2dfc1a4876554542b18c8fec1cef9c80425/uipath_langchain_client-1.24.3.tar.gz", hash = "sha256:6df905159b4bf5d8d1c0a35090a57ba9dc12fa70252d03685d191f046f6d8822", size = 50783, upload-time = "2026-12-15T05:01:04.209Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/db/59/f540b08e3be5af89a8f162d3d99e740d02388c789b91a13a8f5c90522c78/uipath_langchain_client-1.24.2-py3-none-any.whl", hash = "sha256:baa1b139d68b20d01ff7da284bf1555bdc5fbe9e7aa9646ab14926d846512f3e", size = 55453, upload-time = "2026-12-14T13:19:17.144Z" },
+    { url = "https://files.pythonhosted.org/packages/af/4e/dfa5b572f4076eff575536ce0e1d8ddc5392f3d8196747fbea67b7cb4583/uipath_langchain_client-1.24.3-py3-none-any.whl", hash = "sha256:40260b38175c255a928661ca182777557883767e8d05ec95732e369c7bd21108", size = 56822, upload-time = "2026-12-15T05:01:02.716Z" },
 ]
 
 [package.optional-dependencies]
