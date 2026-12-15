@@ -1271,3 +1271,124 @@ def test_a_forks_first_llm_input_check_reads_only_its_task(
     assert sum("result for q" in text for text in llm) == 1
     assert all("Act as a reviewer." not in text for text in llm)
     assert all("prior conversation" not in text for text in llm)
+
+
+_CV_ID = "11111111-1111-1111-1111-111111111111"
+_HELD_CV = {_CV_ID: {"ID": _CV_ID, "FullName": "cv.pdf", "MimeType": "application/pdf"}}
+
+
+def _record_files_sent(
+    monkeypatch: pytest.MonkeyPatch, read: Any = None
+) -> list[list[str]]:
+    """Fake service: records the ids each LLM input check sends; reads them all,
+    or none on the calls ``read`` says no to (by call index)."""
+    sent: list[list[str]] = []
+
+    def fake(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append(ids)
+        inspected = ids if read is None or read(len(sent) - 1) else []
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.PASSED,
+            reason="",
+            inspected_attachment_ids=inspected,
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    return sent
+
+
+def _run_holding_the_cv(
+    script: list[AIMessage],
+    tool: BaseTool,
+    subagents: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    guardrail = _guardrail("pii", ["Llm"], _LOG, detection_scope="Files")
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
+    graph = create_advanced_agent(
+        model=model,
+        tools=[tool],
+        middleware=converted.main,
+        subagent_middleware=converted.subagents,
+        subagents=cast(Any, subagents),
+    )
+    return asyncio.run(
+        graph.ainvoke(
+            {
+                "messages": [{"role": "user", "content": "Screen the CV."}],
+                JOB_ATTACHMENTS_STATE_KEY: _HELD_CV,
+            }
+        )
+    )
+
+
+_SUBAGENT_KINDS = pytest.mark.parametrize(
+    ("subagent_type", "subagents"),
+    [
+        ("general-purpose", None),
+        (
+            "cv-reader",
+            [{"name": "cv-reader", "description": "reads", "system_prompt": "Read."}],
+        ),
+        ("reviewer", _REVIEWER),
+    ],
+    ids=["general-purpose", "isolated", "fork"],
+)
+
+
+@_SUBAGENT_KINDS
+def test_a_subagents_first_llm_input_check_skips_the_files_its_parent_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    sent = _record_files_sent(monkeypatch)
+    script = [_task("read the CV", subagent_type), AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _lookup_tool([]), subagents)
+
+    assert sent == [[_CV_ID], [], []]
+
+
+@_SUBAGENT_KINDS
+def test_a_subagent_sends_a_file_its_parents_check_did_not_read(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    sent = _record_files_sent(monkeypatch, read=lambda call: call > 0)
+    script = [_task("read the CV", subagent_type), AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _lookup_tool([]), subagents)
+
+    assert sent == [[_CV_ID], [_CV_ID], [_CV_ID]]
+
+
+def test_a_subagent_sends_a_file_it_reads_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent = _record_files_sent(monkeypatch)
+    read = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "read_document",
+                "args": {"document": {"ID": CHILD_ID}},
+                "id": "r1",
+            }
+        ],
+    )
+    script = [_task("read the other file"), read, AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _reader([]), None)
+
+    assert sent == [[_CV_ID], [], [CHILD_ID], [CHILD_ID]]
