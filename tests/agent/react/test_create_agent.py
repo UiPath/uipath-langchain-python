@@ -52,6 +52,7 @@ from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     create_analyze_file_tool,
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
 
 def _make_mock_model() -> MagicMock:
@@ -1045,6 +1046,54 @@ class TestCreateAgentAnalyzeFilesUserErrors:
         assert str(message.content).startswith(
             "The model could not read the attached files: "
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            (
+                {"error": {"code": "content_filter", "message": "blocked"}},
+                "The model provider's content filter blocked the request",
+            ),
+            (
+                {"detail": "The deployment rejected the request."},
+                "LLM provider rejected the request: The deployment rejected the request.",
+            ),
+        ],
+    )
+    async def test_autonomous_agent_returns_provider_bad_requests_to_the_model(
+        self, body: dict[str, Any], expected: str
+    ) -> None:
+        request = httpx.Request("POST", "https://llm.example/chat")
+        rejection = UiPathAPIError(
+            "Bad Request",
+            request=request,
+            response=httpx.Response(400, request=request),
+            body=body,
+        )
+        llm = MagicMock()
+        llm.model_copy.return_value.ainvoke = AsyncMock(side_effect=rejection)
+        tool = _analyze_files_tool(llm)
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files():
+            assert await self._graph(model, tool).ainvoke({}) == {"answer": "done"}
+
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert str(message.content).startswith(expected)
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_keeps_the_analyze_files_tool_discoverable(
+        self,
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        graph = self._graph(_tool_then_answer_model(tool.name), tool)
+
+        runtime = UiPathLangGraphRuntime(graph)
+
+        assert tool.name in runtime.chat.registered_tool_names
 
     @pytest.mark.asyncio
     async def test_autonomous_agent_does_not_turn_an_interrupt_into_a_tool_message(

@@ -28,6 +28,7 @@ from uipath_langchain.agent.react.utils import (
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     REQUIRE_CONVERSATIONAL_CONFIRMATION,
+    RETURN_FILE_ERRORS_TO_MODEL,
     request_conversational_tool_confirmation,
 )
 
@@ -309,6 +310,7 @@ def _wrap_tool_error_handling(
     if isinstance(tool, BaseTool) and (
         metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION)
         or metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL)
+        or metadata.get(RETURN_FILE_ERRORS_TO_MODEL)
     ):
         return RunnableCallableWithTool(
             func=_func, afunc=_afunc, name=tool_name, tool=tool
