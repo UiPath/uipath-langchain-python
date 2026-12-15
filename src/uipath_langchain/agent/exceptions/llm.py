@@ -13,9 +13,12 @@ this to any exception an LLM call raised.
 """
 
 import re
-from collections.abc import Sequence
-from typing import NoReturn
+from collections.abc import Iterable, Sequence
+from typing import Any, NoReturn
 
+from langchain_core.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_core.utils.json_schema import dereference_refs
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathBaseRuntimeError, UiPathErrorCategory
@@ -43,6 +46,7 @@ _RATE_LIMIT_DETAIL = (
     "your administrator to check the rate limits that apply to this model."
 )
 
+_GeminiTools = Iterable[BaseTool | dict[str, Any]]
 _Verdict = tuple[AgentRuntimeErrorCode, UiPathErrorCategory, str, str | None]
 _ResponseSignature = tuple[re.Pattern[str], _Verdict]
 
@@ -547,7 +551,62 @@ def _status_verdict(status_code: int, body: object) -> _Verdict:
     )
 
 
-def _classify(status_code: int, body: object) -> _Verdict:
+def _property_depth(schema: object) -> int:
+    """Count property edges on the longest path, passing through arrays and unions."""
+    if not isinstance(schema, dict):
+        return 0
+    depth = 0
+    for field in schema.get("properties", {}).values():
+        depth = max(depth, 1 + _property_depth(field))
+    if "items" in schema:
+        depth = max(depth, _property_depth(schema["items"]))
+    for key in ("anyOf", "oneOf", "allOf"):
+        for branch in schema.get(key, ()):
+            depth = max(depth, _property_depth(branch))
+    return depth
+
+
+def _gemini_tool_hint(tools: _GeminiTools) -> str | None:
+    """Flag nesting beyond four levels as a possible cause, not a hard limit."""
+    deep = []
+    for tool in tools:
+        try:
+            # Use the same expanded declaration as Gemini's bind_tools.
+            function = convert_to_openai_tool(tool)["function"]
+            if not isinstance(function["name"], str):
+                continue
+            name = _printable(function["name"])
+            parameters = function["parameters"]
+            if isinstance(tool, dict):
+                # OpenAI function dictionaries pass through conversion unchanged.
+                parameters = dereference_refs(parameters)
+            depth = _property_depth(parameters)
+        except Exception:
+            # An unsupported declaration must not mask the provider error.
+            continue
+        if name and depth > 4:
+            deep.append((name, depth))
+
+    if not deep:
+        return None
+    if len(deep) == 1:
+        name, depth = deep[0]
+        return (
+            f"Gemini rejected the request. The input of tool '{name}' is nested "
+            f"{depth} levels deep, which Gemini may not accept. Use another model "
+            "for this agent, or remove fields from that tool."
+        )
+    inputs = [f"'{name}' ({depth} levels)" for name, depth in deep]
+    return (
+        f"Gemini rejected the request. The inputs for {', '.join(inputs[:-1])} "
+        f"and {inputs[-1]} may be nested too deeply for Gemini. Use another "
+        "model for this agent, or remove fields from those tools."
+    )
+
+
+def _classify(
+    status_code: int, body: object, *, gemini_tools: _GeminiTools = ()
+) -> _Verdict:
     """Map an LLM provider HTTP status onto (code, category, title, detail).
 
     The gateway's own ProblemDetails ``detail`` is first-party UiPath text and
@@ -557,10 +616,16 @@ def _classify(status_code: int, body: object) -> _Verdict:
     nor this mapping can name are left with it.
     """
     code, category, title, own_detail = _status_verdict(status_code, body)
-    return code, category, title, _gateway_detail(body) or own_detail
+    detail = _gateway_detail(body)
+    if status_code == 400 and gemini_tools and own_detail == _BAD_REQUEST_DETAIL:
+        if hint := _gemini_tool_hint(gemini_tools):
+            detail = f"{detail} {hint}" if detail else hint
+    return code, category, title, detail or own_detail
 
 
-def raise_for_llm_call_error(error: Exception) -> None:
+def raise_for_llm_call_error(
+    error: Exception, *, gemini_tools: _GeminiTools = ()
+) -> None:
     """Raise the structured agent error for a failed LLM call, when there is one.
 
     Applies the mapping of :func:`raise_for_provider_http_error` and
@@ -571,6 +636,7 @@ def raise_for_llm_call_error(error: Exception) -> None:
 
     Args:
         error: The exception the LLM call raised.
+        gemini_tools: Tools offered on this call if the model was Gemini.
 
     Returns:
         ``None`` when the error has no mapping; the caller re-raises it.
@@ -578,15 +644,17 @@ def raise_for_llm_call_error(error: Exception) -> None:
     if isinstance(error, UiPathBaseRuntimeError):
         return
     if isinstance(error, UiPathAPIError):
-        raise_for_provider_http_error(error)
+        raise_for_provider_http_error(error, gemini_tools=gemini_tools)
     elif isinstance(error, UiPathError):
         raise_for_llm_client_error(error)
         return
     if isinstance(uipath_error := as_uipath_error(error), UiPathAPIError):
-        raise_for_provider_http_error(uipath_error)
+        raise_for_provider_http_error(uipath_error, gemini_tools=gemini_tools)
 
 
-def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
+def raise_for_provider_http_error(
+    error: UiPathAPIError, *, gemini_tools: _GeminiTools = ()
+) -> NoReturn:
     """Convert a normalized ``UiPathAPIError`` into a structured ``AgentRuntimeError``.
 
     Reads the HTTP status code and ``error.body``, and re-raises as an
@@ -594,12 +662,18 @@ def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
     is recognised first (:func:`centralized_guardrail_error`). When
     ``_classify`` names no detail, the error's own message -- the HTTP reason
     phrase -- is all that is left.
+
+    Args:
+        error: The normalized provider error.
+        gemini_tools: Tools offered on this call if the model was Gemini.
     """
     if (blocked := centralized_guardrail_error(error)) is not None:
         raise blocked from error
 
     status_code = error.status_code
-    code, category, title, detail = _classify(status_code, error.body)
+    code, category, title, detail = _classify(
+        status_code, error.body, gemini_tools=gemini_tools
+    )
 
     raise AgentRuntimeError(
         code=code,

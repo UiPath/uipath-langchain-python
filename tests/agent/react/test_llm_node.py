@@ -20,33 +20,43 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.content import create_text_block, create_tool_call
 from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_openai import AzureChatOpenAI
 from pydantic import BaseModel
-from uipath.agent.models.agent import AgentToolArgumentArgumentProperties
+from uipath.agent.models.agent import (
+    AgentIntegrationToolProperties,
+    AgentIntegrationToolResourceConfig,
+    AgentToolArgumentArgumentProperties,
+)
 from uipath.agent.react import (
     END_EXECUTION_TOOL,
     RAISE_ERROR_TOOL,
     SET_CONVERSATIONAL_OUTPUT_TOOL,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
+from uipath.platform.connections import Connection
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
+from uipath_langchain.agent.exceptions.llm import _BAD_REQUEST_DETAIL
 from uipath_langchain.agent.react.llm_node import (
     AutoToolChoiceLLMNode,
     ConversationalLLMNode,
     ForcedToolChoiceLLMNode,
+    _ainvoke,
     create_llm_node,
 )
 from uipath_langchain.agent.react.tools import create_flow_control_tools
 from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
 from uipath_langchain.chat.exceptions import ChatModelError
+from uipath_langchain.chat.vertex import UiPathChatGoogleGenerativeAI
 
 
 class _StubAzureChatOpenAI(AzureChatOpenAI):
@@ -439,6 +449,13 @@ class TestLLMNodeProviderErrorHandling:
         self.tool.name = "regular_tool"
         self.state = AgentGraphState(messages=[HumanMessage(content="Test")])
 
+    async def test_ainvoke_without_tool_context(self) -> None:
+        reply = AIMessage(content="done")
+        self.mock_model.ainvoke = AsyncMock(return_value=reply)
+
+        assert await _ainvoke(self.mock_model, self.state.messages) is reply
+        self.mock_model.ainvoke.assert_awaited_once_with(self.state.messages)
+
     def _node_raising(self, exc: BaseException):
         self.mock_model.ainvoke = AsyncMock(side_effect=exc)
         return create_llm_node(self.mock_model, [self.tool])
@@ -502,6 +519,205 @@ class TestLLMNodeProviderErrorHandling:
         info = exc_info.value.error_info
         assert info.status == 403
         assert info.code.endswith(AgentRuntimeErrorCode.LICENSE_NOT_AVAILABLE.value)
+
+    @staticmethod
+    def _insert_record(depth: int = 9) -> BaseTool:
+        # Optional objects produce nullable anyOf branches and Pydantic references.
+        record: dict[str, Any] = {
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+        }
+        for i in range(depth - 2):
+            record = {"type": "object", "properties": {f"group{i}": record}}
+        resource = AgentIntegrationToolResourceConfig(
+            name="Insert_Record",
+            description="Insert a record.",
+            properties=AgentIntegrationToolProperties(
+                method="POST",
+                tool_path="/records",
+                object_name="records",
+                tool_display_name="Insert Record",
+                tool_description="Insert a record.",
+                connection=Connection(
+                    id="test", name="Records", element_instance_id=123
+                ),
+                parameters=[],
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": record}},
+            },
+        )
+        with patch("uipath_langchain.agent.tools.integration_tool.UiPath"):
+            return create_integration_tool(resource)
+
+    @staticmethod
+    def _gemini_model(
+        name: str = "gemini-2.5-pro", mode: str = "ANY"
+    ) -> UiPathChatGoogleGenerativeAI:
+        return UiPathChatGoogleGenerativeAI.model_construct(
+            model=name,
+            model_name=name,
+            model_details={"shouldSkipForcedToolChoice": mode == "AUTO"},
+            client_settings=Mock(),
+        )
+
+    @staticmethod
+    def _gemini_error(raw: bool = False) -> Exception:
+        response = httpx.Response(
+            400,
+            request=httpx.Request("POST", "http://gateway/"),
+            json={
+                "error": {
+                    "code": 400,
+                    "message": "Request contains an invalid argument.",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+        )
+        if raw:
+            return httpx.HTTPStatusError(
+                "Bad Request", request=response.request, response=response
+            )
+        return UiPathAPIError.from_response(response)
+
+    @pytest.mark.parametrize("model_name", ["gemini-2.5-pro", "gemini-3.1-pro-preview"])
+    @pytest.mark.parametrize("mode", ["ANY", "AUTO"])
+    @pytest.mark.parametrize("raw", [False, True])
+    async def test_gemini_400_names_the_bound_integration_tool(
+        self, model_name: str, mode: str, raw: bool
+    ) -> None:
+        model = self._gemini_model(model_name, mode)
+        tool = self._insert_record()
+        expected = convert_to_openai_tool(tool)
+        node = create_llm_node(model, [tool])
+        with patch.object(
+            type(model), "ainvoke", side_effect=self._gemini_error(raw)
+        ) as invoke:
+            with pytest.raises(AgentRuntimeError) as error:
+                await node(self.state)
+
+        invoke.assert_awaited_once()
+        assert invoke.call_args.args[0] == [HumanMessage(content="Test")]
+        kwargs = invoke.call_args.kwargs
+        assert kwargs["tool_config"] == {"function_calling_config": {"mode": mode}}
+        assert kwargs["tools"] == [expected]
+        formatted = model._format_tools(kwargs["tools"])
+        assert formatted
+        assert formatted[0].function_declarations
+        declaration = formatted[0].function_declarations[0]
+        assert declaration.name == "Insert_Record"
+        assert declaration.parameters_json_schema == expected["function"]["parameters"]
+        assert "anyOf" in expected["function"]["parameters"]["properties"]["items"]
+        assert (
+            "'Insert_Record' is nested 9 levels deep" in error.value.error_info.detail
+        )
+
+    async def test_gemini_without_tools_keeps_the_generic_detail(self) -> None:
+        model = self._gemini_model()
+        node = create_llm_node(model, [])
+        with patch.object(type(model), "ainvoke", side_effect=self._gemini_error()):
+            with pytest.raises(AgentRuntimeError) as error:
+                await node(self.state)
+
+        assert error.value.error_info.detail == _BAD_REQUEST_DETAIL
+
+    async def test_gemini_deep_tool_does_not_change_attachment_errors(self) -> None:
+        model = self._gemini_model()
+        node = create_llm_node(model, [self._insert_record()])
+        unsupported = UiPathError(
+            error_code=UiPathLLMErrorCode.UNSUPPORTED_MIME_TYPE,
+            detail="Unsupported MIME type: application/x-foo",
+        )
+        with (
+            patch.object(type(model), "ainvoke", side_effect=unsupported),
+            patch(
+                "uipath_langchain.agent.exceptions.llm.convert_to_openai_tool"
+            ) as convert,
+            pytest.raises(AgentRuntimeError) as error,
+        ):
+            await node(self.state)
+
+        convert.assert_not_called()
+        original_node = self._node_raising(unsupported)
+        with pytest.raises(AgentRuntimeError) as original:
+            await original_node(self.state)
+        assert error.value.error_info == original.value.error_info
+
+    @pytest.mark.parametrize("depth", [4, 5])
+    async def test_gemini_counts_only_property_levels(self, depth: int) -> None:
+        model = self._gemini_model()
+        node = create_llm_node(model, [self._insert_record(depth)])
+        with patch.object(type(model), "ainvoke", side_effect=self._gemini_error()):
+            with pytest.raises(AgentRuntimeError) as error:
+                await node(self.state)
+
+        if depth == 4:
+            assert error.value.error_info.detail == _BAD_REQUEST_DETAIL
+        else:
+            assert (
+                "'Insert_Record' is nested 5 levels deep"
+                in error.value.error_info.detail
+            )
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            AzureChatOpenAI.model_construct(model_name="gpt-4o"),
+            ChatAnthropic.model_construct(model="claude-sonnet-4-5"),
+        ],
+    )
+    async def test_other_models_keep_the_generic_detail(
+        self, model: BaseChatModel
+    ) -> None:
+        node = create_llm_node(model, [self._insert_record()])
+        with (
+            patch.object(type(model), "ainvoke", side_effect=self._gemini_error()),
+            patch(
+                "uipath_langchain.agent.exceptions.llm.convert_to_openai_tool"
+            ) as convert,
+            pytest.raises(AgentRuntimeError) as error,
+        ):
+            await node(self.state)
+
+        convert.assert_not_called()
+        assert error.value.error_info.detail == _BAD_REQUEST_DETAIL
+
+    async def test_gemini_finish_error_excludes_the_original_deep_tool(self) -> None:
+        model = self._gemini_model(mode="AUTO")
+        tools = [self._insert_record(), *create_flow_control_tools(_Output)]
+        node = create_llm_node(model, tools)
+        with patch.object(
+            type(model),
+            "ainvoke",
+            side_effect=[AIMessage(content="done"), self._gemini_error()],
+        ) as invoke:
+            with pytest.raises(AgentRuntimeError) as error:
+                await node(self.state)
+
+        assert invoke.await_count == 2
+        assert [t["function"]["name"] for t in invoke.call_args.kwargs["tools"]] == [
+            END_EXECUTION_TOOL.name,
+            RAISE_ERROR_TOOL.name,
+        ]
+        assert error.value.error_info.detail == _BAD_REQUEST_DETAIL
+
+    async def test_gemini_success_does_not_inspect_tool_depth(self) -> None:
+        model = self._gemini_model()
+        tool = self._insert_record()
+        node = create_llm_node(model, [tool])
+        reply = AIMessage(content="done")
+        with (
+            patch.object(type(model), "ainvoke", return_value=reply) as invoke,
+            patch(
+                "uipath_langchain.agent.exceptions.llm.convert_to_openai_tool"
+            ) as convert,
+        ):
+            assert await node(self.state) == {"messages": [reply]}
+
+        convert.assert_not_called()
+        invoke.assert_awaited_once()
+        assert invoke.call_args.kwargs["tools"] == [convert_to_openai_tool(tool)]
 
     @staticmethod
     def _http_400() -> httpx.Response:
