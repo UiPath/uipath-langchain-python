@@ -4,6 +4,7 @@ import asyncio
 import base64
 import codecs
 import io
+import logging
 import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -14,6 +15,8 @@ from langchain_core.messages import DataContentBlock
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 
 from .types import IMAGE_MIME_TYPES, TIFF_MIME_TYPES
+
+logger = logging.getLogger(__name__)
 
 
 class FileTooLargeError(ValueError):
@@ -435,6 +438,18 @@ async def _stream_download(
         except Exception as exc:
             if not _is_temporary_failure(exc):
                 raise
+            # Log only the status code or exception class: the URL can carry a
+            # SAS token, and str(exc) of an HTTPStatusError embeds the URL.
+            reason = (
+                f"HTTP {exc.response.status_code}"
+                if isinstance(exc, httpx.HTTPStatusError)
+                else type(exc).__name__
+            )
+            logger.warning(
+                "Attachment download failed with %s; retrying once in %.0f s",
+                reason,
+                _RETRY_DELAY_SECONDS,
+            )
             await _sleep(_RETRY_DELAY_SECONDS)
             response = await _open_stream(stack, url, headers)
 

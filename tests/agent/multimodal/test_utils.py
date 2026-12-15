@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -35,6 +36,7 @@ from uipath_langchain.agent.multimodal.utils import (
 )
 
 FILE_URL = "https://blob.storage.example.com/file.pdf"
+UTILS_LOGGER = "uipath_langchain.agent.multimodal.utils"
 
 
 def _make_tiff(num_pages: int = 1, width: int = 2, height: int = 2) -> bytes:
@@ -46,6 +48,14 @@ def _make_tiff(num_pages: int = 1, width: int = 2, height: int = 2) -> bytes:
     buf = io.BytesIO()
     frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
     return buf.getvalue()
+
+
+def _retry_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == UTILS_LOGGER and record.levelno == logging.WARNING
+    ]
 
 
 @pytest.fixture
@@ -209,8 +219,13 @@ class TestDownloadFileBase64:
 
     @pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503, 504])
     async def test_retries_once_after_temporary_status(
-        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock, status_code: int
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+        status_code: int,
     ) -> None:
+        caplog.set_level(logging.WARNING, logger=UTILS_LOGGER)
         httpx_mock.add_response(url=FILE_URL, status_code=status_code)
         httpx_mock.add_response(url=FILE_URL, content=b"hello")
 
@@ -219,6 +234,9 @@ class TestDownloadFileBase64:
         assert result == base64.b64encode(b"hello").decode("utf-8")
         retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
+        assert _retry_warnings(caplog) == [
+            f"Attachment download failed with HTTP {status_code}; retrying once in 1 s"
+        ]
 
     async def test_retry_sleep_fixture_does_not_patch_asyncio_globally(
         self, retry_sleep: AsyncMock
@@ -228,8 +246,12 @@ class TestDownloadFileBase64:
         retry_sleep.assert_not_awaited()
 
     async def test_retries_once_after_connection_error(
-        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
+        caplog.set_level(logging.WARNING, logger=UTILS_LOGGER)
         httpx_mock.add_exception(httpx.ConnectError("boom"))
         httpx_mock.add_response(url=FILE_URL, content=b"hello")
 
@@ -238,6 +260,42 @@ class TestDownloadFileBase64:
         assert result == base64.b64encode(b"hello").decode("utf-8")
         retry_sleep.assert_awaited_once_with(1)
         assert len(httpx_mock.get_requests()) == 2
+        assert _retry_warnings(caplog) == [
+            "Attachment download failed with ConnectError; retrying once in 1 s"
+        ]
+
+    async def test_retry_log_omits_url_and_headers(
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger=UTILS_LOGGER)
+        url = FILE_URL + "?sig=SECRET-SAS"
+        httpx_mock.add_response(url=url, status_code=503)
+        httpx_mock.add_response(url=url, content=b"hello")
+
+        await download_file_base64(
+            url, headers={"Authorization": "Bearer SECRET-TOKEN"}
+        )
+
+        assert len(_retry_warnings(caplog)) == 1
+        assert "SECRET" not in caplog.text
+        assert "blob.storage" not in caplog.text
+
+    async def test_does_not_log_when_first_attempt_succeeds(
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=UTILS_LOGGER)
+        httpx_mock.add_response(url=FILE_URL, content=b"hello")
+
+        await download_file_base64(FILE_URL)
+
+        retry_sleep.assert_not_awaited()
+        assert _retry_warnings(caplog) == []
 
     async def test_fails_with_same_error_after_second_temporary_status(
         self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
@@ -266,8 +324,13 @@ class TestDownloadFileBase64:
 
     @pytest.mark.parametrize("status_code", [400, 401, 403, 404])
     async def test_does_not_retry_permanent_status(
-        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock, status_code: int
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+        status_code: int,
     ) -> None:
+        caplog.set_level(logging.WARNING, logger=UTILS_LOGGER)
         httpx_mock.add_response(url=FILE_URL, status_code=status_code)
 
         with pytest.raises(httpx.HTTPStatusError):
@@ -275,6 +338,7 @@ class TestDownloadFileBase64:
 
         retry_sleep.assert_not_awaited()
         assert len(httpx_mock.get_requests()) == 1
+        assert _retry_warnings(caplog) == []
 
     @pytest.mark.parametrize(
         "error",
@@ -285,8 +349,13 @@ class TestDownloadFileBase64:
         ],
     )
     async def test_does_not_retry_non_temporary_transport_error(
-        self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock, error: Exception
+        self,
+        httpx_mock: HTTPXMock,
+        retry_sleep: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+        error: Exception,
     ) -> None:
+        caplog.set_level(logging.WARNING, logger=UTILS_LOGGER)
         httpx_mock.add_exception(error)
 
         with pytest.raises(type(error)):
@@ -294,6 +363,7 @@ class TestDownloadFileBase64:
 
         retry_sleep.assert_not_awaited()
         assert len(httpx_mock.get_requests()) == 1
+        assert _retry_warnings(caplog) == []
 
     async def test_does_not_retry_error_while_reading_the_body(
         self, httpx_mock: HTTPXMock, retry_sleep: AsyncMock
