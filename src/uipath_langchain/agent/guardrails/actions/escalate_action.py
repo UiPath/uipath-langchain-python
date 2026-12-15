@@ -48,7 +48,7 @@ from ...messages.guardrail_payloads import (
     input_payload,
     message_text,
 )
-from ...messages.message_utils import replace_tool_calls
+from ...messages.message_utils import replace_tool_calls, review_values_equal
 from ...react.types import AgentGuardrailsGraphState
 from ...react.utils import extract_current_tool_call_index, find_latest_ai_message
 from ...tools.escalation_recipient import resolve_recipient_value
@@ -569,8 +569,8 @@ def _process_llm_escalation_response(
             reviewed = json.loads(reviewed_json)
         except (TypeError, json.JSONDecodeError):
             reviewed = None
-        if reviewed is not None and reviewed == _shown(
-            escalation_result, execution_stage
+        if reviewed is not None and _approved_as_shown(
+            msgs, reviewed, escalation_result, execution_stage
         ):
             return {}  # approved as the task showed it
 
@@ -608,8 +608,13 @@ def _process_llm_escalation_response(
         ) from e
 
 
-def _shown(escalation_result: Dict[str, Any], execution_stage: ExecutionStage) -> Any:
-    """What the task showed the reviewer for the stage, decoded; None if it can't be."""
+def _approved_as_shown(
+    messages: list[AnyMessage],
+    reviewed: Any,
+    escalation_result: Dict[str, Any],
+    execution_stage: ExecutionStage,
+) -> bool:
+    """Compare a review with the input or answer shown in the task."""
     shown_field = (
         "Inputs" if execution_stage == ExecutionStage.PRE_EXECUTION else "Outputs"
     )
@@ -619,10 +624,15 @@ def _shown(escalation_result: Dict[str, Any], execution_stage: ExecutionStage) -
     try:
         shown = json.loads(escalation_result[shown_field])
     except (KeyError, TypeError, json.JSONDecodeError):
-        return None
+        return False
     if files_wrapped(shown, payload_key):
-        return shown[payload_key]
-    return shown
+        shown = shown[payload_key]
+    answer = (
+        find_latest_ai_message(messages)
+        if execution_stage == ExecutionStage.POST_EXECUTION
+        else None
+    )
+    return review_values_equal(answer, reviewed, shown)
 
 
 def _unapplied_edit(what: str) -> AgentRuntimeError:
@@ -727,7 +737,10 @@ def _process_tool_escalation_response(
                         # Update args for the specific tool call at current index
                         if isinstance(reviewed_tool_calls_args, dict):
                             if isinstance(tool_call, dict):
-                                tool_call["args"] = reviewed_tool_calls_args
+                                tool_calls[current_index] = {
+                                    **tool_call,
+                                    "args": reviewed_tool_calls_args,
+                                }
                             else:
                                 tool_call.args = reviewed_tool_calls_args
 
