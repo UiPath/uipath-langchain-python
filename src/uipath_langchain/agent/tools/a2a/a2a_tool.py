@@ -10,10 +10,10 @@ Client lifecycle is managed by the caller via ``A2aClient.dispose()`` or the
 
 import asyncio
 import json
+import warnings
 from contextlib import AsyncExitStack, asynccontextmanager
 from logging import getLogger
 from typing import Any, AsyncGenerator
-from urllib.parse import urlparse
 
 import httpx
 from a2a.client import Client
@@ -26,7 +26,7 @@ from a2a.types import (
     Task,
     TaskState,
 )
-from google.protobuf.json_format import ParseDict
+from google.protobuf.json_format import MessageToDict, ParseDict
 from langchain_core.messages import ToolCall, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
@@ -49,6 +49,7 @@ from uipath_langchain.agent.tools.tool_node import (
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 
+from ._agent_card import HTTP_JSON, resolve_interface, restore_interface
 from .long_running import (
     A2aCallOutcome,
     A2aPollSettings,
@@ -90,65 +91,72 @@ class A2aClient:
         self,
         agent_card: AgentCard,
         resource_name: str,
-        protocol_version: str | None = "1.0",
+        protocol_version: str | None = None,
     ) -> None:
+        if protocol_version is not None:
+            warnings.warn(
+                "protocol_version is deprecated. Omit it to negotiate the A2A version with AgentHub.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self._protocol_version = protocol_version
         self._agent_card = agent_card
         self._resource_name = resource_name
-        self._protocol_version = protocol_version
         self._lock = asyncio.Lock()
         self._client: Client | None = None
         self._http_client: httpx.AsyncClient | None = None
+        self._interface: AgentInterface | None = None
 
-    async def get(self) -> Client:
-        """Get (or lazily create) the A2A client."""
-        if self._client is None:
-            async with self._lock:
-                if self._client is None:
-                    from a2a.client import ClientConfig, ClientFactory
-                    from uipath.platform import UiPath
+    async def get(self, endpoint: dict[str, Any] | None = None) -> Client:
+        """Discover the interface on send, or reconnect to a checkpointed task."""
+        async with self._lock:
+            if self._client is None:
+                self._client = await self._connect(endpoint)
+            elif endpoint is not None and endpoint != self.endpoint:
+                raise ValueError(
+                    "The open A2A client does not match the saved task endpoint"
+                )
+            return self._client
 
-                    if self._protocol_version is None:
-                        raise ValueError(
-                            f"Remote A2A agent '{self._resource_name}' has no compatible "
-                            "JSON-RPC endpoint for A2A 1.0 or 0.3"
-                        )
+    @property
+    def endpoint(self) -> dict[str, Any] | None:
+        """The interface the client calls, once it is open."""
+        return MessageToDict(self._interface) if self._interface else None
 
-                    sdk = UiPath()
-                    folder_path = get_execution_folder_path()
-                    agent = await sdk.remote_a2a.retrieve_async(
-                        name=self._resource_name,
-                        folder_path=folder_path,
+    async def _connect(self, endpoint: dict[str, Any] | None) -> Client:
+        from uipath.platform import UiPath
+
+        sdk = UiPath()
+        client_kwargs = get_httpx_client_kwargs(
+            headers={"Authorization": f"Bearer {sdk._config.secret}"},
+        )
+        client_kwargs["timeout"] = httpx.Timeout(300.0, connect=10.0)
+        http_client = httpx.AsyncClient(**client_kwargs)
+        try:
+            if endpoint is not None:
+                interface = restore_interface(endpoint, sdk._config.base_url)
+            else:
+                agent = await sdk.remote_a2a.retrieve_async(
+                    name=self._resource_name, folder_path=get_execution_folder_path()
+                )
+                if not agent.a2a_url:
+                    raise ValueError(
+                        f"Remote A2A agent '{self._resource_name}' has no a2a_url configured"
                     )
-                    if not agent.a2a_url:
-                        raise ValueError(
-                            f"Remote A2A agent '{self._resource_name}' has no a2a_url configured"
-                        )
-                    runtime_card = AgentCard()
-                    runtime_card.CopyFrom(self._agent_card)
-                    runtime_card.ClearField("supported_interfaces")
-                    runtime_card.supported_interfaces.append(
-                        AgentInterface(
-                            url=agent.a2a_url,
-                            protocol_binding="JSONRPC",
-                            protocol_version=self._protocol_version,
-                        )
-                    )
+                interface = await resolve_interface(
+                    http_client,
+                    agent.a2a_url,
+                    self._resource_name,
+                    self._protocol_version,
+                )
+            client = _create_client(http_client, self._agent_card, interface)
+        except BaseException:
+            await http_client.aclose()
+            raise
 
-                    client_kwargs = get_httpx_client_kwargs(
-                        headers={"Authorization": f"Bearer {sdk._config.secret}"},
-                    )
-                    client_kwargs["timeout"] = httpx.Timeout(300.0, connect=10.0)
-                    self._http_client = httpx.AsyncClient(**client_kwargs)
-                    self._client = ClientFactory(
-                        ClientConfig(
-                            httpx_client=self._http_client,
-                            streaming=False,
-                            accepted_output_modes=list(
-                                runtime_card.default_output_modes
-                            ),
-                        )
-                    ).create(runtime_card)
-        return self._client
+        self._http_client = http_client
+        self._interface = interface
+        return client
 
     async def dispose(self) -> None:
         """Close the underlying HTTP client and release the A2A client."""
@@ -160,6 +168,35 @@ class A2aClient:
             finally:
                 self._http_client = None
                 self._client = None
+                self._interface = None
+
+
+def _create_client(
+    http_client: httpx.AsyncClient, agent_card: AgentCard, interface: AgentInterface
+) -> Client:
+    """Keep the cached metadata but use only the selected AgentHub interface."""
+    from a2a.client import ClientConfig, ClientFactory
+
+    runtime_card = AgentCard()
+    runtime_card.CopyFrom(agent_card)
+    runtime_card.ClearField("supported_interfaces")
+    runtime_card.supported_interfaces.append(interface)
+
+    factory = ClientFactory(
+        ClientConfig(
+            httpx_client=http_client,
+            streaming=False,
+            supported_protocol_bindings=[interface.protocol_binding],
+            accepted_output_modes=list(runtime_card.default_output_modes),
+        )
+    )
+    if interface.protocol_binding == HTTP_JSON and interface.protocol_version == "0.3":
+        from ._rest_v03 import RestTransportV03
+
+        factory.register(
+            HTTP_JSON, lambda card, url, _: RestTransportV03(http_client, card, url)
+        )
+    return factory.create(runtime_card)
 
 
 def _extract_text(obj: Task | Message) -> str:
@@ -233,54 +270,6 @@ def _build_metadata_card(config: AgentA2aResourceConfig) -> AgentCard:
     return card
 
 
-def _select_protocol_version(cached_card: dict[str, Any] | None) -> str | None:
-    """Select the best JSON-RPC protocol advertised by a cached agent card."""
-    if not isinstance(cached_card, dict):
-        return None
-
-    interfaces = cached_card.get("supportedInterfaces")
-    if isinstance(interfaces, list):
-        for interface in interfaces:
-            if (
-                isinstance(interface, dict)
-                and _is_http_endpoint(interface.get("url"))
-                and _is_jsonrpc(interface.get("protocolBinding"))
-                and _is_protocol_version(interface.get("protocolVersion"), 1, 0)
-            ):
-                return "1.0"
-
-    if (
-        _is_http_endpoint(cached_card.get("url"))
-        and _is_jsonrpc(cached_card.get("preferredTransport", "JSONRPC"))
-        and _is_protocol_version(cached_card.get("protocolVersion", "0.3.0"), 0, 3)
-    ):
-        return "0.3"
-
-    return None
-
-
-def _is_http_endpoint(value: Any) -> bool:
-    if not isinstance(value, str) or not value.strip():
-        return False
-    parsed = urlparse(value)
-    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
-
-
-def _is_jsonrpc(value: Any) -> bool:
-    return isinstance(value, str) and value.strip().upper() == "JSONRPC"
-
-
-def _is_protocol_version(value: Any, major: int, minor: int) -> bool:
-    if not isinstance(value, str):
-        return False
-    parts = value.strip().split(".")
-    if not 2 <= len(parts) <= 4 or not all(
-        part.isascii() and part.isdigit() for part in parts
-    ):
-        return False
-    return int(parts[0]) == major and int(parts[1]) == minor
-
-
 def _read_outcome(
     outcome: A2aCallOutcome,
     *,
@@ -318,7 +307,7 @@ def _read_outcome(
 
 
 async def _send_a2a_message(
-    client: Client,
+    client: Client | A2aClient,
     agent_label: str,
     *,
     message: str,
@@ -330,7 +319,8 @@ async def _send_a2a_message(
 
     A task the agent is still working on is waited for, suspending the run
     between polls (see ``long_running``). The suspend propagates as
-    ``GraphInterrupt``; any other failure is returned as an ``error`` result.
+    ``GraphInterrupt``; any other failure, opening the client included, is
+    returned as an ``error`` result.
 
     Returns:
         Tuple of (response_text, task_state, new_task_id, new_context_id).
@@ -409,14 +399,13 @@ def _create_a2a_tool(
             span.set_attribute("input.value", message)
 
             try:
-                client = await a2a_client.get()
                 (
                     text,
                     response_state,
                     new_task_id,
                     new_context_id,
                 ) = await _send_a2a_message(
-                    client,
+                    a2a_client,
                     agent_label,
                     message=message,
                     task_id=task_id,
@@ -526,11 +515,7 @@ def create_a2a_tools_and_clients(
 
         agent_card = _build_metadata_card(resource)
 
-        a2a_client = A2aClient(
-            agent_card,
-            resource.name,
-            protocol_version=_select_protocol_version(resource.cached_agent_card),
-        )
+        a2a_client = A2aClient(agent_card, resource.name)
         tool = _create_a2a_tool(resource, a2a_client, agent_card)
         stamp_resource_id([tool], resource)
         tools.append(tool)
