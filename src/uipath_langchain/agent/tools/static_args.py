@@ -272,23 +272,25 @@ def _apply_static_arguments_to_schema(
     applied_values: dict[str, Any] = {}
     for json_path, static_arg in static_args.items():
         binding = tool.argument_properties.get(json_path)
-        # IS names the cells, but supplies the whole matrix. Check the cell
-        # path before targeting the field so invalid bindings are still skipped.
-        is_matrix = (
-            is_integration
-            and json_path.endswith("'][*][*]")
-            and isinstance(static_arg.value, list)
-            and isinstance(
-                binding,
-                (
-                    AgentToolStaticArgumentProperties,
-                    AgentToolArgumentArgumentProperties,
-                ),
-            )
+        is_integration_binding = is_integration and isinstance(
+            binding,
+            (AgentToolStaticArgumentProperties, AgentToolArgumentArgumentProperties),
         )
+        # Never apply unsupported dimensions or a missing matrix to each cell.
+        if is_integration_binding and "'][*][*][*]" in json_path:
+            continue
+        is_matrix = is_integration_binding and json_path.endswith("'][*][*]")
+        if is_matrix and (
+            not isinstance(static_arg.value, list)
+            or not all(isinstance(row, list) for row in static_arg.value)
+        ):
+            continue
+
         target = json_path
         try:
             if is_matrix:
+                # IS names the cells, but supplies the whole matrix. Validate
+                # the cell path before targeting the field.
                 _navigate_schema_inlining_refs(
                     modified_json_schema,
                     parse_jsonpath_segments(json_path),

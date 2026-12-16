@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -37,6 +38,7 @@ from uipath_langchain.agent.exceptions import (
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     DATAMODEL_CODE_GENERATOR_CONVERTER_FF,
+    create_model,
 )
 from uipath_langchain.agent.tools.integration_tool import (
     _coerce_static_parameter,
@@ -48,7 +50,10 @@ from uipath_langchain.agent.tools.integration_tool import (
     remove_asterisk_from_properties,
     strip_enums_from_schema,
 )
-from uipath_langchain.agent.tools.static_args import StaticArgsResolution
+from uipath_langchain.agent.tools.static_args import (
+    StaticArgsHandler,
+    StaticArgsResolution,
+)
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
@@ -460,6 +465,23 @@ def test_fixed_parameter_checks_matrix_cell_type(
     }
 
     assert _coerce_static_parameter(parameter, schema).value == expected
+
+
+def test_stale_matrix_path_skips_type_lookup_on_free_form_objects() -> None:
+    parameter = AgentIntegrationToolParameter(
+        name="values[*][*]",
+        type="integer",
+        value="02",
+        field_location="body",
+        field_variant="static",
+    )
+    items = {"type": "object", "additionalProperties": True}
+    schema = {
+        "type": "object",
+        "properties": {"values": {"type": "array", "items": items}},
+    }
+
+    assert _coerce_static_parameter(parameter, schema).value == "02"
 
 
 @pytest.mark.parametrize(
@@ -1250,6 +1272,132 @@ class TestCreateIntegrationToolWithArgumentProperties:
         assert request.await_args is not None
         assert request.await_args.kwargs["params"] == query
         assert request.await_args.kwargs["json"] == {"values": rows}
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.usefixtures("schema_backend")
+    @pytest.mark.parametrize("supply_values", [False, True])
+    async def test_omitted_optional_matrix_input_leaves_model_values_alone(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource_factory: Callable[..., AgentIntegrationToolResourceConfig],
+        connections: ConnectionsService,
+        supply_values: bool,
+    ) -> None:
+        matrix = {
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "string"}},
+        }
+        input_model = create_model({"type": "object", "properties": {"rows": matrix}})
+        state = input_model.model_validate({})
+        assert state.model_dump() == {"rows": None}
+        resource = resource_factory(
+            tool_path="/WriteRange",
+            input_schema={"type": "object", "properties": {"values": matrix}},
+            parameters=[
+                AgentIntegrationToolParameter(
+                    name="values[*][*]",
+                    type="string",
+                    field_location="body",
+                    field_variant="argument",
+                    value="{{rows}}",
+                )
+            ],
+        )
+        mock_uipath_cls.return_value.connections = connections
+        tool = create_integration_tool(resource)
+        handler = StaticArgsHandler()
+        [offered] = handler.initialize([tool], state, input_model)
+        expected = {"values": [["model"]]} if supply_values else {}
+        call = ToolCall(
+            name=tool.name, args=deepcopy(expected), id="call", type="tool_call"
+        )
+        handler.apply_to_response([call])
+        assert call["args"] == expected
+        assert convert_to_openai_tool(offered) == convert_to_openai_tool(tool)
+        request = AsyncMock(return_value=httpx.Response(200, json={}))
+        with (
+            patch.object(
+                connections,
+                "retrieve_async",
+                return_value=resource.properties.connection,
+            ),
+            patch.object(connections, "request_async", request),
+        ):
+            await tool.ainvoke(call)
+        assert request.await_args is not None
+        assert request.await_args.kwargs["json"] == expected
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.usefixtures("schema_backend")
+    @pytest.mark.parametrize("variant", ["dynamic", "static", "argument"])
+    @pytest.mark.parametrize(
+        "name, items, configured, model_values",
+        [
+            (
+                "values[*][*]",
+                {"type": "object", "additionalProperties": True},
+                [["fixed"]],
+                [{"text": "keep"}],
+            ),
+            (
+                "values[*][*][*]",
+                {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "string"}},
+                },
+                [[["fixed"]]],
+                [[["model"]]],
+            ),
+        ],
+        ids=["free-form-objects", "three-dimensions"],
+    )
+    async def test_unsupported_array_binding_preserves_model_input(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource_factory: Callable[..., AgentIntegrationToolResourceConfig],
+        variant: str,
+        name: str,
+        items: dict[str, object],
+        configured: list[object],
+        model_values: list[object],
+    ) -> None:
+        invoke = AsyncMock(return_value={})
+        mock_uipath_cls.return_value.connections.invoke_activity_async = invoke
+        tool = create_integration_tool(
+            resource_factory(
+                input_schema={
+                    "type": "object",
+                    "properties": {"values": {"type": "array", "items": items}},
+                    "required": ["values"],
+                },
+                parameters=[
+                    AgentIntegrationToolParameter(
+                        name=name,
+                        type="string",
+                        field_location="body",
+                        field_variant=variant,
+                        value={
+                            "dynamic": "{{prompt}}",
+                            "static": configured,
+                            "argument": "{{rows}}",
+                        }[variant],
+                    )
+                ],
+            )
+        )
+        resolution = StaticArgsResolution({"rows": configured})
+        [offered] = resolution.pin([tool])
+        assert convert_to_openai_tool(offered) == convert_to_openai_tool(tool)
+        call = ToolCall(
+            name=tool.name,
+            args={"values": deepcopy(model_values)},
+            id="call",
+            type="tool_call",
+        )
+        resolution.apply_to_response([call])
+        await tool.ainvoke(call)
+        assert invoke.await_args is not None
+        assert invoke.await_args.kwargs["activity_input"] == {"values": model_values}
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     async def test_literal_parameter_names_reach_provider_and_activity(

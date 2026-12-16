@@ -115,13 +115,14 @@ def _navigate_schema_inlining_refs(
         schema_type = current.get("type")
 
         if schema_type == "object":
+            properties = current.get("properties", {})
             _inline_ref_if_present(
                 schema,
-                current["properties"],
+                properties,
                 key,
                 preserve_description=preserve_ref_description,
             )
-            current = current["properties"][key]
+            current = properties[key]
         elif schema_type == "array" and key == "*":
             _inline_ref_if_present(
                 schema, current, "items", preserve_description=preserve_ref_description
