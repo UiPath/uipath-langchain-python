@@ -86,9 +86,12 @@ def _with_files_sent(
     """The call's result, adding the record its subagents handed back."""
     if not reported:
         return result
-    update = {_FILES_SENT_KEY: dict(reported)}
     if isinstance(result, ToolMessage):
-        return Command(update={"messages": [result], **update})
-    if isinstance(result.update, dict):
-        return dataclasses.replace(result, update={**result.update, **update})
-    return result
+        return Command(update={"messages": [result], _FILES_SENT_KEY: dict(reported)})
+    update = {} if result.update is None else result.update
+    if isinstance(update, dict):
+        merged = merge_files_sent(update.get(_FILES_SENT_KEY), reported)
+        return dataclasses.replace(result, update={**update, _FILES_SENT_KEY: merged})
+    return dataclasses.replace(
+        result, update=[*update, (_FILES_SENT_KEY, dict(reported))]
+    )

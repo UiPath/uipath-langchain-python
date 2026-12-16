@@ -210,7 +210,8 @@ def files_sent_by_caller(record: Any) -> Generator[dict[str, list[str]]]:
     ``record`` is the caller's record of the files its LLM input checks sent, keyed
     as an agent run inside keys its own. Callers nest: each one's record counts.
     Yields the record the agent runs inside hand back as they end (see
-    ``report_files_sent``), for the caller to add to its own.
+    ``report_files_sent``), for the caller to add to its own; a later run inside
+    the same call skips those files too.
     """
     reported: dict[str, list[str]] = {}
     token = _files_sent_by_callers.set(
@@ -911,7 +912,8 @@ class BuiltInGuardrailMiddlewareMixin:
         """The held files neither this LLM input check nor a caller's has sent yet.
 
         The state records the files each LLM input check sent, by its hook and
-        settings, and a caller that starts this agent passes its own record (see
+        settings, and a caller that starts this agent passes its own record and
+        those of the agent runs it started before in the same call (see
         ``files_sent_by_caller``); an action's node is given the files its verdict
         was saved with.
         """
@@ -922,8 +924,9 @@ class BuiltInGuardrailMiddlewareMixin:
                 return saved
         record = (state or {}).get(_FILES_SENT_KEY)
         unsent = unsent_attachments(registry, record, self._files_sent_key)
-        for caller_record, _ in _files_sent_by_callers.get():
+        for caller_record, reported in _files_sent_by_callers.get():
             unsent = unsent_attachments(unsent, caller_record, self._files_sent_key)
+            unsent = unsent_attachments(unsent, reported, self._files_sent_key)
         return registry_references(unsent)
 
     def _files_sent_update(

@@ -65,7 +65,10 @@ from uipath_langchain.guardrails.middlewares._attachments import (
     registry_references,
     tool_result_references,
 )
-from uipath_langchain.guardrails.middlewares._base import files_sent_by_caller
+from uipath_langchain.guardrails.middlewares._base import (
+    files_sent_by_caller,
+    report_files_sent,
+)
 from uipath_langchain.guardrails.middlewares._verdicts import _FILES_SENT_KEY
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
@@ -1099,6 +1102,31 @@ class TestMessageHooks:
         assert _forwarded(nested) == []
         assert [a[0] for a in _forwarded(outer)] == [_OTHER_ID]
         assert [a[0] for a in _forwarded(after)] == [_HELD_ID, _OTHER_ID]
+
+    async def test_llm_pre_skips_the_files_an_earlier_run_in_the_call_reported(
+        self, evaluate: MagicMock
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with files_sent_by_caller(None):
+            report_files_sent(_sent_by(middleware, _HELD_ID))
+            await call_model_hook(middleware, self._after_a_tool_call("It is a CV."))
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_OTHER_ID]
+
+    def test_a_run_hands_its_record_to_the_innermost_caller_only(self) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with files_sent_by_caller(None) as outer:
+            with files_sent_by_caller(None) as inner:
+                report_files_sent(_sent_by(middleware, _HELD_ID))
+                report_files_sent(_sent_by(middleware, _OTHER_ID))
+            report_files_sent(None)
+            report_files_sent(5)
+        report_files_sent(_sent_by(middleware, _HELD_ID))
+
+        assert inner == _sent_by(middleware, _HELD_ID, _OTHER_ID)
+        assert outer == {}
 
     @pytest.mark.parametrize(
         "record",
