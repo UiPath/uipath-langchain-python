@@ -3186,8 +3186,38 @@ def test_pdf_worker_memory_limit_is_best_effort(monkeypatch, failure):
         if failure is not None:
             raise failure
 
+    unlimited = (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+    monkeypatch.setattr(resource, "getrlimit", lambda limit: unlimited)
     monkeypatch.setattr(resource, "setrlimit", setrlimit)
     _pdf_render_worker._limit_memory()
 
     limit = _pdf_render_worker._MAX_MEMORY_BYTES
     assert calls == [(resource.RLIMIT_AS, (limit, limit))]
+
+
+@pytest.mark.parametrize(
+    ("inherited", "expected"),
+    [
+        (("inf", "inf"), ("max", "max")),
+        ((1024**3, "inf"), (1024**3, "max")),
+        ((1024**3, 2 * 1024**3), (1024**3, 2 * 1024**3)),
+        ((4 * 1024**3, 8 * 1024**3), ("max", "max")),
+    ],
+)
+def test_pdf_worker_memory_limit_only_lowers(monkeypatch, inherited, expected):
+    resource = pytest.importorskip("resource")
+    values = {
+        "inf": resource.RLIM_INFINITY,
+        "max": _pdf_render_worker._MAX_MEMORY_BYTES,
+    }
+    calls = []
+    monkeypatch.setattr(
+        resource, "getrlimit", lambda limit: tuple(values.get(v, v) for v in inherited)
+    )
+    monkeypatch.setattr(
+        resource, "setrlimit", lambda limit, new: calls.append((limit, new))
+    )
+
+    _pdf_render_worker._limit_memory()
+
+    assert calls == [(resource.RLIMIT_AS, tuple(values.get(v, v) for v in expected))]
