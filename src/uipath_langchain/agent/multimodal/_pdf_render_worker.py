@@ -123,11 +123,18 @@ def _limit_memory() -> None:
 
     A crafted PDF can make PDFium allocate far beyond the rendered image limits; with
     the cap that fails here (exit status 1) instead of exhausting the host's memory.
+    An inherited limit that is already lower is kept.
     """
     try:
         import resource
 
-        resource.setrlimit(resource.RLIMIT_AS, (_MAX_MEMORY_BYTES, _MAX_MEMORY_BYTES))
+        def lowered(limit: int) -> int:
+            if limit == resource.RLIM_INFINITY:
+                return _MAX_MEMORY_BYTES
+            return min(limit, _MAX_MEMORY_BYTES)
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        resource.setrlimit(resource.RLIMIT_AS, (lowered(soft), lowered(hard)))
     except (ImportError, ValueError, OSError):
         pass
 
