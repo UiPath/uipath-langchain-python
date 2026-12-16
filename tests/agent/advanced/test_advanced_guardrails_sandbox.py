@@ -47,6 +47,9 @@ from uipath_langchain.agent.advanced.guardrails._sandbox import (
     guarded_sandbox_tool,
     latched_sandbox_tool,
 )
+from uipath_langchain.agent.advanced.job_attachments_middleware import (
+    JOB_ATTACHMENTS_STATE_KEY,
+)
 from uipath_langchain.agent.advanced.static_args import check_static_args_order
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
@@ -59,6 +62,13 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
+)
+
+from .test_advanced_guardrails import (
+    _CV_ID,
+    _HELD_CV,
+    _guardrail,
+    _record_files_sent,
 )
 
 pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
@@ -237,6 +247,7 @@ async def _arun_eval(
     callbacks: list[BaseCallbackHandler] = (),  # type: ignore[assignment]
     before_sandbox: list[AgentMiddleware[Any, Any]] = (),  # type: ignore[assignment]
     model: _Model | None = None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build as uipath-agents does; ``hooks`` join the main agent's guardrails."""
     converted = build_advanced_agent_guardrails(guardrails, tools)
@@ -261,7 +272,7 @@ async def _arun_eval(
         subagent_middleware=converted.subagents,
     )
     return await graph.ainvoke(
-        {"messages": [{"role": "user", "content": "go"}]},
+        {"messages": [{"role": "user", "content": "go"}], **(state or {})},
         config={"callbacks": list(callbacks)},
     )
 
@@ -1118,3 +1129,19 @@ def test_a_latched_copy_does_not_run_on_its_own() -> None:
 
     with pytest.raises(AgentRuntimeError, match="sandbox bridge"):
         copy._run(query="q")
+
+
+async def test_a_subagent_from_eval_skips_the_files_its_parent_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent = _record_files_sent(monkeypatch)
+
+    await _arun_eval(
+        [_guardrail("pii", ["Llm"], _LOG, detection_scope="Files")],
+        [_eval(_TASK), AIMessage(content="read")],
+        [_lookup_tool([])],
+        tmp_path,
+        state={JOB_ATTACHMENTS_STATE_KEY: _HELD_CV},
+    )
+
+    assert sent == [[_CV_ID], [], []]

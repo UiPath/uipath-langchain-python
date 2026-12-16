@@ -38,6 +38,9 @@ from uipath_langchain.agent.advanced.agent import (
 from uipath_langchain.agent.advanced.job_attachments_middleware import (
     JobAttachmentsMiddleware,
 )
+from uipath_langchain.agent.advanced.subagent_files_middleware import (
+    SubagentFilesSentMiddleware,
+)
 from uipath_langchain.agent.advanced.tool_choice import ToolChoiceMiddleware
 from uipath_langchain.agent.advanced.unknown_tool_middleware import (
     UnknownToolMiddleware,
@@ -1065,6 +1068,7 @@ class TestGeneralPurposeSubagentParity:
             _ProviderErrorMiddleware.__name__,
             _PayloadHandlerMiddleware.__name__,
             JobAttachmentsMiddleware.__name__,
+            SubagentFilesSentMiddleware().name,
             UnknownToolMiddleware.__name__,
         }
         names = [m.name for m in ours["middleware"]]

@@ -65,6 +65,7 @@ from uipath_langchain.guardrails.middlewares._attachments import (
     registry_references,
     tool_result_references,
 )
+from uipath_langchain.guardrails.middlewares._base import files_sent_by_caller
 from uipath_langchain.guardrails.middlewares._verdicts import _FILES_SENT_KEY
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
@@ -1068,6 +1069,51 @@ class TestMessageHooks:
         assert _after(state, updates)[_FILES_SENT_KEY] == _sent_by(
             middleware, _HELD_ID, _OTHER_ID
         )
+
+    async def test_llm_pre_skips_the_files_a_caller_sent(
+        self, evaluate: MagicMock
+    ) -> None:
+        """A subagent's check: the caller's record counts, but isn't written."""
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        with files_sent_by_caller(_sent_by(middleware, _HELD_ID)):
+            updates = await call_model_hook(middleware, state)
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_OTHER_ID]
+        assert _files_sent(updates) == _sent_by(middleware, _OTHER_ID)
+
+    async def test_llm_pre_reads_every_callers_record_until_it_returns(
+        self, evaluate: MagicMock
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        with files_sent_by_caller(_sent_by(middleware, _HELD_ID)):
+            with files_sent_by_caller(_sent_by(middleware, _OTHER_ID)):
+                await call_model_hook(middleware, state)
+            await call_model_hook(middleware, state)
+        await call_model_hook(middleware, state)
+
+        nested, outer, after = evaluate.call_args_list
+        assert _forwarded(nested) == []
+        assert [a[0] for a in _forwarded(outer)] == [_OTHER_ID]
+        assert [a[0] for a in _forwarded(after)] == [_HELD_ID, _OTHER_ID]
+
+    @pytest.mark.parametrize(
+        "record",
+        [None, 5, {"another check": [_HELD_ID]}],
+        ids=["none", "unreadable", "another-check"],
+    )
+    async def test_llm_pre_sends_every_file_a_callers_record_does_not_name(
+        self, evaluate: MagicMock, record: Any
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with files_sent_by_caller(record):
+            await call_model_hook(middleware, self._after_a_tool_call("It is a CV."))
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_HELD_ID, _OTHER_ID]
 
     @pytest.mark.parametrize(
         "message",
