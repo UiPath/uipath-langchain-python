@@ -79,8 +79,6 @@ _EXTENSION_MIME_TYPES: dict[str, tuple[str, ...]] = {
 }
 
 
-# Declared types an uploader is known to give files of the extension, and the
-# extension is right.
 _MISLABELS: frozenset[tuple[str, str]] = frozenset(
     {
         (_XLS_MIME, "csv"),
