@@ -388,6 +388,83 @@ class TestStaticArgsHandler:
         resolution.apply_to_response([call])
         assert call["args"] == {"mode": "auto"}
 
+    @pytest.mark.parametrize("resolved", [False, True])
+    def test_integration_matrix_binding_preserves_parent_and_skips_invalid_paths(
+        self, resolved: bool
+    ) -> None:
+        class Payload(BaseModel):
+            values: list[list[str]]
+            title: str
+
+        class ToolArgs(BaseModel):
+            payload: Payload
+
+        rows = [["A"], ["B"]]
+        tool = _create_tool(
+            "test_tool",
+            {
+                "$['payload']['values'][*][*]": AgentToolArgumentArgumentProperties(
+                    is_sensitive=False, argument_path="rows"
+                ),
+                "$['payload']['title'][*][*]": AgentToolStaticArgumentProperties(
+                    is_sensitive=False, value=rows
+                ),
+            },
+            args_schema=ToolArgs,
+        )
+        tool.metadata = {"tool_type": "integration"}
+
+        resolution = StaticArgsResolution({"rows": rows} if resolved else {})
+        resolution.pin([tool])
+        call = _make_tool_call(tool.name, {"payload": {"title": "Sheet"}})
+        resolution.apply_to_response([call])
+        expected = (
+            {"title": "Sheet", "values": rows} if resolved else {"title": "Sheet"}
+        )
+        assert call["args"] == {"payload": expected}
+
+    def test_process_double_wildcard_still_updates_each_element(self) -> None:
+        class ToolArgs(BaseModel):
+            values: list[list[list[str]]]
+
+        tool = _create_tool(
+            "test_tool",
+            {
+                "$['values'][*][*]": AgentToolStaticArgumentProperties(
+                    is_sensitive=False, value=[["A"], ["B"]]
+                )
+            },
+            args_schema=ToolArgs,
+        )
+        tool.metadata = {"tool_type": "process"}
+
+        resolution = StaticArgsResolution({})
+        resolution.pin([tool])
+        call = _make_tool_call(tool.name, {"values": [[["a"], ["b"]]]})
+        resolution.apply_to_response([call])
+        assert call["args"] == {"values": [[["A"], ["B"]]]}
+
+    def test_integration_single_wildcard_still_updates_each_element(self) -> None:
+        class ToolArgs(BaseModel):
+            values: list[str]
+
+        tool = _create_tool(
+            "test_tool",
+            {
+                "$['values'][*]": AgentToolStaticArgumentProperties(
+                    is_sensitive=False, value="new"
+                )
+            },
+            args_schema=ToolArgs,
+        )
+        tool.metadata = {"tool_type": "integration"}
+
+        resolution = StaticArgsResolution({})
+        resolution.pin([tool])
+        call = _make_tool_call(tool.name, {"values": ["a", "b"]})
+        resolution.apply_to_response([call])
+        assert call["args"] == {"values": ["new", "new"]}
+
     def test_process_binding_keeps_the_reference_definition_description(self) -> None:
         class Config(BaseModel):
             """Description from the definition."""
