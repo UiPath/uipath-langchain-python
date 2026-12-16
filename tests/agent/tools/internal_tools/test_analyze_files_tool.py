@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import uuid
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -22,6 +23,7 @@ from langchain_core.messages.content import (
 from langchain_core.messages.tool import tool_call
 from langchain_core.runnables.config import RunnableConfig
 from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models.base import BaseChatOpenAI
 from langgraph.constants import TAG_NOSTREAM
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
@@ -303,6 +305,8 @@ class TestCreateAnalyzeFileTool:
             assert tool.coroutine is not None
             await tool.coroutine(analysisTask="Read the drawing", attachments=[])
 
+        assert isinstance(llm, BaseChatOpenAI)
+        assert ainvoke.await_args is not None
         payload = llm._get_request_payload(ainvoke.await_args.args[0])
         images = [
             part
@@ -2841,9 +2845,10 @@ async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail
         file.masked_attachment_url,
         photo.url,
     ]
-    images = message.content[2:-1:2]
+    content = cast(list[dict[str, Any]], message.content)
+    images = content[2:-1:2]
     assert len(images) == 5
-    assert message.content[-1]["base64"] == _PNG_B64
+    assert content[-1]["base64"] == _PNG_B64
     pixels = []
     sizes = []
     for part in images:
@@ -2860,7 +2865,9 @@ async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail
         with Image.open(io.BytesIO(base64.b64decode(data))) as image:
             assert image.format == "JPEG"
             sizes.append(image.size)
-            pixels.append(image.getpixel((image.width // 2, image.height // 2)))
+            pixel = image.getpixel((image.width // 2, image.height // 2))
+            assert isinstance(pixel, tuple)
+            pixels.append(pixel)
 
     assert sizes == [(1200, 600), *[(423, 750)] * 4]
     assert pixels[1][0] > 230 and pixels[1][2] < 20
@@ -2958,7 +2965,7 @@ async def test_large_pdf_render_sizes(mode, size, expected):
         original_detail=False,
     )
     sizes = []
-    for block in blocks[1::2]:
+    for block in cast(list[dict[str, Any]], blocks[1::2]):
         with Image.open(io.BytesIO(base64.b64decode(block["base64"]))) as image:
             sizes.append(image.size)
     assert sizes == expected
