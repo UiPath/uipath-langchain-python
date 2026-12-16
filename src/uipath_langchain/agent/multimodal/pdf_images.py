@@ -16,6 +16,10 @@ PdfRenderingMode = Literal["pages", "strips"]
 
 _RENDER_TIMEOUT_SECONDS = 30
 _RENDER_WORKER = Path(__file__).with_name("_pdf_render_worker.py")
+# Keep in sync with _LIMIT_EXIT_STATUS in the worker, which is never imported here.
+_LIMIT_EXIT_STATUS = 3
+# The interpreter's status when it cannot open the worker script.
+_PYTHON_USAGE_EXIT_STATUS = 2
 _RENDER_SLOT = BoundedSemaphore(1)
 _PENDING_RENDERS = BoundedSemaphore(4)
 
@@ -63,17 +67,14 @@ async def render_pdf_images(
     except TimeoutError as exc:
         raise _limit_error(name, "PDF rendering timed out.") from exc
     except OSError as exc:
-        raise AgentRuntimeError(
-            code=AgentRuntimeErrorCode.FILE_ERROR,
-            title="PDF renderer could not start",
-            detail=f"Try Analyze Files again for file '{name}'.",
-            category=UiPathErrorCategory.SYSTEM,
-        ) from exc
+        raise _start_error(name) from exc
     finally:
         _PENDING_RENDERS.release()
 
-    if status == 2:
+    if status == _LIMIT_EXIT_STATUS:
         raise _limit_error(name, output.decode().strip())
+    if status == _PYTHON_USAGE_EXIT_STATUS:
+        raise _start_error(name)
     if status != 0:
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.FILE_ERROR,
@@ -106,6 +107,15 @@ async def render_pdf_images(
                 create_image_block(base64=image_data, mime_type="image/jpeg", **tags)
             )
     return blocks
+
+
+def _start_error(name: str) -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.FILE_ERROR,
+        title="PDF renderer could not start",
+        detail=f"Try Analyze Files again for file '{name}'.",
+        category=UiPathErrorCategory.SYSTEM,
+    )
 
 
 def _limit_error(name: str, message: str) -> AgentRuntimeError:
