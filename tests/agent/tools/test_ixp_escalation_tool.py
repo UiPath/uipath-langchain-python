@@ -523,7 +523,10 @@ class TestIxpEscalationToolExecution:
 
         info = exc_info.value.error_info
         assert info.title == "Storage bucket 'deployed-bucket' was not found"
-        assert "'deployed-bucket' (bound from 'invoices-bucket')" in info.detail
+        assert (
+            "storage bucket 'deployed-bucket' (set by the deployment's binding for "
+            "'invoices-bucket'), which does not exist." in info.detail
+        )
 
     @pytest.mark.asyncio
     @patch("uipath_langchain.agent.tools.ixp_escalation_tool.UiPath")

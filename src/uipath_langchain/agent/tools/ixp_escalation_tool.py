@@ -132,8 +132,8 @@ def create_ixp_escalation_tool(
                     raise
                 # Name the bucket that was actually requested, not the design-time one.
                 bucket = _bound_bucket_name(storage_bucket_name)
-                bound_from = (
-                    f" (bound from '{storage_bucket_name}')"
+                set_by_binding = (
+                    f" (set by the deployment's binding for '{storage_bucket_name}')"
                     if bucket != storage_bucket_name
                     else ""
                 )
@@ -142,7 +142,7 @@ def create_ixp_escalation_tool(
                     title=f"Storage bucket '{bucket}' was not found",
                     detail=(
                         f"Escalation '{resource.name}' stores its validation data in "
-                        f"storage bucket '{bucket}'{bound_from}, which does not exist. "
+                        f"storage bucket '{bucket}'{set_by_binding}, which does not exist. "
                         "Create the bucket or select an existing one in the "
                         "escalation's settings."
                     ),
