@@ -14,6 +14,7 @@ from langchain_core.messages import (
     AnyMessage,
     BaseMessage,
     ContentBlock,
+    DataContentBlock,
     HumanMessage,
     SystemMessage,
 )
@@ -101,6 +102,7 @@ _CONTENT_KEY_PREFIX = "sha256:"
 # A TIFF is sent as one image part per page; the cap keeps the trace baggage header small.
 _MAX_CONTENT_KEYED_PARTS = 10
 _ORIGINAL_DETAIL_MODELS = ("gpt-5.4", "gpt-5.6-terra")
+_PDF_MIME_TYPE = "application/pdf"
 
 ANALYZE_FILES_SYSTEM_MESSAGE = (
     "Process the provided files to complete the given task. "
@@ -221,7 +223,7 @@ def _sent_mime_type(file: FileInfo) -> str:
 
 def _described_mime_type(file: FileInfo) -> str:
     """The type ``file`` is named by in spans and errors: a rendered PDF is still a PDF."""
-    return "application/pdf" if file.rendered_pdf else _sent_mime_type(file)
+    return _PDF_MIME_TYPE if file.rendered_pdf else _sent_mime_type(file)
 
 
 def _llm_call_attachment_ids(
@@ -286,7 +288,7 @@ def _image_part_keys(message: BaseMessage) -> Iterator[tuple[str, str, bool]]:
         if not isinstance(extras, dict):
             continue
         att_id = extras.get(_SENT_ATTACHMENT_ID_EXTRA)
-        rendered = extras.get(ATTACHMENT_MIME_TYPE_EXTRA) == "application/pdf"
+        rendered = extras.get(ATTACHMENT_MIME_TYPE_EXTRA) == _PDF_MIME_TYPE
         data = part.get("base64")
         if rendered and part.get("type") == "image_url":
             data = part["image_url"]["url"].partition(",")[2]
@@ -784,7 +786,7 @@ async def add_files_to_message(
             and is_pdf(_sent_mime_type(file))
         ):
             pdf_data = cast(str, blocks[0].get("base64"))
-            tags = {ATTACHMENT_MIME_TYPE_EXTRA: "application/pdf"}
+            tags = {ATTACHMENT_MIME_TYPE_EXTRA: _PDF_MIME_TYPE}
             if sent_id:
                 tags.update(
                     {
@@ -807,9 +809,14 @@ async def add_files_to_message(
             file.rendered_pdf = True
             continue
         if sent_id:
-            for block in blocks:
-                if block.get("type") == "image":
-                    extras = cast(dict[str, Any], block).setdefault("extras", {})
-                    extras[_SENT_ATTACHMENT_ID_EXTRA] = sent_id
+            _tag_sent_images(blocks, sent_id)
         file_content_blocks.extend(cast(list[ContentBlock], blocks))
     return append_content_blocks_to_message(message, file_content_blocks)
+
+
+def _tag_sent_images(blocks: list[DataContentBlock], sent_id: str) -> None:
+    """Name, in each image part's extras, the Orchestrator attachment its bytes came from."""
+    for block in blocks:
+        if block.get("type") == "image":
+            extras = cast(dict[str, Any], block).setdefault("extras", {})
+            extras[_SENT_ATTACHMENT_ID_EXTRA] = sent_id
