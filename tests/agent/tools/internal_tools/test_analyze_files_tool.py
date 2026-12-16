@@ -5,6 +5,8 @@ import base64
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -3026,3 +3028,26 @@ async def test_pdf_worker_terminated_after_cancellation_or_timeout(
 
     assert processes[0].returncode is not None
     assert len(await render()) == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux"
+)
+def test_pdf_worker_memory_is_limited():
+    code = (
+        "import sys, resource\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import _pdf_render_worker as worker\n"
+        "worker._limit_memory()\n"
+        "assert resource.getrlimit(resource.RLIMIT_AS)[0] == worker._MAX_MEMORY_BYTES\n"
+        "bytearray(4 * 1024**3)\n"
+    )
+    # A child process: lowering the hard limit cannot be undone in this one.
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(pdf_images._RENDER_WORKER.parent)],
+        capture_output=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 1
+    assert b"MemoryError" in result.stderr

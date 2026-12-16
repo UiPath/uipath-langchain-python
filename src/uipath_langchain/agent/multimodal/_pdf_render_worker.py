@@ -14,6 +14,7 @@ _STRIP_OVERLAP = 0.15
 _MAX_PAGE_SIDE = 12000
 _MAX_PAGE_PIXELS = 80_000_000
 _MAX_IMAGE_PIXELS = 36_000_000
+_MAX_MEMORY_BYTES = 3 * 1024**3
 
 
 class _RenderLimitError(ValueError):
@@ -113,7 +114,22 @@ def _render_pdf(
     return images, pixels, jpeg_bytes, rendered
 
 
+def _limit_memory() -> None:
+    """Cap the worker's address space where the platform supports it.
+
+    A crafted PDF can make PDFium allocate far beyond the rendered image limits; with
+    the cap that fails here (exit status 1) instead of exhausting the host's memory.
+    """
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (_MAX_MEMORY_BYTES, _MAX_MEMORY_BYTES))
+    except (ImportError, ValueError, OSError):
+        pass
+
+
 def main() -> int:
+    _limit_memory()
     mode, images, pixels, jpeg_bytes = sys.argv[1:]
     try:
         result = _render_pdf(
@@ -126,7 +142,7 @@ def main() -> int:
     except _RenderLimitError as exc:
         print(exc)
         return 2
-    except (PdfiumError, ValueError, OSError, OverflowError):
+    except (PdfiumError, ValueError, OSError, OverflowError, MemoryError):
         return 1
     json.dump(result, sys.stdout)
     return 0
