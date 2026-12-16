@@ -60,6 +60,7 @@ from uipath_langchain.agent.multimodal.utils import (
     base64_head,
     canonical_image_type,
     content_mime_type,
+    is_bmp,
     is_unlabeled,
     stream_tiff_to_content_blocks,
     tiff_to_content_blocks,
@@ -544,7 +545,7 @@ async def _read_images(
                 raise _empty_image_error(config, file.name)
             images.extend(_page_data_urls(pages))
             continue
-        if not (is_image(mime_type) or is_unlabeled(mime_type)):
+        if not (is_image(mime_type) or is_unlabeled(mime_type) or is_bmp(mime_type)):
             raise _unsupported_image_error(provider, config, file.name, mime_type)
         try:
             data = await download_file_base64(

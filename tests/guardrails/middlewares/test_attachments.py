@@ -34,6 +34,11 @@ from uipath.platform.guardrails.decorators import (
 )
 from uipath.platform.guardrails.guardrails import EnumParameterValue
 
+from tests.agent.multimodal._downloads import (
+    STREAM_DOWNLOAD,
+    streamed_download,
+    streamed_download_base64,
+)
 from uipath_langchain._utils._attachments import (
     ATTACHMENTS_BLOCK_PREFIX,
     ATTACHMENTS_BLOCK_SUFFIX,
@@ -325,10 +330,7 @@ class TestBuildRegistry:
         frames = [Image.new("RGB", (2, 2)), Image.new("RGB", (2, 2), "red")]
         frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
         tiff = base64.b64encode(buf.getvalue()).decode()
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            return_value=tiff,
-        ):
+        with patch(STREAM_DOWNLOAD, streamed_download_base64(tiff)):
             blocks = await build_file_content_blocks_for(
                 FileInfo(
                     url="https://blob.example.com/scan",
@@ -381,10 +383,7 @@ class TestBuildRegistry:
     async def test_reads_a_file_typed_by_its_content_as_its_content(
         self, name: str, declared: str, data: bytes, stored: str
     ) -> None:
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            return_value=base64.b64encode(data).decode(),
-        ):
+        with patch(STREAM_DOWNLOAD, streamed_download(data)):
             blocks = await build_file_content_blocks_for(
                 FileInfo(
                     url="https://blob/x",

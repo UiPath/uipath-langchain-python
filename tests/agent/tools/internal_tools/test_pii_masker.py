@@ -116,6 +116,10 @@ class TestPiiFileType:
             ("photo.bmp", "image/png", "png"),
             ("chart.gif", "image/gif", "gif"),
             ("image.webp", "", "webp"),
+            ("photo.bmp", "image/png", "png"),
+            ("photo.tif", "image/png", "png"),
+            ("export.bmp", "application/pdf", "pdf"),
+            ("export.tif", "application/pdf", "pdf"),
         ],
     )
     def test_returns_canonical_file_type_for_known_mime_types(

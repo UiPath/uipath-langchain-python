@@ -15,6 +15,10 @@ from PIL import Image
 from pytest_httpx import HTTPXMock
 from uipath.runtime.errors import UiPathErrorCategory
 
+from tests.agent.multimodal._downloads import (
+    STREAM_DOWNLOAD,
+    streamed_download_base64,
+)
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.multimodal.invoke import (
     build_file_content_blocks_for,
@@ -32,6 +36,7 @@ from uipath_langchain.agent.multimodal.utils import (
     content_mime_type,
     decode_text,
     download_file_base64,
+    download_with_head,
     encode_streamed_base64,
     is_bmp,
     is_image,
@@ -185,6 +190,30 @@ class TestNormalizeMimeType:
         result = normalize_mime_type("application/vnd.ms-excel", "book.xlsx")
         assert result == XLSX_MIME
 
+    def test_tsv_declared_as_excel_becomes_tab_separated_text(self) -> None:
+        result = normalize_mime_type("application/vnd.ms-excel", "data.tsv")
+        assert result == "text/tab-separated-values"
+
+    def test_xlsx_declared_as_plain_text_becomes_xlsx(self) -> None:
+        assert normalize_mime_type("text/plain", "book.xlsx") == XLSX_MIME
+
+    @pytest.mark.parametrize(
+        ("declared", "name"),
+        [
+            ("image/png", "photo.bmp"),
+            ("image/png", "photo.tif"),
+            ("image/tiff", "photo.png"),
+            ("application/pdf", "export.bmp"),
+            ("application/pdf", "export.tif"),
+            ("text/plain", "data.csv"),
+            ("application/json", "data.csv"),
+        ],
+    )
+    def test_declared_type_wins_over_the_extension(
+        self, declared: str, name: str
+    ) -> None:
+        assert normalize_mime_type(declared, name) == declared
+
     def test_generic_octet_stream_is_replaced_for_known_extension(self) -> None:
         result = normalize_mime_type("application/octet-stream", "scan.png")
         assert result == "image/png"
@@ -207,7 +236,10 @@ class TestNormalizeMimeType:
         assert (
             normalize_mime_type("application/gzip", "dump.csv.gz") == "application/gzip"
         )
-        assert normalize_mime_type("application/x-tar", "data.tar.csv") == "text/csv"
+        assert (
+            normalize_mime_type("application/x-tar", "data.tar.csv")
+            == "application/x-tar"
+        )
 
     def test_masked_filename_keeps_its_extension(self) -> None:
         """PII-masked copies are renamed with a prefix and must normalize the same."""
@@ -215,6 +247,30 @@ class TestNormalizeMimeType:
             "application/vnd.ms-excel", "pii_masked_Factset_Output_20260923.csv"
         )
         assert result == "text/csv"
+
+
+class TestDownloadWithHead:
+    @pytest.mark.parametrize("data", [b"", b"abc", b"x" * 18, b"y" * 100])
+    async def test_yields_the_head_and_the_whole_file_from_one_request(
+        self, data: bytes, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, content=data)
+
+        async with download_with_head(FILE_URL) as (head, chunks):
+            body = b"".join([chunk async for chunk in chunks])
+
+        assert head == data[:18]
+        assert body == data
+        assert len(httpx_mock.get_requests()) == 1
+
+    async def test_enforces_the_size_limit_while_peeking(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(url=FILE_URL, content=b"x" * 50)
+
+        with pytest.raises(FileTooLargeError):
+            async with download_with_head(FILE_URL, max_size=10) as (_, chunks):
+                [chunk async for chunk in chunks]
 
 
 class TestDownloadFileBase64:
@@ -981,13 +1037,7 @@ class TestAttachmentTags:
             url=FILE_URL, name=name, mime_type=mime_type, attachment_id=_ATTACHMENT_ID
         )
         tiff = _make_tiff(num_pages=2)
-        stream = (
-            "uipath_langchain.agent.multimodal.invoke.stream_tiff_to_content_blocks"
-        )
-        with (
-            patch(_DOWNLOAD, return_value=_b64(tiff)),
-            patch(stream, side_effect=lambda *a, **k: _pages(tiff)),
-        ):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(tiff))):
             blocks = await build_file_content_blocks_for(file_info)
 
         assert len(blocks) == 2
@@ -1015,7 +1065,7 @@ class TestAttachmentTags:
             url=FILE_URL, name=name, mime_type=mime_type, attachment_id=_ATTACHMENT_ID
         )
         content = _make_tiff(num_pages=2) if data == b"tiff" else data
-        with patch(_DOWNLOAD, return_value=_b64(content)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(content))):
             blocks = await build_file_content_blocks_for(file_info)
 
         assert blocks
@@ -1024,12 +1074,6 @@ class TestAttachmentTags:
                 payload = json.dumps(convert_to_openai_data_block(dict(block), api=api))
                 assert "uipath_" not in payload
                 assert _ATTACHMENT_ID not in payload
-
-
-def _pages(tiff: bytes) -> list[Any]:
-    from uipath_langchain.agent.multimodal.utils import tiff_to_content_blocks
-
-    return tiff_to_content_blocks(io.BytesIO(tiff))
 
 
 class TestAcceptsOnlyPdfDocuments:
@@ -1220,8 +1264,17 @@ class TestContentMimeType:
             ("", "Budget.docx", _PNG, _DOCX),
             ("", "receipt.imgx", b"\x7fELF\x02", ""),
             ("application/octet-stream", "blob.bin", b"", "application/octet-stream"),
-            ("image/png", "scan.png", b"%PDF-1.7\n", "image/png"),
-            ("image/png", "scan.png", b"\xff\xd8\xff\xe0", "image/png"),
+            ("image/png", "scan.png", b"%PDF-1.7\n", "application/pdf"),
+            ("image/tiff", "export.tif", b"%PDF-1.7\n", "application/pdf"),
+            ("application/pdf", "export.bmp", b"%PDF-1.7\n", "application/pdf"),
+            ("application/pdf", "export.bmp", _PNG, "image/png"),
+            ("application/pdf", "report.pdf", _PNG, "application/pdf"),
+            ("text/csv", "data.csv", _PNG, "text/csv"),
+            ("image/png", "photo.bmp", _PNG, "image/png"),
+            ("image/png", "photo.bmp", b"not an image", "image/png"),
+            ("application/octet-stream", "photo.bmp", _PNG, "image/png"),
+            ("image/tiff", "photo.imgx", _make_bmp()[:18], "image/bmp"),
+            ("image/bmp", "photo.bmp", b"II*\x00\x08\x00", "image/tiff"),
             ("image/png", "photo.png", _PNG, "image/png"),
             ("image/png", "photo.png", b"not an image", "image/png"),
             ("text/plain; charset=utf-8", "a.ovpn", _PNG, "text/plain; charset=utf-8"),
@@ -1244,10 +1297,10 @@ class TestContentMimeType:
     def test_relabel_images(
         self, mime_type: str, name: str, head: bytes, expected: str
     ) -> None:
-        assert content_mime_type(mime_type, name, head) == normalize_mime_type(
-            mime_type, name
+        assert content_mime_type(mime_type, name, head) == expected
+        assert content_mime_type(mime_type, name, head, images=False) == (
+            normalize_mime_type(mime_type, name)
         )
-        assert content_mime_type(mime_type, name, head, relabel_images=True) == expected
 
 
 class TestImageMimeTypeAliases:
@@ -1306,12 +1359,18 @@ class TestBmpSignature:
         assert content_mime_type("", "notes", head) == ""
 
     @pytest.mark.parametrize(
-        "mime_type",
-        ["image/x-ms-bmp", "application/octet-stream", "application/pdf", "image/png"],
+        ("name", "mime_type", "expected"),
+        [
+            ("photo.bmp", "image/x-ms-bmp", "image/x-ms-bmp"),
+            ("photo.bmp", "application/octet-stream", "image/bmp"),
+            ("photo.bmp", "image/png", "image/png"),
+            ("photo.bmp", "image/tiff", "image/tiff"),
+        ],
     )
-    def test_extension_does_not_type_a_bmp(self, mime_type: str) -> None:
-        assert normalize_mime_type(mime_type, "photo.bmp") == mime_type
-        assert normalize_mime_type("", "photo.bmp") == ""
+    def test_extension_types_a_bmp(
+        self, name: str, mime_type: str, expected: str
+    ) -> None:
+        assert normalize_mime_type(mime_type, name) == expected
 
 
 class TestDecodeText:
@@ -1371,7 +1430,7 @@ class TestIsText:
         assert not is_text(mime_type)
 
 
-_DOWNLOAD = "uipath_langchain.agent.multimodal.invoke.download_file_base64"
+_DOWNLOAD = STREAM_DOWNLOAD
 
 _CSV_DOCUMENT = {
     "type": "document",
@@ -1386,7 +1445,7 @@ _OVPN = b"client\r\ndev tun\r\nproto udp\r\nremote vpn.example.com 1194\r\n"
 class TestBuildFileContentBlocksForPdfOnlyModels:
     async def test_csv_becomes_a_text_document(self) -> None:
         file = FileInfo(url="https://blob/x", name="Budget.csv", mime_type="text/csv")
-        with patch(_DOWNLOAD, return_value=_b64(b"a,b\n")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"a,b\n"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks == [_CSV_DOCUMENT]
@@ -1397,21 +1456,23 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         file = FileInfo(
             url="https://blob/x", name="Budget.csv", mime_type="application/csv"
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"a,b\n")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"a,b\n"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks == [_CSV_DOCUMENT]
 
     async def test_binary_labelled_as_text_is_left_to_the_model(self) -> None:
         file = FileInfo(url="https://blob/x", name="notes", mime_type="text/plain")
-        with patch(_DOWNLOAD, return_value=_b64(b"\x89PNG\r\n\x1a\n\x00\x00")):
+        with patch(
+            _DOWNLOAD, streamed_download_base64(_b64(b"\x89PNG\r\n\x1a\n\x00\x00"))
+        ):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks[0]["type"] == "file"
 
     async def test_default_still_sends_csv_as_file_block(self) -> None:
         file = FileInfo(url="https://blob/x", name="Budget.csv", mime_type="text/csv")
-        with patch(_DOWNLOAD, return_value=_b64(b"a,b\n")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"a,b\n"))):
             blocks = await build_file_content_blocks_for(file)
 
         assert blocks[0]["type"] == "file"
@@ -1419,7 +1480,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
 
     async def test_undecodable_text_is_left_to_the_model(self) -> None:
         file = FileInfo(url="https://blob/x", name="a.csv", mime_type="text/csv")
-        with patch(_DOWNLOAD, return_value=_b64(b"\x81\x81")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"\x81\x81"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks[0]["type"] == "file"
@@ -1430,7 +1491,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             name="a.xlsx",
             mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"PK\x03\x04")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"PK\x03\x04"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks[0]["type"] == "file"
@@ -1438,11 +1499,11 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     async def test_pdf_and_images_are_unchanged(self) -> None:
         pdf = FileInfo(url="https://blob/p", name="a.pdf", mime_type="application/pdf")
         png = FileInfo(url="https://blob/i", name="a.png", mime_type="image/png")
-        with patch(_DOWNLOAD, return_value=_b64(b"%PDF-1.7 ...")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"%PDF-1.7 ..."))):
             pdf_blocks = await build_file_content_blocks_for(
                 pdf, pdf_only_documents=True
             )
-        with patch(_DOWNLOAD, return_value=_b64(b"\x89PNG")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"\x89PNG"))):
             png_blocks = await build_file_content_blocks_for(
                 png, pdf_only_documents=True
             )
@@ -1460,7 +1521,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             name="inv.pdf",
             mime_type='application/pdf; name="inv.pdf"',
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"%PDF-1.7 ...")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"%PDF-1.7 ..."))):
             blocks = await build_file_content_blocks_for(
                 file, pdf_only_documents=pdf_only_documents
             )
@@ -1472,7 +1533,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         file = FileInfo(
             url="https://blob/i", name="a.png", mime_type="image/png; charset=binary"
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"\x89PNG")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"\x89PNG"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks[0]["type"] == "image"
@@ -1485,7 +1546,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             name="DownloadRedirectURL",
             mime_type="application/octet-stream",
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"%PDF-1.4\n%binary")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"%PDF-1.4\n%binary"))):
             blocks = await build_file_content_blocks_for(
                 file, pdf_only_documents=pdf_only_documents
             )
@@ -1501,7 +1562,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         file = FileInfo(
             url="https://blob/x", name=name, mime_type="application/octet-stream"
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"%PDF-1.4\n%binary")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"%PDF-1.4\n%binary"))):
             blocks = await build_file_content_blocks_for(
                 file, pdf_only_documents=pdf_only_documents
             )
@@ -1517,7 +1578,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             name="Budget.docx",
             mime_type="application/octet-stream",
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"PK\x03\x04docx")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"PK\x03\x04docx"))):
             blocks = await build_file_content_blocks_for(file)
 
         assert blocks[0]["mime_type"] == (
@@ -1527,7 +1588,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
     async def test_unlabeled_text_is_sent_as_text_plain(self, mime_type: str) -> None:
         file = FileInfo(url="https://blob/x", name="client.ovpn", mime_type=mime_type)
-        with patch(_DOWNLOAD, return_value=_b64(_OVPN)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(_OVPN))):
             blocks = await build_file_content_blocks_for(file)
 
         assert blocks[0]["type"] == "file"
@@ -1536,7 +1597,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
     async def test_unlabeled_text_becomes_a_text_document(self, mime_type: str) -> None:
         file = FileInfo(url="https://blob/x", name="client.ovpn", mime_type=mime_type)
-        with patch(_DOWNLOAD, return_value=_b64(_OVPN)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(_OVPN))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks == [
@@ -1557,7 +1618,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             name="Budget.docx",
             mime_type="application/octet-stream",
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"plain words")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"plain words"))):
             blocks = await build_file_content_blocks_for(file)
 
         assert blocks[0]["mime_type"] == (
@@ -1577,7 +1638,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             attachment_id=_ATTACHMENT_ID,
         )
         data = _b64(header + b"\x00" * 32)
-        with patch(_DOWNLOAD, return_value=data):
+        with patch(_DOWNLOAD, streamed_download_base64(data)):
             blocks = await build_file_content_blocks_for(
                 file, pdf_only_documents=pdf_only_documents
             )
@@ -1596,10 +1657,10 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     ) -> None:
         file = FileInfo(url="https://blob/x", name=name, mime_type=mime_type)
         tiff = _make_tiff(num_pages=3)
-        with patch(_DOWNLOAD, return_value=_b64(tiff)) as download:
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(tiff))) as download:
             blocks = await build_file_content_blocks_for(file)
 
-        download.assert_awaited_once()
+        download.assert_called_once()
         assert len(blocks) == 3
         for block in blocks:
             assert block["type"] == "image"
@@ -1611,7 +1672,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     async def test_jpeg_declared_and_named_as_png_is_sent_as_jpeg(self) -> None:
         file = FileInfo(url="https://blob/x", name="photo.png", mime_type="image/png")
         jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16
-        with patch(_DOWNLOAD, return_value=_b64(jpeg)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(jpeg))):
             blocks = await build_file_content_blocks_for(file)
 
         assert blocks[0]["type"] == "image"
@@ -1620,7 +1681,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
 
     async def test_tiff_named_as_png_is_sent_as_png_pages(self) -> None:
         file = FileInfo(url="https://blob/x", name="photo.png", mime_type="image/png")
-        with patch(_DOWNLOAD, return_value=_b64(_make_tiff(num_pages=2))):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(_make_tiff(num_pages=2)))):
             blocks = await build_file_content_blocks_for(file)
 
         assert [block["mime_type"] for block in blocks] == ["image/png"] * 2
@@ -1628,26 +1689,96 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     async def test_mislabeled_image_is_kept_without_content_typing(self) -> None:
         file = FileInfo(url="https://blob/x", name="photo.png", mime_type="image/png")
         jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16
-        with patch(_DOWNLOAD, return_value=_b64(jpeg)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(jpeg))):
             blocks = await build_file_content_blocks_for(file, content_typing=False)
 
         assert blocks[0]["mime_type"] == "image/png"
 
-    @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
-    @pytest.mark.parametrize("name", ["scan.tif", "scan.tiff"])
-    async def test_unlabeled_pdf_named_like_a_tiff_is_streamed_as_a_tiff(
+    @pytest.mark.parametrize(
+        "mime_type", ["", "application/octet-stream", "application/pdf"]
+    )
+    @pytest.mark.parametrize(
+        "name", ["scan.tif", "scan.tiff", "export.tif", "export.bmp"]
+    )
+    async def test_a_pdf_named_like_an_image_is_sent_as_a_pdf(
         self, mime_type: str, name: str, httpx_mock: HTTPXMock
     ) -> None:
         file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
         httpx_mock.add_response(url=FILE_URL, content=b"%PDF-1.7\n%binary")
-        with patch(_DOWNLOAD) as download:
-            with pytest.raises(AgentRuntimeError) as exc_info:
-                await build_file_content_blocks_for(file)
 
-        download.assert_not_called()
-        info = exc_info.value.error_info
-        assert info.title == "Attachment could not be read"
-        assert f"'{name}' is not a valid TIFF image" in info.detail
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
+        assert block["type"] == "file"
+        assert block["mime_type"] == "application/pdf"
+        assert file.sent_mime_type == "application/pdf"
+
+    @pytest.mark.parametrize("name", ["photo.bmp", "photo.tif", "photo.tiff"])
+    async def test_a_png_with_a_stale_image_extension_is_sent_as_a_png(
+        self, name: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(
+            url=FILE_URL, name=name, mime_type="image/png", attachment_id=_ATTACHMENT_ID
+        )
+        httpx_mock.add_response(url=FILE_URL, content=_PNG + b"\x00" * 32)
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
+        assert block["type"] == "image"
+        assert block["mime_type"] == "image/png"
+        assert base64.b64decode(block["base64"]).startswith(b"\x89PNG")
+        assert file.sent_mime_type == "image/png"
+        assert block.get("extras") == {
+            "uipath_attachment_id": _ATTACHMENT_ID,
+            "uipath_file_name": name,
+        }
+
+    @pytest.mark.parametrize("name", ["photo", "photo.imgx", "photo.tif"])
+    @pytest.mark.parametrize("mime_type", ["image/tiff", "image/x-tiff"])
+    async def test_a_bmp_declared_as_a_tiff_is_sent_as_a_bmp(
+        self, name: str, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(
+            url=FILE_URL, name=name, mime_type=mime_type, attachment_id=_ATTACHMENT_ID
+        )
+        httpx_mock.add_response(url=FILE_URL, content=_make_bmp())
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
+        assert file.sent_mime_type == "image/bmp"
+        assert block["mime_type"] == "image/png"
+        assert block.get("extras") == {
+            "uipath_attachment_id": _ATTACHMENT_ID,
+            "uipath_file_name": name,
+            "uipath_file_mime_type": "image/bmp",
+        }
+
+    @pytest.mark.parametrize("name", ["data.csv", "data.CSV", "pii_masked_data.csv"])
+    async def test_a_csv_declared_as_excel_is_sent_as_csv(
+        self, name: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name=name, mime_type="application/vnd.ms-excel")
+        httpx_mock.add_response(url=FILE_URL, content=b"a,b\n1,2\n")
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert block["type"] == "file"
+        assert block["mime_type"] == "text/csv"
+        assert file.sent_mime_type == "text/csv"
+
+    async def test_an_xlsx_declared_as_plain_text_is_sent_as_a_spreadsheet(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name="report.xlsx", mime_type="text/plain")
+        httpx_mock.add_response(url=FILE_URL, content=b"PK\x03\x04")
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert block["mime_type"] == (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
 
     @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
     async def test_unlabeled_tiff_named_like_one_is_streamed(
@@ -1660,10 +1791,10 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             attachment_id=_ATTACHMENT_ID,
         )
         httpx_mock.add_response(url=FILE_URL, content=_make_tiff(num_pages=2))
-        with patch(_DOWNLOAD) as download:
-            blocks = await build_file_content_blocks_for(file)
 
-        download.assert_not_called()
+        blocks = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
         assert file.sent_mime_type == "image/tiff"
         assert [block["mime_type"] for block in blocks] == ["image/png", "image/png"]
         assert all(
@@ -1684,10 +1815,10 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     ) -> None:
         file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
         httpx_mock.add_response(url=FILE_URL, content=_make_bmp())
-        with patch(_DOWNLOAD) as download:
-            (block,) = await build_file_content_blocks_for(file)
 
-        download.assert_not_called()
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
         assert file.sent_mime_type in {"image/bmp", "image/x-bmp", "image/x-ms-bmp"}
         assert block["type"] == "image"
         assert block["mime_type"] == "image/png"
@@ -1800,25 +1931,22 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             "uipath_file_mime_type": "image/bmp",
         }
 
-    async def test_labeled_tiff_still_streams(self) -> None:
-        file = FileInfo(url="https://blob/x", name="scan.imgx", mime_type="image/tiff")
-        stream = (
-            "uipath_langchain.agent.multimodal.invoke.stream_tiff_to_content_blocks"
-        )
-        page = {"type": "image", "base64": "UDE=", "mime_type": "image/png"}
-        with (
-            patch(_DOWNLOAD) as download,
-            patch(stream, return_value=[page]) as streamed,
-        ):
-            blocks = await build_file_content_blocks_for(file)
+    async def test_labeled_tiff_is_sent_as_png_pages(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name="scan.imgx", mime_type="image/tiff")
+        httpx_mock.add_response(url=FILE_URL, content=_make_tiff(num_pages=2))
 
-        download.assert_not_called()
-        streamed.assert_awaited_once()
-        assert blocks == [page]
+        blocks = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
+        assert [block["mime_type"] for block in blocks] == ["image/png"] * 2
 
     async def test_unlabeled_tiff_that_does_not_decode_is_a_file_error(self) -> None:
         file = FileInfo(url="https://blob/x", name="scan.imgx", mime_type="")
-        with patch(_DOWNLOAD, return_value=_b64(b"II*\x00garbage-after-the-magic")):
+        with patch(
+            _DOWNLOAD, streamed_download_base64(_b64(b"II*\x00garbage-after-the-magic"))
+        ):
             with pytest.raises(AgentRuntimeError) as exc_info:
                 await build_file_content_blocks_for(file)
 
@@ -1832,7 +1960,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             name="Budget.docx",
             mime_type="application/octet-stream",
         )
-        with patch(_DOWNLOAD, return_value=_b64(_PNG + b"\x00" * 32)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(_PNG + b"\x00" * 32))):
             blocks = await build_file_content_blocks_for(file)
 
         assert blocks[0]["type"] == "file"
@@ -1846,7 +1974,9 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         self, mime_type: str, pdf_only_documents: bool
     ) -> None:
         file = FileInfo(url="https://blob/x", name="blob.bin", mime_type=mime_type)
-        with patch(_DOWNLOAD, return_value=_b64(b"\x7fELF\x02\x01\x01\x00\x00")):
+        with patch(
+            _DOWNLOAD, streamed_download_base64(_b64(b"\x7fELF\x02\x01\x01\x00\x00"))
+        ):
             blocks = await build_file_content_blocks_for(
                 file, pdf_only_documents=pdf_only_documents
             )
@@ -1874,7 +2004,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
 
     async def _csv_message(self) -> HumanMessage:
         file = FileInfo(url="https://blob/x", name="Budget.csv", mime_type="text/csv")
-        with patch(_DOWNLOAD, return_value=_b64(b"a,b\n")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"a,b\n"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
         content: list[Any] = [{"type": "text", "text": "Sum it"}, *blocks]
         return HumanMessage(content=content)
@@ -1902,7 +2032,7 @@ class TestAttachmentTagsForPdfOnlyModels:
             mime_type=mime_type,
             attachment_id=_ATTACHMENT_ID,
         )
-        with patch(_DOWNLOAD, return_value=_b64(data)):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(data))):
             (block,) = await build_file_content_blocks_for(
                 file, pdf_only_documents=True
             )
@@ -1920,7 +2050,7 @@ class TestAttachmentTagsForPdfOnlyModels:
             mime_type="text/csv",
             attachment_id=_ATTACHMENT_ID,
         )
-        with patch(_DOWNLOAD, return_value=_b64(b"a,b\n")):
+        with patch(_DOWNLOAD, streamed_download_base64(_b64(b"a,b\n"))):
             blocks = await build_file_content_blocks_for(file, pdf_only_documents=True)
 
         assert blocks == [_CSV_DOCUMENT]
@@ -1940,7 +2070,7 @@ class TestAttachmentTagsForPdfOnlyModels:
                 mime_type=mime_type,
                 attachment_id=_ATTACHMENT_ID,
             )
-            with patch(_DOWNLOAD, return_value=_b64(data)):
+            with patch(_DOWNLOAD, streamed_download_base64(_b64(data))):
                 content += await build_file_content_blocks_for(
                     file, pdf_only_documents=True
                 )

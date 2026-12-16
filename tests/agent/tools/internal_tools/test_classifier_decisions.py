@@ -453,7 +453,7 @@ async def test_images_reach_decisions_as_data_urls(decisions_client: Any) -> Non
     ]
 
 
-async def test_a_labeled_image_keeps_its_declared_type(
+async def test_a_labeled_image_is_sent_as_the_type_its_bytes_name(
     decisions_client: Any,
 ) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
@@ -472,7 +472,58 @@ async def test_a_labeled_image_keeps_its_declared_type(
         await tool.ainvoke(_args(tool, {"input": "", "images": [ATTACHMENT]}))
 
     sent_input, _ = decisions_client.acreate.await_args.args
-    assert sent_input[0]["content"][0]["image_url"] == f"data:image/png;base64,{jpeg}"
+    assert sent_input[0]["content"][0]["image_url"] == f"data:image/jpeg;base64,{jpeg}"
+
+
+@pytest.mark.parametrize("mime_type", ["image/png", "application/octet-stream"])
+async def test_a_png_with_a_stale_bmp_name_reaches_decisions_as_a_png(
+    decisions_client: Any, mime_type: str, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name="photo.bmp", mime_type=mime_type)
+    httpx_mock.add_response(url=FILE_URL, content=base64.b64decode(_PNG_B64))
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        await tool.ainvoke(
+            _args(
+                tool,
+                {"input": "", "images": [{**ATTACHMENT, "FullName": "photo.bmp"}]},
+            )
+        )
+
+    assert len(httpx_mock.get_requests()) == 1
+    sent_input, _ = decisions_client.acreate.await_args.args
+    assert sent_input[0]["content"] == [
+        {"type": "input_image", "image_url": f"data:image/png;base64,{_PNG_B64}"}
+    ]
+
+
+@pytest.mark.parametrize("mime_type", ["image/bmp", "image/png", ""])
+async def test_a_bmp_is_a_tool_error(
+    decisions_client: Any, mime_type: str, httpx_mock: HTTPXMock
+) -> None:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, format="BMP")
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name="photo.bmp", mime_type=mime_type)
+    httpx_mock.add_response(url=FILE_URL, content=buf.getvalue())
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        message = await _tool_message(
+            tool, {"input": "", "images": [{**ATTACHMENT, "FullName": "photo.bmp"}]}
+        )
+
+    assert message.status == "error"
+    assert "'photo.bmp' (image/bmp) is not an image" in message.content
+    decisions_client.acreate.assert_not_awaited()
 
 
 async def test_a_jpeg_labeled_image_jpg_reaches_decisions_as_image_jpeg(
@@ -649,6 +700,7 @@ async def test_a_file_that_is_not_an_image_is_a_tool_error(
     decisions_client.acreate.assert_not_awaited()
 
 
+FILE_URL = "https://blob.storage.example.com/photo"
 _PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode()
 
 
