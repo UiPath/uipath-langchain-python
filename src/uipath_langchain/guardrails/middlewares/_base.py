@@ -64,6 +64,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 from uipath_langchain.agent.attachments.job_attachments import (
     files_read,
     files_sent_key,
+    merge_files_sent,
     referenced_guardrail_attachments,
     unsent_attachments,
 )
@@ -197,23 +198,48 @@ _files_sent: ContextVar[_FilesSent | None] = ContextVar(
     "uipath_guardrail_files_sent", default=None
 )
 
-_files_sent_by_callers: ContextVar[tuple[Any, ...]] = ContextVar(
-    "uipath_guardrail_files_sent_by_callers", default=()
+_files_sent_by_callers: ContextVar[tuple[tuple[Any, dict[str, list[str]]], ...]] = (
+    ContextVar("uipath_guardrail_files_sent_by_callers", default=())
 )
 
 
 @contextmanager
-def files_sent_by_caller(record: Any) -> Generator[None]:
+def files_sent_by_caller(record: Any) -> Generator[dict[str, list[str]]]:
     """Let the LLM input checks of an agent run inside skip the files a caller sent.
 
     ``record`` is the caller's record of the files its LLM input checks sent, keyed
     as an agent run inside keys its own. Callers nest: each one's record counts.
+    Yields the record the agent runs inside hand back as they end (see
+    ``report_files_sent``), for the caller to add to its own.
     """
-    token = _files_sent_by_callers.set((*_files_sent_by_callers.get(), record))
+    reported: dict[str, list[str]] = {}
+    token = _files_sent_by_callers.set(
+        (*_files_sent_by_callers.get(), (record, reported))
+    )
     try:
-        yield
+        yield reported
     finally:
         _files_sent_by_callers.reset(token)
+
+
+def report_files_sent(record: Any) -> None:
+    """Hand an ending agent run's record of the files its LLM input checks sent to
+    the caller that started it, so the caller's checks don't send them again."""
+    callers = _files_sent_by_callers.get()
+    if not callers or not record:
+        return
+    reported = callers[-1][1]
+    try:
+        merged = merge_files_sent(reported, record)
+    except Exception:
+        logger.warning(
+            "Could not read the files an agent run's LLM input checks sent; its "
+            "caller's checks send them again.",
+            exc_info=True,
+        )
+        return
+    reported.clear()
+    reported.update(merged)
 
 
 def _files_not_sent() -> None:
@@ -896,7 +922,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 return saved
         record = (state or {}).get(_FILES_SENT_KEY)
         unsent = unsent_attachments(registry, record, self._files_sent_key)
-        for caller_record in _files_sent_by_callers.get():
+        for caller_record, _ in _files_sent_by_callers.get():
             unsent = unsent_attachments(unsent, caller_record, self._files_sent_key)
         return registry_references(unsent)
 
