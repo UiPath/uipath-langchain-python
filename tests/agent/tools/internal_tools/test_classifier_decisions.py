@@ -657,6 +657,32 @@ async def test_an_unlabeled_image_reaches_decisions_with_its_image_type(
     ]
 
 
+async def test_a_png_named_like_a_bmp_reaches_decisions_as_a_png(
+    decisions_client: Any,
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url="https://blob/p.bmp", name="photo.bmp", mime_type="image/png")
+
+    with (
+        patch(
+            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+            AsyncMock(return_value=[file]),
+        ),
+        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=_PNG_B64)),
+    ):
+        await tool.ainvoke(
+            _args(
+                tool,
+                {"input": "", "images": [{**ATTACHMENT, "FullName": "photo.bmp"}]},
+            )
+        )
+
+    sent_input, _ = decisions_client.acreate.await_args.args
+    assert sent_input[0]["content"] == [
+        {"type": "input_image", "image_url": f"data:image/png;base64,{_PNG_B64}"}
+    ]
+
+
 async def test_an_unlabeled_tiff_reaches_decisions_as_png_pages(
     decisions_client: Any,
 ) -> None:

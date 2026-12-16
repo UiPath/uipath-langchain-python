@@ -1136,7 +1136,7 @@ class TestResolveJobAttachmentArguments:
         (file,) = await _resolve_job_attachment_arguments([attachment])
         blocks = await build_file_content_blocks_for(file)
 
-        assert file.mime_type == ""
+        assert file.mime_type == "image/bmp"
         assert [block["mime_type"] for block in blocks] == ["image/png"]
         assert blocks[0]["type"] == "image"
 

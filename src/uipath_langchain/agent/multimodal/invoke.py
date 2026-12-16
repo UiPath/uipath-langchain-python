@@ -194,7 +194,7 @@ async def build_file_content_blocks_for(
     Images then become image blocks, TIFFs are split into per-page PNG blocks
     and BMPs are converted to PNG blocks (a file whose type after extension
     normalization is TIFF or BMP is streamed; one found only by its bytes is
-    converted from the downloaded copy),
+    converted from the downloaded copy; a BMP is never found by its extension),
     and every other MIME type — PDF, text, office documents, and any
     arbitrary binary — is wrapped in a generic file block. Provider
     compatibility for non-image formats is delegated to the LLM, except with

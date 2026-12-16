@@ -77,7 +77,6 @@ _EXTENSION_MIME_TYPES: dict[str, tuple[str, ...]] = {
     "webp": ("image/webp",),
     "tif": ("image/tiff", "image/x-tiff"),
     "tiff": ("image/tiff", "image/x-tiff"),
-    "bmp": ("image/bmp", "image/x-bmp", "image/x-ms-bmp"),
 }
 
 

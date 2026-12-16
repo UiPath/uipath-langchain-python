@@ -1256,17 +1256,12 @@ class TestBmpSignature:
         assert content_mime_type("", "notes", head) == ""
 
     @pytest.mark.parametrize(
-        ("name", "mime_type", "expected"),
-        [
-            ("photo.bmp", "image/x-ms-bmp", "image/x-ms-bmp"),
-            ("photo.bmp", "application/octet-stream", "image/bmp"),
-            ("photo.bmp", "image/png", "image/bmp"),
-        ],
+        "mime_type",
+        ["image/x-ms-bmp", "application/octet-stream", "application/pdf", "image/png"],
     )
-    def test_extension_types_a_bmp(
-        self, name: str, mime_type: str, expected: str
-    ) -> None:
-        assert normalize_mime_type(mime_type, name) == expected
+    def test_extension_does_not_type_a_bmp(self, mime_type: str) -> None:
+        assert normalize_mime_type(mime_type, "photo.bmp") == mime_type
+        assert normalize_mime_type("", "photo.bmp") == ""
 
 
 class TestDecodeText:
@@ -1631,8 +1626,6 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             ("photo.bmp", "image/bmp"),
             ("photo.bmp", "image/x-bmp"),
             ("photo.bmp", "image/x-ms-bmp"),
-            ("photo.bmp", "application/octet-stream"),
-            ("photo.bmp", ""),
             ("photo.imgx", "image/bmp"),
         ],
     )
@@ -1654,6 +1647,8 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         ("name", "mime_type"),
         [
             ("photo", ""),
+            ("photo.bmp", ""),
+            ("photo.bmp", "application/octet-stream"),
             ("photo.imgx", "application/octet-stream"),
             ("photo.png", "image/png"),
         ],
@@ -1669,6 +1664,41 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         assert file.sent_mime_type == "image/bmp"
         assert block["mime_type"] == "image/png"
         assert base64.b64decode(block["base64"]).startswith(b"\x89PNG")
+
+    @pytest.mark.parametrize(
+        "mime_type", ["application/octet-stream", "application/pdf"]
+    )
+    async def test_pdf_named_like_a_bmp_is_sent_as_a_pdf(
+        self, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name="export.bmp", mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=b"%PDF-1.7\n%binary")
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert block["type"] == "file"
+        assert block["mime_type"] == "application/pdf"
+        assert file.sent_mime_type == "application/pdf"
+
+    async def test_png_named_like_a_bmp_keeps_its_declared_type(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(
+            url=FILE_URL,
+            name="photo.bmp",
+            mime_type="image/png",
+            attachment_id=_ATTACHMENT_ID,
+        )
+        png = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(png, format="PNG")
+        httpx_mock.add_response(url=FILE_URL, content=png.getvalue())
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert file.sent_mime_type == "image/png"
+        assert block["type"] == "image"
+        assert block["mime_type"] == "image/png"
+        assert "uipath_file_mime_type" not in block["extras"]
 
     async def test_bmp_is_kept_without_content_typing(
         self, httpx_mock: HTTPXMock
