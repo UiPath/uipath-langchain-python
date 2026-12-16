@@ -488,7 +488,7 @@ async def stream_tiff_to_content_blocks(
     """Download a TIFF or BMP via streaming and convert each page to a content block.
 
     Streams the HTTP response directly into a buffer for PIL, enforcing
-    size limits as chunks arrive. Each TIFF page is converted to PNG,
+    size limits as chunks arrive. Each TIFF page or BMP image is converted to PNG,
     base64-encoded, and wrapped in a DataContentBlock immediately so
     the raw PNG bytes can be freed.
 

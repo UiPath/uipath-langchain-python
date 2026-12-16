@@ -911,6 +911,9 @@ class TestBuildFileContentBlocksFor:
         ("scan.png", "image/png", None),
         ("fax.tif", "image/tiff", None),
         ("photo.jpg", "image/jpeg", None),
+        ("photo.bmp", "image/bmp", None),
+        ("photo.bmp", "image/x-ms-bmp", None),
+        ("photo.bmp", "image/x-bmp", None),
         ("receipt.imgx", "image/png", None),
         ("photo.jpg", "application/pdf", "photo-jpg"),
         ("blob.bin", "application/octet-stream", "blob-bin"),
@@ -1626,6 +1629,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         ("name", "mime_type"),
         [
             ("photo.bmp", "image/bmp"),
+            ("photo.bmp", "image/x-bmp"),
             ("photo.bmp", "image/x-ms-bmp"),
             ("photo.bmp", "application/octet-stream"),
             ("photo.bmp", ""),
@@ -1641,7 +1645,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
             (block,) = await build_file_content_blocks_for(file)
 
         download.assert_not_called()
-        assert file.sent_mime_type in {"image/bmp", "image/x-ms-bmp"}
+        assert file.sent_mime_type in {"image/bmp", "image/x-bmp", "image/x-ms-bmp"}
         assert block["type"] == "image"
         assert block["mime_type"] == "image/png"
         assert base64.b64decode(block["base64"]).startswith(b"\x89PNG")
