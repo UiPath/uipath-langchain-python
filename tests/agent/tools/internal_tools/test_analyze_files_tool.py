@@ -50,6 +50,8 @@ from tests.settings import agent_hub_dummy_settings
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
 )
 from uipath_langchain.agent.multimodal import (
     FileInfo,
@@ -230,6 +232,23 @@ class TestCreateAnalyzeFileTool:
         assert message.content[-1]["type"] == expected
         if expected == "file":
             assert message.content[-1]["base64"] == pdf
+
+    def test_unknown_pdf_mode_is_a_tool_config_error(self, resource_config, mock_llm):
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(
+                {"toolType": "analyze-attachments", "pdfRenderingMode": "bogus"}
+            )
+        )
+
+        with pytest.raises(AgentStartupError) as exc_info:
+            create_analyze_file_tool(resource_config, mock_llm)
+
+        info = exc_info.value.error_info
+        assert info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.INVALID_TOOL_CONFIG
+        )
+        assert info.category == UiPathErrorCategory.USER
+        assert "'bogus'" in info.detail
 
     @pytest.mark.parametrize("model_name", ["gpt-5.4", "gpt-5.6-terra"])
     async def test_pdf_original_detail_with_uipath_openai_responses(
