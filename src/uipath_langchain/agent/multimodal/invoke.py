@@ -29,7 +29,7 @@ from .types import MAX_FILE_SIZE_BYTES, FileInfo
 from .utils import (
     FileTooLargeError,
     base64_head,
-    base_mime_type,
+    canonical_image_type,
     content_mime_type,
     decode_text,
     download_file_base64,
@@ -273,7 +273,7 @@ async def _build_file_content_blocks(
         return blocks, mime_type
 
     if is_image(mime_type):
-        image_type = base_mime_type(mime_type)
+        image_type = canonical_image_type(mime_type)
         image = create_image_block(base64=base64_file, mime_type=image_type, **tags)
         return [image], image_type
 
