@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import uuid
+from threading import BoundedSemaphore
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -59,6 +60,7 @@ from uipath_langchain.agent.exceptions import (
 )
 from uipath_langchain.agent.multimodal import (
     FileInfo,
+    _pdf_render_worker,
     build_file_content_blocks_for,
     normalize_mime_type,
     pdf_images,
@@ -2870,8 +2872,10 @@ async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail
             pixels.append(pixel)
 
     assert sizes == [(1200, 600), *[(423, 750)] * 4]
-    assert pixels[1][0] > 230 and pixels[1][2] < 20
-    assert pixels[-1][0] < 20 and pixels[-1][2] > 230
+    assert pixels[1][0] > 230
+    assert pixels[1][2] < 20
+    assert pixels[-1][0] < 20
+    assert pixels[-1][2] > 230
     assert file.sent_mime_type == "image/jpeg"
     assert (
         list(_llm_call_attachment_ids([file, photo], message).values())
@@ -2937,9 +2941,10 @@ async def test_bad_pdf_reports_file_error():
     assert "bad.pdf" in error.value.error_info.detail
 
 
-def _blank_pdf(width: float, height: float) -> str:
+def _blank_pdf(width: float, height: float, page_count: int = 1) -> str:
     with PdfDocument.new() as document, io.BytesIO() as data:
-        document.new_page(width, height).close()
+        for _ in range(page_count):
+            document.new_page(width, height).close()
         document.save(data)
         return base64.b64encode(data.getbuffer()).decode()
 
@@ -2980,9 +2985,10 @@ async def test_large_pdf_render_sizes(mode, size, expected):
     ],
 )
 async def test_large_pdf_render_limits(mode, size, pixels, error):
+    pdf = _blank_pdf(*size)
     with pytest.raises(AgentRuntimeError) as failure:
         await pdf_images.render_pdf_images(
-            _blank_pdf(*size),
+            pdf,
             "drawing.pdf",
             mode,
             pdf_images.PdfRenderBudget(pixels=pixels),
@@ -3058,3 +3064,130 @@ def test_pdf_worker_memory_is_limited():
 
     assert result.returncode == 1
     assert b"MemoryError" in result.stderr
+
+
+async def test_pdf_render_source_size_limit():
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(source_bytes=1),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF rendering limit exceeded"
+    assert "30 MiB" in failure.value.error_info.detail
+
+
+async def test_pdf_render_busy(monkeypatch):
+    pending = BoundedSemaphore(1)
+    pending.acquire()
+    monkeypatch.setattr(pdf_images, "_PENDING_RENDERS", pending)
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF rendering is busy"
+
+
+async def test_pdf_renderer_that_cannot_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing"))
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF renderer could not start"
+    assert "drawing.pdf" in failure.value.error_info.detail
+
+
+def _run_worker(monkeypatch, capsys, data: str, *args: object) -> tuple[int, str]:
+    """Run the render worker in this process, without its memory limit."""
+    monkeypatch.setattr(_pdf_render_worker, "_limit_memory", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["worker", *map(str, args)])
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data.encode())))
+    status = _pdf_render_worker.main()
+    return status, capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("mode", "images", "rendered"), [("pages", 19, 1), ("strips", 15, 5)]
+)
+def test_pdf_worker_renders(monkeypatch, capsys, mode, images, rendered):
+    status, output = _run_worker(
+        monkeypatch, capsys, _blank_pdf(72, 36), mode, 20, 100_000_000, 20 * 1024**2
+    )
+
+    assert status == 0
+    remaining_images, pixels, jpeg_bytes, labelled = json.loads(output)
+    assert remaining_images == images
+    assert 0 < pixels < 100_000_000
+    assert 0 < jpeg_bytes < 20 * 1024**2
+    assert len(labelled) == rendered
+    assert labelled[0][0] == ("page 1" if mode == "pages" else "page 1 overview")
+
+
+@pytest.mark.parametrize(
+    ("page", "args", "error"),
+    [
+        ((72, 36), ("pages", 20, 100_000_000, 1), "20 MiB"),
+        (
+            (72, 36, 5),
+            ("strips", 20, 100_000_000, 20 * 1024**2),
+            "more than 20 images",
+        ),
+        ((3370, 2384), ("pages", 20, 1, 20 * 1024**2), "total pixel limit"),
+        ((3370, 3370), ("pages", 20, 100_000_000, 1), "Try page strips"),
+        (
+            (6000, 2500),
+            ("strips", 20, 100_000_000, 20 * 1024**2),
+            "supported dimensions",
+        ),
+    ],
+)
+def test_pdf_worker_render_limits(monkeypatch, capsys, page, args, error):
+    status, output = _run_worker(monkeypatch, capsys, _blank_pdf(*page), *args)
+
+    assert status == 2
+    assert error in output
+
+
+@pytest.mark.parametrize(
+    "data",
+    [base64.b64encode(b"nope").decode(), "not base64!"],
+    ids=["not a PDF", "not base64"],
+)
+def test_pdf_worker_rejects_bad_input(monkeypatch, capsys, data):
+    status, output = _run_worker(
+        monkeypatch, capsys, data, "pages", 20, 100_000_000, 20 * 1024**2
+    )
+
+    assert status == 1
+    assert output == ""
+
+
+@pytest.mark.parametrize("failure", [None, ValueError("not supported")])
+def test_pdf_worker_memory_limit_is_best_effort(monkeypatch, failure):
+    resource = pytest.importorskip("resource")
+    calls = []
+
+    def setrlimit(limit, values):
+        calls.append((limit, values))
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    _pdf_render_worker._limit_memory()
+
+    limit = _pdf_render_worker._MAX_MEMORY_BYTES
+    assert calls == [(resource.RLIMIT_AS, (limit, limit))]
