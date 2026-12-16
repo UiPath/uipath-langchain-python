@@ -18,7 +18,9 @@ from langchain_core.messages.content import (
 )
 from langchain_core.messages.tool import tool_call
 from langchain_core.runnables.config import RunnableConfig
+from langchain_openai import ChatOpenAI
 from langgraph.constants import TAG_NOSTREAM
+from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
 from pytest_httpx import HTTPXMock
 from uipath.agent.models.agent import (
@@ -63,6 +65,7 @@ from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     resolve_attachments_to_file_infos,
 )
 from uipath_langchain.chat.attachment_baggage import trace_baggage
+from uipath_langchain.guardrails.middlewares._attachments import _tagged_mention
 
 
 def _make_enriched_404() -> EnrichedException:
@@ -129,6 +132,21 @@ _TEST_PDF = FileInfo(
 )
 
 
+def _synthetic_pdf(page_count: int = 1, size: tuple[int, int] = (720, 360)) -> str:
+    with Image.new("RGB", size, "white") as page, io.BytesIO() as output:
+        draw = ImageDraw.Draw(page)
+        draw.rectangle((0, 0, size[0] // 4, size[1]), fill="red")
+        draw.rectangle((size[0] * 3 // 4, 0, size[0], size[1]), fill="blue")
+        page.save(
+            output,
+            "PDF",
+            resolution=72.0,
+            save_all=True,
+            append_images=[page] * (page_count - 1),
+        )
+        return base64.b64encode(output.getvalue()).decode()
+
+
 @pytest.fixture(autouse=True)
 def _offline_policy_client():
     """Keep the deployed-policy lookup off the network."""
@@ -176,6 +194,37 @@ class TestCreateAnalyzeFileTool:
             output_schema=output_schema,
             properties=properties,
         )
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [(None, "file"), ("native", "file"), ("pages", "image")]
+    )
+    async def test_configured_pdf_mode(self, resource_config, mock_llm, mode, expected):
+        properties = {"toolType": "analyze-attachments"}
+        if mode is not None:
+            properties["pdfRenderingMode"] = mode
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(properties)
+        )
+        pdf = _synthetic_pdf()
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[FileInfo("https://blob/drawing", "drawing", "")]
+                ),
+            ),
+            patch(
+                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+                AsyncMock(return_value=pdf),
+            ),
+        ):
+            tool = create_analyze_file_tool(resource_config, mock_llm)
+            assert tool.coroutine is not None
+            await tool.coroutine(analysisTask="Read the drawing", attachments=[])
+        message = mock_llm.ainvoke.await_args.args[0][1]
+        assert message.content[-1]["type"] == expected
+        if expected == "file":
+            assert message.content[-1]["base64"] == pdf
 
     async def _invoke_with_llm_error(
         self, resource_config, mock_llm, error, file: FileInfo = _TEST_PDF
@@ -556,6 +605,8 @@ class TestCreateAnalyzeFileTool:
         assert mock_add_files.call_args.kwargs == {
             "pdf_only_documents": pdf_only,
             "content_typing": True,
+            "pdf_rendering_mode": None,
+            "original_detail": False,
         }
 
     @patch(
@@ -2635,3 +2686,120 @@ class TestLlmCallAttachmentIds:
         assert len(seen[0]) == 2
         assert seen[0][1].startswith("attachmentIds=")
         assert trace_baggage("source=agents") == ["source=agents"]
+
+
+@pytest.mark.parametrize("original_detail", [False, True])
+async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail):
+    source_pdf = _synthetic_pdf()
+    file = FileInfo(
+        "https://blob/drawing.pdf",
+        "drawing.pdf",
+        "application/pdf",
+        attachment_id=str(uuid.uuid4()),
+        masked_attachment_url="https://blob/masked",
+        masked_attachment_id=str(uuid.uuid4()),
+    )
+    photo = FileInfo("https://blob/photo.png", "photo.png", "image/png")
+    with patch(
+        "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+        AsyncMock(side_effect=[source_pdf, _PNG_B64]),
+    ) as download:
+        message = await add_files_to_message(
+            HumanMessage(content="Read the drawing"),
+            [file, photo],
+            content_typing=False,
+            pdf_rendering_mode="strips",
+            original_detail=original_detail,
+        )
+
+    assert [call.args[0] for call in download.await_args_list] == [
+        file.masked_attachment_url,
+        photo.url,
+    ]
+    images = message.content[2:-1:2]
+    assert len(images) == 5
+    assert message.content[-1]["base64"] == _PNG_B64
+    pixels = []
+    sizes = []
+    for part in images:
+        assert _tagged_mention(part) == {
+            "ID": file.masked_attachment_id,
+            "FullName": "pii_masked_drawing.pdf",
+            "MimeType": "application/pdf",
+        }
+        data = (
+            part["image_url"]["url"].partition(",")[2]
+            if original_detail
+            else part["base64"]
+        )
+        with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+            assert image.format == "JPEG"
+            sizes.append(image.size)
+            pixels.append(image.getpixel((image.width // 2, image.height // 2)))
+
+    assert sizes == [(1200, 600), *[(423, 750)] * 4]
+    assert pixels[1][0] > 230 and pixels[1][2] < 20
+    assert pixels[-1][0] < 20 and pixels[-1][2] > 230
+    assert file.sent_mime_type == "image/jpeg"
+    assert (
+        list(_llm_call_attachment_ids([file, photo], message).values())
+        == [file.masked_attachment_id] * 5
+    )
+    config = _config_with_llm_call_attachments(None, [file])
+    assert config is not None
+    attachments = json.loads(config["metadata"][LLM_CALL_ATTACHMENTS_METADATA_KEY])
+    assert attachments[0]["id"] == file.masked_attachment_id
+    assert attachments[0]["mimeType"] == "application/pdf"
+
+    if original_detail:
+        model = ChatOpenAI(model="gpt-5.4", api_key="unused", use_responses_api=True)
+        payload = model._get_request_payload([message])
+        input_images = [
+            part
+            for part in payload["input"][0]["content"]
+            if part["type"] == "input_image"
+        ]
+        assert [part.get("detail") for part in input_images] == ["original"] * 5 + [
+            None
+        ]
+        assert all("extras" not in part for part in input_images)
+
+
+async def test_pdf_strip_limit_applies_across_attachments():
+    pdf = _synthetic_pdf(page_count=3, size=(72, 36))
+    files = [
+        FileInfo("https://blob/first.pdf", "first.pdf", "application/pdf"),
+        FileInfo("https://blob/second.pdf", "second.pdf", "application/pdf"),
+    ]
+    with (
+        patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            AsyncMock(return_value=pdf),
+        ),
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        await add_files_to_message(
+            HumanMessage(content="Read the drawings"),
+            files,
+            pdf_rendering_mode="strips",
+        )
+
+    assert error.value.error_info.title == "PDF rendering limit exceeded"
+    assert "Select native PDF or split the PDFs." in error.value.error_info.detail
+
+
+async def test_bad_pdf_reports_file_error():
+    file = FileInfo("https://blob/bad.pdf", "bad.pdf", "application/pdf")
+    with (
+        patch(
+            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+            AsyncMock(return_value=base64.b64encode(b"invalid PDF").decode()),
+        ),
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        await add_files_to_message(
+            HumanMessage(content="Read it"), [file], pdf_rendering_mode="pages"
+        )
+
+    assert error.value.error_info.title == "PDF could not be rendered"
+    assert "bad.pdf" in error.value.error_info.detail

@@ -26,6 +26,7 @@ dependencies = [
     "jsonpath-ng>=1.7.0",
     "mcp==2.3.0",
     "pillow>=13.0.0, <14.0.0",
+    "pypdfium2>=5.0.0, <6.0.0",
     # Unused here since the ontology tool moved to the Ontology service. Kept because some
     # agents import rdflib without declaring it and get it through this package.
     "rdflib>=7.0.0, <8.0.0",
