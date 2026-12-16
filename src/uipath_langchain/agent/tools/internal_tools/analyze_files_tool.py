@@ -19,7 +19,7 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables.config import RunnableConfig, var_child_runnable_config
 from langchain_core.tools import StructuredTool, ToolException
-from langchain_openai import ChatOpenAI
+from langchain_openai import AzureChatOpenAI, ChatOpenAI
 from opentelemetry import trace as otel_trace
 from uipath.agent.models.agent import (
     AgentInternalToolResourceConfig,
@@ -427,10 +427,10 @@ def create_analyze_file_tool(
         else None
     )
     original_detail = (
-        isinstance(llm, ChatOpenAI)
+        isinstance(llm, (AzureChatOpenAI, ChatOpenAI))
         and llm.use_responses_api is True
         and any(
-            llm.model_name == name or llm.model_name.startswith(f"{name}-")
+            llm.model_name == name or (llm.model_name or "").startswith(f"{name}-")
             for name in _ORIGINAL_DETAIL_MODELS
         )
     )

@@ -1,5 +1,6 @@
 """Tests for analyze_files_tool.py module."""
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -22,6 +23,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.constants import TAG_NOSTREAM
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
+from pypdfium2 import PdfDocument
 from pytest_httpx import HTTPXMock
 from uipath.agent.models.agent import (
     AgentInternalAnalyzeFilesToolProperties,
@@ -44,6 +46,7 @@ from tests.agent.multimodal._downloads import (
     streamed_download,
     streamed_download_base64,
 )
+from tests.settings import agent_hub_dummy_settings
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -52,6 +55,7 @@ from uipath_langchain.agent.multimodal import (
     FileInfo,
     build_file_content_blocks_for,
     normalize_mime_type,
+    pdf_images,
 )
 from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     ANALYZE_FILES_SYSTEM_MESSAGE,
@@ -65,6 +69,7 @@ from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     resolve_attachments_to_file_infos,
 )
 from uipath_langchain.chat.attachment_baggage import trace_baggage
+from uipath_langchain.chat.chat_model_factory import get_chat_model
 from uipath_langchain.guardrails.middlewares._attachments import _tagged_mention
 
 
@@ -225,6 +230,65 @@ class TestCreateAnalyzeFileTool:
         assert message.content[-1]["type"] == expected
         if expected == "file":
             assert message.content[-1]["base64"] == pdf
+
+    @pytest.mark.parametrize("model_name", ["gpt-5.4", "gpt-5.6-terra"])
+    async def test_pdf_original_detail_with_uipath_openai_responses(
+        self, resource_config, monkeypatch, model_name
+    ):
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(
+                {"toolType": "analyze-attachments", "pdfRenderingMode": "strips"}
+            )
+        )
+        monkeypatch.setenv("UIPATH_LLM_SERVICE", "agenthub")
+        with patch.object(
+            type(agent_hub_dummy_settings),
+            "get_available_models",
+            return_value=[
+                {
+                    "modelName": model_name,
+                    "vendor": "OpenAi",
+                    "modelFamily": "OpenAi",
+                    "apiFlavors": ["OpenAiResponses"],
+                    "modelSubscriptionType": "UiPathOwned",
+                    "modelDetails": {},
+                }
+            ],
+        ):
+            llm = get_chat_model(
+                model_name,
+                client_settings=agent_hub_dummy_settings,
+                vendor_type="openai",
+                api_flavor="responses",
+            )
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[FileInfo("https://blob/drawing", "drawing", "")]
+                ),
+            ),
+            patch(
+                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+                AsyncMock(return_value=_synthetic_pdf()),
+            ),
+            patch.object(
+                type(llm),
+                "ainvoke",
+                AsyncMock(return_value=AIMessage(content="Analyzed result")),
+            ) as ainvoke,
+        ):
+            tool = create_analyze_file_tool(resource_config, llm)
+            assert tool.coroutine is not None
+            await tool.coroutine(analysisTask="Read the drawing", attachments=[])
+
+        payload = llm._get_request_payload(ainvoke.await_args.args[0])
+        images = [
+            part
+            for part in payload["input"][-1]["content"]
+            if part["type"] == "input_image"
+        ]
+        assert [part["detail"] for part in images] == ["original"] * 5
 
     async def _invoke_with_llm_error(
         self, resource_config, mock_llm, error, file: FileInfo = _TEST_PDF
@@ -2803,3 +2867,103 @@ async def test_bad_pdf_reports_file_error():
 
     assert error.value.error_info.title == "PDF could not be rendered"
     assert "bad.pdf" in error.value.error_info.detail
+
+
+def _blank_pdf(width: float, height: float) -> str:
+    with PdfDocument.new() as document, io.BytesIO() as data:
+        document.new_page(width, height).close()
+        document.save(data)
+        return base64.b64encode(data.getbuffer()).decode()
+
+
+@pytest.mark.parametrize(
+    ("mode", "size", "expected"),
+    [
+        ("pages", (3370, 2384), [(7021, 4967)]),
+        (
+            "strips",
+            (841 * 72 / 25.4, 1189 * 72 / 25.4),
+            [(849, 1200), *[(1400, 7022)] * 4],
+        ),
+    ],
+)
+async def test_large_pdf_render_sizes(mode, size, expected):
+    blocks = await pdf_images.render_pdf_images(
+        _blank_pdf(*size),
+        "drawing.pdf",
+        mode,
+        pdf_images.PdfRenderBudget(),
+        tags={},
+        original_detail=False,
+    )
+    sizes = []
+    for block in blocks[1::2]:
+        with Image.open(io.BytesIO(base64.b64decode(block["base64"]))) as image:
+            sizes.append(image.size)
+    assert sizes == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "size", "pixels", "error"),
+    [
+        ("pages", (3370, 2384), 32_000_000, "total pixel limit"),
+        ("pages", (3370, 3370), 100_000_000, "Try page strips"),
+        ("strips", (6000, 2500), 100_000_000, "supported dimensions"),
+    ],
+)
+async def test_large_pdf_render_limits(mode, size, pixels, error):
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(*size),
+            "drawing.pdf",
+            mode,
+            pdf_images.PdfRenderBudget(pixels=pixels),
+            tags={},
+            original_detail=False,
+        )
+    assert error in failure.value.error_info.detail
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_pdf_worker_terminated_after_cancellation_or_timeout(
+    monkeypatch, tmp_path, cancel
+):
+    worker = tmp_path / "hang.py"
+    worker.write_text("import time\ntime.sleep(60)\n")
+    process_started = asyncio.Event()
+    real_spawn = asyncio.create_subprocess_exec
+    processes = []
+
+    async def capture_process(*args, **kwargs):
+        process = await real_spawn(*args, **kwargs)
+        processes.append(process)
+        process_started.set()
+        return process
+
+    async def render():
+        return await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+
+    with monkeypatch.context() as monkey:
+        monkey.setattr(pdf_images, "_RENDER_WORKER", worker)
+        monkey.setattr(pdf_images, "_RENDER_TIMEOUT_SECONDS", 1)
+        monkey.setattr(asyncio, "create_subprocess_exec", capture_process)
+        task = asyncio.create_task(render())
+        await asyncio.wait_for(process_started.wait(), timeout=5)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(AgentRuntimeError) as failure:
+                await task
+            assert "PDF rendering timed out" in failure.value.error_info.detail
+
+    assert processes[0].returncode is not None
+    assert len(await render()) == 2
