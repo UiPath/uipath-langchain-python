@@ -1309,15 +1309,21 @@ def _run_holding_the_cv(
     script: list[AIMessage],
     tool: BaseTool,
     subagents: list[dict[str, Any]] | None,
+    subagent_guardrail: AgentGuardrail | None = None,
 ) -> dict[str, Any]:
     guardrail = _guardrail("pii", ["Llm"], _LOG, detection_scope="Files")
     converted = build_advanced_agent_guardrails([guardrail], [tool])
+    subagent_middleware = (
+        build_advanced_agent_guardrails([subagent_guardrail], [tool]).subagents
+        if subagent_guardrail is not None
+        else converted.subagents
+    )
     model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
     graph = create_advanced_agent(
         model=model,
         tools=[tool],
         middleware=converted.main,
-        subagent_middleware=converted.subagents,
+        subagent_middleware=subagent_middleware,
         subagents=cast(Any, subagents),
     )
     return asyncio.run(
@@ -1356,6 +1362,47 @@ def test_a_subagents_first_llm_input_check_skips_the_files_its_parent_sent(
     _run_holding_the_cv(script, _lookup_tool([]), subagents)
 
     assert sent == [[_CV_ID], [], []]
+
+
+@pytest.mark.parametrize(
+    ("subagent_type", "subagents"),
+    [
+        ("general-purpose", None),
+        (
+            "cv-reader",
+            [{"name": "cv-reader", "description": "reads", "system_prompt": "Read."}],
+        ),
+    ],
+    ids=["general-purpose", "isolated"],
+)
+@pytest.mark.parametrize(
+    "subagent_guardrail",
+    [
+        _guardrail(
+            "harmful",
+            ["Llm"],
+            _LOG,
+            validator_type="harmful_content",
+            detection_scope="Files",
+        ),
+        _guardrail("pii-subagent", ["Llm"], _LOG, detection_scope="Files"),
+        _guardrail("pii", ["Llm"], _LOG, detection_scope="Both"),
+    ],
+    ids=["other-validator", "other-name", "other-parameters"],
+)
+def test_a_subagents_own_guardrail_reads_a_file_its_parent_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+    subagent_guardrail: AgentGuardrail,
+) -> None:
+    """The caller's record counts only for the same check; a fork runs the parent's."""
+    sent = _record_files_sent(monkeypatch)
+    script = [_task("read the CV", subagent_type), AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _lookup_tool([]), subagents, subagent_guardrail)
+
+    assert sent == [[_CV_ID], [_CV_ID], []]
 
 
 @_SUBAGENT_KINDS
