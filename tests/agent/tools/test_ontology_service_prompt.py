@@ -52,6 +52,9 @@ def test_rules_list_the_only_functions_the_runtime_answers():
 
 def test_rules_rule_out_subqueries_and_allow_sorting_by_an_expression():
     assert "no subqueries, no EXISTS and no UNION" in ONTOLOGY_RUNTIME_SQL_RULES
+    assert "two tool calls one after the other, each with one SELECT" in (
+        ONTOLOGY_RUNTIME_SQL_RULES
+    )
     assert "ORDER BY a.x + a.y DESC" in ONTOLOGY_RUNTIME_SQL_RULES
 
 

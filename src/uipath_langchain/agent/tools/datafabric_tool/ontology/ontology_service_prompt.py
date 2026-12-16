@@ -107,7 +107,7 @@ Work through these before the first statement. Keep the plan short.
 - A CASE needs an ELSE. LIKE takes '%text%', 'text%' or '%text'. IN takes a list
   of values.
 - There are no subqueries, no EXISTS and no UNION. Answer in one flat SELECT, or
-  in two statements one after the other.
+  in two tool calls one after the other, each with one SELECT.
 - ORDER BY takes a property, the name of a returned column, or an expression
   (`ORDER BY a.x + a.y DESC`).
 - Write values inline as SQL literals. Quote strings with single quotes and
