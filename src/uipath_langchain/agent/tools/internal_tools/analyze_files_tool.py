@@ -48,6 +48,8 @@ from uipath_langchain.agent.attachments.job_attachments import (
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
 )
 from uipath_langchain.agent.exceptions.llm import (
     describe_attachment,
@@ -418,8 +420,14 @@ def create_analyze_file_tool(
     if pdf_rendering_mode is None:
         pdf_rendering_mode = (properties.model_extra or {}).get("pdfRenderingMode")
     if pdf_rendering_mode not in (None, "native", "pages", "strips"):
-        raise ValueError(
-            f"Unknown Analyze Files PDF rendering mode: {pdf_rendering_mode!r}"
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
+            title="Invalid Analyze Files PDF rendering mode",
+            detail=(
+                f"Analyze Files tool '{resource.name}' has an unknown pdfRenderingMode "
+                f"{pdf_rendering_mode!r}. Use one of: 'native', 'pages', 'strips'."
+            ),
+            category=UiPathErrorCategory.USER,
         )
     rendering_mode = (
         cast(PdfRenderingMode, pdf_rendering_mode)
