@@ -15,6 +15,8 @@ _MAX_PAGE_SIDE = 12000
 _MAX_PAGE_PIXELS = 80_000_000
 _MAX_IMAGE_PIXELS = 36_000_000
 _MAX_MEMORY_BYTES = 3 * 1024**3
+# Not 2: the interpreter exits with 2 when it cannot open the script.
+_LIMIT_EXIT_STATUS = 3
 
 
 class _RenderLimitError(ValueError):
@@ -152,7 +154,7 @@ def main() -> int:
         )
     except _RenderLimitError as exc:
         print(exc)
-        return 2
+        return _LIMIT_EXIT_STATUS
     except (PdfiumError, ValueError, OSError, OverflowError, MemoryError):
         return 1
     json.dump(result, sys.stdout)

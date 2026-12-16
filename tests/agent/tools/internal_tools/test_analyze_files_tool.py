@@ -3152,6 +3152,23 @@ async def test_pdf_renderer_that_cannot_start(monkeypatch, tmp_path):
     assert "drawing.pdf" in failure.value.error_info.detail
 
 
+async def test_pdf_renderer_with_a_missing_worker_script(monkeypatch, tmp_path):
+    # The interpreter exits with 2 and no output when it cannot open the script.
+    monkeypatch.setattr(pdf_images, "_RENDER_WORKER", tmp_path / "missing.py")
+    pdf = _blank_pdf(72, 72)
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            pdf,
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF renderer could not start"
+    assert failure.value.error_info.category == UiPathErrorCategory.SYSTEM
+
+
 def _run_worker(monkeypatch, capsys, data: str, *args: object) -> tuple[int, str]:
     """Run the render worker in this process, without its memory limit."""
     monkeypatch.setattr(_pdf_render_worker, "_limit_memory", lambda: None)
@@ -3199,7 +3216,8 @@ def test_pdf_worker_renders(monkeypatch, capsys, mode, images, rendered):
 def test_pdf_worker_render_limits(monkeypatch, capsys, page, args, error):
     status, output = _run_worker(monkeypatch, capsys, _blank_pdf(*page), *args)
 
-    assert status == 2
+    assert status == pdf_images._LIMIT_EXIT_STATUS
+    assert status == _pdf_render_worker._LIMIT_EXIT_STATUS
     assert error in output
 
 
