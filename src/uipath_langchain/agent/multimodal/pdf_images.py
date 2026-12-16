@@ -1,46 +1,32 @@
 import asyncio
-import base64
-import io
-import math
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+import json
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Literal, cast
 
 from langchain_core.messages import ContentBlock
 from langchain_core.messages.content import create_image_block
-from PIL import Image
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 
 PdfRenderingMode = Literal["pages", "strips"]
 
-_DPI_SCALE = 150 / 72
-_OVERVIEW_SIDE = 1200
-_STRIPS = 4
-_STRIP_OVERLAP = 0.15
-_MAX_IMAGES = 20
-_MAX_PAGE_SIDE = 6000
-_MAX_PAGE_PIXELS = 20_000_000
-_MAX_RENDERED_PIXELS = 100_000_000
-_MAX_SOURCE_BYTES = 30 * 1024 * 1024
-_MAX_JPEG_BYTES = 20 * 1024 * 1024
-_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf-render")
+_RENDER_TIMEOUT_SECONDS = 30
+_RENDER_WORKER = Path(__file__).with_name("_pdf_render_worker.py")
+_RENDER_SLOT = BoundedSemaphore(1)
 _PENDING_RENDERS = BoundedSemaphore(4)
 
 
 @dataclass
 class PdfRenderBudget:
-    images: int = _MAX_IMAGES
-    pixels: int = _MAX_RENDERED_PIXELS
-    source_bytes: int = _MAX_SOURCE_BYTES
-    jpeg_bytes: int = _MAX_JPEG_BYTES
-
-
-class _RenderLimitError(ValueError):
-    pass
+    images: int = 20
+    pixels: int = 100_000_000
+    source_bytes: int = 30 * 1024 * 1024
+    jpeg_bytes: int = 20 * 1024 * 1024
+    deadline: float | None = None
 
 
 async def render_pdf_images(
@@ -53,6 +39,9 @@ async def render_pdf_images(
     original_detail: bool,
 ) -> list[ContentBlock]:
     """Render a downloaded PDF with the remaining budget for the analysis call."""
+    source_size = len(data) // 4 * 3 - data.endswith("=") - data.endswith("==")
+    if source_size > budget.source_bytes:
+        raise _limit_error(name, "The PDF inputs exceed 30 MiB in total.")
     if not _PENDING_RENDERS.acquire(blocking=False):
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.FILE_ERROR,
@@ -61,152 +50,111 @@ async def render_pdf_images(
             category=UiPathErrorCategory.SYSTEM,
         )
 
+    if budget.deadline is None:
+        budget.deadline = asyncio.get_running_loop().time() + _RENDER_TIMEOUT_SECONDS
     try:
-        job = _EXECUTOR.submit(_render, data, name, mode, budget, tags, original_detail)
-    except BaseException:
-        _PENDING_RENDERS.release()
-        raise
-    job.add_done_callback(lambda _: _PENDING_RENDERS.release())
-    return await asyncio.wrap_future(job)
-
-
-def _render(
-    data: str,
-    name: str,
-    mode: PdfRenderingMode,
-    budget: PdfRenderBudget,
-    tags: dict[str, str],
-    original_detail: bool,
-) -> list[ContentBlock]:
-    from pypdfium2 import PdfDocument, PdfiumError  # type: ignore[import-untyped]
-
-    try:
-        source_size = len(data) // 4 * 3 - data.endswith("=") - data.endswith("==")
-        budget.source_bytes -= source_size
-        if budget.source_bytes < 0:
-            raise _RenderLimitError("The PDF inputs exceed 30 MiB in total.")
-
-        with PdfDocument(base64.b64decode(data)) as document:
-            document.init_forms()
-            page_count = len(document)
-            if not page_count:
-                raise ValueError("Empty PDF")
-            budget.images -= page_count * (1 if mode == "pages" else 1 + _STRIPS)
-            if budget.images < 0:
-                raise _RenderLimitError(
-                    f"The PDFs would produce more than {_MAX_IMAGES} images in total."
-                )
-            blocks: list[ContentBlock] = []
-            for index in range(page_count):
-                with closing(document[index]) as page:
-                    width, height = (
-                        math.ceil(side * _DPI_SCALE) for side in page.get_size()
-                    )
-                    _check_pixels(width, height, budget)
-                    with (
-                        closing(
-                            page.render(scale=_DPI_SCALE, limit_image_cache=True)
-                        ) as bitmap,
-                        bitmap.to_pil() as image,
-                    ):
-                        _add_page(
-                            blocks,
-                            image,
-                            mode,
-                            f"{name}, page {index + 1}",
-                            budget,
-                            tags,
-                            original_detail,
-                        )
-            return blocks
-    except _RenderLimitError as exc:
+        async with asyncio.timeout_at(budget.deadline):
+            while not _RENDER_SLOT.acquire(blocking=False):
+                await asyncio.sleep(0.05)
+            try:
+                status, output = await _render_in_subprocess(data, mode, budget)
+            finally:
+                _RENDER_SLOT.release()
+    except TimeoutError as exc:
+        raise _limit_error(name, "PDF rendering timed out.") from exc
+    except OSError as exc:
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.FILE_ERROR,
-            title="PDF rendering limit exceeded",
-            detail=f"File '{name}': {exc} Select native PDF or split the PDFs.",
-            category=UiPathErrorCategory.USER,
+            title="PDF renderer could not start",
+            detail=f"Try Analyze Files again for file '{name}'.",
+            category=UiPathErrorCategory.SYSTEM,
         ) from exc
-    except (PdfiumError, ValueError, OSError, OverflowError) as exc:
+    finally:
+        _PENDING_RENDERS.release()
+
+    if status == 2:
+        raise _limit_error(name, output.decode().strip())
+    if status != 0:
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.FILE_ERROR,
             title="PDF could not be rendered",
             detail=f"File '{name}': provide a valid, unlocked PDF.",
             category=UiPathErrorCategory.USER,
-        ) from exc
-
-
-def _check_pixels(width: int, height: int, budget: PdfRenderBudget) -> None:
-    if (
-        min(width, height) <= 0
-        or max(width, height) > _MAX_PAGE_SIDE
-        or width * height > _MAX_PAGE_PIXELS
-    ):
-        raise _RenderLimitError("A page exceeds the supported image dimensions.")
-    budget.pixels -= width * height
-    if budget.pixels < 0:
-        raise _RenderLimitError("The PDF pages exceed the total pixel limit.")
-
-
-def _add_page(
-    blocks: list[ContentBlock],
-    page: Image.Image,
-    mode: PdfRenderingMode,
-    label: str,
-    budget: PdfRenderBudget,
-    tags: dict[str, str],
-    original_detail: bool,
-) -> None:
-    if mode == "pages":
-        _add_image(blocks, page, label, budget, tags, original_detail)
-        return
-
-    with page.copy() as overview:
-        overview.thumbnail((_OVERVIEW_SIDE, _OVERVIEW_SIDE))
-        _add_image(blocks, overview, f"{label} overview", budget, tags, original_detail)
-
-    strip_width = math.ceil(page.width / (_STRIPS - _STRIP_OVERLAP * (_STRIPS - 1)))
-    for index in range(_STRIPS):
-        left = round(index * (page.width - strip_width) / (_STRIPS - 1))
-        with page.crop((left, 0, left + strip_width, page.height)) as strip:
-            _add_image(
-                blocks,
-                strip,
-                f"{label}, overlapping strip {index + 1} of {_STRIPS} from left to right",
-                budget,
-                tags,
-                original_detail,
-            )
-
-
-def _add_image(
-    blocks: list[ContentBlock],
-    image: Image.Image,
-    label: str,
-    budget: PdfRenderBudget,
-    tags: dict[str, str],
-    original_detail: bool,
-) -> None:
-    with io.BytesIO() as output:
-        image.save(output, "JPEG", quality=90)
-        budget.jpeg_bytes -= output.tell()
-        if budget.jpeg_bytes < 0:
-            raise _RenderLimitError("The rendered images exceed 20 MiB in total.")
-        data = base64.b64encode(output.getbuffer()).decode()
-
-    blocks.append({"type": "text", "text": label})
-    if original_detail:
-        blocks.append(
-            cast(
-                ContentBlock,
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/jpeg;base64,{data}",
-                        "detail": "original",
-                    },
-                    "extras": tags,
-                },
-            )
         )
-    else:
-        blocks.append(create_image_block(base64=data, mime_type="image/jpeg", **tags))
+
+    budget.source_bytes -= source_size
+    budget.images, budget.pixels, budget.jpeg_bytes, images = json.loads(output)
+    blocks: list[ContentBlock] = []
+    for label, image_data in images:
+        blocks.append({"type": "text", "text": f"{name}, {label}"})
+        if original_detail:
+            blocks.append(
+                cast(
+                    ContentBlock,
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/jpeg;base64,{image_data}",
+                            "detail": "original",
+                        },
+                        "extras": tags,
+                    },
+                )
+            )
+        else:
+            blocks.append(
+                create_image_block(base64=image_data, mime_type="image/jpeg", **tags)
+            )
+    return blocks
+
+
+def _limit_error(name: str, message: str) -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.FILE_ERROR,
+        title="PDF rendering limit exceeded",
+        detail=f"File '{name}': {message} Select native PDF or split the PDFs.",
+        category=UiPathErrorCategory.USER,
+    )
+
+
+async def _render_in_subprocess(
+    data: str, mode: PdfRenderingMode, budget: PdfRenderBudget
+) -> tuple[int, bytes]:
+    spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            str(_RENDER_WORKER),
+            mode,
+            str(budget.images),
+            str(budget.pixels),
+            str(budget.jpeg_bytes),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    )
+    try:
+        process = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        process = await spawn
+        _kill(process)
+        await process.communicate()
+        raise
+
+    communication = asyncio.create_task(process.communicate(data.encode("ascii")))
+    try:
+        output, _ = await asyncio.shield(communication)
+    except asyncio.CancelledError:
+        _kill(process)
+        await communication
+        raise
+    assert process.returncode is not None
+    return process.returncode, output
+
+
+def _kill(process: asyncio.subprocess.Process) -> None:
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
