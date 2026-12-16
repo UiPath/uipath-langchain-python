@@ -467,6 +467,39 @@ def test_fixed_parameter_checks_matrix_cell_type(
     assert _coerce_static_parameter(parameter, schema).value == expected
 
 
+@pytest.mark.parametrize(
+    "depth, stored, expected",
+    [
+        (0, '[["text"]]', '[["text"]]'),
+        (1, '[["text"]]', '[["text"]]'),
+        (2, "[]", []),
+        (2, "[[]]", [[]]),
+        (2, "[invalid", "[invalid"),
+        (2, '["flat"]', '["flat"]'),
+        (2, '[["A"],1]', '[["A"],1]'),
+        (2, "[[1]]", "[[1]]"),
+        (2, '[[["deep"]]]', '[[["deep"]]]'),
+        (3, '[["text"]]', '[["text"]]'),
+    ],
+)
+def test_fixed_string_matrix_requires_json_rows(
+    depth: int, stored: str, expected: object
+) -> None:
+    parameter = AgentIntegrationToolParameter(
+        name="values" + "[*]" * depth,
+        type="string",
+        value=stored,
+        field_location="body",
+        field_variant="static",
+    )
+    field: dict[str, object] = {"type": "string"}
+    for _ in range(depth):
+        field = {"type": "array", "items": field}
+    schema = {"type": "object", "properties": {"values": field}}
+
+    assert _coerce_static_parameter(parameter, schema).value == expected
+
+
 def test_stale_matrix_path_skips_type_lookup_on_free_form_objects() -> None:
     parameter = AgentIntegrationToolParameter(
         name="values[*][*]",
@@ -1146,6 +1179,9 @@ class TestCreateIntegrationToolWithArgumentProperties:
             ("static", True, None, False),
             ("static", True, [["other"]], False),
             ("static", False, None, False),
+            ("static_json", True, None, False),
+            ("static_json", True, [["other"]], False),
+            ("static_json", False, None, False),
             ("argument", True, None, False),
             ("argument", True, [["other"]], False),
             ("argument", False, None, False),
@@ -1191,9 +1227,10 @@ class TestCreateIntegrationToolWithArgumentProperties:
                     name="values[*][*]",
                     type="string",
                     field_location="body",
-                    field_variant=variant,
+                    field_variant=variant.removesuffix("_json"),
                     value={
                         "static": rows,
+                        "static_json": json.dumps(rows, separators=(",", ":")),
                         "argument": "{{rows}}",
                         "dynamic": "{{prompt}}",
                     }[variant],
@@ -1213,7 +1250,7 @@ class TestCreateIntegrationToolWithArgumentProperties:
         )
         [offered] = resolution.pin([tool])
         declaration = convert_to_openai_tool(offered)["function"]["parameters"]
-        if variant == "static":
+        if variant in ("static", "static_json"):
             assert tool.argument_properties == {
                 "$['values'][*][*]": AgentToolStaticArgumentProperties(
                     is_sensitive=False, value=rows

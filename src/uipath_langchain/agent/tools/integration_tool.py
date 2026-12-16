@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from langchain_core.tools import StructuredTool, ToolException
+from pydantic import TypeAdapter, ValidationError
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
     AgentIntegrationToolResourceConfig,
@@ -49,6 +50,7 @@ from .utils import sanitize_dict_for_serialization, sanitize_tool_name
 _ACTIVITY_PATH = re.compile(r"/elements_/v3/element/instances/[^/]+(?:/|$)")
 _DECIMAL_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
 _MAX_SAFE_INTEGER = 2**53 - 1
+_STRING_MATRIX = TypeAdapter(list[list[str]])
 
 _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory]] = {
     (400, None): (
@@ -97,10 +99,23 @@ def _field_declares_type(schema: dict[str, Any], name: str, expected: str) -> bo
     return matches(field)
 
 
+def _coerce_static_matrix(
+    parameter: AgentIntegrationToolParameter, text: str
+) -> AgentIntegrationToolParameter:
+    # Flow stores the entire matrix as JSON text under the string cell's name.
+    if not parameter.name.endswith("[*][*]") or "[*][*][*]" in parameter.name:
+        return parameter
+    try:
+        rows = _STRING_MATRIX.validate_json(text, strict=True)
+    except ValidationError:
+        return parameter
+    return parameter.model_copy(update={"value": rows})
+
+
 def _coerce_static_parameter(
     parameter: AgentIntegrationToolParameter, schema: dict[str, Any]
 ) -> AgentIntegrationToolParameter:
-    """Restore scalar types for fixed values stored as text by older flows."""
+    """Restore fixed scalar and matrix values stored as text by Flow."""
     if parameter.field_variant != "static" or not isinstance(parameter.value, str):
         return parameter
 
@@ -109,6 +124,9 @@ def _coerce_static_parameter(
         return parameter
 
     text = parameter.value.strip()
+    if parameter_type == "string":
+        return _coerce_static_matrix(parameter, text)
+
     if parameter_type == "boolean":
         text = text.casefold()
         if text in ("true", "false"):
@@ -129,11 +147,13 @@ def _coerce_static_parameter(
     ):
         return parameter.model_copy(update={"value": int(decimal)})
 
-    if parameter_type == "number":
-        number = float(decimal)
-        # Preserve text that would round or underflow when serialized as a number.
-        if isfinite(number) and Decimal(str(number)) == decimal:
-            return parameter.model_copy(update={"value": number})
+    if parameter_type != "number":
+        return parameter
+
+    number = float(decimal)
+    # Preserve text that would round or underflow when serialized as a number.
+    if isfinite(number) and Decimal(str(number)) == decimal:
+        return parameter.model_copy(update={"value": number})
 
     return parameter
 
