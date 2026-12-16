@@ -21,6 +21,15 @@ class _RenderLimitError(ValueError):
     pass
 
 
+def _check_page_size(width: int, height: int) -> None:
+    if (
+        min(width, height) <= 0
+        or max(width, height) > _MAX_PAGE_SIDE
+        or width * height > _MAX_PAGE_PIXELS
+    ):
+        raise _RenderLimitError("A page exceeds the supported dimensions.")
+
+
 def _render_pdf(
     source: bytes,
     mode: str,
@@ -76,12 +85,7 @@ def _render_pdf(
                 page_width, page_height = page.get_size()
                 width = math.ceil(page_width * _DPI_SCALE)
                 height = math.ceil(page_height * _DPI_SCALE)
-                if (
-                    min(width, height) <= 0
-                    or max(width, height) > _MAX_PAGE_SIDE
-                    or width * height > _MAX_PAGE_PIXELS
-                ):
-                    raise _RenderLimitError("A page exceeds the supported dimensions.")
+                _check_page_size(width, height)
 
                 label = f"page {index + 1}"
                 if mode == "pages":
