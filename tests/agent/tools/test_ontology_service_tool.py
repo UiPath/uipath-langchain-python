@@ -379,15 +379,25 @@ async def test_executor_returns_records_from_dict_rows():
     ]
 
 
-@pytest.mark.parametrize("page", [50, 200])
-async def test_executor_flags_a_full_page_as_possibly_incomplete(page):
-    rows = [{"id": i} for i in range(page)]
-    client = _FakeOntologyClient(sql_result=_SqlResult(["id"], rows, page))
+async def test_executor_flags_a_full_default_page_as_possibly_incomplete():
+    rows = [{"id": i} for i in range(50)]
+    client = _FakeOntologyClient(sql_result=_SqlResult(["id"], rows, 50))
     out = await OntologyServiceQueryExecutor(client, "onto-1", "Orders")(
         "SELECT id FROM SalesOrder"
     )
     assert out["may_have_more"] is True
-    assert "OFFSET" in out["note"]
+    # the note agrees with the prompt: a larger LIMIT, not pages
+    assert "LIMIT large enough" in out["note"]
+    assert "OFFSET" not in out["note"]
+
+
+async def test_executor_leaves_a_result_the_size_of_its_limit_unflagged():
+    rows = [{"id": i} for i in range(200)]
+    client = _FakeOntologyClient(sql_result=_SqlResult(["id"], rows, 200))
+    out = await OntologyServiceQueryExecutor(client, "onto-1", "Orders")(
+        "SELECT id FROM SalesOrder LIMIT 200"
+    )
+    assert "may_have_more" not in out
 
 
 async def test_executor_leaves_a_short_page_unflagged():
