@@ -244,6 +244,33 @@ def _resolve_argument_properties(
     return static_args
 
 
+def _static_argument_target(
+    schema: dict[str, Any],
+    json_path: str,
+    value: Any,
+    integration_binding: AgentToolArgumentProperties | None,
+) -> str | None:
+    """Return the field to pin and update, or None to skip an unsupported binding."""
+    if not isinstance(
+        integration_binding,
+        (AgentToolStaticArgumentProperties, AgentToolArgumentArgumentProperties),
+    ):
+        return json_path
+    if "'][*][*][*]" in json_path:
+        return None
+    if not json_path.endswith("'][*][*]"):
+        return json_path
+    if not isinstance(value, list) or not all(isinstance(row, list) for row in value):
+        return None
+
+    # IS names the cells, but supplies the whole matrix. Validate the cell
+    # path before targeting the field.
+    _navigate_schema_inlining_refs(
+        schema, parse_jsonpath_segments(json_path), preserve_ref_description=True
+    )
+    return json_path.removesuffix("[*][*]")
+
+
 def _apply_static_arguments_to_schema(
     tool: StructuredToolWithArgumentProperties,
     static_args: dict[str, ToolStaticArgument],
@@ -268,45 +295,30 @@ def _apply_static_arguments_to_schema(
     else:
         return tool, {path: arg.value for path, arg in static_args.items()}
 
-    is_integration = (tool.metadata or {}).get("tool_type") == "integration"
+    integration_bindings = (
+        tool.argument_properties
+        if (tool.metadata or {}).get("tool_type") == "integration"
+        else {}
+    )
     applied_values: dict[str, Any] = {}
     for json_path, static_arg in static_args.items():
-        binding = tool.argument_properties.get(json_path)
-        is_integration_binding = is_integration and isinstance(
-            binding,
-            (AgentToolStaticArgumentProperties, AgentToolArgumentArgumentProperties),
-        )
-        # Never apply unsupported dimensions or a missing matrix to each cell.
-        if is_integration_binding and "'][*][*][*]" in json_path:
-            continue
-        is_matrix = is_integration_binding and json_path.endswith("'][*][*]")
-        if is_matrix and (
-            not isinstance(static_arg.value, list)
-            or not all(isinstance(row, list) for row in static_arg.value)
-        ):
-            continue
-
-        target = json_path
+        binding = integration_bindings.get(json_path)
         try:
-            if is_matrix:
-                # IS names the cells, but supplies the whole matrix. Validate
-                # the cell path before targeting the field.
-                _navigate_schema_inlining_refs(
-                    modified_json_schema,
-                    parse_jsonpath_segments(json_path),
-                    preserve_ref_description=True,
-                )
-                target = json_path.removesuffix("[*][*]")
+            target = _static_argument_target(
+                modified_json_schema, json_path, static_arg.value, binding
+            )
+            if target is None:
+                continue
 
             # Show configured matrices as optional instead of a JSON string enum.
+            is_matrix = target != json_path
             apply_static_value_to_schema(
                 modified_json_schema,
                 target,
                 static_arg.display_value,
                 is_sensitive=static_arg.is_sensitive or is_matrix,
-                pin_literal_choices=(
-                    is_integration
-                    and isinstance(binding, AgentToolStaticArgumentProperties)
+                pin_literal_choices=isinstance(
+                    binding, AgentToolStaticArgumentProperties
                 ),
             )
             applied_values[target] = static_arg.value

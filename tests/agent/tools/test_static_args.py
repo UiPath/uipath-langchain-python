@@ -458,7 +458,8 @@ class TestStaticArgsHandler:
         resolution.apply_to_response([call])
         assert call["args"] == {"values": value if valid else [["model"]]}
         schema = offered.args_schema
-        assert isinstance(schema, type) and issubclass(schema, BaseModel)
+        assert isinstance(schema, type)
+        assert issubclass(schema, BaseModel)
         assert schema.model_fields["values"].is_required() is not valid
 
     def test_process_double_wildcard_still_updates_each_element(self) -> None:

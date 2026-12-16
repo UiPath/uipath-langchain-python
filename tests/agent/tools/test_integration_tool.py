@@ -1205,9 +1205,8 @@ class TestCreateIntegrationToolWithArgumentProperties:
         tool = create_integration_tool(resource)
         assert isinstance(tool, StructuredToolWithArgumentProperties)
         original_model = tool.args_schema
-        assert isinstance(original_model, type) and issubclass(
-            original_model, BaseModel
-        )
+        assert isinstance(original_model, type)
+        assert issubclass(original_model, BaseModel)
         original_schema = original_model.model_json_schema()
         resolution = StaticArgsResolution(
             {"rows": rows} if variant == "argument" else {}
@@ -1233,9 +1232,8 @@ class TestCreateIntegrationToolWithArgumentProperties:
         assert matrix in values.get("anyOf", [values])
         if variant != "dynamic":
             offered_model = offered.args_schema
-            assert isinstance(offered_model, type) and issubclass(
-                offered_model, BaseModel
-            )
+            assert isinstance(offered_model, type)
+            assert issubclass(offered_model, BaseModel)
             offered_model.model_validate(query)
         assert resource == original_resource
         assert tool.args_schema is original_model
