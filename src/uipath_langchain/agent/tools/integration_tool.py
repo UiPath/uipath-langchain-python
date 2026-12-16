@@ -192,21 +192,23 @@ _TEMPLATE_PATTERN = re.compile(r"^\{\{(.+?)\}\}$")
 def _param_name_to_segments(param_name: str) -> list[str]:
     """Parse an Integration Service dot-notation parameter name into path segments.
 
-    Splits by '.' and expands '[*]' suffixes into a separate '*' wildcard segment.
+    Splits by '.' and expands each '[*]' suffix into a separate '*' segment.
 
     Examples:
         "channel"                             -> ["channel"]
         "attachment.title"                    -> ["attachment", "title"]
+        "values[*][*]"                        -> ["values", "*", "*"]
         "attachments[*].actions[*].confirm.text"
             -> ["attachments", "*", "actions", "*", "confirm", "text"]
     """
     segments: list[str] = []
     for part in param_name.split("."):
-        if part.endswith("[*]"):
-            segments.append(part[:-3])
-            segments.append("*")
-        else:
-            segments.append(part)
+        dimensions = 0
+        while part.endswith("[*]"):
+            part = part[:-3]
+            dimensions += 1
+        segments.append(part)
+        segments.extend(["*"] * dimensions)
     return segments
 
 
