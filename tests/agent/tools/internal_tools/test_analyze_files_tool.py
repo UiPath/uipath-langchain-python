@@ -3043,27 +3043,68 @@ async def test_pdf_worker_terminated_after_cancellation_or_timeout(
     assert len(await render()) == 2
 
 
+def _worker_rendering_with(tmp_path, render_body: str):
+    """Write a script that runs the real worker's main() with _render_pdf replaced.
+
+    The replacement runs inside the worker process, after main() has set its limits.
+    """
+    script = tmp_path / "worker.py"
+    script.write_text(
+        "import resource, sys\n"
+        f"sys.path.insert(0, {str(pdf_images._RENDER_WORKER.parent)!r})\n"
+        "import _pdf_render_worker as worker\n"
+        "def render(*args):\n"
+        f"    {render_body}\n"
+        "worker._render_pdf = render\n"
+        "sys.exit(worker.main())\n"
+    )
+    return script
+
+
 @pytest.mark.skipif(
     sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux"
 )
-def test_pdf_worker_memory_is_limited():
-    code = (
-        "import sys, resource\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import _pdf_render_worker as worker\n"
-        "worker._limit_memory()\n"
-        "assert resource.getrlimit(resource.RLIMIT_AS)[0] == worker._MAX_MEMORY_BYTES\n"
-        "bytearray(4 * 1024**3)\n"
+async def test_pdf_worker_limits_its_memory(monkeypatch, tmp_path):
+    # The worker reports its own address-space limits in place of the budget.
+    worker = _worker_rendering_with(
+        tmp_path, "return (*resource.getrlimit(resource.RLIMIT_AS), 0, [])"
     )
-    # A child process: lowering the hard limit cannot be undone in this one.
+    monkeypatch.setattr(pdf_images, "_RENDER_WORKER", worker)
+    budget = pdf_images.PdfRenderBudget()
+
+    await pdf_images.render_pdf_images(
+        _blank_pdf(72, 72),
+        "drawing.pdf",
+        "pages",
+        budget,
+        tags={},
+        original_detail=False,
+    )
+
+    limit = _pdf_render_worker._MAX_MEMORY_BYTES
+    assert 0 < budget.images <= limit
+    assert 0 < budget.pixels <= limit
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux"
+)
+def test_pdf_worker_exits_1_when_out_of_memory(tmp_path):
+    worker = _worker_rendering_with(
+        tmp_path, "bytearray(4 * 1024**3)\n    return 0, 0, 0, []"
+    )
+    # Spawned like pdf_images does; lowering the hard limit cannot be undone here.
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code, str(pdf_images._RENDER_WORKER.parent)],
+        [sys.executable, "-I", str(worker), "pages", "20", "100000000", "20971520"],
+        input=_blank_pdf(72, 72).encode(),
         capture_output=True,
         timeout=60,
     )
 
     assert result.returncode == 1
-    assert b"MemoryError" in result.stderr
+    assert result.stdout == b""
+    # main() handled the MemoryError itself: no traceback.
+    assert result.stderr == b""
 
 
 async def test_pdf_render_source_size_limit():
@@ -3160,6 +3201,19 @@ def test_pdf_worker_render_limits(monkeypatch, capsys, page, args, error):
 
     assert status == 2
     assert error in output
+
+
+def test_pdf_worker_out_of_memory_exits_1(monkeypatch, capsys):
+    def render(*args):
+        raise MemoryError
+
+    monkeypatch.setattr(_pdf_render_worker, "_render_pdf", render)
+    status, output = _run_worker(
+        monkeypatch, capsys, _blank_pdf(72, 72), "pages", 20, 100_000_000, 20 * 1024**2
+    )
+
+    assert status == 1
+    assert output == ""
 
 
 @pytest.mark.parametrize(
