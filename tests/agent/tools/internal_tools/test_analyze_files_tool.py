@@ -563,6 +563,46 @@ class TestCreateAnalyzeFileTool:
         assert "'Budget.csv' (text/csv)" in detail
         assert "Convert the file to PDF" in detail
 
+    @pytest.mark.parametrize("mode", ["pages", "strips"])
+    async def test_provider_400_names_a_rendered_pdf_as_a_pdf(
+        self, resource_config, mock_llm, mode
+    ):
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(
+                {"toolType": "analyze-attachments", "pdfRenderingMode": mode}
+            )
+        )
+        request = httpx.Request("POST", "http://llm-gateway/completions")
+        mock_llm.ainvoke.side_effect = UiPathAPIError.from_response(
+            httpx.Response(
+                400, request=request, json={"error": {"message": "invalid image"}}
+            )
+        )
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[
+                        FileInfo("https://blob/doc", "doc.pdf", "application/pdf")
+                    ]
+                ),
+            ),
+            patch(
+                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
+                AsyncMock(return_value=_synthetic_pdf()),
+            ),
+        ):
+            tool = create_analyze_file_tool(resource_config, mock_llm)
+            assert tool.coroutine is not None
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await tool.coroutine(analysisTask="Read the PDF", attachments=[])
+
+        detail = exc_info.value.error_info.detail
+        assert "'doc.pdf' (application/pdf)" in detail
+        assert "image/jpeg" not in detail
+        # The file already is a PDF: no advice to convert it to one.
+        assert "Convert the file to PDF" not in detail
+
     async def test_centralized_guardrail_block_is_a_guardrail_violation(
         self, resource_config, mock_llm
     ):

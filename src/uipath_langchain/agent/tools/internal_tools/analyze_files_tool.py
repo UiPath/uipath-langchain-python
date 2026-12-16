@@ -206,9 +206,7 @@ def _llm_call_attachments_payload(files: list[FileInfo]) -> str | None:
             SpanAttachment(
                 id=att_id,
                 file_name=name,
-                mime_type="application/pdf"
-                if file.rendered_pdf
-                else _sent_mime_type(file),
+                mime_type=_described_mime_type(file),
                 provider=AttachmentProvider.ORCHESTRATOR,
                 direction=AttachmentDirection.IN,
             )
@@ -219,6 +217,11 @@ def _llm_call_attachments_payload(files: list[FileInfo]) -> str | None:
 def _sent_mime_type(file: FileInfo) -> str:
     """The type ``file`` was sent to the model as, or would be by its name."""
     return file.sent_mime_type or normalize_mime_type(file.mime_type, file.name)
+
+
+def _described_mime_type(file: FileInfo) -> str:
+    """The type ``file`` is named by in spans and errors: a rendered PDF is still a PDF."""
+    return "application/pdf" if file.rendered_pdf else _sent_mime_type(file)
 
 
 def _llm_call_attachment_ids(
@@ -525,8 +528,9 @@ def create_analyze_file_tool(
         config = var_child_runnable_config.get(None)
         config = config_without_streaming(config)
         config = _config_with_llm_call_attachments(config, files)
-        # Described by the type the file is sent as, not the one it was declared as.
-        sent_types = [_sent_mime_type(f) for f in files]
+        # Described by the type the file is sent as (a rendered PDF is still a PDF),
+        # not the one it was declared as.
+        sent_types = [_described_mime_type(f) for f in files]
         attachment_names = [
             describe_attachment(f.name, mime_type)
             for f, mime_type in zip(files, sent_types, strict=True)
