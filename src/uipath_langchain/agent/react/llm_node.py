@@ -325,7 +325,7 @@ class LLMNode(ABC, Generic[StateT]):
     async def _on_max_iterations_reached(
         self, messages: list[AnyMessage], tools: Sequence[BaseTool]
     ) -> dict[str, list[AIMessage]]:
-        """What a turn does on reaching it the max-iteration limit. Defaults to throwing an error."""
+        """What a turn does on reaching the max-iteration limit. Defaults to throwing an error."""
         raise max_iterations_error(self.llm_messages_limit)
 
     @abstractmethod
