@@ -8,21 +8,33 @@ import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrockConverse
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.content import create_tool_call
 from langchain_core.runnables.graph import Edge
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import StateGraph
 from pydantic import BaseModel, Field
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
     AgentIntegrationToolProperties,
     AgentIntegrationToolResourceConfig,
+    AgentInternalAnalyzeFilesToolProperties,
+    AgentInternalToolResourceConfig,
+    AgentInternalToolType,
 )
+from uipath.llm_client import UiPathAPIError
 from uipath.platform.connections import Connection
 from uipath.platform.errors import EnrichedException
+from uipath.runtime.errors import UiPathErrorCategory
 
-from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
+)
+from uipath_langchain.agent.multimodal import FileInfo
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.init_node import create_init_node
 from uipath_langchain.agent.react.router import create_route_agent
@@ -36,7 +48,11 @@ from uipath_langchain.agent.react.types import (
     AgentGraphNode,
 )
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
+from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
+    create_analyze_file_tool,
+)
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
 
 def _make_mock_model() -> MagicMock:
@@ -853,3 +869,281 @@ class TestCreateAgentUnknownTool:
         assert isinstance(tool_message, ToolMessage)
         assert tool_message.name == replayed_name
         assert f"{replayed_name} is not a valid tool" in tool_message.content
+
+
+def _analyze_files_tool(llm: Any) -> BaseTool:
+    return create_analyze_file_tool(
+        AgentInternalToolResourceConfig(
+            name="analyze_files",
+            description="Analyze files",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "analysisTask": {"type": "string"},
+                    "attachments": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+            output_schema={"type": "object", "properties": {}},
+            properties=AgentInternalAnalyzeFilesToolProperties(
+                tool_type=AgentInternalToolType.ANALYZE_FILES
+            ),
+        ),
+        llm,
+    )
+
+
+def _failing_tool(name: str, error: Exception) -> BaseTool:
+    async def fail(task: str) -> str:
+        raise error
+
+    return StructuredTool.from_function(coroutine=fail, name=name, description=name)
+
+
+def _file_error(category: UiPathErrorCategory) -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.FILE_ERROR,
+        title="Attachment is empty",
+        detail="File 'report.pdf' has no content.",
+        category=category,
+    )
+
+
+def _model_replying(*replies: AIMessage) -> Any:
+    model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+    model.model_details = {}
+    model.bind_tools = Mock(return_value=model)
+    model.ainvoke = AsyncMock(side_effect=list(replies))
+    return model
+
+
+def _tool_call_reply(tool_name: str) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            create_tool_call(
+                name=tool_name,
+                args={
+                    "analysisTask": "Summarize",
+                    "attachments": [{"ID": "1"}],
+                    "task": "x",
+                },
+                id="c1",
+            )
+        ],
+    )
+
+
+def _tool_then_answer_model(tool_name: str) -> Any:
+    return _model_replying(
+        _tool_call_reply(tool_name),
+        AIMessage(
+            content="",
+            tool_calls=[
+                create_tool_call(name="end_execution", args={"answer": "done"}, id="c2")
+            ],
+        ),
+    )
+
+
+class TestCreateAgentAnalyzeFilesUserErrors:
+    @staticmethod
+    def _graph(model: Any, tool: BaseTool, *, is_conversational: bool = False) -> Any:
+        return create_agent(
+            model,
+            [tool],
+            [SystemMessage(content="Analyze.")],
+            output_schema=(
+                _ConversationalOutputSchemaNoCustomFields
+                if is_conversational
+                else _AnswerOutput
+            ),
+            config=AgentGraphConfig(is_conversational=is_conversational),
+        ).compile()
+
+    @staticmethod
+    def _patched_files(error: Exception | None = None) -> Any:
+        return patch.multiple(
+            "uipath_langchain.agent.tools.internal_tools.analyze_files_tool",
+            _resolve_job_attachment_arguments=AsyncMock(
+                return_value=[
+                    FileInfo(
+                        url="https://blob/report.pdf?sig=secret",
+                        name="report.pdf",
+                        mime_type="application/pdf",
+                    )
+                ]
+            ),
+            add_files_to_message=AsyncMock(
+                side_effect=error, return_value=HumanMessage(content="Summarize")
+            ),
+            UiPath=Mock(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_returns_user_file_errors_to_the_model(
+        self,
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files(_file_error(UiPathErrorCategory.USER)):
+            assert await self._graph(model, tool).ainvoke({}) == {"answer": "done"}
+
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert message.tool_call_id == "c1"
+        assert message.content == (
+            "Attachment is empty: File 'report.pdf' has no content."
+        )
+        assert "secret" not in message.content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "category",
+        [
+            UiPathErrorCategory.SYSTEM,
+            UiPathErrorCategory.DEPLOYMENT,
+            UiPathErrorCategory.UNKNOWN,
+        ],
+    )
+    async def test_autonomous_agent_still_faults_on_non_user_file_errors(
+        self, category: UiPathErrorCategory
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        graph = self._graph(_tool_then_answer_model(tool.name), tool)
+
+        with (
+            self._patched_files(_file_error(category)),
+            pytest.raises(AgentRuntimeError) as exc_info,
+        ):
+            await graph.ainvoke({})
+
+        assert exc_info.value.error_info.category == category
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_returns_provider_rejection_of_files_to_the_model(
+        self,
+    ) -> None:
+        request = httpx.Request("POST", "https://llm.example/chat")
+        rejection = UiPathAPIError(
+            "Bad Request",
+            request=request,
+            response=httpx.Response(400, request=request),
+            body={"error": {"message": "invalid file"}},
+        )
+        llm = MagicMock()
+        llm.model_copy.return_value.ainvoke = AsyncMock(side_effect=rejection)
+        tool = _analyze_files_tool(llm)
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files():
+            assert await self._graph(model, tool).ainvoke({}) == {"answer": "done"}
+
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert str(message.content).startswith(
+            "The model could not read the attached files: "
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            (
+                {"error": {"code": "content_filter", "message": "blocked"}},
+                "The model provider's content filter blocked the request",
+            ),
+            (
+                {"detail": "The deployment rejected the request."},
+                "LLM provider rejected the request: The deployment rejected the request.",
+            ),
+        ],
+    )
+    async def test_autonomous_agent_returns_provider_bad_requests_to_the_model(
+        self, body: dict[str, Any], expected: str
+    ) -> None:
+        request = httpx.Request("POST", "https://llm.example/chat")
+        rejection = UiPathAPIError(
+            "Bad Request",
+            request=request,
+            response=httpx.Response(400, request=request),
+            body=body,
+        )
+        llm = MagicMock()
+        llm.model_copy.return_value.ainvoke = AsyncMock(side_effect=rejection)
+        tool = _analyze_files_tool(llm)
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files():
+            assert await self._graph(model, tool).ainvoke({}) == {"answer": "done"}
+
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert str(message.content).startswith(expected)
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_keeps_the_analyze_files_tool_discoverable(
+        self,
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        graph = self._graph(_tool_then_answer_model(tool.name), tool)
+
+        runtime = UiPathLangGraphRuntime(graph)
+
+        assert tool.name in runtime.chat.registered_tool_names
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_does_not_turn_an_interrupt_into_a_tool_message(
+        self,
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        model = _tool_then_answer_model(tool.name)
+
+        with self._patched_files(GraphInterrupt()):
+            result = await self._graph(model, tool).ainvoke({})
+
+        assert result is None
+        assert model.ainvoke.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_still_faults_on_other_user_errors_of_the_tool(
+        self,
+    ) -> None:
+        tool = _analyze_files_tool(AsyncMock())
+        error = AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+            title="Guardrail violation",
+            detail="Blocked.",
+            category=UiPathErrorCategory.USER,
+        )
+
+        with self._patched_files(error), pytest.raises(AgentRuntimeError):
+            await self._graph(_tool_then_answer_model(tool.name), tool).ainvoke({})
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agent_still_faults_when_another_tool_raises_a_user_error(
+        self,
+    ) -> None:
+        tool = _failing_tool("other_tool", _file_error(UiPathErrorCategory.USER))
+
+        with pytest.raises(AgentRuntimeError):
+            await self._graph(_tool_then_answer_model("other_tool"), tool).ainvoke({})
+
+    @pytest.mark.asyncio
+    async def test_conversational_agent_returns_any_tool_error_to_the_model(
+        self,
+    ) -> None:
+        tool = _failing_tool("other_tool", _file_error(UiPathErrorCategory.SYSTEM))
+        model = _model_replying(
+            _tool_call_reply("other_tool"), AIMessage(content="done")
+        )
+
+        await self._graph(model, tool, is_conversational=True).ainvoke({})
+
+        message = model.ainvoke.await_args_list[1].args[0][-1]
+        assert isinstance(message, ToolMessage)
+        assert message.status == "error"
+        assert "File 'report.pdf' has no content." in message.content

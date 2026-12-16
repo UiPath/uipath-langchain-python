@@ -197,6 +197,24 @@ _files_sent: ContextVar[_FilesSent | None] = ContextVar(
     "uipath_guardrail_files_sent", default=None
 )
 
+_files_sent_by_callers: ContextVar[tuple[Any, ...]] = ContextVar(
+    "uipath_guardrail_files_sent_by_callers", default=()
+)
+
+
+@contextmanager
+def files_sent_by_caller(record: Any) -> Generator[None]:
+    """Let the LLM input checks of an agent run inside skip the files a caller sent.
+
+    ``record`` is the caller's record of the files its LLM input checks sent, keyed
+    as an agent run inside keys its own. Callers nest: each one's record counts.
+    """
+    token = _files_sent_by_callers.set((*_files_sent_by_callers.get(), record))
+    try:
+        yield
+    finally:
+        _files_sent_by_callers.reset(token)
+
 
 def _files_not_sent() -> None:
     """Record that the evaluation in flight read the text only."""
@@ -864,10 +882,12 @@ class BuiltInGuardrailMiddlewareMixin:
     def _llm_input_attachments(
         self, state: Mapping[str, Any] | None, registry: Mapping[str, Attachment]
     ) -> list[GuardrailAttachment]:
-        """The held files this LLM input check has not sent yet.
+        """The held files neither this LLM input check nor a caller's has sent yet.
 
         The state records the files each LLM input check sent, by its hook and
-        settings; an action's node is given the files its verdict was saved with.
+        settings, and a caller that starts this agent passes its own record (see
+        ``files_sent_by_caller``); an action's node is given the files its verdict
+        was saved with.
         """
         review = _review.get()
         if review is not None and review.verdict is not None:
@@ -875,9 +895,10 @@ class BuiltInGuardrailMiddlewareMixin:
             if saved is not None:
                 return saved
         record = (state or {}).get(_FILES_SENT_KEY)
-        return registry_references(
-            unsent_attachments(registry, record, self._files_sent_key)
-        )
+        unsent = unsent_attachments(registry, record, self._files_sent_key)
+        for caller_record in _files_sent_by_callers.get():
+            unsent = unsent_attachments(unsent, caller_record, self._files_sent_key)
+        return registry_references(unsent)
 
     def _files_sent_update(
         self, sent: list[GuardrailAttachment] | None

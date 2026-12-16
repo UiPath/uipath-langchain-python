@@ -70,6 +70,7 @@ from uipath_langchain.agent.tools.schema_editing import parse_jsonpath_segments
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
+from uipath_langchain.agent.tools.tool_node import RETURN_FILE_ERRORS_TO_MODEL
 from uipath_langchain.agent.tools.utils import (
     config_without_streaming,
     sanitize_tool_name,
@@ -524,6 +525,7 @@ def create_analyze_file_tool(
         metadata={
             "tool_type": resource.type.lower(),
             "display_name": tool_name,
+            RETURN_FILE_ERRORS_TO_MODEL: True,
             "args_schema": input_model,
             "output_schema": output_model,
         },

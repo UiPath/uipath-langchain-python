@@ -113,6 +113,7 @@ from .job_attachments_middleware import (
     dump_attachments,
 )
 from .static_args import binds_agent_input, check_static_args_order
+from .subagent_files_middleware import SubagentFilesSentMiddleware
 from .tool_choice import ToolChoiceMiddleware
 from .types import (
     AdvancedAgentGraphState,
@@ -1295,6 +1296,7 @@ def create_advanced_agent(
         *([_ProviderErrorMiddleware()] if map_provider_errors else []),
         _PayloadHandlerMiddleware(),
         JobAttachmentsMiddleware(),
+        SubagentFilesSentMiddleware(),
     ]
     tool_filter: list[AgentMiddleware[Any, Any]] = []
     if built_in_tools is not None:

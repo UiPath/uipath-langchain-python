@@ -19,7 +19,12 @@ from ..attachments.output_files import (
     DEFAULT_MAX_OUTPUT_FILE_RETRIES,
     get_output_file_fields,
 )
-from ..exceptions import AgentStartupError, AgentStartupErrorCode
+from ..exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
+)
 from ..guardrails.actions import GuardrailAction
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
 from ..tools.structured_tool_with_output_type import StructuredToolWithOutputType
@@ -65,6 +70,20 @@ InputT = TypeVar("InputT", bound=BaseModel)
 OutputT = TypeVar("OutputT", bound=BaseModel)
 
 
+def _user_file_error_message(error: Exception) -> str | None:
+    if (
+        isinstance(error, AgentRuntimeError)
+        and error.error_info.category == UiPathErrorCategory.USER
+        and error.error_info.code
+        in {
+            AgentRuntimeError.full_code(AgentRuntimeErrorCode.FILE_ERROR),
+            AgentRuntimeError.full_code(AgentRuntimeErrorCode.LLM_PROVIDER_BAD_REQUEST),
+        }
+    ):
+        return f"{error.error_info.title}: {error.error_info.detail}"
+    return None
+
+
 def create_agent(
     model: BaseChatModel,
     tools: Sequence[BaseTool],
@@ -87,6 +106,7 @@ def create_agent(
     Control flow tools (end_execution, raise_error) are auto-injected alongside regular tools.
     """
     from ..tools import create_tool_node, wrap_tools_with_error_handling
+    from ..tools.tool_node import RETURN_FILE_ERRORS_TO_MODEL
 
     if config is None:
         config = AgentGraphConfig()
@@ -157,10 +177,21 @@ def create_agent(
         tool_nodes, guardrails, input_schema=input_schema
     )
 
-    processed_tool_nodes = tool_nodes_with_guardrails
+    processed_tool_nodes = dict(tool_nodes_with_guardrails)
     if config.is_conversational:
         processed_tool_nodes = wrap_tools_with_error_handling(
             tool_nodes_with_guardrails
+        )
+    else:
+        file_error_nodes = {
+            name: node
+            for name, node in tool_nodes_with_guardrails.items()
+            if (getattr(tool_nodes[name].tool, "metadata", None) or {}).get(
+                RETURN_FILE_ERRORS_TO_MODEL
+            )
+        }
+        processed_tool_nodes.update(
+            wrap_tools_with_error_handling(file_error_nodes, _user_file_error_message)
         )
 
     with_conversational_output_node = (
