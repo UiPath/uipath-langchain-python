@@ -76,8 +76,7 @@ class SubagentFilesSentMiddleware(AgentMiddleware[_FilesSentState, Any]):
         self, state: _FilesSentState, runtime: Runtime[Any]
     ) -> dict[str, Any] | None:
         """Hand this run's record to the call that started it, if any."""
-        report_files_sent(state.get(_FILES_SENT_KEY))
-        return None
+        return self.after_agent(state, runtime)
 
 
 def _with_files_sent(
