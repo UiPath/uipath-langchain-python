@@ -16,6 +16,12 @@ TIFF_MIME_TYPES: set[str] = {
     "image/x-tiff",
 }
 
+BMP_MIME_TYPES: set[str] = {
+    "image/bmp",
+    "image/x-bmp",
+    "image/x-ms-bmp",
+}
+
 
 @dataclass
 class FileInfo:
