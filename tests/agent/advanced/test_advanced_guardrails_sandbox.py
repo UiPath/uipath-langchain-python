@@ -64,12 +64,14 @@ from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
 
+from ..attachments.fake_orchestrator import patch_orchestrator
 from .test_advanced_guardrails import (
     _CV_ID,
     _HELD_CV,
     _guardrail,
     _record_files_sent,
 )
+from .test_job_attachments_middleware import CHILD_ID, _reader
 
 pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
 
@@ -1145,3 +1147,40 @@ async def test_a_subagent_from_eval_skips_the_files_its_parent_sent(
     )
 
     assert sent == [[_CV_ID], [], []]
+
+
+@pytest.mark.asyncio
+async def test_two_subagents_in_one_eval_send_a_file_they_both_read_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The second subagent skips the file the first one sent in the same call."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent = _record_files_sent(monkeypatch)
+
+    def read(call_id: str) -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "read_document",
+                    "args": {"document": {"ID": CHILD_ID}},
+                    "id": call_id,
+                }
+            ],
+        )
+
+    await _arun_eval(
+        [_guardrail("pii", ["Llm"], _LOG, detection_scope="Files")],
+        [
+            _eval(f"{_TASK}; {_TASK}"),
+            read("r1"),
+            AIMessage(content="read"),
+            read("r2"),
+            AIMessage(content="read"),
+        ],
+        [_reader([])],
+        tmp_path,
+        state={JOB_ATTACHMENTS_STATE_KEY: _HELD_CV},
+    )
+
+    assert sent == [[_CV_ID], [], [CHILD_ID], [], [], []]
