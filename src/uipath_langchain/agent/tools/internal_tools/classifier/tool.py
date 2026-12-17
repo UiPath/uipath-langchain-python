@@ -60,8 +60,7 @@ from uipath_langchain.agent.multimodal.utils import (
     canonical_image_type,
     content_mime_type,
     has_image_signature,
-    is_bmp,
-    is_unlabeled,
+    may_be_image,
     tiff_to_content_blocks,
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
@@ -525,13 +524,8 @@ async def _read_images(
         return []
     images: list[str] = []
     for file in await resolve_attachments_to_file_infos(list(value)):
-        mime_type = normalize_mime_type(file.mime_type, file.name)
-        if not (
-            is_image(mime_type)
-            or is_tiff(mime_type)
-            or is_bmp(mime_type)
-            or is_unlabeled(mime_type)
-        ):
+        if not may_be_image(file.mime_type, file.name):
+            mime_type = normalize_mime_type(file.mime_type, file.name)
             raise _unsupported_image_error(provider, config, file.name, mime_type)
         try:
             data = await download_file_base64(

@@ -149,6 +149,21 @@ def is_unlabeled(mime_type: str) -> bool:
     return base_mime_type(mime_type) in _UNLABELED_MIME_TYPES
 
 
+def may_be_image(mime_type: str, filename: str) -> bool:
+    """True when a file's first bytes decide whether it is an image.
+
+    That is a file declared with no useful type and no known extension, one
+    declared as an image, or one with an image extension: a signature decides
+    the type of these (:func:`content_mime_type`).
+    """
+    normalized = normalize_mime_type(mime_type, filename)
+    return (
+        is_unlabeled(normalized)
+        or _is_image_type(normalized)
+        or _is_image_type(normalize_mime_type("", filename))
+    )
+
+
 def content_mime_type(
     mime_type: str,
     filename: str,
@@ -176,9 +191,7 @@ def content_mime_type(
         return normalized
     signature_type = _signature_type(head)
     if signature_type and (
-        is_unlabeled(normalized)
-        or _is_image_type(normalized)
-        or _is_image_type(normalize_mime_type("", filename))
+        may_be_image(mime_type, filename)
         or (signature_type == "application/pdf" and is_unlabeled(mime_type))
     ):
         return signature_type

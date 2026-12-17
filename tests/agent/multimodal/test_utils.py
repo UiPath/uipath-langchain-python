@@ -43,6 +43,7 @@ from uipath_langchain.agent.multimodal.utils import (
     is_text,
     is_tiff,
     is_unlabeled_text,
+    may_be_image,
     normalize_mime_type,
 )
 
@@ -1307,6 +1308,36 @@ class TestContentMimeType:
         assert content_mime_type(mime_type, name, head, images=False) == (
             normalize_mime_type(mime_type, name)
         )
+
+
+class TestMayBeImage:
+    @pytest.mark.parametrize(
+        ("mime_type", "name"),
+        [
+            ("", "x.imgx"),
+            ("application/octet-stream", "x"),
+            ("image/png", "x.pdf"),
+            ("application/pdf", "photo.png"),
+            ("text/plain", "photo.png"),
+            ("image/bmp", "x"),
+            ("", "scan.tif"),
+        ],
+    )
+    def test_the_bytes_decide(self, mime_type: str, name: str) -> None:
+        assert may_be_image(mime_type, name)
+
+    @pytest.mark.parametrize(
+        ("mime_type", "name"),
+        [
+            ("application/pdf", "a.pdf"),
+            ("", "report.docx"),
+            ("text/csv", "data.csv"),
+        ],
+    )
+    def test_the_declared_type_or_extension_decides(
+        self, mime_type: str, name: str
+    ) -> None:
+        assert not may_be_image(mime_type, name)
 
 
 class TestImageMimeTypeAliases:

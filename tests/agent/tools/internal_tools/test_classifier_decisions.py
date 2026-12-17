@@ -695,15 +695,20 @@ async def test_a_file_that_is_not_an_image_is_a_tool_error(
 ) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(url="https://blob/a.pdf", name="a.pdf", mime_type="application/pdf")
+    download = AsyncMock(return_value=_PNG_B64)
 
-    with patch(
-        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
-        AsyncMock(return_value=[file]),
+    with (
+        patch(
+            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+            AsyncMock(return_value=[file]),
+        ),
+        patch(f"{PACKAGE}.tool.download_file_base64", download),
     ):
         message = await _tool_message(
             tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": "a.pdf"}]}
         )
 
+    download.assert_not_awaited()
     assert message.status == "error"
     assert "'a.pdf'" in message.content
     assert "is not an image" in message.content
@@ -712,6 +717,77 @@ async def test_a_file_that_is_not_an_image_is_a_tool_error(
 
 FILE_URL = "https://blob.storage.example.com/photo"
 _PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode()
+
+
+@pytest.mark.parametrize("mime_type", ["application/pdf", "text/plain"])
+async def test_a_png_with_an_image_name_and_another_declared_type_is_a_png(
+    decisions_client: Any, mime_type: str, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name="photo.png", mime_type=mime_type)
+    httpx_mock.add_response(url=FILE_URL, content=base64.b64decode(_PNG_B64))
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        await tool.ainvoke(
+            _args(
+                tool,
+                {"input": "", "images": [{**ATTACHMENT, "FullName": "photo.png"}]},
+            )
+        )
+
+    assert len(httpx_mock.get_requests()) == 1
+    sent_input, _ = decisions_client.acreate.await_args.args
+    assert sent_input[0]["content"] == [
+        {"type": "input_image", "image_url": f"data:image/png;base64,{_PNG_B64}"}
+    ]
+
+
+async def test_a_pdf_with_an_image_name_is_a_tool_error(
+    decisions_client: Any, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name="photo.png", mime_type="application/pdf")
+    httpx_mock.add_response(url=FILE_URL, content=b"%PDF-1.7\n%binary")
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        message = await _tool_message(
+            tool, {"input": "", "images": [{**ATTACHMENT, "FullName": "photo.png"}]}
+        )
+
+    assert len(httpx_mock.get_requests()) == 1
+    assert message.status == "error"
+    assert "'photo.png' (application/pdf) is not an image" in message.content
+    decisions_client.acreate.assert_not_awaited()
+
+
+async def test_a_tiff_declared_as_a_pdf_with_a_tiff_name_is_sent_as_png_pages(
+    decisions_client: Any, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name="scan.tif", mime_type="application/pdf")
+    httpx_mock.add_response(url=FILE_URL, content=_two_page_tiff())
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        await tool.ainvoke(
+            _args(
+                tool, {"input": "", "images": [{**ATTACHMENT, "FullName": "scan.tif"}]}
+            )
+        )
+
+    assert len(httpx_mock.get_requests()) == 1
+    sent_input, _ = decisions_client.acreate.await_args.args
+    urls = [part["image_url"] for part in sent_input[0]["content"]]
+    assert len(urls) == 2
+    assert all(url.startswith("data:image/png;base64,") for url in urls)
 
 
 @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
