@@ -16,6 +16,10 @@ from uipath.agent.models.agent import AgentInternalToolResourceConfig
 from uipath.llm_client import UiPathAPIError
 from uipath.runtime.errors import UiPathErrorCategory
 
+from tests.agent.multimodal._downloads import (
+    STREAM_DOWNLOAD,
+    streamed_download_base64,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -31,6 +35,7 @@ from uipath_langchain.agent.tools.internal_tools.internal_tool_factory import (
 from uipath_langchain.agent.tools.static_args import StaticArgsHandler
 
 PACKAGE = "uipath_langchain.agent.tools.internal_tools.classifier"
+MULTIMODAL = "uipath_langchain.agent.multimodal"
 
 pytestmark = pytest.mark.usefixtures("_passthrough_mockable")
 
@@ -435,7 +440,7 @@ async def test_images_reach_decisions_as_data_urls(decisions_client: Any) -> Non
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ) as resolve,
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value="QUJD")),
+        patch(STREAM_DOWNLOAD, streamed_download_base64("QUJD")),
     ):
         await tool.ainvoke(_args(tool, {"input": "", "images": [ATTACHMENT]}))
 
@@ -467,7 +472,7 @@ async def test_a_labeled_image_is_sent_as_the_type_its_bytes_name(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=jpeg)),
+        patch(STREAM_DOWNLOAD, streamed_download_base64(jpeg)),
     ):
         await tool.ainvoke(_args(tool, {"input": "", "images": [ATTACHMENT]}))
 
@@ -540,7 +545,7 @@ async def test_a_jpeg_labeled_image_jpg_reaches_decisions_as_image_jpeg(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=jpeg)),
+        patch(STREAM_DOWNLOAD, streamed_download_base64(jpeg)),
     ):
         await tool.ainvoke(_args(tool, {"input": "", "images": [ATTACHMENT]}))
 
@@ -612,6 +617,71 @@ def _bmp() -> bytes:
     return buf.getvalue()
 
 
+async def test_a_tiff_is_buffered_once_and_not_base64_encoded(
+    decisions_client: Any, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name="scan.tiff", mime_type="image/tiff")
+    httpx_mock.add_response(url=FILE_URL, content=_two_page_tiff())
+    encode = AsyncMock()
+
+    with (
+        patch(
+            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+            AsyncMock(return_value=[file]),
+        ),
+        patch(f"{PACKAGE}.tool.encode_streamed_base64", encode, create=True),
+        patch(f"{MULTIMODAL}.utils.encode_streamed_base64", encode),
+    ):
+        await tool.ainvoke(
+            _args(
+                tool,
+                {"input": "", "images": [{**ATTACHMENT, "FullName": "scan.tiff"}]},
+            )
+        )
+
+    encode.assert_not_awaited()
+    assert len(httpx_mock.get_requests()) == 1
+    sent_input, _ = decisions_client.acreate.await_args.args
+    assert len(sent_input[0]["content"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type", "content"),
+    [
+        ("receipt.png", "image/png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 64),
+        ("scan.tiff", "image/tiff", _one_page_tiff()),
+    ],
+    ids=["image", "tiff"],
+)
+async def test_an_image_over_the_size_limit_is_a_tool_error(
+    decisions_client: Any,
+    httpx_mock: HTTPXMock,
+    name: str,
+    mime_type: str,
+    content: bytes,
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+    httpx_mock.add_response(url=FILE_URL, content=content)
+
+    with (
+        patch(
+            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+            AsyncMock(return_value=[file]),
+        ),
+        patch(f"{PACKAGE}.tool.MAX_FILE_SIZE_BYTES", 16),
+    ):
+        message = await _tool_message(
+            tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": name}]}
+        )
+
+    assert message.status == "error"
+    assert f"File '{name}': File is" in message.content
+    assert "exceeds the" in message.content
+    decisions_client.acreate.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ("name", "mime_type", "content"),
     [
@@ -680,7 +750,7 @@ async def test_an_empty_image_is_a_tool_error(decisions_client: Any) -> None:
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value="")),
+        patch(STREAM_DOWNLOAD, streamed_download_base64("")),
     ):
         message = await _tool_message(tool, {"input": "text", "images": [ATTACHMENT]})
 
@@ -695,20 +765,20 @@ async def test_a_file_that_is_not_an_image_is_a_tool_error(
 ) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(url="https://blob/a.pdf", name="a.pdf", mime_type="application/pdf")
-    download = AsyncMock(return_value=_PNG_B64)
+    download = streamed_download_base64(_PNG_B64)
 
     with (
         patch(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", download),
+        patch(STREAM_DOWNLOAD, download),
     ):
         message = await _tool_message(
             tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": "a.pdf"}]}
         )
 
-    download.assert_not_awaited()
+    download.assert_not_called()
     assert message.status == "error"
     assert "'a.pdf'" in message.content
     assert "is not an image" in message.content
@@ -802,7 +872,7 @@ async def test_an_unlabeled_image_reaches_decisions_with_its_image_type(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=_PNG_B64)),
+        patch(STREAM_DOWNLOAD, streamed_download_base64(_PNG_B64)),
     ):
         await tool.ainvoke(
             _args(
@@ -828,7 +898,7 @@ async def test_a_png_named_like_a_bmp_reaches_decisions_as_a_png(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=_PNG_B64)),
+        patch(STREAM_DOWNLOAD, streamed_download_base64(_PNG_B64)),
     ):
         await tool.ainvoke(
             _args(
@@ -860,8 +930,8 @@ async def test_an_unlabeled_tiff_reaches_decisions_as_png_pages(
             AsyncMock(return_value=[file]),
         ),
         patch(
-            f"{PACKAGE}.tool.download_file_base64",
-            AsyncMock(return_value=base64.b64encode(buf.getvalue()).decode()),
+            STREAM_DOWNLOAD,
+            streamed_download_base64(base64.b64encode(buf.getvalue()).decode()),
         ),
     ):
         await tool.ainvoke(
@@ -1022,7 +1092,7 @@ async def test_an_unlabeled_file_that_is_not_an_image_is_a_tool_error(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=pdf)),
+        patch(STREAM_DOWNLOAD, streamed_download_base64(pdf)),
     ):
         message = await _tool_message(
             tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": "a.imgx"}]}
@@ -1038,21 +1108,21 @@ async def test_an_untyped_file_with_a_known_non_image_extension_is_not_downloade
 ) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(url="https://blob/r.docx", name="report.docx", mime_type="")
-    download = AsyncMock(return_value=_PNG_B64)
+    download = streamed_download_base64(_PNG_B64)
 
     with (
         patch(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", download),
+        patch(STREAM_DOWNLOAD, download),
     ):
         message = await _tool_message(
             tool,
             {"input": "text", "images": [{**ATTACHMENT, "FullName": "report.docx"}]},
         )
 
-    download.assert_not_awaited()
+    download.assert_not_called()
     assert message.status == "error"
     assert "'report.docx'" in message.content
     assert "is not an image" in message.content

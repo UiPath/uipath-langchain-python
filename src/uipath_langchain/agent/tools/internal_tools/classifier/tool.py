@@ -9,8 +9,6 @@ The tool sends its arguments to the provider and returns one answer object per
 question, keyed by question name.
 """
 
-import base64
-import io
 import json
 import re
 from dataclasses import dataclass
@@ -49,16 +47,19 @@ from uipath_langchain.agent.exceptions.llm import (
     raise_for_provider_http_error,
 )
 from uipath_langchain.agent.multimodal import (
-    download_file_base64,
+    FileInfo,
     is_image,
     is_tiff,
     normalize_mime_type,
 )
 from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES
 from uipath_langchain.agent.multimodal.utils import (
-    base64_head,
+    FileTooLargeError,
+    buffer_stream,
     canonical_image_type,
     content_mime_type,
+    download_with_head,
+    encode_streamed_base64,
     has_image_signature,
     may_be_image,
     tiff_to_content_blocks,
@@ -527,34 +528,47 @@ async def _read_images(
         if not may_be_image(file.mime_type, file.name):
             mime_type = normalize_mime_type(file.mime_type, file.name)
             raise _unsupported_image_error(provider, config, file.name, mime_type)
-        try:
-            data = await download_file_base64(
-                file.url, headers=file.headers, max_size=MAX_FILE_SIZE_BYTES
-            )
-        except ValueError as exc:
-            raise _input_error(
-                config.llm_writes_images,
-                "Image too large",
-                f"File '{file.name}': {exc}",
-            ) from exc
-        if not data:
-            raise _empty_image_error(config, file.name)
-        head = base64_head(data)
-        mime_type = content_mime_type(file.mime_type, file.name, head)
-        if is_tiff(mime_type):
+        images.extend(await _read_image(provider, config, file))
+    return images
+
+
+async def _read_image(
+    provider: ClassifierProviderAdapter, config: _ClassifierConfig, file: FileInfo
+) -> list[str]:
+    """One attachment as data URLs, downloaded once.
+
+    The file is typed from its first bytes, then streamed to the base64 encoder,
+    or, for a TIFF, buffered once for Pillow.
+    """
+    try:
+        async with download_with_head(
+            file.url, headers=file.headers, max_size=MAX_FILE_SIZE_BYTES
+        ) as (head, chunks):
+            if not head:
+                raise _empty_image_error(config, file.name)
+            mime_type = content_mime_type(file.mime_type, file.name, head)
+            if not is_tiff(mime_type):
+                if not is_image(mime_type):
+                    raise _unsupported_image_error(
+                        provider, config, file.name, mime_type
+                    )
+                data = await encode_streamed_base64(chunks)
+                return [f"data:{canonical_image_type(mime_type)};base64,{data}"]
             # A TIFF by its declared type or name alone is not opened.
             if not has_image_signature(head):
                 raise _invalid_tiff_error(config, file.name)
-            try:
-                pages = tiff_to_content_blocks(io.BytesIO(base64.b64decode(data)))
-            except Exception as exc:
-                raise _invalid_tiff_error(config, file.name) from exc
-            images.extend(_page_data_urls(pages))
-            continue
-        if not is_image(mime_type):
-            raise _unsupported_image_error(provider, config, file.name, mime_type)
-        images.append(f"data:{canonical_image_type(mime_type)};base64,{data}")
-    return images
+            buf = await buffer_stream(chunks)
+    except FileTooLargeError as exc:
+        raise _input_error(
+            config.llm_writes_images,
+            "Image too large",
+            f"File '{file.name}': {exc}",
+        ) from exc
+    try:
+        pages = tiff_to_content_blocks(buf)
+    except Exception as exc:
+        raise _invalid_tiff_error(config, file.name) from exc
+    return _page_data_urls(pages)
 
 
 def _page_data_urls(pages: list[Any]) -> list[str]:
