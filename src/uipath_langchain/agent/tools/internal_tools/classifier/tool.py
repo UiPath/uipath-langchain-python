@@ -58,6 +58,7 @@ from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES
 from uipath_langchain.agent.multimodal.utils import (
     FileTooLargeError,
     base64_head,
+    canonical_image_type,
     content_mime_type,
     is_unlabeled,
     stream_tiff_to_content_blocks,
@@ -567,7 +568,7 @@ async def _read_images(
             continue
         if not is_image(mime_type):
             raise _unsupported_image_error(provider, config, file.name, mime_type)
-        images.append(f"data:{mime_type};base64,{data}")
+        images.append(f"data:{canonical_image_type(mime_type)};base64,{data}")
     return images
 
 

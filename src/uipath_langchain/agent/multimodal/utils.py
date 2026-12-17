@@ -14,7 +14,12 @@ import httpx
 from langchain_core.messages import DataContentBlock
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 
-from .types import BMP_MIME_TYPES, IMAGE_MIME_TYPES, TIFF_MIME_TYPES
+from .types import (
+    BMP_MIME_TYPES,
+    IMAGE_FORMATS,
+    IMAGE_MIME_TYPES,
+    TIFF_MIME_TYPES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,13 +75,7 @@ _EXTENSION_MIME_TYPES: dict[str, tuple[str, ...]] = {
     "html": ("text/html",),
     "htm": ("text/html",),
     # Images
-    "png": ("image/png",),
-    "jpg": ("image/jpeg", "image/jpg"),
-    "jpeg": ("image/jpeg", "image/jpg"),
-    "gif": ("image/gif",),
-    "webp": ("image/webp",),
-    "tif": ("image/tiff", "image/x-tiff"),
-    "tiff": ("image/tiff", "image/x-tiff"),
+    **{ext: fmt.mime_types for fmt in IMAGE_FORMATS for ext in fmt.extensions},
 }
 
 
@@ -316,6 +315,11 @@ def decode_text(base64_data: str) -> str | None:
     return None
 
 
+_CANONICAL_IMAGE_TYPES: dict[str, str] = {
+    alias: fmt.mime_types[0] for fmt in IMAGE_FORMATS for alias in fmt.mime_types
+}
+
+
 def is_image(mime_type: str) -> bool:
     """Check if the MIME type represents a supported image format."""
     return base_mime_type(mime_type) in IMAGE_MIME_TYPES
@@ -324,6 +328,12 @@ def is_image(mime_type: str) -> bool:
 def is_tiff(mime_type: str) -> bool:
     """Check if the MIME type represents a TIFF image."""
     return base_mime_type(mime_type) in TIFF_MIME_TYPES
+
+
+def canonical_image_type(mime_type: str) -> str:
+    """The canonical MIME type of an image type alias, as providers accept it."""
+    base_type = base_mime_type(mime_type)
+    return _CANONICAL_IMAGE_TYPES.get(base_type, base_type)
 
 
 def is_bmp(mime_type: str) -> bool:

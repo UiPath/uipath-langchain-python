@@ -475,6 +475,28 @@ async def test_a_labeled_image_keeps_its_declared_type(
     assert sent_input[0]["content"][0]["image_url"] == f"data:image/png;base64,{jpeg}"
 
 
+async def test_a_jpeg_labeled_image_jpg_reaches_decisions_as_image_jpeg(
+    decisions_client: Any,
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(
+        url="https://blob/photo.jpg", name="photo.jpg", mime_type="image/jpg"
+    )
+    jpeg = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 12).decode()
+
+    with (
+        patch(
+            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+            AsyncMock(return_value=[file]),
+        ),
+        patch(f"{PACKAGE}.tool.download_file_base64", AsyncMock(return_value=jpeg)),
+    ):
+        await tool.ainvoke(_args(tool, {"input": "", "images": [ATTACHMENT]}))
+
+    sent_input, _ = decisions_client.acreate.await_args.args
+    assert sent_input[0]["content"][0]["image_url"] == f"data:image/jpeg;base64,{jpeg}"
+
+
 async def test_each_tiff_page_reaches_decisions_as_a_png(
     decisions_client: Any,
 ) -> None:

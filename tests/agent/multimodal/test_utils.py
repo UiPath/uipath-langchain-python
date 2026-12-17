@@ -20,7 +20,11 @@ from uipath_langchain.agent.multimodal.invoke import (
     build_file_content_blocks_for,
     file_part_filename,
 )
-from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES, FileInfo
+from uipath_langchain.agent.multimodal.types import (
+    IMAGE_FORMATS,
+    MAX_FILE_SIZE_BYTES,
+    FileInfo,
+)
 from uipath_langchain.agent.multimodal.utils import (
     FileTooLargeError,
     accepts_only_pdf_documents,
@@ -29,7 +33,10 @@ from uipath_langchain.agent.multimodal.utils import (
     decode_text,
     download_file_base64,
     encode_streamed_base64,
+    is_bmp,
+    is_image,
     is_text,
+    is_tiff,
     is_unlabeled_text,
     normalize_mime_type,
 )
@@ -1241,6 +1248,49 @@ class TestContentMimeType:
             mime_type, name
         )
         assert content_mime_type(mime_type, name, head, relabel_images=True) == expected
+
+
+class TestImageMimeTypeAliases:
+    @pytest.mark.parametrize(
+        ("extension", "mime_type", "check"),
+        [
+            (
+                extension,
+                mime_type,
+                is_tiff
+                if fmt.mime_types[0] == "image/tiff"
+                else is_bmp
+                if fmt.mime_types[0] == "image/bmp"
+                else is_image,
+            )
+            for fmt in IMAGE_FORMATS
+            for extension in fmt.extensions
+            for mime_type in fmt.mime_types
+        ],
+    )
+    def test_every_alias_of_an_extension_is_recognized(
+        self, extension: str, mime_type: str, check: Any
+    ) -> None:
+        name = f"file.{extension}"
+        assert normalize_mime_type(mime_type, name) == mime_type
+        assert check(mime_type)
+
+    @pytest.mark.parametrize("content_typing", [True, False])
+    async def test_jpeg_declared_as_image_jpg_is_sent_as_an_image(
+        self, content_typing: bool, httpx_mock: HTTPXMock
+    ) -> None:
+        jpeg = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(jpeg, format="JPEG")
+        file = FileInfo(url=FILE_URL, name="photo.jpg", mime_type="image/jpg")
+        httpx_mock.add_response(url=FILE_URL, content=jpeg.getvalue())
+
+        (block,) = await build_file_content_blocks_for(
+            file, content_typing=content_typing
+        )
+
+        assert block["type"] == "image"
+        assert block["mime_type"] == "image/jpeg"
+        assert file.sent_mime_type == "image/jpeg"
 
 
 class TestBmpSignature:
