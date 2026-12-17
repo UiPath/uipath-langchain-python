@@ -18,7 +18,7 @@ _JPEG = ImageFormat(("jpg", "jpeg"), ("image/jpeg", "image/jpg"))
 _GIF = ImageFormat(("gif",), ("image/gif",))
 _WEBP = ImageFormat(("webp",), ("image/webp",))
 _TIFF = ImageFormat(("tif", "tiff"), ("image/tiff", "image/x-tiff"))
-_BMP = ImageFormat((), ("image/bmp", "image/x-bmp", "image/x-ms-bmp"))
+_BMP = ImageFormat(("bmp",), ("image/bmp", "image/x-bmp", "image/x-ms-bmp"))
 
 _SENT_IMAGE_FORMATS = (_PNG, _JPEG, _GIF, _WEBP)
 IMAGE_FORMATS = (*_SENT_IMAGE_FORMATS, _TIFF, _BMP)

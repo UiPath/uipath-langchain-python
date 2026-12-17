@@ -79,6 +79,15 @@ _EXTENSION_MIME_TYPES: dict[str, tuple[str, ...]] = {
 }
 
 
+_MISLABELS: frozenset[tuple[str, str]] = frozenset(
+    {
+        (_XLS_MIME, "csv"),
+        (_XLS_MIME, "tsv"),
+        (_XLS_MIME, "xlsx"),
+        ("text/plain", "xlsx"),
+    }
+)
+
 # Declared types that say nothing about the content, so the bytes decide.
 _UNLABELED_MIME_TYPES: frozenset[str] = frozenset({"", "application/octet-stream"})
 
@@ -101,30 +110,26 @@ def _file_extension(filename: str) -> str:
 
 
 def normalize_mime_type(mime_type: str, filename: str) -> str:
-    """Return the MIME type to send to the provider for ``filename``.
+    """Return the MIME type of ``filename`` from its declared type and extension.
 
-    The declared type comes from whoever uploaded the attachment and is not
-    always right: Windows clients label ``.csv`` as ``application/vnd.ms-excel``
-    (the registry mapping when Excel is installed), others send
-    ``application/octet-stream`` for everything, and some send nothing at all.
-    Providers trust the MIME type — OpenAI reads it from the data URL and
-    Bedrock maps it to the document ``format`` — so a mislabeled CSV is parsed
-    as a legacy binary workbook and rejected as corrupted. The sanitized
-    filename cannot compensate because it no longer carries an extension.
+    The declared type wins, with its parameters, when it names a type. The
+    extension types a file declared with no useful type. It also repairs the
+    mislabels uploaders are known to make: Windows clients label ``.csv`` as
+    ``application/vnd.ms-excel`` (the registry mapping when Excel is installed),
+    and providers then parse the CSV as a corrupt legacy workbook. The sanitized
+    filename cannot compensate later because it no longer carries an extension.
+    An unknown extension leaves the declared value untouched.
 
-    When the filename has a known extension and the declared type is missing,
-    generic, or does not match that extension, the extension wins. An unknown
-    extension, or a declared type that already matches (parameters such as
-    ``; charset=utf-8`` are ignored for the comparison), leaves the declared
-    value untouched, so correctly labeled attachments are sent exactly as before.
+    The bytes are not read here; see :func:`content_mime_type`.
     """
     declared = (mime_type or "").strip()
-    accepted = _EXTENSION_MIME_TYPES.get(_file_extension(filename))
+    extension = _file_extension(filename)
+    accepted = _EXTENSION_MIME_TYPES.get(extension)
     if not accepted:
         return declared
-    if base_mime_type(declared) in accepted:
-        return declared
-    return accepted[0]
+    if is_unlabeled(declared) or (base_mime_type(declared), extension) in _MISLABELS:
+        return accepted[0]
+    return declared
 
 
 def is_pdf(mime_type: str) -> bool:
@@ -144,36 +149,52 @@ def is_unlabeled(mime_type: str) -> bool:
     return base_mime_type(mime_type) in _UNLABELED_MIME_TYPES
 
 
+def may_be_image(mime_type: str, filename: str) -> bool:
+    """True when a file's first bytes decide whether it is an image.
+
+    That is a file declared with no useful type and no known extension, one
+    declared as an image, or one with an image extension: a signature decides
+    the type of these (:func:`content_mime_type`).
+    """
+    normalized = normalize_mime_type(mime_type, filename)
+    return (
+        is_unlabeled(normalized)
+        or _is_image_type(normalized)
+        or _is_image_type(normalize_mime_type("", filename))
+    )
+
+
 def content_mime_type(
     mime_type: str,
     filename: str,
     head: bytes,
     *,
     images: bool = True,
-    relabel_images: bool = False,
 ) -> str:
-    """The type a file really is, from its declared type, its name and its first bytes.
+    """The type a file really is, from its first bytes, its declared type and its name.
 
-    The answer for every tool that sends an attachment to a model. The extension
-    repairs a wrong or missing declared type (:func:`normalize_mime_type`).
-    A file declared with no useful type whose bytes are a PDF is a PDF whatever its
-    extension, as connectors keep the source file's name; one whose extension is
-    unknown too has the image type its signature names, as has an image whose
-    declared type names another image type, with ``relabel_images``. ``head`` is the first
-    :data:`CONTENT_HEAD_BYTES` bytes, or the whole file; an empty head leaves the
-    normalized type. Text is not decided here: it needs the whole file
-    (:func:`is_unlabeled_text`). Without ``images`` image and TIFF signatures are
-    not read, so only the PDF check can change the type.
+    A signature in ``head`` decides the type of a file declared with no useful
+    type and no known extension, of one declared as an image, and of one with an
+    image extension. A PDF signature also decides for any file declared with no
+    useful type, and a PDF is not an image. A signature never overrides another
+    declared type, or the extension of a file declared with no useful type.
+    Without a signature, or with an empty ``head``, the type is
+    :func:`normalize_mime_type`. ``head`` is the first :data:`CONTENT_HEAD_BYTES`
+    bytes, or the whole file. Text is not decided here: it needs the whole file
+    (:func:`is_unlabeled_text`). Without ``images`` only the PDF signature of a
+    file declared with no useful type is read.
     """
-    if is_unlabeled(mime_type) and head.startswith(_PDF_SIGNATURE):
-        return "application/pdf"
     normalized = normalize_mime_type(mime_type, filename)
-    if (
-        images
-        and (is_unlabeled(normalized) or (relabel_images and is_image(normalized)))
-        and (image_type := _signature_image_type(head))
+    if not images:
+        if is_unlabeled(mime_type) and head.startswith(_PDF_SIGNATURE):
+            return "application/pdf"
+        return normalized
+    signature_type = _signature_type(head)
+    if signature_type and (
+        may_be_image(mime_type, filename)
+        or (signature_type == "application/pdf" and is_unlabeled(mime_type))
     ):
-        return image_type
+        return signature_type
     return normalized
 
 
@@ -193,9 +214,22 @@ _IMAGE_SIGNATURES = (
     (b"GIF89a", "image/gif"),
     (b"II*\x00", "image/tiff"),
     (b"MM\x00*", "image/tiff"),
+    (b"II+\x00", "image/tiff"),  # BigTIFF
+    (b"MM\x00+", "image/tiff"),  # BigTIFF
 )
 
 _BMP_DIB_HEADER_SIZES = frozenset({12, 40, 52, 56, 64, 108, 124})
+
+
+def _signature_type(head: bytes) -> str | None:
+    if head.startswith(_PDF_SIGNATURE):
+        return "application/pdf"
+    return _signature_image_type(head)
+
+
+def has_image_signature(head: bytes) -> bool:
+    """True when the first bytes name an image format Pillow decodes."""
+    return _signature_image_type(head) is not None
 
 
 def _signature_image_type(head: bytes) -> str | None:
@@ -320,6 +354,10 @@ _CANONICAL_IMAGE_TYPES: dict[str, str] = {
 }
 
 
+def _is_image_type(mime_type: str) -> bool:
+    return base_mime_type(mime_type) in _CANONICAL_IMAGE_TYPES
+
+
 def is_image(mime_type: str) -> bool:
     """Check if the MIME type represents a supported image format."""
     return base_mime_type(mime_type) in IMAGE_MIME_TYPES
@@ -351,6 +389,21 @@ def _format_mb(size_bytes: int, decimals: int = 1) -> str:
     return f"{size_bytes / (1024 * 1024):.{decimals}f} MB"
 
 
+async def _limited_chunks(
+    chunks: AsyncIterator[bytes], max_size: int
+) -> AsyncIterator[bytes]:
+    total = 0
+    async for chunk in chunks:
+        total += len(chunk)
+        if max_size > 0 and total > max_size:
+            raise FileTooLargeError(
+                f"File exceeds the {_format_mb(max_size, decimals=0)}"
+                f" limit for LLM payloads"
+                f" (downloaded {_format_mb(total)} so far)"
+            )
+        yield chunk
+
+
 async def encode_streamed_base64(
     chunks: AsyncIterator[bytes],
     *,
@@ -374,17 +427,8 @@ async def encode_streamed_base64(
     """
     encoded_buf = bytearray()
     remainder = b""
-    total = 0
 
-    async for chunk in chunks:
-        total += len(chunk)
-        if max_size > 0 and total > max_size:
-            raise FileTooLargeError(
-                f"File exceeds the {_format_mb(max_size, decimals=0)}"
-                f" limit for LLM payloads"
-                f" (downloaded {_format_mb(total)} so far)"
-            )
-
+    async for chunk in _limited_chunks(chunks, max_size):
         data = remainder + chunk
         usable = len(data) - (len(data) % 3)
         if usable > 0:
@@ -491,47 +535,46 @@ async def _stream_download(
         yield response
 
 
-async def stream_tiff_to_content_blocks(
+@asynccontextmanager
+async def download_with_head(
     url: str, *, headers: Mapping[str, str] | None = None, max_size: int = 0
-) -> list[DataContentBlock]:
-    """Download a TIFF or BMP via streaming and convert each page to a content block.
+) -> AsyncIterator[tuple[bytes, AsyncIterator[bytes]]]:
+    """Stream a download once, after peeking at its first bytes.
 
-    Streams the HTTP response directly into a buffer for PIL, enforcing
-    size limits as chunks arrive. Each TIFF page or BMP image is converted to PNG,
-    base64-encoded, and wrapped in a DataContentBlock immediately so
-    the raw PNG bytes can be freed.
-
-    Args:
-        url: The URL to download from.
-        headers: Headers to send with the request.
-        max_size: Maximum allowed file size in bytes. 0 means unlimited.
-
-    Returns:
-        A list of DataContentBlock instances, one per page. An empty
-        file has no pages.
+    Buffers chunks until :data:`CONTENT_HEAD_BYTES` bytes arrived or the stream
+    ended. Yields those first bytes (empty for an empty file) and an iterator
+    over the whole file, the buffered chunks included. The size limit is
+    enforced as chunks arrive, after the Content-Length check of
+    :func:`_stream_download`.
 
     Raises:
         FileTooLargeError: If the file exceeds max_size.
         httpx.HTTPStatusError: If the HTTP request fails.
     """
     async with _stream_download(url, headers=headers, max_size=max_size) as response:
-        buf = io.BytesIO()
-        total = 0
-        async for chunk in response.aiter_bytes():
-            total += len(chunk)
-            if max_size > 0 and total > max_size:
-                raise FileTooLargeError(
-                    f"File exceeds the {_format_mb(max_size, decimals=0)}"
-                    f" limit for LLM payloads"
-                    f" (downloaded {_format_mb(total)} so far)"
-                )
-            buf.write(chunk)
+        source = _limited_chunks(response.aiter_bytes(), max_size)
+        prefix = bytearray()
+        async for chunk in source:
+            prefix += chunk
+            if len(prefix) >= CONTENT_HEAD_BYTES:
+                break
 
-    if total == 0:
-        return []
+        async def whole_file() -> AsyncIterator[bytes]:
+            if prefix:
+                yield bytes(prefix)
+            async for chunk in source:
+                yield chunk
 
+        yield bytes(prefix[:CONTENT_HEAD_BYTES]), whole_file()
+
+
+async def buffer_stream(chunks: AsyncIterator[bytes]) -> io.BytesIO:
+    """Collect an async stream of byte chunks into a buffer, rewound for reading."""
+    buf = io.BytesIO()
+    async for chunk in chunks:
+        buf.write(chunk)
     buf.seek(0)
-    return tiff_to_content_blocks(buf)
+    return buf
 
 
 def tiff_to_content_blocks(buf: io.BytesIO) -> list[DataContentBlock]:

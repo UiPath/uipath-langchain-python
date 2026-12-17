@@ -1,7 +1,5 @@
 """LLM invocation with multimodal file attachments."""
 
-import base64
-import io
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,20 +26,21 @@ from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from .types import MAX_FILE_SIZE_BYTES, FileInfo
 from .utils import (
     FileTooLargeError,
-    base64_head,
+    buffer_stream,
     canonical_image_type,
     content_mime_type,
     decode_text,
-    download_file_base64,
+    download_with_head,
+    encode_streamed_base64,
+    has_image_signature,
     is_bmp,
     is_image,
     is_pdf,
     is_text,
     is_tiff,
+    is_unlabeled,
     is_unlabeled_text,
-    normalize_mime_type,
     sanitize_filename,
-    stream_tiff_to_content_blocks,
     tiff_to_content_blocks,
 )
 
@@ -121,6 +120,14 @@ def _download_errors(file_info: FileInfo) -> Iterator[None]:
         ) from exc
 
 
+def _invalid_image_error(file_info: FileInfo, mime_type: str) -> AgentRuntimeError:
+    return _file_error(
+        "Attachment could not be read",
+        f"File '{file_info.name}' is not a valid "
+        f"{'BMP' if is_bmp(mime_type) else 'TIFF'} image.",
+    )
+
+
 @contextmanager
 def _image_conversion_errors(file_info: FileInfo, mime_type: str) -> Iterator[None]:
     try:
@@ -128,11 +135,7 @@ def _image_conversion_errors(file_info: FileInfo, mime_type: str) -> Iterator[No
     except (httpx.HTTPError, FileTooLargeError):
         raise
     except Exception as exc:
-        raise _file_error(
-            "Attachment could not be read",
-            f"File '{file_info.name}' is not a valid "
-            f"{'BMP' if is_bmp(mime_type) else 'TIFF'} image.",
-        ) from exc
+        raise _invalid_image_error(file_info, mime_type) from exc
 
 
 def _tagged_pages(
@@ -152,26 +155,6 @@ def _tagged_pages(
     return pages
 
 
-async def _converted_image_content_blocks(
-    file_info: FileInfo, max_size: int, mime_type: str
-) -> list[DataContentBlock]:
-    with _download_errors(file_info), _image_conversion_errors(file_info, mime_type):
-        pages = await stream_tiff_to_content_blocks(
-            file_info.url, headers=file_info.headers, max_size=max_size
-        )
-    if not pages:
-        raise _empty_file_error(file_info)
-    return _tagged_pages(file_info, pages, mime_type)
-
-
-def _downloaded_converted_image_content_blocks(
-    file_info: FileInfo, base64_file: str, mime_type: str
-) -> list[DataContentBlock]:
-    with _image_conversion_errors(file_info, mime_type):
-        pages = tiff_to_content_blocks(io.BytesIO(base64.b64decode(base64_file)))
-    return _tagged_pages(file_info, pages, mime_type)
-
-
 async def build_file_content_blocks_for(
     file_info: FileInfo,
     *,
@@ -183,18 +166,18 @@ async def build_file_content_blocks_for(
 
     Sets ``file_info.sent_mime_type`` to the type the file is sent as.
 
-    The file is sent with the type :func:`content_mime_type` gives it: the
-    declared MIME type reconciled with the filename extension, so a ``.csv``
+    The file is downloaded once. Its first bytes, its declared MIME type and its
+    name give the type it is sent as (:func:`content_mime_type`): a signature
+    decides for a file declared with no useful type or as an image, and a ``.csv``
     labeled ``application/vnd.ms-excel`` by a Windows uploader is sent as
-    ``text/csv`` instead of being parsed by the provider as a corrupt binary
-    workbook, and for a file declared with no useful type, the PDF or image
-    type its bytes name. An image declared as another image type is sent as
-    the image type its bytes name. One whose type is still unknown
-    (``client.ovpn``) is sent as ``text/plain`` if its bytes are text.
+    ``text/csv``, not parsed by the provider as a corrupt binary workbook. A file
+    whose type is still unknown (``client.ovpn``) is sent as ``text/plain`` if its
+    bytes are text. So is a file declared with no useful type whose name alone
+    says TIFF or BMP (``notes.bmp``) but whose bytes carry no image signature:
+    it is not opened as an image, and is sent as ``text/plain`` if its bytes are
+    text, else as ``application/octet-stream``.
     Images then become image blocks, TIFFs are split into per-page PNG blocks
-    and BMPs are converted to PNG blocks (a file whose type after extension
-    normalization is TIFF or BMP is streamed; one found only by its bytes is
-    converted from the downloaded copy; a BMP is never found by its extension),
+    and BMPs are converted to PNG blocks,
     and every other MIME type — PDF, text, office documents, and any
     arbitrary binary — is wrapped in a generic file block. Provider
     compatibility for non-image formats is delegated to the LLM, except with
@@ -211,10 +194,9 @@ async def build_file_content_blocks_for(
             enforce payload limits; base64 encoding adds ~30% overhead.
         pdf_only_documents: The model accepts base64 documents only as PDF,
             as Claude does (see :func:`accepts_only_pdf_documents`).
-        content_typing: Read an image, TIFF or BMP signature from a file declared
-            with no useful type or as another image type. Without it the file is
-            typed from its declared type and name, plus the PDF and text checks,
-            as PII masking expects (see
+        content_typing: Read the signature of a file declared with no useful type
+            or as an image. Without it the file is typed from its declared type and
+            name, plus the PDF and text checks, as PII masking expects (see
             :func:`~uipath_langchain.agent.tools.internal_tools.analyze_files_tool.add_files_to_message`).
 
     Returns:
@@ -222,8 +204,9 @@ async def build_file_content_blocks_for(
 
     Raises:
         AgentRuntimeError: A ``FILE_ERROR`` if the file exceeds the size limit
-            for LLM payloads, is empty, is a TIFF or BMP that cannot be decoded, or
-            cannot be downloaded.
+            for LLM payloads, is empty, is declared as a TIFF or BMP (or has a TIFF
+            or BMP signature) but cannot be decoded or whose bytes are not an
+            image, or cannot be downloaded.
     """
     blocks, file_info.sent_mime_type = await _build_file_content_blocks(
         file_info,
@@ -241,36 +224,28 @@ async def _build_file_content_blocks(
     pdf_only_documents: bool,
     content_typing: bool,
 ) -> tuple[list[DataContentBlock], str]:
-    mime_type = normalize_mime_type(file_info.mime_type, file_info.name)
-    if mime_type != file_info.mime_type:
-        logger.info(
-            "Attachment '%s' was declared as %r; sending it as %r based on its "
-            "file extension",
-            file_info.name,
-            file_info.mime_type,
-            mime_type,
-        )
-
-    if _is_converted_image(mime_type):
-        blocks = await _converted_image_content_blocks(file_info, max_size, mime_type)
-        return blocks, mime_type
-
     with _download_errors(file_info):
-        base64_file = await download_file_base64(
+        async with download_with_head(
             file_info.url, headers=file_info.headers, max_size=max_size
-        )
+        ) as (head, chunks):
+            if not head:
+                raise _empty_file_error(file_info)
 
-    if not base64_file:
-        raise _empty_file_error(file_info)
+            mime_type = _content_type(file_info, head, content_typing)
+            if _is_converted_image(mime_type):
+                # A TIFF or BMP by its declared type alone is not opened.
+                if not has_image_signature(head):
+                    raise _invalid_image_error(file_info, mime_type)
+                with _image_conversion_errors(file_info, mime_type):
+                    pages = tiff_to_content_blocks(await buffer_stream(chunks))
+                return _tagged_pages(file_info, pages, mime_type), mime_type
+
+            base64_file = await encode_streamed_base64(chunks)
+
+    if is_unlabeled_text(mime_type, base64_file):
+        mime_type = "text/plain"
 
     tags = _attachment_tags(file_info)
-    mime_type = _content_type(file_info, mime_type, base64_file, content_typing)
-
-    if _is_converted_image(mime_type):
-        blocks = _downloaded_converted_image_content_blocks(
-            file_info, base64_file, mime_type
-        )
-        return blocks, mime_type
 
     if is_image(mime_type):
         image_type = canonical_image_type(mime_type)
@@ -312,22 +287,25 @@ def _attachment_tags(file_info: FileInfo) -> dict[str, str]:
     }
 
 
-def _content_type(
-    file_info: FileInfo, mime_type: str, base64_file: str, content_typing: bool
-) -> str:
-    """The type a downloaded file is sent as, given ``mime_type`` from its label."""
+def _content_type(file_info: FileInfo, head: bytes, content_typing: bool) -> str:
+    """The type a file is sent as, before its text check, from its first bytes."""
     content_type = content_mime_type(
-        file_info.mime_type,
-        file_info.name,
-        base64_head(base64_file),
-        images=content_typing,
-        relabel_images=content_typing,
+        file_info.mime_type, file_info.name, head, images=content_typing
     )
-    if content_type == mime_type and is_unlabeled_text(mime_type, base64_file):
-        content_type = "text/plain"
-    if content_type != mime_type:
+    if (
+        _is_converted_image(content_type)
+        and is_unlabeled(file_info.mime_type)
+        and not has_image_signature(head)
+    ):
+        # Only the name says TIFF or BMP: the bytes decide, as for any file
+        # declared with no useful type, so a text file goes through the text check.
+        # Stripped like every other declared type, so a blank one is sent as
+        # application/octet-stream.
+        content_type = file_info.mime_type.strip()
+    if content_type != file_info.mime_type:
         logger.info(
-            "Attachment '%s' was declared as %r; sending it as %r based on its content",
+            "Attachment '%s' was declared as %r; sending it as %r based on its "
+            "file name and content",
             file_info.name,
             file_info.mime_type,
             content_type,
