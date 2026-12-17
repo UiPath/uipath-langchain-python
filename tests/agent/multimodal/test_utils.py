@@ -49,6 +49,13 @@ def _make_tiff(num_pages: int = 1, width: int = 2, height: int = 2) -> bytes:
     return buf.getvalue()
 
 
+def _make_bmp(width: int = 2, height: int = 2) -> bytes:
+    """Create a minimal valid BMP image."""
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color=(10, 20, 30)).save(buf, format="BMP")
+    return buf.getvalue()
+
+
 def _retry_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [
         record.getMessage()
@@ -904,6 +911,9 @@ class TestBuildFileContentBlocksFor:
         ("scan.png", "image/png", None),
         ("fax.tif", "image/tiff", None),
         ("photo.jpg", "image/jpeg", None),
+        ("photo.bmp", "image/bmp", None),
+        ("photo.bmp", "image/x-ms-bmp", None),
+        ("photo.bmp", "image/x-bmp", None),
         ("receipt.imgx", "image/png", None),
         ("photo.jpg", "application/pdf", "photo-jpg"),
         ("blob.bin", "application/octet-stream", "blob-bin"),
@@ -1148,7 +1158,9 @@ class TestContentMimeTypeForImages:
     @pytest.mark.parametrize(
         "mime_type", ["application/octet-stream", "", "Application/Octet-Stream"]
     )
-    @pytest.mark.parametrize(("header", "expected"), _IMAGE_HEADERS)
+    @pytest.mark.parametrize(
+        ("header", "expected"), [*_IMAGE_HEADERS, (_make_bmp()[:18], "image/bmp")]
+    )
     def test_image_bytes_with_a_useless_type(
         self, mime_type: str, header: bytes, expected: str
     ) -> None:
@@ -1217,6 +1229,7 @@ class TestContentMimeType:
         [
             ("image/png", "photo.png", b"\xff\xd8\xff\xe0", "image/jpeg"),
             ("image/png", "photo.png", b"II*\x00\x08\x00", "image/tiff"),
+            ("image/png", "photo.png", _make_bmp()[:18], "image/bmp"),
             ("image/jpeg", "photo.jpg", _PNG, "image/png"),
             ("", "photo.png", b"GIF89a\x01\x00", "image/gif"),
         ],
@@ -1228,6 +1241,27 @@ class TestContentMimeType:
             mime_type, name
         )
         assert content_mime_type(mime_type, name, head, relabel_images=True) == expected
+
+
+class TestBmpSignature:
+    @pytest.mark.parametrize(
+        "head",
+        [
+            b"BM",
+            b"BMW is a car maker, not a bitmap",
+            b"BM" + b"\x00" * 12 + b"\x07\x00\x00\x00",
+        ],
+    )
+    def test_text_starting_with_bm_is_not_a_bmp(self, head: bytes) -> None:
+        assert content_mime_type("", "notes", head) == ""
+
+    @pytest.mark.parametrize(
+        "mime_type",
+        ["image/x-ms-bmp", "application/octet-stream", "application/pdf", "image/png"],
+    )
+    def test_extension_does_not_type_a_bmp(self, mime_type: str) -> None:
+        assert normalize_mime_type(mime_type, "photo.bmp") == mime_type
+        assert normalize_mime_type("", "photo.bmp") == ""
 
 
 class TestDecodeText:
@@ -1585,6 +1619,136 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         assert all(
             block["extras"]["uipath_file_mime_type"] == "image/tiff" for block in blocks
         )
+
+    @pytest.mark.parametrize(
+        ("name", "mime_type"),
+        [
+            ("photo.bmp", "image/bmp"),
+            ("photo.bmp", "image/x-bmp"),
+            ("photo.bmp", "image/x-ms-bmp"),
+            ("photo.imgx", "image/bmp"),
+        ],
+    )
+    async def test_labeled_bmp_is_streamed_as_a_png(
+        self, name: str, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=_make_bmp())
+        with patch(_DOWNLOAD) as download:
+            (block,) = await build_file_content_blocks_for(file)
+
+        download.assert_not_called()
+        assert file.sent_mime_type in {"image/bmp", "image/x-bmp", "image/x-ms-bmp"}
+        assert block["type"] == "image"
+        assert block["mime_type"] == "image/png"
+        assert base64.b64decode(block["base64"]).startswith(b"\x89PNG")
+
+    @pytest.mark.parametrize(
+        ("name", "mime_type"),
+        [
+            ("photo", ""),
+            ("photo.bmp", ""),
+            ("photo.bmp", "application/octet-stream"),
+            ("photo.imgx", "application/octet-stream"),
+            ("photo.png", "image/png"),
+        ],
+    )
+    async def test_bmp_found_only_by_its_bytes_is_sent_as_a_png(
+        self, name: str, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=_make_bmp())
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert file.sent_mime_type == "image/bmp"
+        assert block["mime_type"] == "image/png"
+        assert base64.b64decode(block["base64"]).startswith(b"\x89PNG")
+
+    @pytest.mark.parametrize(
+        "mime_type", ["application/octet-stream", "application/pdf"]
+    )
+    async def test_pdf_named_like_a_bmp_is_sent_as_a_pdf(
+        self, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name="export.bmp", mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=b"%PDF-1.7\n%binary")
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert block["type"] == "file"
+        assert block["mime_type"] == "application/pdf"
+        assert file.sent_mime_type == "application/pdf"
+
+    async def test_png_named_like_a_bmp_keeps_its_declared_type(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(
+            url=FILE_URL,
+            name="photo.bmp",
+            mime_type="image/png",
+            attachment_id=_ATTACHMENT_ID,
+        )
+        png = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(png, format="PNG")
+        httpx_mock.add_response(url=FILE_URL, content=png.getvalue())
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert file.sent_mime_type == "image/png"
+        assert block["type"] == "image"
+        assert block["mime_type"] == "image/png"
+        assert "uipath_file_mime_type" not in block["extras"]
+
+    async def test_bmp_is_kept_without_content_typing(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name="photo.png", mime_type="image/png")
+        httpx_mock.add_response(url=FILE_URL, content=_make_bmp())
+
+        (block,) = await build_file_content_blocks_for(file, content_typing=False)
+
+        assert block["mime_type"] == "image/png"
+        assert base64.b64decode(block["base64"]).startswith(b"BM")
+
+    @pytest.mark.parametrize(
+        ("name", "mime_type"),
+        [("photo.bmp", "image/bmp"), ("photo", ""), ("photo.png", "image/png")],
+    )
+    async def test_bmp_that_does_not_decode_is_a_user_file_error(
+        self, name: str, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=_make_bmp(16, 16)[:60])
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file)
+
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be read"
+        assert info.category == UiPathErrorCategory.USER
+        assert f"'{name}' is not a valid BMP image" in info.detail
+
+    @pytest.mark.parametrize(
+        ("name", "mime_type"),
+        [("photo.bmp", "image/bmp"), ("photo", ""), ("photo.png", "image/png")],
+    )
+    async def test_tags_the_bmp_png_as_the_stored_bmp(
+        self, name: str, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(
+            url=FILE_URL, name=name, mime_type=mime_type, attachment_id=_ATTACHMENT_ID
+        )
+        httpx_mock.add_response(url=FILE_URL, content=_make_bmp())
+
+        (block,) = await build_file_content_blocks_for(file)
+
+        assert block["mime_type"] == "image/png"
+        assert block.get("extras") == {
+            "uipath_attachment_id": _ATTACHMENT_ID,
+            "uipath_file_name": name,
+            "uipath_file_mime_type": "image/bmp",
+        }
 
     async def test_labeled_tiff_still_streams(self) -> None:
         file = FileInfo(url="https://blob/x", name="scan.imgx", mime_type="image/tiff")

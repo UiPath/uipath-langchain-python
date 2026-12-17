@@ -1119,6 +1119,27 @@ class TestResolveJobAttachmentArguments:
         assert file.mime_type == ""
         assert [block["mime_type"] for block in blocks] == ["image/png", "image/png"]
 
+    async def test_resolved_bmp_with_an_empty_mime_type_is_sent_as_a_png(
+        self, mock_uipath_client, httpx_mock: HTTPXMock
+    ):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (2, 2), "red").save(buf, format="BMP")
+        url = "https://blob.storage.com/files/photo.bmp"
+        httpx_mock.add_response(url=url, content=buf.getvalue())
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=MockBlobInfo(uri=url, name="photo.bmp")
+        )
+        attachment = {"ID": str(uuid.uuid4()), "FullName": "photo.bmp", "MimeType": ""}
+
+        (file,) = await _resolve_job_attachment_arguments([attachment])
+        blocks = await build_file_content_blocks_for(file)
+
+        assert file.mime_type == "image/bmp"
+        assert [block["mime_type"] for block in blocks] == ["image/png"]
+        assert blocks[0]["type"] == "image"
+
     @pytest.mark.parametrize(
         ("name", "guessed"),
         [("archive.zip", "application/zip"), ("feed.xml", "text/xml")],

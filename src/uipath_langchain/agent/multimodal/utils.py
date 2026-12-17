@@ -14,7 +14,7 @@ import httpx
 from langchain_core.messages import DataContentBlock
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 
-from .types import IMAGE_MIME_TYPES, TIFF_MIME_TYPES
+from .types import BMP_MIME_TYPES, IMAGE_MIME_TYPES, TIFF_MIME_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,7 @@ _PDF_SIGNATURE = b"%PDF-"
 
 
 # Enough leading bytes for every signature below.
-CONTENT_HEAD_BYTES = 16
+CONTENT_HEAD_BYTES = 18
 
 
 def is_unlabeled(mime_type: str) -> bool:
@@ -196,6 +196,8 @@ _IMAGE_SIGNATURES = (
     (b"MM\x00*", "image/tiff"),
 )
 
+_BMP_DIB_HEADER_SIZES = frozenset({12, 40, 52, 56, 64, 108, 124})
+
 
 def _signature_image_type(head: bytes) -> str | None:
     for signature, image_type in _IMAGE_SIGNATURES:
@@ -203,6 +205,12 @@ def _signature_image_type(head: bytes) -> str | None:
             return image_type
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    if (
+        head.startswith(b"BM")
+        and len(head) >= 18
+        and int.from_bytes(head[14:18], "little") in _BMP_DIB_HEADER_SIZES
+    ):
+        return "image/bmp"
     return None
 
 
@@ -316,6 +324,11 @@ def is_image(mime_type: str) -> bool:
 def is_tiff(mime_type: str) -> bool:
     """Check if the MIME type represents a TIFF image."""
     return base_mime_type(mime_type) in TIFF_MIME_TYPES
+
+
+def is_bmp(mime_type: str) -> bool:
+    """Check if the MIME type represents a BMP image."""
+    return base_mime_type(mime_type) in BMP_MIME_TYPES
 
 
 def _format_mb(size_bytes: int, decimals: int = 1) -> str:
@@ -471,10 +484,10 @@ async def _stream_download(
 async def stream_tiff_to_content_blocks(
     url: str, *, headers: Mapping[str, str] | None = None, max_size: int = 0
 ) -> list[DataContentBlock]:
-    """Download a TIFF via streaming and convert each page to a content block.
+    """Download a TIFF or BMP via streaming and convert each page to a content block.
 
     Streams the HTTP response directly into a buffer for PIL, enforcing
-    size limits as chunks arrive. Each TIFF page is converted to PNG,
+    size limits as chunks arrive. Each TIFF page or BMP image is converted to PNG,
     base64-encoded, and wrapped in a DataContentBlock immediately so
     the raw PNG bytes can be freed.
 
@@ -484,7 +497,7 @@ async def stream_tiff_to_content_blocks(
         max_size: Maximum allowed file size in bytes. 0 means unlimited.
 
     Returns:
-        A list of DataContentBlock instances, one per TIFF page. An empty
+        A list of DataContentBlock instances, one per page. An empty
         file has no pages.
 
     Raises:
@@ -512,7 +525,7 @@ async def stream_tiff_to_content_blocks(
 
 
 def tiff_to_content_blocks(buf: io.BytesIO) -> list[DataContentBlock]:
-    """Convert each page of the TIFF in ``buf`` to a PNG image content block."""
+    """Convert each page of the TIFF or BMP in ``buf`` to a PNG image block."""
     from langchain_core.messages.content import create_image_block
     from PIL import Image, ImageSequence
 

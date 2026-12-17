@@ -113,6 +113,7 @@ class TestPiiFileType:
             ("photo.jpg", "application/octet-stream", "jpeg"),
             ("report.PDF", "application/pdf", "pdf"),
             ("scan", "image/png", "png"),
+            ("photo.bmp", "image/png", "png"),
             ("chart.gif", "image/gif", "gif"),
             ("image.webp", "", "webp"),
         ],
