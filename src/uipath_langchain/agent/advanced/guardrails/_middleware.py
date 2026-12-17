@@ -38,7 +38,11 @@ from uipath_langchain.guardrails.middlewares._base import (
     _get_tool_message_content,
 )
 
-from ._create_file import create_file_args_after_review, create_file_payload
+from ._create_file import (
+    create_file_args_after_review,
+    create_file_payload,
+    create_file_reviewed_payload,
+)
 from ._escalate import _publish_agent_input
 from ._filter import tool_output_is_object
 
@@ -54,8 +58,8 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         scopes: The scopes to hook, a subset of the guardrail's own.
         hook_name: Prefix of the hook names, unique within one agent.
         tool_names: The tools Tool scope checks; the selector's names if omitted.
-        create_file: The agent's Create File tool, when it reads ``filePath``
-            from a workspace: a check of such a call reads the file's text.
+        create_files: The agent's Create File tools that read ``filePath`` from
+            a workspace, by name: a check of such a call reads the file's text.
     """
 
     def __init__(
@@ -66,10 +70,10 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         hook_name: str,
         tool_names: Sequence[str] | None = None,
         *,
-        create_file: CreateFileTool | None = None,
+        create_files: Mapping[str, CreateFileTool] | None = None,
     ) -> None:
         """Build the hooks for ``scopes``."""
-        self._create_file = create_file
+        self._create_files = create_files or {}
         self._guardrail = guardrail
         self._name = guardrail.name
         self.action = action
@@ -112,14 +116,14 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
     async def _run_tool_guardrail(
         self, request: ToolCallRequest, handler: Any
     ) -> ToolMessage | Command[Any]:
-        with checking_workspace_reads():
+        with checking_workspace_reads(str(request.tool_call.get("id"))):
             return await super()._run_tool_guardrail(request, handler)
 
     async def _tool_input_payload(
         self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
     ) -> str | dict[str, Any]:
         return await create_file_payload(
-            self._create_file, self._guardrail, self._name, tool_call, args
+            self._create_files, self._guardrail, self._name, tool_call, args
         )
 
     def _tool_args_after_review(
@@ -129,6 +133,16 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         modified: str | dict[str, Any] | None,
     ) -> str | dict[str, Any] | None:
         return create_file_args_after_review(args, payload, modified)
+
+    def _reviewed_payload(
+        self,
+        tool_call: Mapping[str, Any],
+        payload: str | dict[str, Any],
+        modified: str | dict[str, Any],
+    ) -> str | dict[str, Any] | None:
+        return create_file_reviewed_payload(
+            self._create_files, tool_call, payload, modified
+        )
 
     def _extract_tool_output_data(
         self, result: ToolMessage | Command[Any]
