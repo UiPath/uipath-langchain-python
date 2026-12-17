@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import TypeAdapter
@@ -411,3 +411,83 @@ def test_the_resume_acts_on_the_saved_payload_without_reading_the_file(
 
     assert [call["saved"] for call in created] == [edited]
     assert final["messages"][-1].content == "done"
+
+
+_NOTE = "Note: a person reviewed this call before it ran and changed its arguments"
+
+
+def _read_result(model: _Model, call_id: str) -> str:
+    return next(
+        str(m.content)
+        for m in model.calls[-1]
+        if isinstance(m, ToolMessage) and m.tool_call_id == call_id
+    )
+
+
+def test_the_model_reads_that_a_reviewer_edited_the_saved_content(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+
+    final = run.resume(
+        _reviewed({**_ORIGINAL, "content": _TABLE.replace("1,500", "1")})
+    )
+
+    read = _read_result(run.model, "c1")
+    assert f"{_NOTE} (content, filePath)." in read
+    stored = next(m for m in final["messages"] if isinstance(m, ToolMessage))
+    assert json.loads(str(stored.content))["file"]["FullName"] == "totals.md"
+
+
+def test_an_unedited_file_approval_adds_no_note(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+
+    run.resume(_reviewed({**_ORIGINAL, "content": _TABLE.replace("\n", "")}))
+
+    assert _NOTE not in _read_result(run.model, "c1")
+
+
+def test_a_subagent_reads_the_note_on_its_own_call(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "totals.md").write_text(_TABLE)
+    task = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "task",
+                "args": {"description": "save", "subagent_type": "general-purpose"},
+                "id": "t1",
+            }
+        ],
+    )
+    run = _Run(
+        tmp_path,
+        [_guardrail(_ESCALATE, custom_rule="1,500")],
+        [task, _save("s1", filePath="/totals.md")],
+    )
+    run.start()
+
+    final = run.resume(
+        _reviewed({**_ORIGINAL, "content": _TABLE.replace("1,500", "1")})
+    )
+
+    assert final["messages"][-1].content == "done"
+    subagent_call = next(
+        messages
+        for messages in run.model.calls
+        if any(isinstance(m, ToolMessage) and m.tool_call_id == "s1" for m in messages)
+    )
+    assert any(
+        _NOTE in str(m.content)
+        for m in subagent_call
+        if isinstance(m, ToolMessage) and m.tool_call_id == "s1"
+    )
+    parent = run.graph.get_state(run.config).values
+    assert not (parent.get("uipath_guardrail_output_actions") or {}).get(
+        "edited_tool_calls"
+    )
