@@ -32,6 +32,7 @@ from .utils import (
     decode_text,
     download_with_head,
     encode_streamed_base64,
+    has_image_signature,
     is_bmp,
     is_image,
     is_pdf,
@@ -118,6 +119,14 @@ def _download_errors(file_info: FileInfo) -> Iterator[None]:
         ) from exc
 
 
+def _invalid_image_error(file_info: FileInfo, mime_type: str) -> AgentRuntimeError:
+    return _file_error(
+        "Attachment could not be read",
+        f"File '{file_info.name}' is not a valid "
+        f"{'BMP' if is_bmp(mime_type) else 'TIFF'} image.",
+    )
+
+
 @contextmanager
 def _image_conversion_errors(file_info: FileInfo, mime_type: str) -> Iterator[None]:
     try:
@@ -125,11 +134,7 @@ def _image_conversion_errors(file_info: FileInfo, mime_type: str) -> Iterator[No
     except (httpx.HTTPError, FileTooLargeError):
         raise
     except Exception as exc:
-        raise _file_error(
-            "Attachment could not be read",
-            f"File '{file_info.name}' is not a valid "
-            f"{'BMP' if is_bmp(mime_type) else 'TIFF'} image.",
-        ) from exc
+        raise _invalid_image_error(file_info, mime_type) from exc
 
 
 def _tagged_pages(
@@ -195,8 +200,8 @@ async def build_file_content_blocks_for(
 
     Raises:
         AgentRuntimeError: A ``FILE_ERROR`` if the file exceeds the size limit
-            for LLM payloads, is empty, is a TIFF or BMP that cannot be decoded, or
-            cannot be downloaded.
+            for LLM payloads, is empty, is a TIFF or BMP that cannot be decoded or
+            whose bytes are not an image, or cannot be downloaded.
     """
     blocks, file_info.sent_mime_type = await _build_file_content_blocks(
         file_info,
@@ -223,6 +228,9 @@ async def _build_file_content_blocks(
 
             mime_type = _content_type(file_info, head, content_typing)
             if _is_converted_image(mime_type):
+                # A TIFF or BMP by its declared type or name alone is not opened.
+                if not has_image_signature(head):
+                    raise _invalid_image_error(file_info, mime_type)
                 with _image_conversion_errors(file_info, mime_type):
                     pages = tiff_to_content_blocks(await buffer_stream(chunks))
                 return _tagged_pages(file_info, pages, mime_type), mime_type

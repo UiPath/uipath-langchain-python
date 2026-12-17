@@ -1203,6 +1203,10 @@ _IMAGE_HEADERS = [
     (b"II*\x00\x08\x00\x00\x00", "image/tiff"),
     (b"MM\x00*\x00\x00\x00\x08", "image/tiff"),
 ]
+_BIGTIFF_HEADERS = [
+    (b"II+\x00\x08\x00\x00\x00", "image/tiff"),
+    (b"MM\x00+\x00\x08\x00\x00", "image/tiff"),
+]
 
 
 class TestContentMimeTypeForImages:
@@ -1210,7 +1214,8 @@ class TestContentMimeTypeForImages:
         "mime_type", ["application/octet-stream", "", "Application/Octet-Stream"]
     )
     @pytest.mark.parametrize(
-        ("header", "expected"), [*_IMAGE_HEADERS, (_make_bmp()[:18], "image/bmp")]
+        ("header", "expected"),
+        [*_IMAGE_HEADERS, *_BIGTIFF_HEADERS, (_make_bmp()[:18], "image/bmp")],
     )
     def test_image_bytes_with_a_useless_type(
         self, mime_type: str, header: bytes, expected: str
@@ -1259,6 +1264,7 @@ class TestContentMimeType:
         [
             ("", "receipt.imgx", _PNG, "image/png"),
             ("application/octet-stream", "scan", b"II*\x00\x08\x00", "image/tiff"),
+            ("", "scan", b"II+\x00\x08\x00\x00\x00", "image/tiff"),
             ("", "Budget.docx", b"%PDF-1.7\n", "application/pdf"),
             ("application/octet-stream", "photo.png", b"%PDF-1.7\n", "application/pdf"),
             ("", "Budget.docx", _PNG, _DOCX),
@@ -1953,6 +1959,75 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         info = exc_info.value.error_info
         assert info.title == "Attachment could not be read"
         assert "'scan.imgx' is not a valid TIFF image" in info.detail
+
+    @pytest.mark.parametrize("content_typing", [True, False])
+    @pytest.mark.parametrize(
+        "content", [b"plain text, not an image\n", b"\x00\x01garbage" * 4]
+    )
+    @pytest.mark.parametrize(
+        ("name", "mime_type", "kind"),
+        [
+            ("notes.bmp", "", "BMP"),
+            ("notes.bmp", "application/octet-stream", "BMP"),
+            ("x.imgx", "image/bmp", "BMP"),
+            ("scan.tif", "", "TIFF"),
+            ("scan.imgx", "image/tiff", "TIFF"),
+        ],
+    )
+    async def test_an_image_by_name_or_declared_type_alone_is_not_opened(
+        self,
+        name: str,
+        mime_type: str,
+        kind: str,
+        content: bytes,
+        content_typing: bool,
+        httpx_mock: HTTPXMock,
+    ) -> None:
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=content)
+
+        with patch.object(Image, "open") as image_open:
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await build_file_content_blocks_for(file, content_typing=content_typing)
+
+        image_open.assert_not_called()
+        assert len(httpx_mock.get_requests()) == 1
+        info = exc_info.value.error_info
+        assert info.title == "Attachment could not be read"
+        assert info.category == UiPathErrorCategory.USER
+        assert f"'{name}' is not a valid {kind} image" in info.detail
+
+    @pytest.mark.parametrize(
+        ("name", "mime_type"),
+        [("scan.tif", "image/tiff"), ("scan.tif", ""), ("photo.png", "image/png")],
+    )
+    async def test_a_bigtiff_is_sent_as_png_pages(
+        self, name: str, mime_type: str, httpx_mock: HTTPXMock
+    ) -> None:
+        big_tiff = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(big_tiff, format="TIFF", big_tiff=True)
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=big_tiff.getvalue())
+
+        blocks = await build_file_content_blocks_for(file)
+
+        assert len(httpx_mock.get_requests()) == 1
+        assert file.sent_mime_type == "image/tiff"
+        assert [block["mime_type"] for block in blocks] == ["image/png"]
+        assert base64.b64decode(blocks[0]["base64"]).startswith(b"\x89PNG")
+
+    async def test_an_image_declared_as_a_tiff_is_converted_without_content_typing(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        png = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(png, format="PNG")
+        file = FileInfo(url=FILE_URL, name="scan.tif", mime_type="image/tiff")
+        httpx_mock.add_response(url=FILE_URL, content=png.getvalue())
+
+        blocks = await build_file_content_blocks_for(file, content_typing=False)
+
+        assert file.sent_mime_type == "image/tiff"
+        assert [block["mime_type"] for block in blocks] == ["image/png"]
 
     async def test_unlabeled_image_keeps_its_extension_type(self) -> None:
         file = FileInfo(

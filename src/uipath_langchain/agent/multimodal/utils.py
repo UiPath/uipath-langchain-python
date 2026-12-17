@@ -201,6 +201,8 @@ _IMAGE_SIGNATURES = (
     (b"GIF89a", "image/gif"),
     (b"II*\x00", "image/tiff"),
     (b"MM\x00*", "image/tiff"),
+    (b"II+\x00", "image/tiff"),  # BigTIFF
+    (b"MM\x00+", "image/tiff"),  # BigTIFF
 )
 
 _BMP_DIB_HEADER_SIZES = frozenset({12, 40, 52, 56, 64, 108, 124})
@@ -210,6 +212,11 @@ def _signature_type(head: bytes) -> str | None:
     if head.startswith(_PDF_SIGNATURE):
         return "application/pdf"
     return _signature_image_type(head)
+
+
+def has_image_signature(head: bytes) -> bool:
+    """True when the first bytes name an image format Pillow decodes."""
+    return _signature_image_type(head) is not None
 
 
 def _signature_image_type(head: bytes) -> str | None:
