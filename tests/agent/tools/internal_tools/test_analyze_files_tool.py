@@ -36,7 +36,7 @@ from uipath.agent.models.agent import (
     AgentInternalToolType,
     AgentToolStaticArgumentProperties,
 )
-from uipath.llm_client import UiPathAPIError, UiPathError
+from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.platform.attachments import BlobFileAccessInfo
 from uipath.platform.errors import EnrichedException
 from uipath.platform.pii_detection import (
@@ -549,6 +549,9 @@ class TestCreateAnalyzeFileTool:
         assert "Bad Request" not in info.detail
         # The file already is a PDF: no advice to convert it to one.
         assert "Convert the file to PDF" not in info.detail
+        # Sent natively, so the PDF itself may be the problem.
+        assert "password-protected" in info.detail
+        assert "pdfRenderingMode" not in info.detail
 
     async def test_provider_400_names_the_type_the_file_was_sent_as(
         self, resource_config, mock_llm
@@ -571,45 +574,106 @@ class TestCreateAnalyzeFileTool:
         assert "'Budget.csv' (text/csv)" in detail
         assert "Convert the file to PDF" in detail
 
-    @pytest.mark.parametrize("mode", ["pages", "strips"])
-    async def test_provider_400_names_a_rendered_pdf_as_a_pdf(
-        self, resource_config, mock_llm, mode
-    ):
+    @staticmethod
+    async def _invoke_rendered(
+        resource_config,
+        mock_llm,
+        mode: str,
+        error: Exception,
+        files: list[FileInfo] | None = None,
+    ) -> AgentRuntimeError:
+        """Run the tool with PDFs really rendered in ``mode`` and the model raising ``error``."""
         resource_config.properties = (
             AgentInternalAnalyzeFilesToolProperties.model_validate(
                 {"toolType": "analyze-attachments", "pdfRenderingMode": mode}
             )
         )
-        request = httpx.Request("POST", "http://llm-gateway/completions")
-        mock_llm.ainvoke.side_effect = UiPathAPIError.from_response(
-            httpx.Response(
-                400, request=request, json={"error": {"message": "invalid image"}}
-            )
-        )
+        mock_llm.ainvoke.side_effect = error
+        files = files or [FileInfo("https://blob/doc", "doc.pdf", "application/pdf")]
+        csv = base64.b64encode(b"a,b\n1,2\n").decode()
+
+        async def download(url: str, **_: Any) -> str:
+            return _synthetic_pdf() if url.endswith("doc") else csv
+
         with (
             patch(
                 "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
-                AsyncMock(
-                    return_value=[
-                        FileInfo("https://blob/doc", "doc.pdf", "application/pdf")
-                    ]
-                ),
+                AsyncMock(return_value=files),
             ),
             patch(
                 "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                AsyncMock(return_value=_synthetic_pdf()),
+                download,
             ),
         ):
             tool = create_analyze_file_tool(resource_config, mock_llm)
             assert tool.coroutine is not None
             with pytest.raises(AgentRuntimeError) as exc_info:
                 await tool.coroutine(analysisTask="Read the PDF", attachments=[])
+        return exc_info.value
 
-        detail = exc_info.value.error_info.detail
+    @staticmethod
+    def _provider_400(message: str) -> UiPathAPIError:
+        request = httpx.Request("POST", "http://llm-gateway/completions")
+        return UiPathAPIError.from_response(
+            httpx.Response(400, request=request, json={"error": {"message": message}})
+        )
+
+    @pytest.mark.parametrize("mode", ["pages", "strips"])
+    async def test_provider_400_names_a_rendered_pdf_as_a_pdf_and_advises_native_rendering(
+        self, resource_config, mock_llm, mode
+    ):
+        raised = await self._invoke_rendered(
+            resource_config, mock_llm, mode, self._provider_400("invalid image")
+        )
+
+        detail = raised.error_info.detail
         assert "'doc.pdf' (application/pdf)" in detail
         assert "image/jpeg" not in detail
         # The file already is a PDF: no advice to convert it to one.
         assert "Convert the file to PDF" not in detail
+        # It rendered without error, so it is not damaged: the images are the issue.
+        assert "pdfRenderingMode to 'native'" in detail
+        assert "password-protected" not in detail
+
+    @pytest.mark.parametrize("mode", ["pages", "strips"])
+    async def test_unsupported_type_for_a_rendered_pdf_advises_native_rendering(
+        self, resource_config, mock_llm, mode
+    ):
+        error = UiPathError(
+            error_code=UiPathLLMErrorCode.UNSUPPORTED_MIME_TYPE,
+            detail="Unsupported MIME type: image/jpeg",
+        )
+
+        raised = await self._invoke_rendered(resource_config, mock_llm, mode, error)
+
+        info = raised.error_info
+        assert info.code.endswith(AgentRuntimeErrorCode.FILE_ERROR.value)
+        assert info.title == "Unsupported file attachment format."
+        assert info.detail == (
+            "The model does not support the page images rendered from 'doc.pdf' "
+            "(application/pdf). Set the Analyze Files tool's pdfRenderingMode to "
+            "'native' or use a model that accepts images. Provider detail: "
+            "Unsupported MIME type: image/jpeg"
+        )
+
+    async def test_provider_400_for_a_rendered_pdf_and_a_csv_keeps_the_generic_advice(
+        self, resource_config, mock_llm
+    ):
+        """Either file may be the one rejected, so the advice is not about images."""
+        files = [
+            FileInfo("https://blob/doc", "doc.pdf", "application/pdf"),
+            FileInfo("https://blob/budget", "Budget.csv", "text/csv"),
+        ]
+
+        raised = await self._invoke_rendered(
+            resource_config, mock_llm, "pages", self._provider_400("invalid"), files
+        )
+
+        detail = raised.error_info.detail
+        assert "'doc.pdf' (application/pdf)" in detail
+        assert "'Budget.csv' (text/csv)" in detail
+        assert "Convert the file to PDF" in detail
+        assert "pdfRenderingMode" not in detail
 
     async def test_centralized_guardrail_block_is_a_guardrail_violation(
         self, resource_config, mock_llm

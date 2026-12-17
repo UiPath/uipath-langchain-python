@@ -532,28 +532,35 @@ def create_analyze_file_tool(
         config = _config_with_llm_call_attachments(config, files)
         # Described by the type the file is sent as (a rendered PDF is still a PDF),
         # not the one it was declared as.
-        sent_types = [_described_mime_type(f) for f in files]
+        described_types = [_described_mime_type(f) for f in files]
         attachment_names = [
             describe_attachment(f.name, mime_type)
-            for f, mime_type in zip(files, sent_types, strict=True)
+            for f, mime_type in zip(files, described_types, strict=True)
         ]
-        all_pdf = bool(files) and all(is_pdf(mime_type) for mime_type in sent_types)
+        # Advice follows what was sent: a PDF sent as page images was not sent as a PDF.
+        all_pdf = bool(files) and all(is_pdf(_sent_mime_type(f)) for f in files)
+        rendered_pdf = bool(files) and all(f.rendered_pdf for f in files)
         try:
             with llm_call_attachment_ids(
                 _llm_call_attachment_ids(files, human_message_with_files)
             ):
                 result = await non_streaming_llm.ainvoke(messages, config=config)
         except UiPathAPIError as exc:
-            raise_for_file_analysis_http_error(exc, attachment_names, all_pdf=all_pdf)
+            raise_for_file_analysis_http_error(
+                exc, attachment_names, all_pdf=all_pdf, rendered_pdf=rendered_pdf
+            )
         except UiPathError as exc:
-            raise_for_llm_client_error(exc, attachment_names)
+            raise_for_llm_client_error(exc, attachment_names, rendered_pdf=rendered_pdf)
             raise
         except Exception as exc:
             # legacy clients surface raw provider SDK exceptions.
             uipath_error = as_uipath_error(exc)
             if isinstance(uipath_error, UiPathAPIError):
                 raise_for_file_analysis_http_error(
-                    uipath_error, attachment_names, all_pdf=all_pdf
+                    uipath_error,
+                    attachment_names,
+                    all_pdf=all_pdf,
+                    rendered_pdf=rendered_pdf,
                 )
             raise
 
