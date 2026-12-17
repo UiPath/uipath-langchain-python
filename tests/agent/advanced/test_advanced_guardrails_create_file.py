@@ -1,0 +1,413 @@
+"""Tool input guardrails on an advanced agent's Create File with ``filePath``."""
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+from pydantic import TypeAdapter
+from uipath.agent.models.agent import AgentGuardrail
+from uipath.core.guardrails import (
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
+
+from uipath_langchain.agent.advanced import (
+    build_advanced_agent_guardrails,
+    create_advanced_agent,
+)
+from uipath_langchain.agent.advanced.guardrails._create_file import (
+    MAX_CHECKED_FILE_BYTES,
+)
+from uipath_langchain.agent.exceptions import AgentRuntimeError
+from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
+    CreateFileTool,
+    create_file_tool,
+)
+from uipath_langchain.guardrails.middlewares._base import (
+    BuiltInGuardrailMiddlewareMixin,
+)
+
+from ..tools.internal_tools.test_create_file_tool import (
+    FakeBackend,
+    create_file_resource,
+)
+
+_FLAG = "FLAG"
+_TABLE = "| Region | Total |\n|---|---|\n| East | 1,500 |\n"
+_TOOL = "Create_File"
+
+
+class _Model(GenericFakeChatModel):
+    """Scripted model that records the messages of every call it gets."""
+
+    model_name: str = "test-model"
+    calls: list[list[BaseMessage]] = []
+
+    def _get_ls_params(self, stop: list[str] | None = None, **kwargs: Any) -> Any:
+        return {"ls_provider": "openai", "ls_model_name": self.model_name}
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "_Model":
+        return self
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(list(messages))
+        return super()._generate(messages, *args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def evaluated(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Fake guardrail service; records every payload it evaluates."""
+    seen: list[Any] = []
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        seen.append(input_data)
+        failed = _FLAG in str(input_data)
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+    return seen
+
+
+@pytest.fixture
+def created(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Every attachment Create File creates, with the text it saved."""
+    calls: list[dict[str, Any]] = []
+
+    class FakeJobs:
+        async def create_attachment_async(self, **kwargs: Any) -> str:
+            source = kwargs.get("source_path")
+            saved = Path(source).read_text() if source else kwargs.get("content")
+            calls.append({**kwargs, "saved": saved})
+            return str(uuid4())
+
+    class FakeUiPath:
+        jobs = FakeJobs()
+
+    monkeypatch.setattr(
+        "uipath_langchain.agent.tools.internal_tools.create_file_tool.UiPath",
+        lambda *args, **kwargs: FakeUiPath(),
+    )
+    return calls
+
+
+def _guardrail(
+    action: dict[str, Any],
+    *,
+    custom_rule: str | None = None,
+    detection_scope: str | None = None,
+    name: str = "check",
+) -> AgentGuardrail:
+    body: dict[str, Any] = {
+        "id": f"id-{name}",
+        "name": name,
+        "description": name,
+        "enabledForEvals": True,
+        "selector": {"scopes": ["Tool"], "matchNames": [_TOOL]},
+        "action": action,
+    }
+    if custom_rule is not None:
+        body["$guardrailType"] = "custom"
+        body["rules"] = [
+            {
+                "$ruleType": "word",
+                "fieldSelector": {
+                    "$selectorType": "specific",
+                    "fields": [{"path": "content", "source": "input"}],
+                },
+                "operator": "contains",
+                "value": custom_rule,
+            }
+        ]
+    else:
+        body["$guardrailType"] = "builtInValidator"
+        body["validatorType"] = "pii_detection"
+        body["validatorParameters"] = [
+            {"$parameterType": "enum-list", "id": "entities", "value": ["Email"]},
+            *(
+                [
+                    {
+                        "$parameterType": "enum",
+                        "id": "detectionScope",
+                        "value": detection_scope,
+                    }
+                ]
+                if detection_scope
+                else []
+            ),
+        ]
+    adapter: TypeAdapter[Any] = TypeAdapter(cast(Any, AgentGuardrail))
+    return adapter.validate_python(body)
+
+
+_BLOCK = {"$actionType": "block", "reason": "blocked"}
+_ESCALATE = {
+    "$actionType": "escalate",
+    "app": {"name": "Guardrail.Escalation.App", "folderName": "Shared", "version": 1},
+    "recipient": {"type": "UserEmail", "value": "reviewer@example.com"},
+}
+_APPROVE = {"action": "Approve", "data": {}}
+
+
+def _reviewed(args: dict[str, Any]) -> dict[str, Any]:
+    return {"action": "Approve", "data": {"ReviewedInputs": json.dumps(args)}}
+
+
+def _save(call_id: str = "c1", **args: Any) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": _TOOL,
+                "args": {"fileName": "totals.md", "content": None, **args},
+                "id": call_id,
+            }
+        ],
+    )
+
+
+class _Run:
+    """An advanced agent with a workspace-bound Create File, one thread."""
+
+    def __init__(
+        self,
+        root: Path,
+        guardrails: list[AgentGuardrail],
+        script: list[AIMessage],
+    ) -> None:
+        self.tool: CreateFileTool = create_file_tool(
+            create_file_resource(name=_TOOL), FakeBackend(root)
+        )
+        converted = build_advanced_agent_guardrails(guardrails, [self.tool])
+        self.model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 5]))
+        self.model.calls = []
+        self.graph = create_advanced_agent(
+            model=self.model,
+            tools=[self.tool],
+            middleware=converted.main,
+            subagent_middleware=converted.subagents,
+        )
+        self.graph.checkpointer = InMemorySaver()
+        self.config: Any = {"configurable": {"thread_id": str(uuid4())}}
+
+    def start(self) -> dict[str, Any]:
+        return asyncio.run(
+            self.graph.ainvoke(
+                {"messages": [{"role": "user", "content": "save it"}]},
+                config=self.config,
+            )
+        )
+
+    def resume(self, value: Any) -> dict[str, Any]:
+        return asyncio.run(
+            self.graph.ainvoke(Command(resume=value), config=self.config)
+        )
+
+
+def _inputs(evaluated: list[Any]) -> list[Any]:
+    return [p for p in evaluated if isinstance(p, dict) and "fileName" in p]
+
+
+def _shown(result: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(result["__interrupt__"][0].value.data["Inputs"])
+
+
+def _ran_with(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        call["args"]
+        for message in result["messages"]
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+        if call["name"] == _TOOL
+    ]
+
+
+def test_a_text_check_reads_the_workspace_file(
+    tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "totals.md").write_text(f"{_TABLE}mail {_FLAG}\n")
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
+
+    with pytest.raises(AgentRuntimeError):
+        run.start()
+
+    assert evaluated[0]["content"] == f"{_TABLE}mail {_FLAG}\n"
+    assert evaluated[0]["filePath"] == "/totals.md"
+    assert created == []
+
+
+def test_both_scope_reads_the_file_text_and_files_only_does_not(
+    tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "totals.md").write_text(_TABLE)
+    guardrails = [
+        _guardrail(_BLOCK, detection_scope="Both", name="both"),
+        _guardrail(_BLOCK, detection_scope="Files", name="files"),
+    ]
+    run = _Run(tmp_path, guardrails, [_save(filePath="/totals.md")])
+
+    run.start()
+
+    assert sorted(str(payload["content"]) for payload in _inputs(evaluated)) == sorted(
+        [_TABLE, "None"]
+    )
+    assert len(created) == 1
+
+
+def test_a_custom_rule_on_content_matches_the_file_text(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "totals.md").write_text(_TABLE)
+    run = _Run(
+        tmp_path,
+        [_guardrail(_BLOCK, custom_rule="1,500")],
+        [_save(filePath="/totals.md")],
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        run.start()
+    assert created == []
+
+
+@pytest.mark.parametrize(
+    "file_path", ["/missing.md", "../outside.md", "/link.md", "/binary.bin", "/big.md"]
+)
+def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
+    tmp_path: Path,
+    evaluated: list[Any],
+    created: list[dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+    file_path: str,
+) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (tmp_path / "outside.md").write_text(_FLAG)
+    (root / "link.md").symlink_to(tmp_path / "outside.md")
+    (root / "binary.bin").write_bytes(b"\x89PNG\x00\xff" + _FLAG.encode())
+    (root / "big.md").write_text(_FLAG + "x" * MAX_CHECKED_FILE_BYTES)
+    run = _Run(root, [_guardrail(_BLOCK)], [_save(filePath=file_path)])
+
+    with caplog.at_level(logging.WARNING):
+        run.start()
+
+    assert _inputs(evaluated) == [
+        {"fileName": "totals.md", "content": None, "filePath": file_path}
+    ]
+    assert "reads its arguments only" in caplog.text
+
+
+def test_a_content_call_is_checked_as_it_is(
+    tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "totals.md").write_text(f"{_FLAG}\n")
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(content=_TABLE)])
+
+    run.start()
+
+    assert _inputs(evaluated) == [{"fileName": "totals.md", "content": _TABLE}]
+    assert created[0]["saved"] == _TABLE
+
+
+def _escalated_run(root: Path, call_id: str = "c1") -> _Run:
+    (root / "totals.md").write_text(_TABLE)
+    return _Run(
+        root,
+        [_guardrail(_ESCALATE, custom_rule="1,500")],
+        [_save(call_id, filePath="/totals.md")],
+    )
+
+
+_ORIGINAL = {"fileName": "totals.md", "content": None, "filePath": "/totals.md"}
+
+
+def test_the_review_task_shows_the_file_text(tmp_path: Path) -> None:
+    run = _escalated_run(tmp_path)
+
+    first = run.start()
+
+    assert _shown(first) == {**_ORIGINAL, "content": _TABLE}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _APPROVE,
+        _reviewed({**_ORIGINAL, "content": _TABLE}),
+        _reviewed({**_ORIGINAL, "content": _TABLE.replace("\n", "")}),
+    ],
+    ids=["no-edit", "same-content", "line-breaks-dropped"],
+)
+def test_an_unedited_approval_saves_the_workspace_file_as_asked(
+    tmp_path: Path, created: list[dict[str, Any]], answer: dict[str, Any]
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+
+    final = run.resume(answer)
+
+    assert final["messages"][-1].content == "done"
+    assert _ran_with(final) == [_ORIGINAL]
+    assert [call["saved"] for call in created] == [_TABLE]
+
+
+def test_an_edited_content_is_saved_instead_of_the_file(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+    edited = _TABLE.replace("1,500", "111111111")
+
+    final = run.resume(_reviewed({**_ORIGINAL, "content": edited}))
+
+    assert final["messages"][-1].content == "done"
+    assert _ran_with(final) == [{**_ORIGINAL, "content": edited, "filePath": None}]
+    assert [call["saved"] for call in created] == [edited]
+
+
+def test_an_edited_path_reads_the_reviewers_file(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _escalated_run(tmp_path)
+    (tmp_path / "other.md").write_text("other")
+    run.start()
+
+    final = run.resume(
+        _reviewed({**_ORIGINAL, "content": _TABLE, "filePath": "/other.md"})
+    )
+
+    assert _ran_with(final) == [{**_ORIGINAL, "filePath": "/other.md"}]
+    assert [call["saved"] for call in created] == ["other"]
+
+
+def test_the_resume_acts_on_the_saved_payload_without_reading_the_file(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+    (tmp_path / "totals.md").unlink()
+    edited = _TABLE.replace("1,500", "2")
+
+    final = run.resume(_reviewed({**_ORIGINAL, "content": edited}))
+
+    assert [call["saved"] for call in created] == [edited]
+    assert final["messages"][-1].content == "done"
