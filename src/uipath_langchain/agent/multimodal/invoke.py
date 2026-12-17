@@ -38,6 +38,7 @@ from .utils import (
     is_pdf,
     is_text,
     is_tiff,
+    is_unlabeled,
     is_unlabeled_text,
     sanitize_filename,
     tiff_to_content_blocks,
@@ -171,7 +172,10 @@ async def build_file_content_blocks_for(
     labeled ``application/vnd.ms-excel`` by a Windows uploader is sent as
     ``text/csv``, not parsed by the provider as a corrupt binary workbook. A file
     whose type is still unknown (``client.ovpn``) is sent as ``text/plain`` if its
-    bytes are text.
+    bytes are text. So is a file declared with no useful type whose name alone
+    says TIFF or BMP (``notes.bmp``) but whose bytes carry no image signature:
+    it is not opened as an image, and is sent as ``text/plain`` if its bytes are
+    text, else as ``application/octet-stream``.
     Images then become image blocks, TIFFs are split into per-page PNG blocks
     and BMPs are converted to PNG blocks,
     and every other MIME type — PDF, text, office documents, and any
@@ -200,8 +204,9 @@ async def build_file_content_blocks_for(
 
     Raises:
         AgentRuntimeError: A ``FILE_ERROR`` if the file exceeds the size limit
-            for LLM payloads, is empty, is a TIFF or BMP that cannot be decoded or
-            whose bytes are not an image, or cannot be downloaded.
+            for LLM payloads, is empty, is declared as a TIFF or BMP (or has a TIFF
+            or BMP signature) but cannot be decoded or whose bytes are not an
+            image, or cannot be downloaded.
     """
     blocks, file_info.sent_mime_type = await _build_file_content_blocks(
         file_info,
@@ -228,7 +233,7 @@ async def _build_file_content_blocks(
 
             mime_type = _content_type(file_info, head, content_typing)
             if _is_converted_image(mime_type):
-                # A TIFF or BMP by its declared type or name alone is not opened.
+                # A TIFF or BMP by its declared type alone is not opened.
                 if not has_image_signature(head):
                     raise _invalid_image_error(file_info, mime_type)
                 with _image_conversion_errors(file_info, mime_type):
@@ -287,6 +292,14 @@ def _content_type(file_info: FileInfo, head: bytes, content_typing: bool) -> str
     content_type = content_mime_type(
         file_info.mime_type, file_info.name, head, images=content_typing
     )
+    if (
+        _is_converted_image(content_type)
+        and is_unlabeled(file_info.mime_type)
+        and not has_image_signature(head)
+    ):
+        # Only the name says TIFF or BMP: the bytes decide, as for any file
+        # declared with no useful type, so a text file goes through the text check.
+        content_type = file_info.mime_type
     if content_type != file_info.mime_type:
         logger.info(
             "Attachment '%s' was declared as %r; sending it as %r based on its "

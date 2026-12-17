@@ -1947,6 +1947,87 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         assert info.category == UiPathErrorCategory.USER
         assert f"'{name}' is not a valid BMP image" in info.detail
 
+    @pytest.mark.parametrize("content_typing", [True, False])
+    @pytest.mark.parametrize(
+        ("name", "mime_type"),
+        [
+            ("notes.bmp", "application/octet-stream"),
+            ("notes.bmp", ""),
+            ("scan.tif", ""),
+        ],
+    )
+    async def test_unlabeled_text_named_like_a_bmp_or_tiff_is_sent_as_text(
+        self, name: str, mime_type: str, content_typing: bool, httpx_mock: HTTPXMock
+    ) -> None:
+        content = "Meeting notes\nItem one, café\n".encode()
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=content)
+
+        with patch.object(Image, "open") as image_open:
+            (block,) = await build_file_content_blocks_for(
+                file, content_typing=content_typing
+            )
+
+        image_open.assert_not_called()
+        assert len(httpx_mock.get_requests()) == 1
+        assert block["type"] == "file"
+        assert block["mime_type"] == "text/plain"
+        assert base64.b64decode(block["base64"]) == content
+        assert file.sent_mime_type == "text/plain"
+
+    async def test_unlabeled_text_named_like_a_bmp_is_a_text_document(
+        self, httpx_mock: HTTPXMock
+    ) -> None:
+        file = FileInfo(
+            url=FILE_URL, name="notes.bmp", mime_type="application/octet-stream"
+        )
+        httpx_mock.add_response(url=FILE_URL, content=b"Meeting notes\n")
+
+        (block,) = await build_file_content_blocks_for(file, pdf_only_documents=True)
+
+        assert block == {
+            "type": "document",
+            "source": {
+                "type": "text",
+                "media_type": "text/plain",
+                "data": "Meeting notes\n",
+            },
+            "title": "notes.bmp",
+        }
+
+    @pytest.mark.parametrize("content_typing", [True, False])
+    @pytest.mark.parametrize(
+        ("name", "mime_type", "filename"),
+        [
+            ("notes.bmp", "application/octet-stream", "notes-bmp"),
+            ("notes.bmp", "", "notes-bmp"),
+            ("scan.tif", "", "scan-tif"),
+        ],
+    )
+    async def test_unlabeled_binary_named_like_a_bmp_or_tiff_is_sent_as_a_file(
+        self,
+        name: str,
+        mime_type: str,
+        filename: str,
+        content_typing: bool,
+        httpx_mock: HTTPXMock,
+    ) -> None:
+        content = b"\x00\x01garbage" * 4
+        file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+        httpx_mock.add_response(url=FILE_URL, content=content)
+
+        with patch.object(Image, "open") as image_open:
+            (block,) = await build_file_content_blocks_for(
+                file, content_typing=content_typing
+            )
+
+        image_open.assert_not_called()
+        assert block["type"] == "file"
+        assert block["mime_type"] == "application/octet-stream"
+        assert block["extras"]["filename"] == filename
+        assert base64.b64decode(block["base64"]) == content
+        assert file.sent_mime_type == "application/octet-stream"
+
     @pytest.mark.parametrize(
         ("name", "mime_type"),
         [("photo.bmp", "image/bmp"), ("photo", ""), ("photo.png", "image/png")],
@@ -1998,14 +2079,13 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
     @pytest.mark.parametrize(
         ("name", "mime_type", "kind"),
         [
-            ("notes.bmp", "", "BMP"),
-            ("notes.bmp", "application/octet-stream", "BMP"),
+            ("notes.bmp", "image/bmp", "BMP"),
             ("x.imgx", "image/bmp", "BMP"),
-            ("scan.tif", "", "TIFF"),
+            ("scan.tif", "image/tiff", "TIFF"),
             ("scan.imgx", "image/tiff", "TIFF"),
         ],
     )
-    async def test_an_image_by_name_or_declared_type_alone_is_not_opened(
+    async def test_an_image_by_its_declared_type_alone_is_not_opened(
         self,
         name: str,
         mime_type: str,
