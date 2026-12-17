@@ -2001,6 +2001,7 @@ class TestBuildFileContentBlocksForPdfOnlyModels:
         [
             ("notes.bmp", "application/octet-stream", "notes-bmp"),
             ("notes.bmp", "", "notes-bmp"),
+            ("notes.bmp", " ", "notes-bmp"),
             ("scan.tif", "", "scan-tif"),
         ],
     )

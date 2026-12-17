@@ -299,7 +299,9 @@ def _content_type(file_info: FileInfo, head: bytes, content_typing: bool) -> str
     ):
         # Only the name says TIFF or BMP: the bytes decide, as for any file
         # declared with no useful type, so a text file goes through the text check.
-        content_type = file_info.mime_type
+        # Stripped like every other declared type, so a blank one is sent as
+        # application/octet-stream.
+        content_type = file_info.mime_type.strip()
     if content_type != file_info.mime_type:
         logger.info(
             "Attachment '%s' was declared as %r; sending it as %r based on its "
