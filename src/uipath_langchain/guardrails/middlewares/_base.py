@@ -1149,8 +1149,10 @@ class BuiltInGuardrailMiddlewareMixin:
         state: Mapping[str, Any] | None,
         *,
         beside_node: bool = False,
-    ) -> str | dict[str, Any] | None:
-        """Check a tool call's arguments; the arguments the action changed, if any."""
+    ) -> tuple[str | dict[str, Any], str | dict[str, Any] | None]:
+        """Check a tool call's arguments: the payload checked, and the arguments the
+        action changed, if any.
+        """
         tool_name = tool_call.get("name", "")
         attachments = self._attachments_for(
             scope=GuardrailScope.TOOL,
@@ -1184,7 +1186,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 component=tool_name,
                 attachments=sent,
             )
-        return self._tool_args_after_review(input_data, payload, modified)
+        return payload, self._tool_args_after_review(input_data, payload, modified)
 
     async def _check_tool_output(
         self,
@@ -1273,7 +1275,7 @@ class BuiltInGuardrailMiddlewareMixin:
         state = getattr(request, "state", None)
 
         if self._checks_tool_stage(GuardrailExecutionStage.PRE) and not self._pauses:
-            modified_input = await self._check_tool_input(
+            _, modified_input = await self._check_tool_input(
                 tool_call, self._extract_tool_input_data(request), state
             )
             if modified_input is not None:
@@ -1315,22 +1317,22 @@ class BuiltInGuardrailMiddlewareMixin:
     async def _check_uncleared_call(
         self, request: ToolCallRequest, state: Mapping[str, Any] | None
     ) -> None:
-        """Check a call the nodes after the model didn't clear with these arguments.
+        """Check a call the nodes after the model didn't clear with this payload.
 
-        A hook after them can add or change a call. It can't be reviewed in the
-        tool's task, where a resume would check it again, so a failed check ends
-        the run.
+        A hook after them can add or change a call, and a sibling call can change
+        a file it reads. It can't be reviewed in the tool's task, where a resume
+        would check it again, so a failed check ends the run.
         """
         tool_call = request.tool_call
+        args = self._extract_tool_input_data(request)
         cleared = ((state or {}).get(_OUTPUT_ACTIONS_KEY) or {}).get(
             _cleared_key(self._tool_input_action_name())
         )
-        if _was_cleared(cleared, tool_call):
+        payload = await self._tool_input_payload(tool_call, args)
+        if _was_cleared(cleared, tool_call, payload):
             return
         with _saving_verdicts() as saved:
-            await self._check_tool_input(
-                tool_call, self._extract_tool_input_data(request), state
-            )
+            await self._check_tool_input(tool_call, args, state)
         if not saved:
             return
         tool_name = tool_call.get("name", "")
@@ -1339,7 +1341,8 @@ class BuiltInGuardrailMiddlewareMixin:
             title="Guardrail violation could not be reviewed",
             detail=(
                 f"Guardrail '{self._name}' flagged the arguments of tool "
-                f"'{tool_name}', which were added or changed after its review."
+                f"'{tool_name}', or the file they name, which were added or changed "
+                "after its review."
             ),
             category=UiPathErrorCategory.USER,
         )
@@ -1508,22 +1511,24 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         answer, calls = self._tool_calls_to_check(state)
 
-        async def check(call: Mapping[str, Any]) -> list[dict[str, Any]]:
+        async def check(
+            call: Mapping[str, Any],
+        ) -> tuple[str | dict[str, Any], list[dict[str, Any]]]:
             with _saving_verdicts() as saved:
-                await self._check_tool_input(
+                payload, _ = await self._check_tool_input(
                     call, _tool_input(call), state, beside_node=True
                 )
-            return saved
+            return payload, saved
 
-        verdicts = await asyncio.gather(*(check(call) for _, call in calls))
+        checks = await asyncio.gather(*(check(call) for _, call in calls))
         failed = {
             key: saved[0]
-            for (key, _), saved in zip(calls, verdicts, strict=True)
+            for (key, _), (_, saved) in zip(calls, checks, strict=True)
             if saved
         }
         cleared = {
-            key: _cleared_call(call)
-            for (key, call), saved in zip(calls, verdicts, strict=True)
+            key: _cleared_call(call, payload)
+            for (key, call), (payload, saved) in zip(calls, checks, strict=True)
             if not saved
         }
         update = _pending(
@@ -1562,10 +1567,10 @@ class BuiltInGuardrailMiddlewareMixin:
             if verdict is None:
                 continue
             with _acting_on(verdict):
-                modified = await self._check_tool_input(
+                payload, modified = await self._check_tool_input(
                     call, _tool_input(call), state, beside_node=True
                 )
-            cleared[key] = _cleared_call(call)
+            cleared[key] = _cleared_call(call, payload)
             if isinstance(modified, dict) and modified != call.get("args"):
                 reviewed_args[key] = modified
                 cleared[key] = _cleared_call({**call, "args": modified})

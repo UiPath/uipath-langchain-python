@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import BaseModel
 from uipath.core.guardrails import DeterministicGuardrail
@@ -28,6 +29,9 @@ from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
 )
 from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
     CreateFileTool,
+)
+from uipath_langchain.agent.tools.internal_tools.workspace_path import (
+    checking_workspace_reads,
 )
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
@@ -104,6 +108,12 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             tool_args=tool_args,
             tool_result=tool_result,
         )
+
+    async def _run_tool_guardrail(
+        self, request: ToolCallRequest, handler: Any
+    ) -> ToolMessage | Command[Any]:
+        with checking_workspace_reads():
+            return await super()._run_tool_guardrail(request, handler)
 
     async def _tool_input_payload(
         self, tool_call: Mapping[str, Any], args: str | dict[str, Any]

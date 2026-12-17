@@ -1,5 +1,7 @@
 """Per-call keys and reviewed arguments for the tool calls a guardrail checks."""
 
+import hashlib
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -28,18 +30,28 @@ def _cleared_key(action_name: str) -> str:
     return f"cleared:{action_name}"
 
 
-def _cleared_call(call: Mapping[str, Any]) -> dict[str, Any]:
-    return {"name": call.get("name", ""), "args": call.get("args")}
+def _cleared_call(call: Mapping[str, Any], payload: Any = None) -> dict[str, Any]:
+    """A cleared call: its name, arguments, and a digest of the payload its check
+    read when that wasn't the arguments (the text of a file they name).
+    """
+    cleared = {"name": call.get("name", ""), "args": call.get("args")}
+    if payload is not None and payload != _tool_input(call):
+        cleared["checked"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode()
+        ).hexdigest()
+    return cleared
 
 
-def _was_cleared(record: Mapping[str, Any] | None, call: Mapping[str, Any]) -> bool:
-    """Whether ``call`` is one ``record`` cleared, with these arguments.
+def _was_cleared(
+    record: Mapping[str, Any] | None, call: Mapping[str, Any], payload: Any = None
+) -> bool:
+    """Whether ``call`` is one ``record`` cleared, with these arguments and payload.
 
     A call without an id matches a cleared call without one that has the same name
     and arguments.
     """
     cleared = (record or {}).get("calls") or {}
-    expected = _cleared_call(call)
+    expected = _cleared_call(call, payload)
     call_id = call.get("id")
     if call_id is not None:
         return cleared.get(str(call_id)) == expected

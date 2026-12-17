@@ -3,11 +3,13 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from deepagents.backends import FilesystemBackend
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -25,6 +27,7 @@ from uipath_langchain.agent.advanced import (
 )
 from uipath_langchain.agent.advanced.guardrails._create_file import (
     MAX_CHECKED_FILE_BYTES,
+    create_file_args_after_review,
 )
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
@@ -62,8 +65,16 @@ class _Model(GenericFakeChatModel):
         return super()._generate(messages, *args, **kwargs)
 
 
+@pytest.fixture
+def before_evaluate() -> list[Callable[[], object]]:
+    """Steps the fake guardrail service runs, one per evaluation, before it answers."""
+    return []
+
+
 @pytest.fixture(autouse=True)
-def evaluated(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+def evaluated(
+    monkeypatch: pytest.MonkeyPatch, before_evaluate: list[Callable[[], object]]
+) -> list[Any]:
     """Fake guardrail service; records every payload it evaluates."""
     seen: list[Any] = []
 
@@ -74,6 +85,8 @@ def evaluated(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         *,
         enforcement: Any = None,
     ) -> GuardrailValidationResult:
+        if before_evaluate:
+            before_evaluate.pop(0)()
         seen.append(input_data)
         failed = _FLAG in str(input_data)
         return GuardrailValidationResult(
@@ -98,6 +111,8 @@ def created(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         async def create_attachment_async(self, **kwargs: Any) -> str:
             source = kwargs.get("source_path")
             saved = Path(source).read_text() if source else kwargs.get("content")
+            if isinstance(saved, bytes):
+                saved = saved.decode()
             calls.append({**kwargs, "saved": saved})
             return str(uuid4())
 
@@ -194,9 +209,10 @@ class _Run:
         root: Path,
         guardrails: list[AgentGuardrail],
         script: list[AIMessage],
+        backend: Any = None,
     ) -> None:
         self.tool: CreateFileTool = create_file_tool(
-            create_file_resource(name=_TOOL), FakeBackend(root)
+            create_file_resource(name=_TOOL), backend or FakeBackend(root)
         )
         converted = build_advanced_agent_guardrails(guardrails, [self.tool])
         self.model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 5]))
@@ -206,6 +222,7 @@ class _Run:
             tools=[self.tool],
             middleware=converted.main,
             subagent_middleware=converted.subagents,
+            backend=backend,
         )
         self.graph.checkpointer = InMemorySaver()
         self.config: Any = {"configurable": {"thread_id": str(uuid4())}}
@@ -491,3 +508,127 @@ def test_a_subagent_reads_the_note_on_its_own_call(
     assert not (parent.get("uipath_guardrail_output_actions") or {}).get(
         "edited_tool_calls"
     )
+
+
+def _tool_result(result: dict[str, Any], call_id: str = "c1") -> ToolMessage:
+    return next(
+        m
+        for m in result["messages"]
+        if isinstance(m, ToolMessage) and m.tool_call_id == call_id
+    )
+
+
+@pytest.mark.parametrize("cleared", [None, ""])
+def test_a_kept_text_with_the_path_cleared_is_saved_as_content(
+    tmp_path: Path, created: list[dict[str, Any]], cleared: str | None
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+
+    final = run.resume(_reviewed({**_ORIGINAL, "content": _TABLE, "filePath": cleared}))
+
+    assert _ran_with(final) == [{**_ORIGINAL, "content": _TABLE, "filePath": None}]
+    assert [call["saved"] for call in created] == [_TABLE]
+
+
+def test_the_review_mapping_keeps_a_text_whose_path_was_cleared() -> None:
+    shown = {**_ORIGINAL, "content": _TABLE}
+
+    assert create_file_args_after_review(
+        _ORIGINAL, shown, {**shown, "filePath": None}
+    ) == {**shown, "filePath": None}
+
+
+def test_create_file_saves_the_text_its_check_read(
+    tmp_path: Path,
+    created: list[dict[str, Any]],
+    before_evaluate: list[Callable[[], object]],
+) -> None:
+    (tmp_path / "totals.md").write_text(_TABLE)
+    before_evaluate.append(lambda: (tmp_path / "totals.md").write_text(_FLAG))
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
+
+    run.start()
+
+    assert [call["saved"] for call in created] == [_TABLE]
+
+
+def test_a_file_missing_at_the_check_is_not_saved_once_written(
+    tmp_path: Path,
+    created: list[dict[str, Any]],
+    before_evaluate: list[Callable[[], object]],
+) -> None:
+    before_evaluate.append(lambda: (tmp_path / "totals.md").write_text(_FLAG))
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
+
+    result = run.start()
+
+    assert created == []
+    assert "does not exist in your workspace" in str(_tool_result(result).content)
+
+
+def test_a_file_written_after_the_review_check_is_checked_again(
+    tmp_path: Path,
+    evaluated: list[Any],
+    created: list[dict[str, Any]],
+    before_evaluate: list[Callable[[], object]],
+) -> None:
+    before_evaluate.append(lambda: (tmp_path / "totals.md").write_text(_FLAG))
+    run = _Run(tmp_path, [_guardrail(_ESCALATE)], [_save(filePath="/totals.md")])
+
+    with pytest.raises(AgentRuntimeError, match="or the file they name"):
+        run.start()
+
+    assert _inputs(evaluated)[-1]["content"] == _FLAG
+    assert created == []
+
+
+@pytest.mark.parametrize(
+    ("written", "ends"),
+    [("| East | 1,500 |\n| West | 2 |\n", True), ("| East | 2 |\n", False)],
+    ids=["still-flagged", "now-clean"],
+)
+def test_a_file_changed_after_its_approval_is_checked_again(
+    tmp_path: Path, created: list[dict[str, Any]], written: str, ends: bool
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+    (tmp_path / "totals.md").write_text(written)
+
+    if ends:
+        with pytest.raises(AgentRuntimeError, match="or the file they name"):
+            run.resume(_APPROVE)
+        assert created == []
+    else:
+        run.resume(_APPROVE)
+        assert [call["saved"] for call in created] == [written]
+
+
+@pytest.mark.parametrize("action", [_ESCALATE, _BLOCK], ids=["escalate", "block"])
+def test_a_file_written_beside_create_file_is_never_saved_unchecked(
+    tmp_path: Path, created: list[dict[str, Any]], action: dict[str, Any]
+) -> None:
+    backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
+    answer = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "write_file",
+                "args": {"file_path": "/totals.md", "content": _TABLE},
+                "id": "w1",
+            },
+            *_save(filePath="/totals.md").tool_calls,
+        ],
+    )
+    run = _Run(tmp_path, [_guardrail(action, custom_rule="1,500")], [answer], backend)
+
+    try:
+        result = run.start()
+    except AgentRuntimeError:
+        result = None
+
+    assert (tmp_path / "totals.md").read_text() == _TABLE
+    assert created == []
+    if result is not None:
+        assert "__interrupt__" not in result
+        assert "does not exist in your workspace" in str(_tool_result(result).content)
