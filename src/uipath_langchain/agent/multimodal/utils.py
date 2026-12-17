@@ -577,39 +577,6 @@ async def buffer_stream(chunks: AsyncIterator[bytes]) -> io.BytesIO:
     return buf
 
 
-async def stream_tiff_to_content_blocks(
-    url: str, *, headers: Mapping[str, str] | None = None, max_size: int = 0
-) -> list[DataContentBlock]:
-    """Download a TIFF or BMP via streaming and convert each page to a content block.
-
-    Streams the HTTP response directly into a buffer for PIL, enforcing
-    size limits as chunks arrive. Each TIFF page or BMP image is converted to PNG,
-    base64-encoded, and wrapped in a DataContentBlock immediately so
-    the raw PNG bytes can be freed.
-
-    Args:
-        url: The URL to download from.
-        headers: Headers to send with the request.
-        max_size: Maximum allowed file size in bytes. 0 means unlimited.
-
-    Returns:
-        A list of DataContentBlock instances, one per page. An empty
-        file has no pages.
-
-    Raises:
-        FileTooLargeError: If the file exceeds max_size.
-        httpx.HTTPStatusError: If the HTTP request fails.
-    """
-    async with download_with_head(url, headers=headers, max_size=max_size) as (
-        head,
-        chunks,
-    ):
-        if not head:
-            return []
-        buf = await buffer_stream(chunks)
-    return tiff_to_content_blocks(buf)
-
-
 def tiff_to_content_blocks(buf: io.BytesIO) -> list[DataContentBlock]:
     """Convert each page of the TIFF or BMP in ``buf`` to a PNG image block."""
     from langchain_core.messages.content import create_image_block
