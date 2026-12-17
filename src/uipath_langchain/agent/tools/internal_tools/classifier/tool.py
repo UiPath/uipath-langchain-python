@@ -56,13 +56,12 @@ from uipath_langchain.agent.multimodal import (
 )
 from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES
 from uipath_langchain.agent.multimodal.utils import (
-    FileTooLargeError,
     base64_head,
     canonical_image_type,
     content_mime_type,
+    has_image_signature,
     is_bmp,
     is_unlabeled,
-    stream_tiff_to_content_blocks,
     tiff_to_content_blocks,
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
@@ -519,6 +518,7 @@ async def _read_images(
 ) -> list[str]:
     """The images argument (job attachments) as data URLs.
 
+    Each file is typed from its downloaded bytes (:func:`content_mime_type`).
     A TIFF becomes one PNG per page, as for the other file tools.
     """
     if not value:
@@ -526,26 +526,12 @@ async def _read_images(
     images: list[str] = []
     for file in await resolve_attachments_to_file_infos(list(value)):
         mime_type = normalize_mime_type(file.mime_type, file.name)
-        if is_tiff(mime_type):
-            try:
-                pages = await stream_tiff_to_content_blocks(
-                    file.url, headers=file.headers, max_size=MAX_FILE_SIZE_BYTES
-                )
-            except FileTooLargeError as exc:
-                raise _input_error(
-                    config.llm_writes_images,
-                    "Image too large",
-                    f"File '{file.name}': {exc}",
-                ) from exc
-            except HTTPError:
-                raise
-            except Exception as exc:
-                raise _invalid_tiff_error(config, file.name) from exc
-            if not pages:
-                raise _empty_image_error(config, file.name)
-            images.extend(_page_data_urls(pages))
-            continue
-        if not (is_image(mime_type) or is_unlabeled(mime_type) or is_bmp(mime_type)):
+        if not (
+            is_image(mime_type)
+            or is_tiff(mime_type)
+            or is_bmp(mime_type)
+            or is_unlabeled(mime_type)
+        ):
             raise _unsupported_image_error(provider, config, file.name, mime_type)
         try:
             data = await download_file_base64(
@@ -559,8 +545,12 @@ async def _read_images(
             ) from exc
         if not data:
             raise _empty_image_error(config, file.name)
-        mime_type = content_mime_type(file.mime_type, file.name, base64_head(data))
+        head = base64_head(data)
+        mime_type = content_mime_type(file.mime_type, file.name, head)
         if is_tiff(mime_type):
+            # A TIFF by its declared type or name alone is not opened.
+            if not has_image_signature(head):
+                raise _invalid_tiff_error(config, file.name)
             try:
                 pages = tiff_to_content_blocks(io.BytesIO(base64.b64decode(data)))
             except Exception as exc:

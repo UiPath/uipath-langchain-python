@@ -549,26 +549,19 @@ async def test_a_jpeg_labeled_image_jpg_reaches_decisions_as_image_jpeg(
 
 
 async def test_each_tiff_page_reaches_decisions_as_a_png(
-    decisions_client: Any,
+    decisions_client: Any, httpx_mock: HTTPXMock
 ) -> None:
+    from PIL import Image
+
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(
         url="https://blob/scan.tiff", name="scan.tiff", mime_type="image/tiff"
     )
-    pages = [
-        {"type": "image", "base64": "UDE=", "mime_type": "image/png"},
-        {"type": "image", "base64": "UDI=", "mime_type": "image/png"},
-    ]
+    httpx_mock.add_response(url=file.url, content=_two_page_tiff())
 
-    with (
-        patch(
-            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
-            AsyncMock(return_value=[file]),
-        ),
-        patch(
-            f"{PACKAGE}.tool.stream_tiff_to_content_blocks",
-            AsyncMock(return_value=pages),
-        ) as convert,
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
     ):
         await tool.ainvoke(
             _args(
@@ -577,18 +570,21 @@ async def test_each_tiff_page_reaches_decisions_as_a_png(
             )
         )
 
-    assert convert.await_args is not None
-    assert convert.await_args.args == ("https://blob/scan.tiff",)
+    assert len(httpx_mock.get_requests()) == 1
     sent_input, _ = decisions_client.acreate.await_args.args
-    assert sent_input == [
-        {
-            "role": "user",
-            "content": [
-                {"type": "input_image", "image_url": "data:image/png;base64,UDE="},
-                {"type": "input_image", "image_url": "data:image/png;base64,UDI="},
-            ],
-        }
+    [message] = sent_input
+    assert message["role"] == "user"
+    prefix = "data:image/png;base64,"
+    urls = [part["image_url"] for part in message["content"]]
+    assert len(urls) == 2
+    assert all(url.startswith(prefix) for url in urls)
+    colors = [
+        Image.open(io.BytesIO(base64.b64decode(url[len(prefix) :])))
+        .convert("RGB")
+        .getpixel((0, 0))
+        for url in urls
     ]
+    assert colors == [(0, 0, 0), (255, 0, 0)]
 
 
 def _one_page_tiff() -> bytes:
@@ -596,6 +592,23 @@ def _one_page_tiff() -> bytes:
 
     buf = io.BytesIO()
     Image.new("RGB", (2, 2)).save(buf, format="TIFF")
+    return buf.getvalue()
+
+
+def _two_page_tiff() -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    frames = [Image.new("RGB", (2, 2)), Image.new("RGB", (2, 2), "red")]
+    frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
+    return buf.getvalue()
+
+
+def _bmp() -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, format="BMP")
     return buf.getvalue()
 
 
@@ -632,21 +645,18 @@ async def test_sends_the_attachment_headers(
     assert len(sent_input[0]["content"]) == 1
 
 
-async def test_an_empty_tiff_is_a_tool_error(decisions_client: Any) -> None:
+async def test_an_empty_tiff_is_a_tool_error(
+    decisions_client: Any, httpx_mock: HTTPXMock
+) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(
         url="https://blob/scan.tiff", name="scan.tiff", mime_type="image/tiff"
     )
+    httpx_mock.add_response(url=file.url, content=b"")
 
-    with (
-        patch(
-            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
-            AsyncMock(return_value=[file]),
-        ),
-        patch(
-            f"{PACKAGE}.tool.stream_tiff_to_content_blocks",
-            AsyncMock(return_value=[]),
-        ),
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
     ):
         message = await _tool_message(
             tool,
@@ -792,28 +802,85 @@ async def test_an_unlabeled_tiff_reaches_decisions_as_png_pages(
 
 
 @pytest.mark.parametrize("mime_type", ["", "application/octet-stream"])
-async def test_an_untyped_pdf_named_like_a_tiff_is_streamed_as_a_tiff(
+async def test_an_untyped_pdf_named_like_a_tiff_is_not_an_image(
     decisions_client: Any, mime_type: str, httpx_mock: HTTPXMock
 ) -> None:
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(url="https://blob/s.tif", name="scan.tif", mime_type=mime_type)
     httpx_mock.add_response(url=file.url, content=b"%PDF-1.7\n%binary")
-    download = AsyncMock()
 
     with (
         patch(
             f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
             AsyncMock(return_value=[file]),
         ),
-        patch(f"{PACKAGE}.tool.download_file_base64", download),
+        patch("PIL.Image.open") as image_open,
     ):
         message = await _tool_message(
             tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": "scan.tif"}]}
         )
 
-    download.assert_not_awaited()
+    image_open.assert_not_called()
+    assert len(httpx_mock.get_requests()) == 1
     assert message.status == "error"
-    assert "'scan.tif' is not a valid TIFF image" in message.content
+    assert "'scan.tif' (application/pdf) is not an image" in message.content
+    decisions_client.acreate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type"),
+    [
+        ("photo.tif", "image/tiff"),
+        ("photo.imgx", "image/tiff"),
+        ("photo.tif", ""),
+        ("photo.tif", "application/octet-stream"),
+    ],
+)
+async def test_a_bmp_named_or_declared_as_a_tiff_is_a_tool_error(
+    decisions_client: Any, name: str, mime_type: str, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+    httpx_mock.add_response(url=FILE_URL, content=_bmp())
+
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
+    ):
+        message = await _tool_message(
+            tool, {"input": "", "images": [{**ATTACHMENT, "FullName": name}]}
+        )
+
+    assert len(httpx_mock.get_requests()) == 1
+    assert message.status == "error"
+    assert f"'{name}' (image/bmp) is not an image" in message.content
+    decisions_client.acreate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type"), [("scan.tif", "image/tiff"), ("scan.tif", "")]
+)
+async def test_a_tiff_by_its_type_or_name_alone_is_not_opened(
+    decisions_client: Any, name: str, mime_type: str, httpx_mock: HTTPXMock
+) -> None:
+    tool = create_internal_tool(_resource(), AsyncMock())
+    file = FileInfo(url=FILE_URL, name=name, mime_type=mime_type)
+    httpx_mock.add_response(url=FILE_URL, content=b"not a tiff at all......")
+
+    with (
+        patch(
+            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+            AsyncMock(return_value=[file]),
+        ),
+        patch("PIL.Image.open") as image_open,
+    ):
+        message = await _tool_message(
+            tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": name}]}
+        )
+
+    image_open.assert_not_called()
+    assert message.status == "error"
+    assert f"'{name}' is not a valid TIFF image" in message.content
     decisions_client.acreate.assert_not_awaited()
 
 
@@ -829,14 +896,10 @@ async def test_an_untyped_tiff_named_like_one_is_streamed_as_png_pages(
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(url="https://blob/s.tif", name="scan.tif", mime_type=mime_type)
     httpx_mock.add_response(url=file.url, content=buf.getvalue())
-    download = AsyncMock()
 
-    with (
-        patch(
-            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
-            AsyncMock(return_value=[file]),
-        ),
-        patch(f"{PACKAGE}.tool.download_file_base64", download),
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
     ):
         await tool.ainvoke(
             _args(
@@ -844,7 +907,7 @@ async def test_an_untyped_tiff_named_like_one_is_streamed_as_png_pages(
             )
         )
 
-    download.assert_not_awaited()
+    assert len(httpx_mock.get_requests()) == 1
     sent_input, _ = decisions_client.acreate.await_args.args
     urls = [part["image_url"] for part in sent_input[0]["content"]]
     assert len(urls) == 2
@@ -852,22 +915,15 @@ async def test_an_untyped_tiff_named_like_one_is_streamed_as_png_pages(
 
 
 async def test_a_labeled_tiff_that_does_not_decode_is_a_tool_error(
-    decisions_client: Any,
+    decisions_client: Any, httpx_mock: HTTPXMock
 ) -> None:
-    from PIL import UnidentifiedImageError
-
     tool = create_internal_tool(_resource(), AsyncMock())
     file = FileInfo(url="https://blob/s.tif", name="scan.tif", mime_type="image/tiff")
+    httpx_mock.add_response(url=file.url, content=b"II*\x00garbage-after-the-magic")
 
-    with (
-        patch(
-            f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
-            AsyncMock(return_value=[file]),
-        ),
-        patch(
-            f"{PACKAGE}.tool.stream_tiff_to_content_blocks",
-            AsyncMock(side_effect=UnidentifiedImageError("cannot identify")),
-        ),
+    with patch(
+        f"{PACKAGE}.tool.resolve_attachments_to_file_infos",
+        AsyncMock(return_value=[file]),
     ):
         message = await _tool_message(
             tool, {"input": "text", "images": [{**ATTACHMENT, "FullName": "scan.tif"}]}
