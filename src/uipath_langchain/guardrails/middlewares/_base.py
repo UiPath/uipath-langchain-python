@@ -136,11 +136,18 @@ from ._nodes import (
     _BeforeAgentNode,
     _BeforeModelNode,
     _ModelGuardrailHook,
+    _ToolInputActionNode,
     _ToolOutputActionNode,
     _ToolOutputNode,
     _WithInputCheck,
     _WithInputCheckAndOutputAction,
     _WithOutputAction,
+)
+from ._review_notes import (
+    EDITED_CALLS_KEY,
+    edit_record,
+    edited_fields,
+    with_review_notes,
 )
 from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
@@ -1459,8 +1466,10 @@ class BuiltInGuardrailMiddlewareMixin:
             register_guardrail_node(f"{check_name}.after_model", tool, pre)
             # after_model hooks run in reverse list order: the check, then the action.
             first.append(
-                _AfterModelNode(
-                    action_name, partial(self._act_on_tool_input, action_name)
+                _ToolInputActionNode(
+                    action_name,
+                    partial(self._act_on_tool_input, action_name),
+                    with_review_notes,
                 )
             )
             first.append(
@@ -1544,8 +1553,10 @@ class BuiltInGuardrailMiddlewareMixin:
             return done
         reviewed_args: dict[str, dict[str, Any]] = {}
         cleared_key = _cleared_key(action_name)
-        record = (state.get(_OUTPUT_ACTIONS_KEY) or {}).get(cleared_key) or {}
+        actions = state.get(_OUTPUT_ACTIONS_KEY) or {}
+        record = actions.get(cleared_key) or {}
         cleared = dict(record.get("calls") or {})
+        edited = dict(actions.get(EDITED_CALLS_KEY) or {})
         for key, call in calls:
             verdict = pending["calls"].get(key)
             if verdict is None:
@@ -1558,6 +1569,13 @@ class BuiltInGuardrailMiddlewareMixin:
             if isinstance(modified, dict) and modified != call.get("args"):
                 reviewed_args[key] = modified
                 cleared[key] = _cleared_call({**call, "args": modified})
+                # A call without an id can't be matched to its result.
+                if not key.startswith("#"):
+                    edited[key] = edit_record(
+                        call.get("name", ""),
+                        edited_fields(call.get("args"), modified),
+                        edited.get(key),
+                    )
             elif modified is not None and not isinstance(modified, dict):
                 raise AgentRuntimeError(
                     code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
@@ -1571,6 +1589,8 @@ class BuiltInGuardrailMiddlewareMixin:
         done[_OUTPUT_ACTIONS_KEY][cleared_key] = {"calls": cleared}
         if not reviewed_args:
             return done
+        if edited:
+            done[_OUTPUT_ACTIONS_KEY][EDITED_CALLS_KEY] = edited
         return {"messages": [_with_tool_args(answer, reviewed_args)], **done}
 
     async def _act_on_tool_output(

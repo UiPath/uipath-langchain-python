@@ -145,6 +145,23 @@ class _AfterModelNode(_GuardrailNode):
         return await self._run(state)
 
 
+class _ToolInputActionNode(_AfterModelNode):
+    """Acts on the tool calls after the model; notes reviewed edits to the model."""
+
+    def __init__(
+        self,
+        name: str,
+        run: NodeHook,
+        model_request: Callable[[ModelRequest], ModelRequest],
+    ) -> None:
+        super().__init__(name, run)
+        self._model_request = model_request
+
+    async def awrap_model_call(self, request: ModelRequest, handler: Any) -> Any:
+        """Call the model with the request the action's record shapes."""
+        return await handler(self._model_request(request))
+
+
 class _ToolOutputNode(_GuardrailNode):
     """A tool result step before the next model call, and one when the run ends.
 
