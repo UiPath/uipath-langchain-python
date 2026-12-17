@@ -109,6 +109,8 @@ def created(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
     class FakeJobs:
         async def create_attachment_async(self, **kwargs: Any) -> str:
+            if not (kwargs.get("content") or kwargs.get("source_path")):
+                raise ValueError("Content or source_path is required")
             source = kwargs.get("source_path")
             saved = Path(source).read_text() if source else kwargs.get("content")
             if isinstance(saved, bytes):
@@ -132,13 +134,14 @@ def _guardrail(
     custom_rule: str | None = None,
     detection_scope: str | None = None,
     name: str = "check",
+    match_names: tuple[str, ...] = (_TOOL,),
 ) -> AgentGuardrail:
     body: dict[str, Any] = {
         "id": f"id-{name}",
         "name": name,
         "description": name,
         "enabledForEvals": True,
-        "selector": {"scopes": ["Tool"], "matchNames": [_TOOL]},
+        "selector": {"scopes": ["Tool"], "matchNames": list(match_names)},
         "action": action,
     }
     if custom_rule is not None:
@@ -188,12 +191,12 @@ def _reviewed(args: dict[str, Any]) -> dict[str, Any]:
     return {"action": "Approve", "data": {"ReviewedInputs": json.dumps(args)}}
 
 
-def _save(call_id: str = "c1", **args: Any) -> AIMessage:
+def _save(call_id: str = "c1", tool: str = _TOOL, **args: Any) -> AIMessage:
     return AIMessage(
         content="",
         tool_calls=[
             {
-                "name": _TOOL,
+                "name": tool,
                 "args": {"fileName": "totals.md", "content": None, **args},
                 "id": call_id,
             }
@@ -210,16 +213,20 @@ class _Run:
         guardrails: list[AgentGuardrail],
         script: list[AIMessage],
         backend: Any = None,
+        tool_names: tuple[str, ...] = (_TOOL,),
     ) -> None:
-        self.tool: CreateFileTool = create_file_tool(
-            create_file_resource(name=_TOOL), backend or FakeBackend(root)
-        )
-        converted = build_advanced_agent_guardrails(guardrails, [self.tool])
+        tools: list[CreateFileTool] = [
+            create_file_tool(
+                create_file_resource(name=name), backend or FakeBackend(root)
+            )
+            for name in tool_names
+        ]
+        converted = build_advanced_agent_guardrails(guardrails, tools)
         self.model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 5]))
         self.model.calls = []
         self.graph = create_advanced_agent(
             model=self.model,
-            tools=[self.tool],
+            tools=tools,
             middleware=converted.main,
             subagent_middleware=converted.subagents,
             backend=backend,
@@ -632,3 +639,113 @@ def test_a_file_written_beside_create_file_is_never_saved_unchecked(
     if result is not None:
         assert "__interrupt__" not in result
         assert "does not exist in your workspace" in str(_tool_result(result).content)
+
+
+def test_a_retargeted_link_saves_the_text_its_check_read(
+    tmp_path: Path,
+    created: list[dict[str, Any]],
+    before_evaluate: list[Callable[[], object]],
+) -> None:
+    (tmp_path / "a.md").write_text(_TABLE)
+    link = tmp_path / "link.md"
+    link.symlink_to(tmp_path / "a.md")
+
+    def retarget() -> None:
+        link.unlink()
+        link.write_text(_FLAG)
+
+    before_evaluate.append(retarget)
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/link.md")])
+
+    run.start()
+
+    assert [call["saved"] for call in created] == [_TABLE]
+
+
+def test_a_second_create_file_tool_reads_its_own_file(
+    tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
+) -> None:
+    second = "Create_File_1"
+    (tmp_path / "totals.md").write_text(f"{_TABLE}mail {_FLAG}\n")
+    run = _Run(
+        tmp_path,
+        [_guardrail(_BLOCK, match_names=(_TOOL, second))],
+        [_save(tool=second, filePath="/totals.md")],
+        tool_names=(_TOOL, second),
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        run.start()
+
+    assert _inputs(evaluated)[0]["content"] == f"{_TABLE}mail {_FLAG}\n"
+    assert created == []
+
+
+def test_an_approved_rename_saves_the_reviewed_file(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _escalated_run(tmp_path)
+    run.start()
+
+    final = run.resume(
+        _reviewed({**_ORIGINAL, "content": _TABLE, "fileName": "renamed.md"})
+    )
+
+    assert final["messages"][-1].content == "done"
+    assert [(call["name"], call["saved"]) for call in created] == [
+        ("renamed.md", _TABLE)
+    ]
+
+
+def test_an_empty_workspace_file_is_saved_empty(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "empty.md").write_bytes(b"")
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/empty.md")])
+
+    run.start()
+
+    assert [call["saved"] for call in created] == [""]
+
+
+def test_each_create_file_in_one_subagent_task_reads_the_file_afresh(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
+    edited = _TABLE.replace("1,500", "2")
+
+    def call(name: str, call_id: str, **args: Any) -> AIMessage:
+        return AIMessage(
+            content="", tool_calls=[{"name": name, "args": args, "id": call_id}]
+        )
+
+    script = [
+        call("task", "t1", description="save", subagent_type="general-purpose"),
+        _save("s0", filePath="/totals.md"),
+        call("write_file", "w1", file_path="/totals.md", content=_TABLE),
+        _save("s1", filePath="/totals.md"),
+        call(
+            "edit_file",
+            "e1",
+            file_path="/totals.md",
+            old_string="1,500",
+            new_string="2",
+        ),
+        _save("s2", filePath="/totals.md"),
+    ]
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], script, backend)
+
+    run.start()
+
+    assert [call["saved"] for call in created] == [_TABLE, edited]
+
+
+def test_a_review_that_changes_only_line_breaks_is_an_edit() -> None:
+    args = {"fileName": "t.md", "content": None, "filePath": "/t.md"}
+    shown = {**args, "content": "a\nb\n"}
+    reviewed = {**args, "content": "a\n\nb\n"}
+
+    assert create_file_args_after_review(args, shown, reviewed) == {
+        **reviewed,
+        "filePath": None,
+    }

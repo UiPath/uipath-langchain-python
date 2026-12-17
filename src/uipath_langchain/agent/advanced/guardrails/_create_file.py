@@ -30,16 +30,15 @@ MAX_CHECKED_FILE_BYTES = 256 * 1024
 Args = str | dict[str, Any]
 
 
-def workspace_create_file(tools: Sequence[BaseTool]) -> CreateFileTool | None:
-    """The agent's Create File tool, if it reads ``filePath`` from a workspace."""
-    return next(
-        (
-            tool
-            for tool in tools
-            if isinstance(tool, CreateFileTool) and tool.workspace is not None
-        ),
-        None,
-    )
+def workspace_create_files(tools: Sequence[BaseTool]) -> dict[str, CreateFileTool]:
+    """The agent's Create File tools that read ``filePath`` from a workspace, by
+    name.
+    """
+    return {
+        tool.name: tool
+        for tool in tools
+        if isinstance(tool, CreateFileTool) and tool.workspace is not None
+    }
 
 
 def _reads_text(guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail) -> bool:
@@ -78,7 +77,7 @@ async def _workspace_text(
     except ToolException:
         _skipped("the file path is outside the workspace", guardrail_name, tool_name)
         return None
-    seen, data = checked_read(path)
+    seen, data = checked_read(file_path)
     if not seen:
         try:
             data = await asyncio.to_thread(_read, path)
@@ -86,7 +85,7 @@ async def _workspace_text(
             _skipped("the workspace file could not be read", guardrail_name, tool_name)
             return None
         if data is None or len(data) <= MAX_CHECKED_FILE_BYTES:
-            record_checked_read(path, data)
+            record_checked_read(file_path, data)
     if data is None:
         _skipped("the file is not in the workspace", guardrail_name, tool_name)
         return None
@@ -108,7 +107,7 @@ async def _workspace_text(
 
 
 async def create_file_payload(
-    tool: CreateFileTool | None,
+    tools: Mapping[str, CreateFileTool],
     guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
     guardrail_name: str,
     tool_call: Mapping[str, Any],
@@ -118,11 +117,11 @@ async def create_file_payload(
 
     Any other call, or a file that can't be read as text, is checked as it is.
     """
+    tool = tools.get(sanitize_tool_name(tool_call.get("name", "")))
     if (
         tool is None
         or tool.workspace is None
         or not isinstance(args, dict)
-        or sanitize_tool_name(tool_call.get("name", "")) != tool.name
         or args.get("content")
         or not isinstance(args.get("filePath"), str)
         or not args["filePath"]
@@ -138,7 +137,7 @@ async def create_file_payload(
 def _same_text(reviewed: Any, shown: Any) -> bool:
     # The escalation app drops line breaks from an edited field.
     if isinstance(reviewed, str) and isinstance(shown, str):
-        return _without_line_breaks(reviewed) == _without_line_breaks(shown)
+        return reviewed == shown or reviewed == _without_line_breaks(shown)
     return bool(reviewed == shown)
 
 
@@ -170,3 +169,24 @@ def create_file_args_after_review(
     if others == {key: value for key, value in payload.items() if key != "content"}:
         return None
     return {**modified, "content": None}
+
+
+def create_file_reviewed_payload(
+    tools: Mapping[str, CreateFileTool],
+    tool_call: Mapping[str, Any],
+    payload: Args,
+    modified: Args,
+) -> Args | None:
+    """The payload a reviewed Create File call that reads its file again checks as:
+    the text the reviewer approved, so a renamed save still matches it.
+    """
+    if (
+        sanitize_tool_name(tool_call.get("name", "")) not in tools
+        or not isinstance(modified, dict)
+        or not isinstance(payload, dict)
+        or payload == tool_call.get("args")
+        or modified.get("content") is not None
+        or not modified.get("filePath")
+    ):
+        return None
+    return {**modified, "content": payload.get("content")}

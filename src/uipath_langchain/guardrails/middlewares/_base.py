@@ -1132,6 +1132,17 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         return modified
 
+    def _reviewed_payload(
+        self,
+        tool_call: Mapping[str, Any],
+        payload: str | dict[str, Any],
+        modified: str | dict[str, Any],
+    ) -> str | dict[str, Any] | None:
+        """What a call run with the reviewed ``modified`` arguments must still check
+        as; None when that is its arguments.
+        """
+        return None
+
     async def _checked_tool_payload(
         self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
     ) -> str | dict[str, Any]:
@@ -1573,7 +1584,10 @@ class BuiltInGuardrailMiddlewareMixin:
             cleared[key] = _cleared_call(call, payload)
             if isinstance(modified, dict) and modified != call.get("args"):
                 reviewed_args[key] = modified
-                cleared[key] = _cleared_call({**call, "args": modified})
+                cleared[key] = _cleared_call(
+                    {**call, "args": modified},
+                    self._reviewed_payload(call, payload, modified),
+                )
                 # A call without an id can't be matched to its result.
                 if not key.startswith("#"):
                     edited[key] = edit_record(

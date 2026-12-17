@@ -16,6 +16,9 @@ The model sees the input schema saved with the resource. Agent Builder saves all
 three arguments and marks ``filePath`` read-only for standard agents.
 """
 
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
 
@@ -51,6 +54,15 @@ class _WorkspaceBackend(Protocol):
     """
 
     cwd: Path
+
+
+@contextmanager
+def _empty_file() -> Iterator[Path]:
+    """An empty file to upload: the SDK refuses empty ``content``."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "empty"
+        path.touch()
+        yield path
 
 
 def create_file_tool_output_schema() -> dict[str, Any]:
@@ -137,9 +149,10 @@ def create_file_tool(
                 else None
             )
             body: str | bytes | None = content
+            empty = False
             if source_path is not None:
                 # Save what a guardrail checked, not what a sibling call wrote since.
-                checked, body = checked_read(source_path)
+                checked, body = checked_read(str(file_path))
                 missing = body is None if checked else not source_path.is_file()
                 if missing:
                     raise ToolException(
@@ -148,15 +161,17 @@ def create_file_tool(
                     )
                 if checked:
                     source_path = None
+                    empty = not body
 
             uipath = UiPath()
-            attachment_id = await uipath.jobs.create_attachment_async(
-                name=attachment_name,
-                content=body if source_path is None else None,
-                source_path=str(source_path) if source_path is not None else None,
-                job_key=UiPathConfig.job_key,
-                folder_key=UiPathConfig.folder_key,
-            )
+            with _empty_file() if empty else nullcontext(source_path) as upload_path:
+                attachment_id = await uipath.jobs.create_attachment_async(
+                    name=attachment_name,
+                    content=body if upload_path is None else None,
+                    source_path=str(upload_path) if upload_path is not None else None,
+                    job_key=UiPathConfig.job_key,
+                    folder_key=UiPathConfig.folder_key,
+                )
             return {
                 "ID": str(attachment_id),
                 "FullName": attachment_name,
