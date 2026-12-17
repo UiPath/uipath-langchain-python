@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import BaseTool, ToolException
@@ -16,6 +17,8 @@ from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
     CreateFileTool,
 )
 from uipath_langchain.agent.tools.internal_tools.workspace_path import (
+    checked_read,
+    record_checked_read,
     resolve_workspace_path,
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
@@ -50,40 +53,56 @@ def _reads_text(guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail) -
     return True
 
 
-def _workspace_text(
+def _skipped(reason: str, guardrail_name: str, tool_name: str) -> None:
+    logger.warning(
+        "Guardrail '%s': %s, so the check of tool '%s' reads its arguments only.",
+        guardrail_name,
+        reason,
+        tool_name,
+    )
+
+
+def _read(path: Path) -> bytes | None:
+    if not path.is_file():
+        return None
+    with path.open("rb") as file:
+        return file.read(MAX_CHECKED_FILE_BYTES + 1)
+
+
+async def _workspace_text(
     root: Any, file_path: str, guardrail_name: str, tool_name: str
 ) -> str | None:
-    def skipped(reason: str) -> None:
-        logger.warning(
-            "Guardrail '%s': %s, so the check of tool '%s' reads its arguments only.",
-            guardrail_name,
-            reason,
-            tool_name,
-        )
-
+    """The file's text, read once per tool call so Create File saves what was checked."""
     try:
-        path = resolve_workspace_path(root, file_path)
+        path = await asyncio.to_thread(resolve_workspace_path, root, file_path)
     except ToolException:
-        skipped("the file path is outside the workspace")
+        _skipped("the file path is outside the workspace", guardrail_name, tool_name)
         return None
-    try:
-        if not path.is_file():
-            skipped("the file is not in the workspace")
+    seen, data = checked_read(path)
+    if not seen:
+        try:
+            data = await asyncio.to_thread(_read, path)
+        except OSError:
+            _skipped("the workspace file could not be read", guardrail_name, tool_name)
             return None
-        with path.open("rb") as file:
-            data = file.read(MAX_CHECKED_FILE_BYTES + 1)
-    except OSError:
-        skipped("the workspace file could not be read")
+        if data is None or len(data) <= MAX_CHECKED_FILE_BYTES:
+            record_checked_read(path, data)
+    if data is None:
+        _skipped("the file is not in the workspace", guardrail_name, tool_name)
         return None
     if len(data) > MAX_CHECKED_FILE_BYTES:
-        skipped(f"the workspace file is over {MAX_CHECKED_FILE_BYTES // 1024} KB")
+        _skipped(
+            f"the workspace file is over {MAX_CHECKED_FILE_BYTES // 1024} KB",
+            guardrail_name,
+            tool_name,
+        )
         return None
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         text = None
     if text is None or "\x00" in text:
-        skipped("the workspace file is not text")
+        _skipped("the workspace file is not text", guardrail_name, tool_name)
         return None
     return text
 
@@ -110,12 +129,8 @@ async def create_file_payload(
         or not _reads_text(guardrail)
     ):
         return args
-    text = await asyncio.to_thread(
-        _workspace_text,
-        tool.workspace.cwd,
-        args["filePath"],
-        guardrail_name,
-        tool.name,
+    text = await _workspace_text(
+        tool.workspace.cwd, args["filePath"], guardrail_name, tool.name
     )
     return {**args, "content": text} if text else args
 
@@ -136,8 +151,9 @@ def create_file_args_after_review(
 ) -> Args | None:
     """Create File arguments for a reviewed payload that carried the file's text.
 
-    The text unchanged keeps the call as the model made it; edited, it replaces
-    the file; with only the name or path changed, the file is read again.
+    The text unchanged keeps the call as the model made it; edited, or kept with
+    the path cleared, it replaces the file; with only the name or path changed,
+    the file is read again.
     """
     if (
         not isinstance(modified, dict)
@@ -146,7 +162,9 @@ def create_file_args_after_review(
         or payload == args
     ):
         return modified
-    if not _same_text(modified.get("content"), payload.get("content")):
+    if not _same_text(modified.get("content"), payload.get("content")) or (
+        modified.get("content") and not modified.get("filePath")
+    ):
         return {**modified, "filePath": None}
     others = {key: value for key, value in modified.items() if key != "content"}
     if others == {key: value for key, value in payload.items() if key != "content"}:

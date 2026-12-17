@@ -33,7 +33,7 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 from .schema_utils import single_attachment_schema
-from .workspace_path import resolve_workspace_path
+from .workspace_path import checked_read, resolve_workspace_path
 
 __all__ = [
     "CreateFileTool",
@@ -136,16 +136,23 @@ def create_file_tool(
                 if file_path and workspace is not None
                 else None
             )
-            if source_path is not None and not source_path.is_file():
-                raise ToolException(
-                    f"'{file_path}' does not exist in your workspace. Write the "
-                    "file first, or pass its body in 'content'."
-                )
+            body: str | bytes | None = content
+            if source_path is not None:
+                # Save what a guardrail checked, not what a sibling call wrote since.
+                checked, body = checked_read(source_path)
+                missing = body is None if checked else not source_path.is_file()
+                if missing:
+                    raise ToolException(
+                        f"'{file_path}' does not exist in your workspace. Write the "
+                        "file first, or pass its body in 'content'."
+                    )
+                if checked:
+                    source_path = None
 
             uipath = UiPath()
             attachment_id = await uipath.jobs.create_attachment_async(
                 name=attachment_name,
-                content=content if source_path is None else None,
+                content=body if source_path is None else None,
                 source_path=str(source_path) if source_path is not None else None,
                 job_key=UiPathConfig.job_key,
                 folder_key=UiPathConfig.folder_key,
