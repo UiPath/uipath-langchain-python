@@ -116,7 +116,6 @@ class TestPiiFileType:
             ("photo.bmp", "image/png", "png"),
             ("chart.gif", "image/gif", "gif"),
             ("image.webp", "", "webp"),
-            ("photo.bmp", "image/png", "png"),
             ("photo.tif", "image/png", "png"),
             ("export.bmp", "application/pdf", "pdf"),
             ("export.tif", "application/pdf", "pdf"),
