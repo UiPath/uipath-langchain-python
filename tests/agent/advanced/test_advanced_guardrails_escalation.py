@@ -20,6 +20,7 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.action_center.tasks import TaskRecipientType
 from uipath.platform.guardrails import GuardrailAttachment
+from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
@@ -42,7 +43,8 @@ from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
 
-from .test_job_attachments_middleware import _reader
+from ..attachments.fake_orchestrator import patch_orchestrator
+from .test_job_attachments_middleware import CHILD_ID, _reader
 
 _FLAG = "FLAG"
 
@@ -1323,3 +1325,53 @@ def test_a_resumed_subagent_still_skips_the_files_its_parent_sent() -> None:
 
     assert "__interrupt__" not in final
     assert final["messages"][-1].content == "done"
+
+
+def test_a_file_a_subagent_escalated_on_is_not_sent_again_after_the_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The subagent hands back its record when it ends, the resumed run included,
+    so its parent's next check raises no second task for the same file."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent: list[list[str]] = []
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append(ids)
+        failed = CHILD_ID in ids
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+            inspected_attachment_ids=ids,
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+    converted = build_advanced_agent_guardrails(
+        [_pii(["Llm"], detection_scope="Files")], []
+    )
+    read = _ai(
+        {"name": "read_document", "args": {"document": {"ID": CHILD_ID}}, "id": "r1"}
+    )
+    run = _Run(
+        [_task("read the file"), read, AIMessage(content="read")],
+        (converted.main, converted.subagents),
+        tools=[_reader([])],
+    )
+
+    run.start()
+    assert len(run.interrupts()) == 1
+    run.resume(_APPROVE)
+
+    assert run.interrupts() == []
+    assert sent == [[], [], [CHILD_ID], []]
