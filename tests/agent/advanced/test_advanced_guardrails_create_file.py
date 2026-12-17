@@ -112,7 +112,9 @@ def created(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
             if not (kwargs.get("content") or kwargs.get("source_path")):
                 raise ValueError("Content or source_path is required")
             source = kwargs.get("source_path")
-            saved = Path(source).read_text() if source else kwargs.get("content")
+            saved = (
+                Path(source).read_bytes().decode() if source else kwargs.get("content")
+            )
             if isinstance(saved, bytes):
                 saved = saved.decode()
             calls.append({**kwargs, "saved": saved})
@@ -269,7 +271,7 @@ def _ran_with(result: dict[str, Any]) -> list[dict[str, Any]]:
 def test_a_text_check_reads_the_workspace_file(
     tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
 ) -> None:
-    (tmp_path / "totals.md").write_text(f"{_TABLE}mail {_FLAG}\n")
+    (tmp_path / "totals.md").write_text(f"{_TABLE}mail {_FLAG}\n", newline="")
     run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
 
     with pytest.raises(AgentRuntimeError):
@@ -283,7 +285,7 @@ def test_a_text_check_reads_the_workspace_file(
 def test_both_scope_reads_the_file_text_and_files_only_does_not(
     tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
 ) -> None:
-    (tmp_path / "totals.md").write_text(_TABLE)
+    (tmp_path / "totals.md").write_text(_TABLE, newline="")
     guardrails = [
         _guardrail(_BLOCK, detection_scope="Both", name="both"),
         _guardrail(_BLOCK, detection_scope="Files", name="files"),
@@ -301,7 +303,7 @@ def test_both_scope_reads_the_file_text_and_files_only_does_not(
 def test_a_custom_rule_on_content_matches_the_file_text(
     tmp_path: Path, created: list[dict[str, Any]]
 ) -> None:
-    (tmp_path / "totals.md").write_text(_TABLE)
+    (tmp_path / "totals.md").write_text(_TABLE, newline="")
     run = _Run(
         tmp_path,
         [_guardrail(_BLOCK, custom_rule="1,500")],
@@ -325,10 +327,10 @@ def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
 ) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
-    (tmp_path / "outside.md").write_text(_FLAG)
+    (tmp_path / "outside.md").write_text(_FLAG, newline="")
     (root / "link.md").symlink_to(tmp_path / "outside.md")
     (root / "binary.bin").write_bytes(b"\x89PNG\x00\xff" + _FLAG.encode())
-    (root / "big.md").write_text(_FLAG + "x" * MAX_CHECKED_FILE_BYTES)
+    (root / "big.md").write_text(_FLAG + "x" * MAX_CHECKED_FILE_BYTES, newline="")
     run = _Run(root, [_guardrail(_BLOCK)], [_save(filePath=file_path)])
 
     with caplog.at_level(logging.WARNING):
@@ -343,7 +345,7 @@ def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
 def test_a_content_call_is_checked_as_it_is(
     tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
 ) -> None:
-    (tmp_path / "totals.md").write_text(f"{_FLAG}\n")
+    (tmp_path / "totals.md").write_text(f"{_FLAG}\n", newline="")
     run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(content=_TABLE)])
 
     run.start()
@@ -353,7 +355,7 @@ def test_a_content_call_is_checked_as_it_is(
 
 
 def _escalated_run(root: Path, call_id: str = "c1") -> _Run:
-    (root / "totals.md").write_text(_TABLE)
+    (root / "totals.md").write_text(_TABLE, newline="")
     return _Run(
         root,
         [_guardrail(_ESCALATE, custom_rule="1,500")],
@@ -412,7 +414,7 @@ def test_an_edited_path_reads_the_reviewers_file(
     tmp_path: Path, created: list[dict[str, Any]]
 ) -> None:
     run = _escalated_run(tmp_path)
-    (tmp_path / "other.md").write_text("other")
+    (tmp_path / "other.md").write_text("other", newline="")
     run.start()
 
     final = run.resume(
@@ -478,7 +480,7 @@ def test_an_unedited_file_approval_adds_no_note(
 def test_a_subagent_reads_the_note_on_its_own_call(
     tmp_path: Path, created: list[dict[str, Any]]
 ) -> None:
-    (tmp_path / "totals.md").write_text(_TABLE)
+    (tmp_path / "totals.md").write_text(_TABLE, newline="")
     task = AIMessage(
         content="",
         tool_calls=[
@@ -551,8 +553,10 @@ def test_create_file_saves_the_text_its_check_read(
     created: list[dict[str, Any]],
     before_evaluate: list[Callable[[], object]],
 ) -> None:
-    (tmp_path / "totals.md").write_text(_TABLE)
-    before_evaluate.append(lambda: (tmp_path / "totals.md").write_text(_FLAG))
+    (tmp_path / "totals.md").write_text(_TABLE, newline="")
+    before_evaluate.append(
+        lambda: (tmp_path / "totals.md").write_text(_FLAG, newline="")
+    )
     run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
 
     run.start()
@@ -565,7 +569,9 @@ def test_a_file_missing_at_the_check_is_not_saved_once_written(
     created: list[dict[str, Any]],
     before_evaluate: list[Callable[[], object]],
 ) -> None:
-    before_evaluate.append(lambda: (tmp_path / "totals.md").write_text(_FLAG))
+    before_evaluate.append(
+        lambda: (tmp_path / "totals.md").write_text(_FLAG, newline="")
+    )
     run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
 
     result = run.start()
@@ -580,7 +586,9 @@ def test_a_file_written_after_the_review_check_is_checked_again(
     created: list[dict[str, Any]],
     before_evaluate: list[Callable[[], object]],
 ) -> None:
-    before_evaluate.append(lambda: (tmp_path / "totals.md").write_text(_FLAG))
+    before_evaluate.append(
+        lambda: (tmp_path / "totals.md").write_text(_FLAG, newline="")
+    )
     run = _Run(tmp_path, [_guardrail(_ESCALATE)], [_save(filePath="/totals.md")])
 
     with pytest.raises(AgentRuntimeError, match="or the file they name"):
@@ -600,7 +608,7 @@ def test_a_file_changed_after_its_approval_is_checked_again(
 ) -> None:
     run = _escalated_run(tmp_path)
     run.start()
-    (tmp_path / "totals.md").write_text(written)
+    (tmp_path / "totals.md").write_text(written, newline="")
 
     if ends:
         with pytest.raises(AgentRuntimeError, match="or the file they name"):
@@ -646,13 +654,13 @@ def test_a_retargeted_link_saves_the_text_its_check_read(
     created: list[dict[str, Any]],
     before_evaluate: list[Callable[[], object]],
 ) -> None:
-    (tmp_path / "a.md").write_text(_TABLE)
+    (tmp_path / "a.md").write_text(_TABLE, newline="")
     link = tmp_path / "link.md"
     link.symlink_to(tmp_path / "a.md")
 
     def retarget() -> None:
         link.unlink()
-        link.write_text(_FLAG)
+        link.write_text(_FLAG, newline="")
 
     before_evaluate.append(retarget)
     run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/link.md")])
@@ -666,7 +674,7 @@ def test_a_second_create_file_tool_reads_its_own_file(
     tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
 ) -> None:
     second = "Create_File_1"
-    (tmp_path / "totals.md").write_text(f"{_TABLE}mail {_FLAG}\n")
+    (tmp_path / "totals.md").write_text(f"{_TABLE}mail {_FLAG}\n", newline="")
     run = _Run(
         tmp_path,
         [_guardrail(_BLOCK, match_names=(_TOOL, second))],
