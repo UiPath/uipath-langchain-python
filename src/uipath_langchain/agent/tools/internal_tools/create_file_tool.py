@@ -33,6 +33,7 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 from .schema_utils import single_attachment_schema
+from .workspace_path import resolve_workspace_path
 
 __all__ = [
     "CreateFileTool",
@@ -59,23 +60,6 @@ def create_file_tool_output_schema() -> dict[str, Any]:
         "Reference to the created file. Use this value, unchanged, wherever a "
         "file is expected.",
     )
-
-
-def _resolve_source_path(backend: _WorkspaceBackend, file_path: str) -> Path:
-    """Resolve a model-supplied virtual path, rejecting anything outside the root.
-
-    Containment is re-checked after ``resolve()``, which is what catches a
-    symlink pointing out of the workspace.
-    """
-    virtual_path = file_path if file_path.startswith("/") else f"/{file_path}"
-    if ".." in virtual_path or virtual_path.startswith("~"):
-        raise ToolException(f"Path traversal is not allowed: {file_path!r}")
-
-    root = Path(backend.cwd).resolve()
-    resolved = (root / virtual_path.lstrip("/")).resolve()
-    if resolved != root and root not in resolved.parents:
-        raise ToolException(f"{file_path!r} is outside your workspace")
-    return resolved
 
 
 class CreateFileTool(StructuredToolWithArgumentProperties):
@@ -148,7 +132,7 @@ def create_file_tool(
         )
         async def publish_file(**_tool_kwargs: Any) -> dict[str, Any]:
             source_path = (
-                _resolve_source_path(workspace, file_path)
+                resolve_workspace_path(workspace.cwd, file_path)
                 if file_path and workspace is not None
                 else None
             )

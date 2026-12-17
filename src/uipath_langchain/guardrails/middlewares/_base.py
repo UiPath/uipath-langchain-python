@@ -1108,6 +1108,33 @@ class BuiltInGuardrailMiddlewareMixin:
             return args
         return str(args)
 
+    async def _tool_input_payload(
+        self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        """What a tool input check evaluates and its reviewer sees: the arguments."""
+        return args
+
+    def _tool_args_after_review(
+        self,
+        args: str | dict[str, Any],
+        payload: str | dict[str, Any],
+        modified: str | dict[str, Any] | None,
+    ) -> str | dict[str, Any] | None:
+        """The arguments to run for the action's change to ``payload``; None keeps
+        ``args``.
+        """
+        return modified
+
+    async def _checked_tool_payload(
+        self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        """The payload an action's node acts on is the one its check saved."""
+        review = _review.get()
+        if review is not None and review.verdict is not None:
+            if "payload" in review.verdict:
+                return cast(str | dict[str, Any], review.verdict["payload"])
+        return await self._tool_input_payload(tool_call, args)
+
     async def _check_tool_input(
         self,
         tool_call: Mapping[str, Any],
@@ -1124,6 +1151,7 @@ class BuiltInGuardrailMiddlewareMixin:
             state=state,
             tool_args=input_data,
         )
+        payload = await self._checked_tool_payload(tool_call, input_data)
         with (
             self._guardrail_errors(),
             guardrail_stage(
@@ -1136,19 +1164,20 @@ class BuiltInGuardrailMiddlewareMixin:
         ):
             result, sent = await asyncio.to_thread(
                 self._evaluated_with_files,
-                input_data,
+                payload,
                 attachments,
                 GuardrailScope.TOOL,
                 GuardrailExecutionStage.PRE,
             )
-            return self._handle_validation_result(
+            modified = self._handle_validation_result(
                 result,
-                input_data,
+                payload,
                 scope=GuardrailScope.TOOL,
                 stage=GuardrailExecutionStage.PRE,
                 component=tool_name,
                 attachments=sent,
             )
+        return self._tool_args_after_review(input_data, payload, modified)
 
     async def _check_tool_output(
         self,

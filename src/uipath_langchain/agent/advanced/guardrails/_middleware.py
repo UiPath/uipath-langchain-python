@@ -26,11 +26,15 @@ from uipath_langchain.agent.messages.guardrail_payloads import ForkTask, Payload
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     _VALIDATOR_ALLOWED_STAGES,
 )
+from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
+    CreateFileTool,
+)
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
     _get_tool_message_content,
 )
 
+from ._create_file import create_file_args_after_review, create_file_payload
 from ._escalate import _publish_agent_input
 from ._filter import tool_output_is_object
 
@@ -46,6 +50,8 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         scopes: The scopes to hook, a subset of the guardrail's own.
         hook_name: Prefix of the hook names, unique within one agent.
         tool_names: The tools Tool scope checks; the selector's names if omitted.
+        create_file: The agent's Create File tool, when it reads ``filePath``
+            from a workspace: a check of such a call reads the file's text.
     """
 
     def __init__(
@@ -55,8 +61,11 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         scopes: Sequence[GuardrailScope],
         hook_name: str,
         tool_names: Sequence[str] | None = None,
+        *,
+        create_file: CreateFileTool | None = None,
     ) -> None:
         """Build the hooks for ``scopes``."""
+        self._create_file = create_file
         self._guardrail = guardrail
         self._name = guardrail.name
         self.action = action
@@ -95,6 +104,21 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             tool_args=tool_args,
             tool_result=tool_result,
         )
+
+    async def _tool_input_payload(
+        self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        return await create_file_payload(
+            self._create_file, self._guardrail, self._name, tool_call, args
+        )
+
+    def _tool_args_after_review(
+        self,
+        args: str | dict[str, Any],
+        payload: str | dict[str, Any],
+        modified: str | dict[str, Any] | None,
+    ) -> str | dict[str, Any] | None:
+        return create_file_args_after_review(args, payload, modified)
 
     def _extract_tool_output_data(
         self, result: ToolMessage | Command[Any]
