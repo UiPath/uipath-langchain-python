@@ -50,6 +50,7 @@ from tests.agent.multimodal._downloads import (
     STREAM_DOWNLOAD,
     streamed_download,
     streamed_download_base64,
+    streamed_download_by_url,
 )
 from tests.settings import agent_hub_dummy_settings
 from uipath_langchain.agent.exceptions import (
@@ -226,10 +227,7 @@ class TestCreateAnalyzeFileTool:
                     return_value=[FileInfo("https://blob/drawing", "drawing", "")]
                 ),
             ),
-            patch(
-                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                AsyncMock(return_value=pdf),
-            ),
+            patch(STREAM_DOWNLOAD, streamed_download_base64(pdf)),
         ):
             tool = create_analyze_file_tool(resource_config, mock_llm)
             assert tool.coroutine is not None
@@ -293,10 +291,7 @@ class TestCreateAnalyzeFileTool:
                     return_value=[FileInfo("https://blob/drawing", "drawing", "")]
                 ),
             ),
-            patch(
-                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                AsyncMock(return_value=_synthetic_pdf()),
-            ),
+            patch(STREAM_DOWNLOAD, streamed_download_base64(_synthetic_pdf())),
             patch.object(
                 type(llm),
                 "ainvoke",
@@ -590,20 +585,17 @@ class TestCreateAnalyzeFileTool:
         )
         mock_llm.ainvoke.side_effect = error
         files = files or [FileInfo("https://blob/doc", "doc.pdf", "application/pdf")]
-        csv = base64.b64encode(b"a,b\n1,2\n").decode()
+        pdf = base64.b64decode(_synthetic_pdf())
 
-        async def download(url: str, **_: Any) -> str:
-            return _synthetic_pdf() if url.endswith("doc") else csv
+        def download(url: str) -> bytes:
+            return pdf if url.endswith("doc") else b"a,b\n1,2\n"
 
         with (
             patch(
                 "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
                 AsyncMock(return_value=files),
             ),
-            patch(
-                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                download,
-            ),
+            patch(STREAM_DOWNLOAD, streamed_download_by_url(download)),
         ):
             tool = create_analyze_file_tool(resource_config, mock_llm)
             assert tool.coroutine is not None
@@ -2895,9 +2887,12 @@ async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail
         masked_attachment_id=str(uuid.uuid4()),
     )
     photo = FileInfo("https://blob/photo.png", "photo.png", "image/png")
+    downloads = {
+        file.masked_attachment_url: base64.b64decode(source_pdf),
+        photo.url: base64.b64decode(_PNG_B64),
+    }
     with patch(
-        "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-        AsyncMock(side_effect=[source_pdf, _PNG_B64]),
+        STREAM_DOWNLOAD, streamed_download_by_url(downloads.__getitem__)
     ) as download:
         message = await add_files_to_message(
             HumanMessage(content="Read the drawing"),
@@ -2907,7 +2902,7 @@ async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail
             original_detail=original_detail,
         )
 
-    assert [call.args[0] for call in download.await_args_list] == [
+    assert [call.args[0] for call in download.call_args_list] == [
         file.masked_attachment_url,
         photo.url,
     ]
@@ -2972,10 +2967,7 @@ async def test_pdf_strip_limit_applies_across_attachments():
         FileInfo("https://blob/second.pdf", "second.pdf", "application/pdf"),
     ]
     with (
-        patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            AsyncMock(return_value=pdf),
-        ),
+        patch(STREAM_DOWNLOAD, streamed_download_base64(pdf)),
         pytest.raises(AgentRuntimeError) as error,
     ):
         await add_files_to_message(
@@ -2991,10 +2983,7 @@ async def test_pdf_strip_limit_applies_across_attachments():
 async def test_bad_pdf_reports_file_error():
     file = FileInfo("https://blob/bad.pdf", "bad.pdf", "application/pdf")
     with (
-        patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            AsyncMock(return_value=base64.b64encode(b"invalid PDF").decode()),
-        ),
+        patch(STREAM_DOWNLOAD, streamed_download(b"invalid PDF")),
         pytest.raises(AgentRuntimeError) as error,
     ):
         await add_files_to_message(
