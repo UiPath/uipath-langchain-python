@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 JOB_ATTACHMENTS_STATE_KEY = "uipath__job_attachments"
 
-_FILE_BLOCK_TYPES = frozenset({"file", "image"})
+_FILE_BLOCK_TYPES = frozenset({"file", "image", "image_url"})
 
 
 def build_registry(state: Mapping[str, Any] | None) -> dict[str, Attachment]:

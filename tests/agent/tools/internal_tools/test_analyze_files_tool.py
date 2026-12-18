@@ -1,10 +1,15 @@
 """Tests for analyze_files_tool.py module."""
 
+import asyncio
 import base64
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import uuid
+from threading import BoundedSemaphore
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -18,8 +23,12 @@ from langchain_core.messages.content import (
 )
 from langchain_core.messages.tool import tool_call
 from langchain_core.runnables.config import RunnableConfig
+from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models.base import BaseChatOpenAI
 from langgraph.constants import TAG_NOSTREAM
+from PIL import Image, ImageDraw
 from pydantic import BaseModel, ConfigDict, Field
+from pypdfium2 import PdfDocument
 from pytest_httpx import HTTPXMock
 from uipath.agent.models.agent import (
     AgentInternalAnalyzeFilesToolProperties,
@@ -27,7 +36,7 @@ from uipath.agent.models.agent import (
     AgentInternalToolType,
     AgentToolStaticArgumentProperties,
 )
-from uipath.llm_client import UiPathAPIError, UiPathError
+from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.platform.attachments import BlobFileAccessInfo
 from uipath.platform.errors import EnrichedException
 from uipath.platform.pii_detection import (
@@ -41,15 +50,21 @@ from tests.agent.multimodal._downloads import (
     STREAM_DOWNLOAD,
     streamed_download,
     streamed_download_base64,
+    streamed_download_by_url,
 )
+from tests.settings import agent_hub_dummy_settings
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
 )
 from uipath_langchain.agent.multimodal import (
     FileInfo,
+    _pdf_render_worker,
     build_file_content_blocks_for,
     normalize_mime_type,
+    pdf_images,
 )
 from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     ANALYZE_FILES_SYSTEM_MESSAGE,
@@ -63,6 +78,8 @@ from uipath_langchain.agent.tools.internal_tools.analyze_files_tool import (
     resolve_attachments_to_file_infos,
 )
 from uipath_langchain.chat.attachment_baggage import trace_baggage
+from uipath_langchain.chat.chat_model_factory import get_chat_model
+from uipath_langchain.guardrails.middlewares._attachments import _tagged_mention
 
 
 def _make_enriched_404() -> EnrichedException:
@@ -129,6 +146,21 @@ _TEST_PDF = FileInfo(
 )
 
 
+def _synthetic_pdf(page_count: int = 1, size: tuple[int, int] = (720, 360)) -> str:
+    with Image.new("RGB", size, "white") as page, io.BytesIO() as output:
+        draw = ImageDraw.Draw(page)
+        draw.rectangle((0, 0, size[0] // 4, size[1]), fill="red")
+        draw.rectangle((size[0] * 3 // 4, 0, size[0], size[1]), fill="blue")
+        page.save(
+            output,
+            "PDF",
+            resolution=72.0,
+            save_all=True,
+            append_images=[page] * (page_count - 1),
+        )
+        return base64.b64encode(output.getvalue()).decode()
+
+
 @pytest.fixture(autouse=True)
 def _offline_policy_client():
     """Keep the deployed-policy lookup off the network."""
@@ -176,6 +208,109 @@ class TestCreateAnalyzeFileTool:
             output_schema=output_schema,
             properties=properties,
         )
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [(None, "file"), ("native", "file"), ("pages", "image")]
+    )
+    async def test_configured_pdf_mode(self, resource_config, mock_llm, mode, expected):
+        properties = {"toolType": "analyze-attachments"}
+        if mode is not None:
+            properties["pdfRenderingMode"] = mode
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(properties)
+        )
+        pdf = _synthetic_pdf()
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[FileInfo("https://blob/drawing", "drawing", "")]
+                ),
+            ),
+            patch(STREAM_DOWNLOAD, streamed_download_base64(pdf)),
+        ):
+            tool = create_analyze_file_tool(resource_config, mock_llm)
+            assert tool.coroutine is not None
+            await tool.coroutine(analysisTask="Read the drawing", attachments=[])
+        message = mock_llm.ainvoke.await_args.args[0][1]
+        assert message.content[-1]["type"] == expected
+        if expected == "file":
+            assert message.content[-1]["base64"] == pdf
+
+    def test_unknown_pdf_mode_from_legacy_sdk_is_a_tool_config_error(
+        self, resource_config, mock_llm
+    ):
+        resource_config.properties = Mock(
+            spec_set=["model_extra"], model_extra={"pdfRenderingMode": "bogus"}
+        )
+
+        with pytest.raises(AgentStartupError) as exc_info:
+            create_analyze_file_tool(resource_config, mock_llm)
+
+        info = exc_info.value.error_info
+        assert info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.INVALID_TOOL_CONFIG
+        )
+        assert info.category == UiPathErrorCategory.USER
+        assert "'bogus'" in info.detail
+
+    @pytest.mark.parametrize("model_name", ["gpt-5.4", "gpt-5.6-terra"])
+    async def test_pdf_original_detail_with_uipath_openai_responses(
+        self, resource_config, monkeypatch, model_name
+    ):
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(
+                {"toolType": "analyze-attachments", "pdfRenderingMode": "strips"}
+            )
+        )
+        monkeypatch.setenv("UIPATH_LLM_SERVICE", "agenthub")
+        with patch.object(
+            type(agent_hub_dummy_settings),
+            "get_available_models",
+            return_value=[
+                {
+                    "modelName": model_name,
+                    "vendor": "OpenAi",
+                    "modelFamily": "OpenAi",
+                    "apiFlavors": ["OpenAiResponses"],
+                    "modelSubscriptionType": "UiPathOwned",
+                    "modelDetails": {},
+                }
+            ],
+        ):
+            llm = get_chat_model(
+                model_name,
+                client_settings=agent_hub_dummy_settings,
+                vendor_type="openai",
+                api_flavor="responses",
+            )
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(
+                    return_value=[FileInfo("https://blob/drawing", "drawing", "")]
+                ),
+            ),
+            patch(STREAM_DOWNLOAD, streamed_download_base64(_synthetic_pdf())),
+            patch.object(
+                type(llm),
+                "ainvoke",
+                AsyncMock(return_value=AIMessage(content="Analyzed result")),
+            ) as ainvoke,
+        ):
+            tool = create_analyze_file_tool(resource_config, llm)
+            assert tool.coroutine is not None
+            await tool.coroutine(analysisTask="Read the drawing", attachments=[])
+
+        assert isinstance(llm, BaseChatOpenAI)
+        assert ainvoke.await_args is not None
+        payload = llm._get_request_payload(ainvoke.await_args.args[0])
+        images = [
+            part
+            for part in payload["input"][-1]["content"]
+            if part["type"] == "input_image"
+        ]
+        assert [part["detail"] for part in images] == ["original"] * 5
 
     async def _invoke_with_llm_error(
         self, resource_config, mock_llm, error, file: FileInfo = _TEST_PDF
@@ -409,6 +544,9 @@ class TestCreateAnalyzeFileTool:
         assert "Bad Request" not in info.detail
         # The file already is a PDF: no advice to convert it to one.
         assert "Convert the file to PDF" not in info.detail
+        # Sent natively, so the PDF itself may be the problem.
+        assert "password-protected" in info.detail
+        assert "pdfRenderingMode" not in info.detail
 
     async def test_provider_400_names_the_type_the_file_was_sent_as(
         self, resource_config, mock_llm
@@ -430,6 +568,104 @@ class TestCreateAnalyzeFileTool:
         detail = exc_info.value.error_info.detail
         assert "'Budget.csv' (text/csv)" in detail
         assert "Convert the file to PDF" in detail
+
+    @staticmethod
+    async def _invoke_rendered(
+        resource_config,
+        mock_llm,
+        mode: str,
+        error: Exception,
+        files: list[FileInfo] | None = None,
+    ) -> AgentRuntimeError:
+        """Run the tool with PDFs really rendered in ``mode`` and the model raising ``error``."""
+        resource_config.properties = (
+            AgentInternalAnalyzeFilesToolProperties.model_validate(
+                {"toolType": "analyze-attachments", "pdfRenderingMode": mode}
+            )
+        )
+        mock_llm.ainvoke.side_effect = error
+        files = files or [FileInfo("https://blob/doc", "doc.pdf", "application/pdf")]
+        pdf = base64.b64decode(_synthetic_pdf())
+
+        def download(url: str) -> bytes:
+            return pdf if url.endswith("doc") else b"a,b\n1,2\n"
+
+        with (
+            patch(
+                "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
+                AsyncMock(return_value=files),
+            ),
+            patch(STREAM_DOWNLOAD, streamed_download_by_url(download)),
+        ):
+            tool = create_analyze_file_tool(resource_config, mock_llm)
+            assert tool.coroutine is not None
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await tool.coroutine(analysisTask="Read the PDF", attachments=[])
+        return exc_info.value
+
+    @staticmethod
+    def _provider_400(message: str) -> UiPathAPIError:
+        request = httpx.Request("POST", "http://llm-gateway/completions")
+        return UiPathAPIError.from_response(
+            httpx.Response(400, request=request, json={"error": {"message": message}})
+        )
+
+    @pytest.mark.parametrize("mode", ["pages", "strips"])
+    async def test_provider_400_names_a_rendered_pdf_as_a_pdf_and_advises_native_rendering(
+        self, resource_config, mock_llm, mode
+    ):
+        raised = await self._invoke_rendered(
+            resource_config, mock_llm, mode, self._provider_400("invalid image")
+        )
+
+        detail = raised.error_info.detail
+        assert "'doc.pdf' (application/pdf)" in detail
+        assert "image/jpeg" not in detail
+        # The file already is a PDF: no advice to convert it to one.
+        assert "Convert the file to PDF" not in detail
+        # It rendered without error, so it is not damaged: the images are the issue.
+        assert "pdfRenderingMode to 'native'" in detail
+        assert "password-protected" not in detail
+
+    @pytest.mark.parametrize("mode", ["pages", "strips"])
+    async def test_unsupported_type_for_a_rendered_pdf_advises_native_rendering(
+        self, resource_config, mock_llm, mode
+    ):
+        error = UiPathError(
+            error_code=UiPathLLMErrorCode.UNSUPPORTED_MIME_TYPE,
+            detail="Unsupported MIME type: image/jpeg",
+        )
+
+        raised = await self._invoke_rendered(resource_config, mock_llm, mode, error)
+
+        info = raised.error_info
+        assert info.code.endswith(AgentRuntimeErrorCode.FILE_ERROR.value)
+        assert info.title == "Unsupported file attachment format."
+        assert info.detail == (
+            "The model does not support the page images rendered from 'doc.pdf' "
+            "(application/pdf). Set the Analyze Files tool's pdfRenderingMode to "
+            "'native' or use a model that accepts images. Provider detail: "
+            "Unsupported MIME type: image/jpeg"
+        )
+
+    async def test_provider_400_for_a_rendered_pdf_and_a_csv_keeps_the_generic_advice(
+        self, resource_config, mock_llm
+    ):
+        """Either file may be the one rejected, so the advice is not about images."""
+        files = [
+            FileInfo("https://blob/doc", "doc.pdf", "application/pdf"),
+            FileInfo("https://blob/budget", "Budget.csv", "text/csv"),
+        ]
+
+        raised = await self._invoke_rendered(
+            resource_config, mock_llm, "pages", self._provider_400("invalid"), files
+        )
+
+        detail = raised.error_info.detail
+        assert "'doc.pdf' (application/pdf)" in detail
+        assert "'Budget.csv' (text/csv)" in detail
+        assert "Convert the file to PDF" in detail
+        assert "pdfRenderingMode" not in detail
 
     async def test_centralized_guardrail_block_is_a_guardrail_violation(
         self, resource_config, mock_llm
@@ -556,6 +792,8 @@ class TestCreateAnalyzeFileTool:
         assert mock_add_files.call_args.kwargs == {
             "pdf_only_documents": pdf_only,
             "content_typing": True,
+            "pdf_rendering_mode": None,
+            "original_detail": False,
         }
 
     @patch(
@@ -2635,3 +2873,476 @@ class TestLlmCallAttachmentIds:
         assert len(seen[0]) == 2
         assert seen[0][1].startswith("attachmentIds=")
         assert trace_baggage("source=agents") == ["source=agents"]
+
+
+@pytest.mark.parametrize("original_detail", [False, True])
+async def test_pdf_strips_preserve_masked_source_and_orientation(original_detail):
+    source_pdf = _synthetic_pdf()
+    file = FileInfo(
+        "https://blob/drawing.pdf",
+        "drawing.pdf",
+        "application/pdf",
+        attachment_id=str(uuid.uuid4()),
+        masked_attachment_url="https://blob/masked",
+        masked_attachment_id=str(uuid.uuid4()),
+    )
+    photo = FileInfo("https://blob/photo.png", "photo.png", "image/png")
+    downloads = {
+        file.masked_attachment_url: base64.b64decode(source_pdf),
+        photo.url: base64.b64decode(_PNG_B64),
+    }
+    with patch(
+        STREAM_DOWNLOAD, streamed_download_by_url(downloads.__getitem__)
+    ) as download:
+        message = await add_files_to_message(
+            HumanMessage(content="Read the drawing"),
+            [file, photo],
+            content_typing=False,
+            pdf_rendering_mode="strips",
+            original_detail=original_detail,
+        )
+
+    assert [call.args[0] for call in download.call_args_list] == [
+        file.masked_attachment_url,
+        photo.url,
+    ]
+    content = cast(list[dict[str, Any]], message.content)
+    images = content[2:-1:2]
+    assert len(images) == 5
+    assert content[-1]["base64"] == _PNG_B64
+    pixels = []
+    sizes = []
+    for part in images:
+        assert _tagged_mention(part) == {
+            "ID": file.masked_attachment_id,
+            "FullName": "pii_masked_drawing.pdf",
+            "MimeType": "application/pdf",
+        }
+        data = (
+            part["image_url"]["url"].partition(",")[2]
+            if original_detail
+            else part["base64"]
+        )
+        with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+            assert image.format == "JPEG"
+            sizes.append(image.size)
+            pixel = image.getpixel((image.width // 2, image.height // 2))
+            assert isinstance(pixel, tuple)
+            pixels.append(pixel)
+
+    assert sizes == [(1200, 600), *[(423, 750)] * 4]
+    assert pixels[1][0] > 230
+    assert pixels[1][2] < 20
+    assert pixels[-1][0] < 20
+    assert pixels[-1][2] > 230
+    assert file.sent_mime_type == "image/jpeg"
+    assert (
+        list(_llm_call_attachment_ids([file, photo], message).values())
+        == [file.masked_attachment_id] * 5
+    )
+    config = _config_with_llm_call_attachments(None, [file])
+    assert config is not None
+    attachments = json.loads(config["metadata"][LLM_CALL_ATTACHMENTS_METADATA_KEY])
+    assert attachments[0]["id"] == file.masked_attachment_id
+    assert attachments[0]["mimeType"] == "application/pdf"
+
+    if original_detail:
+        model = ChatOpenAI(model="gpt-5.4", api_key="unused", use_responses_api=True)
+        payload = model._get_request_payload([message])
+        input_images = [
+            part
+            for part in payload["input"][0]["content"]
+            if part["type"] == "input_image"
+        ]
+        assert [part.get("detail") for part in input_images] == ["original"] * 5 + [
+            None
+        ]
+        assert all("extras" not in part for part in input_images)
+
+
+async def test_pdf_strip_limit_applies_across_attachments():
+    pdf = _synthetic_pdf(page_count=3, size=(72, 36))
+    files = [
+        FileInfo("https://blob/first.pdf", "first.pdf", "application/pdf"),
+        FileInfo("https://blob/second.pdf", "second.pdf", "application/pdf"),
+    ]
+    with (
+        patch(STREAM_DOWNLOAD, streamed_download_base64(pdf)),
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        await add_files_to_message(
+            HumanMessage(content="Read the drawings"),
+            files,
+            pdf_rendering_mode="strips",
+        )
+
+    assert error.value.error_info.title == "PDF rendering limit exceeded"
+    assert "Select native PDF or split the PDFs." in error.value.error_info.detail
+
+
+async def test_bad_pdf_reports_file_error():
+    file = FileInfo("https://blob/bad.pdf", "bad.pdf", "application/pdf")
+    with (
+        patch(STREAM_DOWNLOAD, streamed_download(b"invalid PDF")),
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        await add_files_to_message(
+            HumanMessage(content="Read it"), [file], pdf_rendering_mode="pages"
+        )
+
+    assert error.value.error_info.title == "PDF could not be rendered"
+    assert "bad.pdf" in error.value.error_info.detail
+
+
+def _blank_pdf(width: float, height: float, page_count: int = 1) -> str:
+    with PdfDocument.new() as document, io.BytesIO() as data:
+        for _ in range(page_count):
+            document.new_page(width, height).close()
+        document.save(data)
+        return base64.b64encode(data.getbuffer()).decode()
+
+
+@pytest.mark.parametrize(
+    ("mode", "size", "expected"),
+    [
+        ("pages", (3370, 2384), [(7021, 4967)]),
+        (
+            "strips",
+            (841 * 72 / 25.4, 1189 * 72 / 25.4),
+            [(849, 1200), *[(1400, 7022)] * 4],
+        ),
+    ],
+)
+async def test_large_pdf_render_sizes(mode, size, expected):
+    blocks = await pdf_images.render_pdf_images(
+        _blank_pdf(*size),
+        "drawing.pdf",
+        mode,
+        pdf_images.PdfRenderBudget(),
+        tags={},
+        original_detail=False,
+    )
+    sizes = []
+    for block in cast(list[dict[str, Any]], blocks[1::2]):
+        with Image.open(io.BytesIO(base64.b64decode(block["base64"]))) as image:
+            sizes.append(image.size)
+    assert sizes == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "size", "pixels", "error"),
+    [
+        ("pages", (3370, 2384), 32_000_000, "total pixel limit"),
+        ("pages", (3370, 3370), 100_000_000, "Try page strips"),
+        ("strips", (6000, 2500), 100_000_000, "supported dimensions"),
+    ],
+)
+async def test_large_pdf_render_limits(mode, size, pixels, error):
+    pdf = _blank_pdf(*size)
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            pdf,
+            "drawing.pdf",
+            mode,
+            pdf_images.PdfRenderBudget(pixels=pixels),
+            tags={},
+            original_detail=False,
+        )
+    assert error in failure.value.error_info.detail
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_pdf_worker_terminated_after_cancellation_or_timeout(
+    monkeypatch, tmp_path, cancel
+):
+    worker = tmp_path / "hang.py"
+    worker.write_text("import time\ntime.sleep(60)\n")
+    process_started = asyncio.Event()
+    real_spawn = asyncio.create_subprocess_exec
+    processes = []
+
+    async def capture_process(*args, **kwargs):
+        process = await real_spawn(*args, **kwargs)
+        processes.append(process)
+        process_started.set()
+        return process
+
+    async def render():
+        return await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+
+    with monkeypatch.context() as monkey:
+        monkey.setattr(pdf_images, "_RENDER_WORKER", worker)
+        monkey.setattr(pdf_images, "_RENDER_TIMEOUT_SECONDS", 1)
+        monkey.setattr(asyncio, "create_subprocess_exec", capture_process)
+        task = asyncio.create_task(render())
+        await asyncio.wait_for(process_started.wait(), timeout=5)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(AgentRuntimeError) as failure:
+                await task
+            assert "PDF rendering timed out" in failure.value.error_info.detail
+
+    assert processes[0].returncode is not None
+    assert len(await render()) == 2
+
+
+def _worker_rendering_with(tmp_path, render_body: str):
+    """Write a script that runs the real worker's main() with _render_pdf replaced.
+
+    The replacement runs inside the worker process, after main() has set its limits.
+    """
+    script = tmp_path / "worker.py"
+    script.write_text(
+        "import resource, sys\n"
+        f"sys.path.insert(0, {str(pdf_images._RENDER_WORKER.parent)!r})\n"
+        "import _pdf_render_worker as worker\n"
+        "def render(*args):\n"
+        f"    {render_body}\n"
+        "worker._render_pdf = render\n"
+        "sys.exit(worker.main())\n"
+    )
+    return script
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux"
+)
+async def test_pdf_worker_limits_its_memory(monkeypatch, tmp_path):
+    # The worker reports its own address-space limits in place of the budget.
+    worker = _worker_rendering_with(
+        tmp_path, "return (*resource.getrlimit(resource.RLIMIT_AS), 0, [])"
+    )
+    monkeypatch.setattr(pdf_images, "_RENDER_WORKER", worker)
+    budget = pdf_images.PdfRenderBudget()
+
+    await pdf_images.render_pdf_images(
+        _blank_pdf(72, 72),
+        "drawing.pdf",
+        "pages",
+        budget,
+        tags={},
+        original_detail=False,
+    )
+
+    limit = _pdf_render_worker._MAX_MEMORY_BYTES
+    assert 0 < budget.images <= limit
+    assert 0 < budget.pixels <= limit
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux"
+)
+def test_pdf_worker_exits_1_when_out_of_memory(tmp_path):
+    worker = _worker_rendering_with(
+        tmp_path, "bytearray(4 * 1024**3)\n    return 0, 0, 0, []"
+    )
+    # Spawned like pdf_images does; lowering the hard limit cannot be undone here.
+    result = subprocess.run(
+        [sys.executable, "-I", str(worker), "pages", "20", "100000000", "20971520"],
+        input=_blank_pdf(72, 72).encode(),
+        capture_output=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == b""
+    # main() handled the MemoryError itself: no traceback.
+    assert result.stderr == b""
+
+
+async def test_pdf_render_source_size_limit():
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(source_bytes=1),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF rendering limit exceeded"
+    assert "30 MiB" in failure.value.error_info.detail
+
+
+async def test_pdf_render_busy(monkeypatch):
+    pending = BoundedSemaphore(1)
+    pending.acquire()
+    monkeypatch.setattr(pdf_images, "_PENDING_RENDERS", pending)
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF rendering is busy"
+
+
+async def test_pdf_renderer_that_cannot_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing"))
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            _blank_pdf(72, 72),
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF renderer could not start"
+    assert "drawing.pdf" in failure.value.error_info.detail
+
+
+async def test_pdf_renderer_with_a_missing_worker_script(monkeypatch, tmp_path):
+    # The interpreter exits with 2 and no output when it cannot open the script.
+    monkeypatch.setattr(pdf_images, "_RENDER_WORKER", tmp_path / "missing.py")
+    pdf = _blank_pdf(72, 72)
+    with pytest.raises(AgentRuntimeError) as failure:
+        await pdf_images.render_pdf_images(
+            pdf,
+            "drawing.pdf",
+            "pages",
+            pdf_images.PdfRenderBudget(),
+            tags={},
+            original_detail=False,
+        )
+    assert failure.value.error_info.title == "PDF renderer could not start"
+    assert failure.value.error_info.category == UiPathErrorCategory.SYSTEM
+
+
+def _run_worker(monkeypatch, capsys, data: str, *args: object) -> tuple[int, str]:
+    """Run the render worker in this process, without its memory limit."""
+    monkeypatch.setattr(_pdf_render_worker, "_limit_memory", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["worker", *map(str, args)])
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data.encode())))
+    status = _pdf_render_worker.main()
+    return status, capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("mode", "images", "rendered"), [("pages", 19, 1), ("strips", 15, 5)]
+)
+def test_pdf_worker_renders(monkeypatch, capsys, mode, images, rendered):
+    status, output = _run_worker(
+        monkeypatch, capsys, _blank_pdf(72, 36), mode, 20, 100_000_000, 20 * 1024**2
+    )
+
+    assert status == 0
+    remaining_images, pixels, jpeg_bytes, labelled = json.loads(output)
+    assert remaining_images == images
+    assert 0 < pixels < 100_000_000
+    assert 0 < jpeg_bytes < 20 * 1024**2
+    assert len(labelled) == rendered
+    assert labelled[0][0] == ("page 1" if mode == "pages" else "page 1 overview")
+
+
+@pytest.mark.parametrize(
+    ("page", "args", "error"),
+    [
+        ((72, 36), ("pages", 20, 100_000_000, 1), "20 MiB"),
+        (
+            (72, 36, 5),
+            ("strips", 20, 100_000_000, 20 * 1024**2),
+            "more than 20 images",
+        ),
+        ((3370, 2384), ("pages", 20, 1, 20 * 1024**2), "total pixel limit"),
+        ((3370, 3370), ("pages", 20, 100_000_000, 1), "Try page strips"),
+        (
+            (6000, 2500),
+            ("strips", 20, 100_000_000, 20 * 1024**2),
+            "supported dimensions",
+        ),
+    ],
+)
+def test_pdf_worker_render_limits(monkeypatch, capsys, page, args, error):
+    status, output = _run_worker(monkeypatch, capsys, _blank_pdf(*page), *args)
+
+    assert status == pdf_images._LIMIT_EXIT_STATUS
+    assert status == _pdf_render_worker._LIMIT_EXIT_STATUS
+    assert error in output
+
+
+def test_pdf_worker_out_of_memory_exits_1(monkeypatch, capsys):
+    def render(*args):
+        raise MemoryError
+
+    monkeypatch.setattr(_pdf_render_worker, "_render_pdf", render)
+    status, output = _run_worker(
+        monkeypatch, capsys, _blank_pdf(72, 72), "pages", 20, 100_000_000, 20 * 1024**2
+    )
+
+    assert status == 1
+    assert output == ""
+
+
+@pytest.mark.parametrize(
+    "data",
+    [base64.b64encode(b"nope").decode(), "not base64!"],
+    ids=["not a PDF", "not base64"],
+)
+def test_pdf_worker_rejects_bad_input(monkeypatch, capsys, data):
+    status, output = _run_worker(
+        monkeypatch, capsys, data, "pages", 20, 100_000_000, 20 * 1024**2
+    )
+
+    assert status == 1
+    assert output == ""
+
+
+@pytest.mark.parametrize("failure", [None, ValueError("not supported")])
+def test_pdf_worker_memory_limit_is_best_effort(monkeypatch, failure):
+    resource = pytest.importorskip("resource")
+    calls = []
+
+    def setrlimit(limit, values):
+        calls.append((limit, values))
+        if failure is not None:
+            raise failure
+
+    unlimited = (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+    monkeypatch.setattr(resource, "getrlimit", lambda limit: unlimited)
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    _pdf_render_worker._limit_memory()
+
+    limit = _pdf_render_worker._MAX_MEMORY_BYTES
+    assert calls == [(resource.RLIMIT_AS, (limit, limit))]
+
+
+@pytest.mark.parametrize(
+    ("inherited", "expected"),
+    [
+        (("inf", "inf"), ("max", "max")),
+        ((1024**3, "inf"), (1024**3, "max")),
+        ((1024**3, 2 * 1024**3), (1024**3, 2 * 1024**3)),
+        ((4 * 1024**3, 8 * 1024**3), ("max", "max")),
+    ],
+)
+def test_pdf_worker_memory_limit_only_lowers(monkeypatch, inherited, expected):
+    resource = pytest.importorskip("resource")
+    values = {
+        "inf": resource.RLIM_INFINITY,
+        "max": _pdf_render_worker._MAX_MEMORY_BYTES,
+    }
+    calls = []
+    monkeypatch.setattr(
+        resource, "getrlimit", lambda limit: tuple(values.get(v, v) for v in inherited)
+    )
+    monkeypatch.setattr(
+        resource, "setrlimit", lambda limit, new: calls.append((limit, new))
+    )
+
+    _pdf_render_worker._limit_memory()
+
+    assert calls == [(resource.RLIMIT_AS, tuple(values.get(v, v) for v in expected))]
