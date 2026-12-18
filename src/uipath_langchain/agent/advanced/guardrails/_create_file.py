@@ -3,7 +3,7 @@
 import asyncio
 import codecs
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,9 @@ from uipath.platform.guardrails import (
     DETECTION_SCOPE_PARAMETER_ID,
     BuiltInValidatorGuardrail,
 )
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
     CreateFileTool,
 )
@@ -26,6 +28,9 @@ from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._tool_args import same_text
 
 logger = logging.getLogger(__name__)
+
+MAX_CHECKED_TEXT_BYTES = 5 * 1024 * 1024
+"""How much of a workspace file's text, in UTF-8 bytes, a check reads."""
 
 _BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
@@ -113,6 +118,45 @@ async def _workspace_text(
     return text
 
 
+def _checked_part(text: str) -> str:
+    """The first ``MAX_CHECKED_TEXT_BYTES`` of ``text``, cut at a character."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= MAX_CHECKED_TEXT_BYTES:
+        return text
+    return encoded[:MAX_CHECKED_TEXT_BYTES].decode("utf-8", errors="ignore")
+
+
+def _may_be_cut(shown: str) -> bool:
+    return len(shown.encode("utf-8")) > MAX_CHECKED_TEXT_BYTES - 4
+
+
+def unchecked_rest(root: Any, file_path: str, shown: str) -> str:
+    """The text of workspace file ``file_path`` past ``shown``, the part a check read.
+
+    Raises:
+        AgentRuntimeError: When the file no longer starts with ``shown``.
+    """
+    if not _may_be_cut(shown):
+        return ""
+    try:
+        data = _read(resolve_workspace_path(root, file_path))
+    except (OSError, ToolException):
+        data = None
+    text = _text(data) if data is not None else None
+    if text is None or not text.startswith(shown):
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+            title="Reviewed file changed",
+            detail=(
+                f"'{file_path}' changed after its review, so the text past its first "
+                f"{MAX_CHECKED_TEXT_BYTES // (1024 * 1024)} MB can't be saved with the "
+                "reviewed text."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
+    return text[len(shown) :]
+
+
 async def create_file_payload(
     tools: Mapping[str, CreateFileTool],
     guardrail: BuiltInValidatorGuardrail | DeterministicGuardrail,
@@ -123,6 +167,7 @@ async def create_file_payload(
     """``args`` with the text a ``filePath`` call of Create File saves as ``content``.
 
     Any other call, or a file that can't be read as text, is checked as it is.
+    Only the first ``MAX_CHECKED_TEXT_BYTES`` of the text are checked.
     """
     tool = tools.get(sanitize_tool_name(tool_call.get("name", "")))
     if (
@@ -138,19 +183,37 @@ async def create_file_payload(
     text = await _workspace_text(
         tool.workspace.cwd, args["filePath"], guardrail_name, tool.name
     )
-    return {**args, "content": text} if text is not None else args
+    if text is None:
+        return args
+    checked = _checked_part(text)
+    if checked != text:
+        logger.warning(
+            "Guardrail '%s' checks only the first %d MB of '%s' (%d bytes) for tool '%s'.",
+            guardrail_name,
+            MAX_CHECKED_TEXT_BYTES // (1024 * 1024),
+            args["filePath"],
+            len(text.encode("utf-8")),
+            tool.name,
+        )
+    return {**args, "content": checked}
 
 
 def create_file_args_after_review(
-    args: Args, payload: Args, modified: Args | None, *, reviewed: bool
+    args: Args,
+    payload: Args,
+    modified: Args | None,
+    *,
+    reviewed: bool,
+    rest: Callable[[str, str], str],
 ) -> Args | None:
     """Create File arguments for an action's change to a payload that carried the
     file's text.
 
     The text unchanged keeps the call as the model made it. An edited text
-    replaces the file. A ``reviewed`` call whose name or path a person changed
-    saves the text they approved; another action that changed them saves no text
-    it didn't send.
+    replaces the part of the file the check read; ``rest(file_path, shown)`` gives
+    the part past it, kept as it is. A ``reviewed`` call whose name or path a
+    person changed saves the text they approved; another action that changed them
+    saves no text it didn't send.
     """
     if (
         not isinstance(modified, dict)
@@ -160,11 +223,15 @@ def create_file_args_after_review(
     ):
         return modified
     shown = payload.get("content")
-    if not same_text(modified.get("content"), shown):
-        return {**modified, "filePath": None}
+    edited = modified.get("content")
+    if not same_text(edited, shown):
+        if isinstance(edited, str) and isinstance(shown, str):
+            edited += rest(args["filePath"], shown)
+        return {**modified, "content": edited, "filePath": None}
     others = {key: value for key, value in modified.items() if key != "content"}
     if others == {key: value for key, value in payload.items() if key != "content"}:
         return None
     if not reviewed:
         return others
-    return {**modified, "content": shown, "filePath": None}
+    whole = shown + rest(args["filePath"], shown) if isinstance(shown, str) else shown
+    return {**modified, "content": whole, "filePath": None}
