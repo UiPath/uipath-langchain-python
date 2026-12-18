@@ -148,6 +148,7 @@ from ._review_notes import (
     edit_record,
     edited_fields,
     with_review_notes,
+    without_review_notes,
 )
 from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
@@ -164,6 +165,7 @@ from ._tool_args import (
     _tool_input,
     _was_cleared,
     _with_tool_args,
+    with_line_breaks_kept,
 )
 from ._utils import (
     convert_block_exception,
@@ -1144,17 +1146,6 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         return modified
 
-    def _reviewed_payload(
-        self,
-        tool_call: Mapping[str, Any],
-        payload: str | dict[str, Any],
-        modified: str | dict[str, Any],
-    ) -> str | dict[str, Any] | None:
-        """What a call run with the reviewed ``modified`` arguments must still check
-        as; None when that is its arguments.
-        """
-        return None
-
     async def _checked_tool_payload(
         self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
     ) -> str | dict[str, Any]:
@@ -1595,10 +1586,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 cleared[key] = _cleared_call(call, payload)
                 continue
             reviewed_args[key] = reviewed
-            cleared[key] = _cleared_call(
-                {**call, "args": reviewed},
-                self._reviewed_payload(call, payload, reviewed),
-            )
+            cleared[key] = _cleared_call({**call, "args": reviewed})
             # A call without an id can't be matched to its result.
             if not key.startswith("#"):
                 edited[key] = edit_record(
@@ -1618,6 +1606,7 @@ class BuiltInGuardrailMiddlewareMixin:
     ) -> dict[str, Any] | None:
         """The arguments the action changed ``call`` to; None when it kept them."""
         if isinstance(modified, dict):
+            modified = with_line_breaks_kept(call.get("args"), modified)
             return modified if modified != call.get("args") else None
         if modified is None:
             return None
@@ -2093,7 +2082,7 @@ class BuiltInGuardrailMiddlewareMixin:
         Returns the state update recording the files the check sent.
         """
         sent = self._check_messages(
-            cast(list[BaseMessage], request.messages),
+            cast(list[BaseMessage], without_review_notes(request)),
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
             attachments=self._attachments_for(
@@ -2161,9 +2150,9 @@ class BuiltInGuardrailMiddlewareMixin:
             return _with_output_action(response, hook_name, None) if stale else response
         # The input from the state if an earlier middleware trimmed the request.
         task = read_fork_task(state)
-        input_text = _model_input_text(request.messages, task) or _model_input_text(
-            state.get("messages", []), task
-        )
+        input_text = _model_input_text(
+            without_review_notes(request), task
+        ) or _model_input_text(state.get("messages", []), task)
         attachments = self._attachments_for(
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.POST,

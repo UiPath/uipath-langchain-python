@@ -60,6 +60,32 @@ def _was_cleared(
     )
 
 
+def without_line_breaks(text: str) -> str:
+    return text.replace("\r", "").replace("\n", "")
+
+
+def same_text(reviewed: Any, shown: Any) -> bool:
+    """Whether a reviewer returned ``shown`` unchanged.
+
+    The escalation app drops the line breaks of a field it shows.
+    """
+    if isinstance(reviewed, str) and isinstance(shown, str):
+        return reviewed == shown or reviewed == without_line_breaks(shown)
+    return bool(reviewed == shown)
+
+
+def with_line_breaks_kept(args: Any, reviewed: dict[str, Any]) -> dict[str, Any]:
+    """``reviewed`` with each argument it returned unchanged but for line breaks
+    back as the model sent it.
+    """
+    if not isinstance(args, Mapping):
+        return reviewed
+    return {
+        key: args[key] if key in args and same_text(value, args[key]) else value
+        for key, value in reviewed.items()
+    }
+
+
 def _with_tool_args(answer: AIMessage, args: Mapping[str, dict[str, Any]]) -> AIMessage:
     """``answer`` with the reviewed arguments of its tool calls, under the same id.
 

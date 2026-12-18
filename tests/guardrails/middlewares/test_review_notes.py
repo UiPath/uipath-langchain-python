@@ -11,6 +11,7 @@ from uipath_langchain.guardrails.middlewares._review_notes import (
     edited_fields,
     review_note,
     with_review_notes,
+    without_review_notes,
 )
 from uipath_langchain.guardrails.middlewares._verdicts import _OUTPUT_ACTIONS_KEY
 
@@ -75,3 +76,18 @@ def test_edited_fields_name_added_removed_and_changed_keys() -> None:
         {"fileName": "a", "content": "x", "filePath": None, "extra": 1},
     ) == ["content", "extra", "filePath"]
     assert edited_fields({"a": 1, "b": 2}, {"a": 1}) == ["b"]
+
+
+def test_checks_read_the_results_without_their_notes() -> None:
+    results = [
+        ToolMessage("saved", tool_call_id="c1"),
+        ToolMessage([{"type": "text", "text": "saved"}], tool_call_id="c2"),
+        ToolMessage("", tool_call_id="c3"),
+        ToolMessage("kept", tool_call_id="c4"),
+    ]
+    record = {key: _EDITED["c1"] for key in ("c1", "c2", "c3")}
+    noted = with_review_notes(_request(*results, record=record))
+
+    assert [m.content for m in without_review_notes(noted)] == [
+        m.content for m in results
+    ]
