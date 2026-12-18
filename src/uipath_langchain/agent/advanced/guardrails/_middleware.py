@@ -18,7 +18,6 @@ from uipath.platform.guardrails import (
     GuardrailScope,
 )
 from uipath.platform.guardrails.decorators import (
-    BlockAction,
     GuardrailAction,
     GuardrailExecutionStage,
 )
@@ -128,7 +127,6 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             self._name,
             tool_call,
             args,
-            enforced=self._pauses or isinstance(self.action, BlockAction),
         )
 
     def _tool_args_after_review(

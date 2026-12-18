@@ -20,15 +20,12 @@ from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
 from uipath_langchain.agent.tools.internal_tools.workspace_path import (
     checked_read,
     record_checked_read,
-    refuse_save,
     resolve_workspace_path,
 )
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._tool_args import same_text
 
 logger = logging.getLogger(__name__)
-
-MAX_CHECKED_FILE_BYTES = 256 * 1024
 
 _BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
@@ -73,46 +70,26 @@ def _skipped(reason: str, guardrail_name: str, tool_name: str) -> None:
 
 
 def _read(path: Path) -> bytes | None:
-    if not path.is_file():
-        return None
-    with path.open("rb") as file:
-        return file.read(MAX_CHECKED_FILE_BYTES + 1)
+    return path.read_bytes() if path.is_file() else None
 
 
-def _text(data: bytes, *, whole: bool) -> str | None:
-    """The text of ``data``, or of its start when not ``whole``; None when binary.
+def _text(data: bytes) -> str | None:
+    """The text of ``data``; None when it is binary.
 
     NUL characters are dropped: the model's file tools can write them into text.
     """
     encoding = next((name for bom, name in _BOMS if data.startswith(bom)), "utf-8")
     try:
-        text = codecs.getincrementaldecoder(encoding)().decode(data, final=whole)
+        return data.decode(encoding).replace("\x00", "")
     except UnicodeDecodeError:
         return None
-    return text.replace("\x00", "")
-
-
-def _too_big(
-    data: bytes, file_path: str, guardrail_name: str, tool_name: str, enforced: bool
-) -> None:
-    limit = f"over {MAX_CHECKED_FILE_BYTES // 1024} KB"
-    if enforced and _text(data[:MAX_CHECKED_FILE_BYTES], whole=False) is not None:
-        reason = (
-            f"Guardrail '{guardrail_name}' can't check '{file_path}': the file is "
-            f"{limit}. Save its text as smaller files."
-        )
-        logger.warning("%s Tool '%s' won't save it.", reason, tool_name)
-        refuse_save(file_path, reason)
-        return
-    _skipped(f"the workspace file is {limit}", guardrail_name, tool_name)
 
 
 async def _workspace_text(
-    root: Any, file_path: str, guardrail_name: str, tool_name: str, enforced: bool
+    root: Any, file_path: str, guardrail_name: str, tool_name: str
 ) -> str | None:
-    """The file's text, read once per tool call so Create File saves what was checked.
-
-    A text file too big to check isn't saved when the check is ``enforced``.
+    """The file's whole text, read once per tool call so Create File saves what
+    was checked.
     """
     try:
         path = await asyncio.to_thread(resolve_workspace_path, root, file_path)
@@ -126,15 +103,11 @@ async def _workspace_text(
         except OSError:
             _skipped("the workspace file could not be read", guardrail_name, tool_name)
             return None
-        if data is None or len(data) <= MAX_CHECKED_FILE_BYTES:
-            record_checked_read(file_path, data)
+        record_checked_read(file_path, data)
     if data is None:
         _skipped("the file is not in the workspace", guardrail_name, tool_name)
         return None
-    if len(data) > MAX_CHECKED_FILE_BYTES:
-        _too_big(data, file_path, guardrail_name, tool_name, enforced)
-        return None
-    text = _text(data, whole=True)
+    text = _text(data)
     if text is None:
         _skipped("the workspace file is not text", guardrail_name, tool_name)
     return text
@@ -146,13 +119,10 @@ async def create_file_payload(
     guardrail_name: str,
     tool_call: Mapping[str, Any],
     args: Args,
-    *,
-    enforced: bool,
 ) -> Args:
     """``args`` with the text a ``filePath`` call of Create File saves as ``content``.
 
     Any other call, or a file that can't be read as text, is checked as it is.
-    ``enforced``: the guardrail's action blocks or reviews a failed check.
     """
     tool = tools.get(sanitize_tool_name(tool_call.get("name", "")))
     if (
@@ -166,7 +136,7 @@ async def create_file_payload(
     ):
         return args
     text = await _workspace_text(
-        tool.workspace.cwd, args["filePath"], guardrail_name, tool.name, enforced
+        tool.workspace.cwd, args["filePath"], guardrail_name, tool.name
     )
     return {**args, "content": text} if text is not None else args
 

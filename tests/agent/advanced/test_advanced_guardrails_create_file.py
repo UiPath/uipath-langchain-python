@@ -27,7 +27,6 @@ from uipath_langchain.agent.advanced import (
     create_advanced_agent,
 )
 from uipath_langchain.agent.advanced.guardrails._create_file import (
-    MAX_CHECKED_FILE_BYTES,
     create_file_args_after_review,
 )
 from uipath_langchain.agent.exceptions import AgentRuntimeError
@@ -318,7 +317,7 @@ def test_a_custom_rule_on_content_matches_the_file_text(
 
 
 @pytest.mark.parametrize(
-    "file_path", ["/missing.md", "../outside.md", "/link.md", "/binary.bin", "/big.bin"]
+    "file_path", ["/missing.md", "../outside.md", "/link.md", "/binary.bin"]
 )
 def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
     tmp_path: Path,
@@ -332,9 +331,6 @@ def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
     (tmp_path / "outside.md").write_text(_FLAG, newline="")
     (root / "link.md").symlink_to(tmp_path / "outside.md")
     (root / "binary.bin").write_bytes(b"\x89PNG\x00\xff" + _FLAG.encode())
-    (root / "big.bin").write_bytes(
-        b"\x89PNG\x00\xff" + _FLAG.encode() * MAX_CHECKED_FILE_BYTES
-    )
     run = _Run(root, [_guardrail(_BLOCK)], [_save(filePath=file_path)])
 
     with caplog.at_level(logging.WARNING):
@@ -398,36 +394,18 @@ def test_a_nul_written_with_write_file_does_not_skip_the_check(
     assert created == []
 
 
-_TOO_BIG = {
-    "ascii": _FLAG + "x" * MAX_CHECKED_FILE_BYTES,
-    "cut-mid-character": "x" + "\u00e9" * MAX_CHECKED_FILE_BYTES,
-}
-
-
-@pytest.mark.parametrize("text", list(_TOO_BIG.values()), ids=list(_TOO_BIG))
-@pytest.mark.parametrize("action", [_BLOCK, _ESCALATE], ids=["block", "escalate"])
-def test_a_text_file_too_big_to_check_is_not_saved(
-    tmp_path: Path, created: list[dict[str, Any]], action: dict[str, Any], text: str
+def test_a_large_text_file_is_checked_whole(
+    tmp_path: Path, evaluated: list[Any], created: list[dict[str, Any]]
 ) -> None:
-    (tmp_path / "big.md").write_text(text, encoding="utf-8", newline="")
-    run = _Run(tmp_path, [_guardrail(action)], [_save(filePath="/big.md")])
+    text = "x" * 1024 * 1024 + f" mail {_FLAG}"
+    (tmp_path / "big.md").write_text(text, newline="")
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/big.md")])
 
-    result = run.start()
+    with pytest.raises(AgentRuntimeError):
+        run.start()
 
+    assert _inputs(evaluated)[0]["content"] == text
     assert created == []
-    assert "the file is over 256 KB" in str(_tool_result(result).content)
-
-
-def test_a_log_check_lets_a_text_file_too_big_to_check_be_saved(
-    tmp_path: Path, created: list[dict[str, Any]]
-) -> None:
-    (tmp_path / "big.md").write_text(_TOO_BIG["ascii"], newline="")
-    log = {"$actionType": "log", "severityLevel": "Warning"}
-    run = _Run(tmp_path, [_guardrail(log)], [_save(filePath="/big.md")])
-
-    run.start()
-
-    assert len(created) == 1
 
 
 def test_a_filter_that_removes_the_path_saves_no_file(

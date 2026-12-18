@@ -36,7 +36,7 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
 
 from .schema_utils import single_attachment_schema
-from .workspace_path import checked_read, refused_save, resolve_workspace_path
+from .workspace_path import checked_read, resolve_workspace_path
 
 __all__ = [
     "CreateFileTool",
@@ -151,9 +151,6 @@ def create_file_tool(
             body: str | bytes | None = content
             empty = False
             if source_path is not None:
-                refused = refused_save(str(file_path))
-                if refused:
-                    raise ToolException(refused)
                 # Save what a guardrail checked, not what a sibling call wrote since.
                 checked, body = checked_read(str(file_path))
                 missing = body is None if checked else not source_path.is_file()
