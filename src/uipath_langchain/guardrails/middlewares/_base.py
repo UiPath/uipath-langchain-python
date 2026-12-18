@@ -525,6 +525,18 @@ def _structured_update(
     return None if rebuilt is _UNFIT else {"structured_response": rebuilt}
 
 
+def _saved_tool_reviews(
+    state: Mapping[str, Any], cleared_key: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Copies of the calls an action already cleared and the edits it recorded."""
+    actions = state.get(_OUTPUT_ACTIONS_KEY) or {}
+    record = actions.get(cleared_key) or {}
+    return (
+        dict(record.get("calls") or {}),
+        dict(actions.get(EDITED_CALLS_KEY) or {}),
+    )
+
+
 class BuiltInGuardrailMiddlewareMixin:
     """Mixin providing shared evaluation logic for built-in guardrail middlewares.
 
@@ -1569,10 +1581,7 @@ class BuiltInGuardrailMiddlewareMixin:
             return done
         reviewed_args: dict[str, dict[str, Any]] = {}
         cleared_key = _cleared_key(action_name)
-        actions = state.get(_OUTPUT_ACTIONS_KEY) or {}
-        record = actions.get(cleared_key) or {}
-        cleared = dict(record.get("calls") or {})
-        edited = dict(actions.get(EDITED_CALLS_KEY) or {})
+        cleared, edited = _saved_tool_reviews(state, cleared_key)
         for key, call in calls:
             verdict = pending["calls"].get(key)
             if verdict is None:
@@ -1581,29 +1590,21 @@ class BuiltInGuardrailMiddlewareMixin:
                 payload, modified = await self._check_tool_input(
                     call, _tool_input(call), state, beside_node=True
                 )
-            cleared[key] = _cleared_call(call, payload)
-            if isinstance(modified, dict) and modified != call.get("args"):
-                reviewed_args[key] = modified
-                cleared[key] = _cleared_call(
-                    {**call, "args": modified},
-                    self._reviewed_payload(call, payload, modified),
-                )
-                # A call without an id can't be matched to its result.
-                if not key.startswith("#"):
-                    edited[key] = edit_record(
-                        call.get("name", ""),
-                        edited_fields(call.get("args"), modified),
-                        edited.get(key),
-                    )
-            elif modified is not None and not isinstance(modified, dict):
-                raise AgentRuntimeError(
-                    code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
-                    title="Reviewed tool arguments are not an object",
-                    detail=(
-                        f"Guardrail '{self._name}': the reviewer's arguments for tool "
-                        f"'{call.get('name', '')}' are not a JSON object."
-                    ),
-                    category=UiPathErrorCategory.USER,
+            reviewed = self._reviewed_tool_args(call, modified)
+            if reviewed is None:
+                cleared[key] = _cleared_call(call, payload)
+                continue
+            reviewed_args[key] = reviewed
+            cleared[key] = _cleared_call(
+                {**call, "args": reviewed},
+                self._reviewed_payload(call, payload, reviewed),
+            )
+            # A call without an id can't be matched to its result.
+            if not key.startswith("#"):
+                edited[key] = edit_record(
+                    call.get("name", ""),
+                    edited_fields(call.get("args"), reviewed),
+                    edited.get(key),
                 )
         done[_OUTPUT_ACTIONS_KEY][cleared_key] = {"calls": cleared}
         if not reviewed_args:
@@ -1611,6 +1612,24 @@ class BuiltInGuardrailMiddlewareMixin:
         if edited:
             done[_OUTPUT_ACTIONS_KEY][EDITED_CALLS_KEY] = edited
         return {"messages": [_with_tool_args(answer, reviewed_args)], **done}
+
+    def _reviewed_tool_args(
+        self, call: Mapping[str, Any], modified: str | dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """The arguments the action changed ``call`` to; None when it kept them."""
+        if isinstance(modified, dict):
+            return modified if modified != call.get("args") else None
+        if modified is None:
+            return None
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR,
+            title="Reviewed tool arguments are not an object",
+            detail=(
+                f"Guardrail '{self._name}': the reviewer's arguments for tool "
+                f"'{call.get('name', '')}' are not a JSON object."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
 
     async def _act_on_tool_output(
         self, action_name: str, state: Mapping[str, Any]
