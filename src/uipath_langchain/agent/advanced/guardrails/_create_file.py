@@ -131,7 +131,7 @@ async def create_file_payload(
     text = await _workspace_text(
         tool.workspace.cwd, args["filePath"], guardrail_name, tool.name
     )
-    return {**args, "content": text} if text else args
+    return {**args, "content": text} if text is not None else args
 
 
 def _same_text(reviewed: Any, shown: Any) -> bool:

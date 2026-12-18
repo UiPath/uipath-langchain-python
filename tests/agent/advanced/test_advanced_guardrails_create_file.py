@@ -134,6 +134,7 @@ def _guardrail(
     action: dict[str, Any],
     *,
     custom_rule: str | None = None,
+    operator: str = "contains",
     detection_scope: str | None = None,
     name: str = "check",
     match_names: tuple[str, ...] = (_TOOL,),
@@ -155,7 +156,7 @@ def _guardrail(
                     "$selectorType": "specific",
                     "fields": [{"path": "content", "source": "input"}],
                 },
-                "operator": "contains",
+                "operator": operator,
                 "value": custom_rule,
             }
         ]
@@ -714,6 +715,39 @@ def test_an_empty_workspace_file_is_saved_empty(
     run.start()
 
     assert [call["saved"] for call in created] == [""]
+
+
+def _empty_file_run(root: Path, action: dict[str, Any]) -> _Run:
+    (root / "empty.md").write_bytes(b"")
+    return _Run(
+        root,
+        [_guardrail(action, custom_rule="", operator="isEmpty")],
+        [_save(filePath="/empty.md")],
+    )
+
+
+def test_an_empty_workspace_file_is_checked_as_empty_content(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _empty_file_run(tmp_path, _BLOCK)
+
+    with pytest.raises(AgentRuntimeError):
+        run.start()
+    assert created == []
+
+
+def test_an_escalated_empty_file_shows_empty_content_and_saves_the_edit(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    run = _empty_file_run(tmp_path, _ESCALATE)
+    original = {"fileName": "totals.md", "content": None, "filePath": "/empty.md"}
+
+    first = run.start()
+    final = run.resume(_reviewed({**original, "content": "filled in"}))
+
+    assert _shown(first) == {**original, "content": ""}
+    assert _ran_with(final) == [{**original, "content": "filled in", "filePath": None}]
+    assert [call["saved"] for call in created] == ["filled in"]
 
 
 def test_each_create_file_in_one_subagent_task_reads_the_file_afresh(
