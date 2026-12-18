@@ -1343,8 +1343,9 @@ class TestCreateIntegrationToolWithArgumentProperties:
             ],
         )
         tool = create_integration_tool(resource)
+        resolution = StaticArgsResolution({"rows": value})
         with pytest.raises(AgentRuntimeError) as error:
-            StaticArgsResolution({"rows": value}).pin([tool])
+            resolution.pin([tool])
 
         assert error.value.error_info.code == AgentRuntimeError.full_code(
             AgentRuntimeErrorCode.INVALID_STATIC_ARGUMENT
