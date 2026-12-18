@@ -76,6 +76,8 @@ from uipath_langchain.guardrails.models import PIIDetectionEntity
 from uipath_langchain.guardrails.tracing import (
     GuardrailReview,
     GuardrailReviewOutcome,
+    guardrail_container_under,
+    hold_guardrail_container_under,
     last_guardrail_check_end_under,
 )
 
@@ -1550,6 +1552,36 @@ class TestParentResolver:
             (GuardrailScope.TOOL, GuardrailExecutionStage.PRE, "lookup", "call-1")
         ]
         assert _grouping._state.containers == {}
+
+    async def test_a_held_container_stays_open_until_its_runtime_ends_it(
+        self, graph: _Graph
+    ) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        register_guardrail_parent_resolver(lambda *_: call)
+        with graph.node("tools"):
+            with guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                component="lookup",
+                call_id="call-1",
+            ):
+                pass
+        open_container = guardrail_container_under(call)
+
+        held = hold_guardrail_container_under(call)
+        call.end()
+        _grouping._state.closer.shutdown()  # type: ignore[union-attr]
+
+        assert held is not None and held is open_container
+        assert held.is_recording()
+        assert guardrail_container_under(call) is None
+        assert hold_guardrail_container_under(call) is None
+        held.end()
+        [container] = _named(graph.finish(), "Tool input guardrail check")
+        assert container.end_time == held.end_time  # type: ignore[attr-defined]
 
     async def test_last_check_end_under_a_tool_call(self, graph: _Graph) -> None:
         _pii()
