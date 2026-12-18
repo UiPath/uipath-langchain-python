@@ -59,7 +59,7 @@ from uipath_langchain.guardrails.middlewares._enforcement import action_type
 from uipath_langchain.guardrails.middlewares._spans import action_name
 
 from ..attachments.fake_orchestrator import patch_orchestrator
-from .test_job_attachments_middleware import CHILD_ID, _reader
+from .test_job_attachments_middleware import CHILD_ID, _producer, _reader
 
 _FLAG = "FLAG"
 
@@ -1416,15 +1416,11 @@ def test_a_subagent_sends_a_file_its_parents_check_did_not_read(
 
     _run_holding_the_cv(script, _lookup_tool([]), subagents)
 
-    assert sent == [[_CV_ID], [_CV_ID], [_CV_ID]]
+    assert sent == [[_CV_ID], [_CV_ID], []]
 
 
-def test_a_subagent_sends_a_file_it_reads_itself(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
-    sent = _record_files_sent(monkeypatch)
-    read = AIMessage(
+def _read_child() -> AIMessage:
+    return AIMessage(
         content="",
         tool_calls=[
             {
@@ -1434,8 +1430,77 @@ def test_a_subagent_sends_a_file_it_reads_itself(
             }
         ],
     )
-    script = [_task("read the other file"), read, AIMessage(content="read")]
 
-    _run_holding_the_cv(script, _reader([]), None)
 
-    assert sent == [[_CV_ID], [], [CHILD_ID], [CHILD_ID]]
+@_SUBAGENT_KINDS
+def test_a_file_a_subagent_reads_itself_is_sent_once_in_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent = _record_files_sent(monkeypatch)
+    script = [
+        _task("read the other file", subagent_type),
+        _read_child(),
+        AIMessage(content="read"),
+    ]
+
+    _run_holding_the_cv(script, _reader([]), subagents)
+
+    assert sent == [[_CV_ID], [], [CHILD_ID], []]
+
+
+@_SUBAGENT_KINDS
+def test_a_file_a_subagent_creates_is_sent_once_in_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "child.md"})
+    sent = _record_files_sent(monkeypatch)
+    produce = AIMessage(
+        content="",
+        tool_calls=[{"name": "produce_file", "args": {}, "id": "p1"}],
+    )
+    script = [
+        _task("make the file", subagent_type),
+        produce,
+        AIMessage(content="made"),
+    ]
+
+    result = _run_holding_the_cv(script, _producer(), subagents)
+
+    assert CHILD_ID in result[JOB_ATTACHMENTS_STATE_KEY]
+    assert sent == [[_CV_ID], [], [CHILD_ID], []]
+
+
+@pytest.mark.parametrize(
+    ("subagent_type", "subagents"),
+    [
+        ("general-purpose", None),
+        (
+            "cv-reader",
+            [{"name": "cv-reader", "description": "reads", "system_prompt": "Read."}],
+        ),
+    ],
+    ids=["general-purpose", "isolated"],
+)
+def test_the_parent_sends_a_file_only_another_check_of_its_subagent_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    """The subagent's record counts only for the same check."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent = _record_files_sent(monkeypatch)
+    script = [
+        _task("read the other file", subagent_type),
+        _read_child(),
+        AIMessage(content="read"),
+    ]
+    other = _guardrail("pii-subagent", ["Llm"], _LOG, detection_scope="Files")
+
+    _run_holding_the_cv(script, _reader([]), subagents, other)
+
+    assert sent == [[_CV_ID], [_CV_ID], [CHILD_ID], [CHILD_ID]]
