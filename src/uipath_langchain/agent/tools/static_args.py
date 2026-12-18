@@ -14,6 +14,7 @@ from typing import (
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
 from jsonpath_ng.exceptions import JsonPathParserError  # type: ignore[import-untyped]
+from jsonschema import Draft202012Validator
 from langchain_core.messages import ToolCall
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.tools.base import ArgsSchema
@@ -39,7 +40,9 @@ from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.tools.schema_editing import (
     InvalidStaticArgError,
     SchemaNavigationError,
+    _navigate_schema_inlining_refs,
     apply_static_value_to_schema,
+    parse_jsonpath_segments,
 )
 
 from .argument_properties_mixin import (
@@ -242,10 +245,48 @@ def _resolve_argument_properties(
     return static_args
 
 
+def _static_argument_target(
+    schema: dict[str, Any],
+    json_path: str,
+    value: Any,
+    integration_binding: AgentToolArgumentProperties | None,
+) -> str | None:
+    """Return the field to pin and update, or None to skip an unsupported binding."""
+    if not isinstance(
+        integration_binding,
+        (AgentToolStaticArgumentProperties, AgentToolArgumentArgumentProperties),
+    ):
+        return json_path
+    if "'][*][*][*]" in json_path:
+        return None
+    if not json_path.endswith("'][*][*]"):
+        return json_path
+    if value is None:
+        return None
+
+    # IS names the cells. Check the path first so stale bindings are still skipped,
+    # then validate the whole matrix before making the field optional.
+    segments = parse_jsonpath_segments(json_path)
+    _navigate_schema_inlining_refs(schema, segments, preserve_ref_description=True)
+    matrix = _navigate_schema_inlining_refs(
+        schema, segments[:-2], preserve_ref_description=True
+    )
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(row, list) for row in value)
+        or not Draft202012Validator(schema).evolve(schema=matrix).is_valid(value)
+    ):
+        raise InvalidStaticArgError(
+            f"Static value for field '{segments[-3]}' must be a list of lists "
+            "matching the declared schema."
+        )
+    return json_path.removesuffix("[*][*]")
+
+
 def _apply_static_arguments_to_schema(
     tool: StructuredToolWithArgumentProperties,
     static_args: dict[str, ToolStaticArgument],
-) -> tuple[StructuredToolWithArgumentProperties, set[str]]:
+) -> tuple[StructuredToolWithArgumentProperties, dict[str, Any]]:
     """Modify tool schema based on pre-resolved static arguments.
 
     Args:
@@ -253,36 +294,46 @@ def _apply_static_arguments_to_schema(
         static_args: The mapping from JSON paths to static arguments
 
     Returns:
-        The schema-modified tool and the set of json paths that were applied to
-        the schema. Paths that cannot be applied are skipped.
+        The schema-modified tool and the values to apply at execution time,
+        keyed by target path. Paths rejected by the schema are skipped.
     """
     if not static_args:
-        return tool, set()
+        return tool, {}
 
     if isinstance(tool.args_schema, dict):
         modified_json_schema = copy.deepcopy(tool.args_schema)
     elif tool.args_schema and issubclass(tool.args_schema, BaseModel):
         modified_json_schema = tool.args_schema.model_json_schema()
     else:
-        return tool, set(static_args)
+        return tool, {path: arg.value for path, arg in static_args.items()}
 
-    applied_paths: set[str] = set()
+    integration_bindings = (
+        tool.argument_properties
+        if (tool.metadata or {}).get("tool_type") == "integration"
+        else {}
+    )
+    applied_values: dict[str, Any] = {}
     for json_path, static_arg in static_args.items():
+        binding = integration_bindings.get(json_path)
         try:
+            target = _static_argument_target(
+                modified_json_schema, json_path, static_arg.value, binding
+            )
+            if target is None:
+                continue
+
+            # Show configured matrices as optional instead of a JSON string enum.
+            is_matrix = target != json_path
             apply_static_value_to_schema(
                 modified_json_schema,
-                json_path,
+                target,
                 static_arg.display_value,
-                static_arg.is_sensitive,
-                pin_literal_choices=(
-                    (tool.metadata or {}).get("tool_type") == "integration"
-                    and isinstance(
-                        tool.argument_properties.get(json_path),
-                        AgentToolStaticArgumentProperties,
-                    )
+                is_sensitive=static_arg.is_sensitive or is_matrix,
+                pin_literal_choices=isinstance(
+                    binding, AgentToolStaticArgumentProperties
                 ),
             )
-            applied_paths.add(json_path)
+            applied_values[target] = static_arg.value
         except InvalidStaticArgError as e:
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.INVALID_STATIC_ARGUMENT,
@@ -298,7 +349,7 @@ def _apply_static_arguments_to_schema(
     modified_tool = tool.model_copy(deep=True)
     modified_tool.args_schema = create_model(modified_json_schema)
 
-    return modified_tool, applied_paths
+    return modified_tool, applied_values
 
 
 @deprecated(
@@ -476,17 +527,12 @@ class StaticArgsResolution:
         static_args = _resolve_argument_properties(
             tool.argument_properties, self._agent_input, tool_name=tool.name
         )
-        modified_tool, applied_paths = _apply_static_arguments_to_schema(
+        modified_tool, applied_values = _apply_static_arguments_to_schema(
             tool, static_args
         )
         self._pinned_tools[tool.name] = modified_tool
-        # Only thread args that survived schema modification: paths the
-        # schema rejected would fail the synthesized strict validator.
-        applied_static_values = {
-            path: sa.value for path, sa in static_args.items() if path in applied_paths
-        }
         self._sanitized_static_values[tool.name] = sanitize_dict_for_serialization(
-            applied_static_values
+            applied_values
         )
 
     def apply_to_response(self, tool_calls: list[ToolCall]) -> None:
