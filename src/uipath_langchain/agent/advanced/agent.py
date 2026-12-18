@@ -71,6 +71,9 @@ from uipath_langchain.agent.attachments.output_files import (
     check_output_files,
     get_output_file_fields,
 )
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    without_tool_call_streaming,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -461,7 +464,12 @@ def _forced_answer_request(
             tools=bound_tools, tool_choice="none"
         )
     )
-    overrides: dict[str, Any] = {"messages": messages}
+    # Pass both tool_choice="none" and also mark that any potential tool-calls should not
+    # be streamed to the chat. This is extra insurance for models without tool_choice="none" support.
+    overrides: dict[str, Any] = {
+        "messages": messages,
+        "model": without_tool_call_streaming(request.model),
+    }
     if "tool_choice" in kwargs:
         overrides["tool_choice"] = kwargs.pop("tool_choice")
 
@@ -472,7 +480,10 @@ def _forced_answer_request(
 
 
 def _without_tool_calls(response: ModelResponse[Any]) -> ModelResponse[Any]:
-    """The reply with any potential tool calls dropped, so a spent turn cannot loop."""
+    """The reply with any potential tool calls dropped, so a spent turn cannot loop.
+
+    Works in conjunction with without_tool_call_streaming, which prevents tool-call events from being streamed as chat events.
+    """
     result = [
         replace_tool_calls(message, [])
         if isinstance(message, AIMessage) and message.tool_calls

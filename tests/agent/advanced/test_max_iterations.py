@@ -1,6 +1,7 @@
 """The advanced agent loop honors the configured iteration budget."""
 
 import asyncio
+import json
 import operator
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -17,8 +18,14 @@ from langchain.agents.middleware.types import (
 )
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.channels.binop import BinaryOperatorAggregate
@@ -49,6 +56,7 @@ from uipath_langchain.agent.advanced.built_in_tools import (
     ResolvedBuiltInTools,
     resolve_built_in_tools,
 )
+from uipath_langchain.agent.contracts.tool_call_streaming import streams_tool_calls
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     llm_raised_error,
@@ -816,6 +824,60 @@ async def test_tool_calls_on_the_answer_are_dropped() -> None:
     messages = graph.get_state(config).values["messages"]
     last = [m for m in messages if isinstance(m, AIMessage)][-1]
     assert not last.tool_calls
+
+
+class _StreamingToolCallingModel(_ToolCallingFakeModel):
+    """Streams each reply as one chunk, tool calls included, as a provider does."""
+
+    def _stream(
+        self,
+        messages: Any,
+        stop: Any = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        reply = next(self.messages)
+        assert isinstance(reply, AIMessage)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=reply.content,
+                tool_call_chunks=[
+                    {
+                        "name": call["name"],
+                        "args": json.dumps(call["args"]),
+                        "id": call["id"],
+                        "index": index,
+                    }
+                    for index, call in enumerate(reply.tool_calls)
+                ],
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_the_answer_call_does_not_stream_tool_calls() -> None:
+    """A tool call on the answer is dropped, so the chat must never see it start.
+
+    The mark rides on the model the request carries, and reaches the chat stream.
+    Earlier calls of the turn keep announcing theirs.
+    """
+    calls: list[int] = []
+    graph = _conversational_graph(
+        _StreamingToolCallingModel(messages=_ping_forever(calls)), 2
+    )
+    streamed: dict[Any, bool] = {}
+
+    async for _, (message, metadata) in graph.astream(
+        {"messages": [HumanMessage("hi")]},
+        {"recursion_limit": 100},
+        stream_mode="messages",
+        subgraphs=True,
+    ):
+        if isinstance(message, AIMessage):
+            streamed.setdefault(message.id, streams_tool_calls(metadata))
+
+    assert len(calls) == 3
+    assert list(streamed.values()) == [True, True, False]
 
 
 @pytest.mark.asyncio

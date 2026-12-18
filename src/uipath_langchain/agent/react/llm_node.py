@@ -20,6 +20,9 @@ from uipath.llm_client import UiPathAPIError, UiPathError
 from uipath.llm_client.utils.exceptions import as_uipath_error
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    without_tool_call_streaming,
+)
 from uipath_langchain.chat.handlers import GeminiPayloadHandler, get_payload_handler
 from uipath_langchain.chat.handlers.base import ModelPayloadHandler, ToolChoice
 from uipath_langchain.chat.thinking import thinking_rejects_forced_tool_choice
@@ -378,14 +381,19 @@ class ConversationalLLMNode(LLMNode[StateT]):
         self, messages: list[AnyMessage], tools: Sequence[BaseTool]
     ) -> dict[str, list[AIMessage]]:
         """One uncounted call for a reply, with the tools bound but not callable."""
+
+        # Pass both tool_choice="none" and also mark that any potential tool-calls should not
+        # be streamed to the chat. This is extra insurance for models without tool_choice="none" support.
         call = LLMCall(
-            self.model,
+            without_tool_call_streaming(self.model),
             with_answer_request(messages),
             self.payload_handler,
             tool_choice="none",
         )
         reply = await self._invoke_model(call, tools)
         # Drop any potential tool-calls (some handlers may not support tool_choice "none").
+        # Works in conjunction with `without_tool_call_streaming`, which prevents tool-call events
+        # from being streamed as chat events.
         if reply.tool_calls:
             reply = replace_tool_calls(reply, [])
         return {"messages": [reply]}

@@ -32,6 +32,7 @@ from uipath.agent.react import (
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.contracts.tool_call_streaming import streams_tool_calls
 from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -1272,6 +1273,38 @@ class TestConversationalMaxIterations:
         await self._node(model, 3)(self._spent(3))
 
         assert model.bind_tools.call_args.kwargs["tool_choice"] == {"type": "none"}
+
+    @pytest.mark.asyncio
+    async def test_the_answer_call_does_not_stream_tool_calls(self) -> None:
+        """A tool call on the answer is dropped, so the chat must never see it start.
+
+        Earlier calls of the turn keep announcing theirs.
+        """
+        bound: list[Any] = []
+
+        class RecordsTheCalledModel(_StubChatAnthropic):
+            def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+                bound.append(self.metadata)
+                return self
+
+        model: Any = RecordsTheCalledModel.model_construct(model="claude-opus-5-5")
+        model.ainvoke = AsyncMock(
+            side_effect=[self._calling(), AIMessage(content="done")]
+        )
+        node = self._node(model, 1)
+        state = AgentGraphState(
+            messages=[HumanMessage("hi")],
+            inner_state=InnerAgentGraphState(initial_message_count=1),
+        )
+
+        state.messages.extend((await node(state))["messages"])
+        state.messages.append(ToolMessage(content="ok", tool_call_id="c1"))
+        await node(state)
+
+        work, answer = bound
+        assert streams_tool_calls(work)
+        assert not streams_tool_calls(answer)
+        assert streams_tool_calls(model.metadata)
 
     @pytest.mark.asyncio
     async def test_the_answer_call_keeps_the_tools_bound(self) -> None:

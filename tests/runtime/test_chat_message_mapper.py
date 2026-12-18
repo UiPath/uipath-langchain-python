@@ -21,10 +21,16 @@ from uipath.core.chat import (
     UiPathInlineValue,
 )
 
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    DISABLE_TOOL_CALL_STREAMING_METADATA_KEY,
+)
 from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
 
 # Helper timestamp string for tests
 TEST_TIMESTAMP = "2025-01-15T10:30:00Z"
+
+# Stream metadata of a model marked by without_tool_call_streaming
+_MARKED = {DISABLE_TOOL_CALL_STREAMING_METADATA_KEY: True}
 
 
 def create_mock_storage():
@@ -1568,6 +1574,58 @@ class TestMapEvent:
         assert tool_event.tool_call.tool_call_id == "tool-1"
         assert tool_event.tool_call.start is not None
         assert tool_event.tool_call.start.tool_name == "test_tool"
+
+    @pytest.mark.asyncio
+    async def test_map_event_hides_the_tool_calls_of_a_marked_stream(self) -> None:
+        """The text streams and the message ends; the dropped tool call never starts."""
+        storage = create_mock_storage()
+        storage.get_value.return_value = {}
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+        call = AIMessageChunk(
+            content="",
+            id="msg-123",
+            tool_call_chunks=[
+                {"name": "search", "args": '{"q": "x"}', "id": "tool-1", "index": 0}
+            ],
+        )
+        last = AIMessageChunk(content="", id="msg-123")
+        object.__setattr__(last, "chunk_position", "last")
+
+        events = []
+        for chunk in (
+            AIMessageChunk(content="Let me check.", id="msg-123"),
+            call,
+            last,
+        ):
+            events.extend(await mapper.map_event(chunk, _MARKED) or [])
+
+        assert not any(event.tool_call for event in events)
+        assert events[-1].end is not None
+        text = "".join(
+            event.content_part.chunk.data or ""
+            for event in events
+            if event.content_part and event.content_part.chunk
+        )
+        assert text == "Let me check."
+        storage.set_value.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_map_event_hides_the_tool_calls_of_a_marked_message(self) -> None:
+        """The same for a model that does not stream: the full message arrives once."""
+        storage = create_mock_storage()
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+        message = AIMessage(
+            content="Let me check.",
+            id="msg-123",
+            tool_calls=[{"id": "tool-1", "name": "search", "args": {"q": "x"}}],
+        )
+
+        events = await mapper.map_event(message, _MARKED)
+
+        assert events
+        assert not any(event.tool_call for event in events)
+        assert events[-1].end is not None
+        storage.set_value.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_map_event_handles_tool_message(self):
