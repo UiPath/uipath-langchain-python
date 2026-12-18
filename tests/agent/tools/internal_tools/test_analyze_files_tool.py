@@ -237,11 +237,11 @@ class TestCreateAnalyzeFileTool:
         if expected == "file":
             assert message.content[-1]["base64"] == pdf
 
-    def test_unknown_pdf_mode_is_a_tool_config_error(self, resource_config, mock_llm):
-        resource_config.properties = (
-            AgentInternalAnalyzeFilesToolProperties.model_validate(
-                {"toolType": "analyze-attachments", "pdfRenderingMode": "bogus"}
-            )
+    def test_unknown_pdf_mode_from_legacy_sdk_is_a_tool_config_error(
+        self, resource_config, mock_llm
+    ):
+        resource_config.properties = Mock(
+            spec_set=["model_extra"], model_extra={"pdfRenderingMode": "bogus"}
         )
 
         with pytest.raises(AgentStartupError) as exc_info:
