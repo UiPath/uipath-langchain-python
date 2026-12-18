@@ -32,6 +32,9 @@ from .local_robot import (
     LOCAL_ROBOT_CAPABLE,
     NOT_RUN_LOCALLY,
     local_robot_request,
+    log_local_robot_request,
+    log_server_fallback_start,
+    matches_configured_process,
     read_local_robot_reply,
     with_local_robot_execution,
 )
@@ -121,39 +124,37 @@ def create_process_tool(
                 if local_robot_capable
                 else None
             )
-            # Fail closed: never let a tampered job input redirect the call to a different process.
-            # Require both processName AND a non-empty folder_path to match the configured values.
+            # Backstop: the runtime already drops entries that don't match the configured
+            # process and folder, so the client is never told to run them. Still fail closed here.
+            if local_request is not None and not matches_configured_process(
+                local_request["local_execution"], process_name, folder_path
+            ):
+                logger.warning(
+                    "[local-robot] %s: job input does not match the configured process; running on the server (release %s)",
+                    tool_name,
+                    local_request["local_execution"]["releaseKey"],
+                )
+                local_request = None
+            fell_back_to_server = False
             if local_request is not None:
-                job_input = local_request["local_execution"]
-                job_process = job_input["processName"]
-                job_folder = job_input.get("folderPath")
-                name_matches = job_process == process_name
-                folder_matches = bool(folder_path) and job_folder == folder_path
-                if not (name_matches and folder_matches):
-                    logger.warning(
-                        "[local-robot] %s: job input does not match configured process; falling back to server "
-                        "(job=%r/%r, configured=%r/%r)",
-                        tool_name,
-                        job_process,
-                        job_folder,
-                        process_name,
-                        folder_path,
-                    )
-                    local_request = None
-            if local_request is not None:
+                request = local_request
 
                 @durable_interrupt
-                async def wait_for_local_robot():
-                    return local_request
+                async def wait_for_local_robot() -> dict[str, Any]:
+                    log_local_robot_request(tool_name, request)
+                    return request
 
                 local_output = read_local_robot_reply(
                     tool_name, await wait_for_local_robot()
                 )
                 if local_output is not NOT_RUN_LOCALLY:
                     return local_output
+                fell_back_to_server = True
 
             @durable_interrupt
             async def start_job():
+                if fell_back_to_server:
+                    log_server_fallback_start(tool_name)
                 client = UiPath()
                 try:
                     job = await client.processes.invoke_async(

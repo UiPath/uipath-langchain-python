@@ -25,6 +25,7 @@ from uipath.core.chat import (
     UiPathConversationContentPartEvent,
     UiPathConversationContentPartStartEvent,
     UiPathConversationExecutingToolCallEvent,
+    UiPathConversationLocalExecution,
     UiPathConversationMessage,
     UiPathConversationMessageData,
     UiPathConversationMessageEndEvent,
@@ -43,8 +44,10 @@ from uipath.runtime import UiPathRuntimeStorageProtocol
 from uipath_langchain._utils._attachments import render_attachments_block
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
 from uipath_langchain.agent.tools.local_robot import (
+    LOCAL_ROBOT_SERVER_OUTPUT,
     LocalRobotProcess,
-    local_execution_metadata,
+    local_execution_details,
+    server_fallback_tool_call_id,
 )
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
@@ -59,6 +62,8 @@ logger = logging.getLogger(__name__)
 STORAGE_NAMESPACE_EVENT_MAPPER = "chat-event-mapper"
 STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP = "tool_call_map"
 STORAGE_KEY_LOCAL_ROBOT_PROCESSES = "local_robot_processes"
+# Local tool call id -> the server call id that replaced it after the client couldn't run it.
+STORAGE_KEY_SERVER_FALLBACK_CALLS = "server_fallback_calls"
 
 
 class UiPathChatMessagesMapper:
@@ -539,7 +544,7 @@ class UiPathChatMessagesMapper:
                                 input_schema=input_schema,
                                 is_client_side_tool=is_client_side or None,
                                 output_schema=output_schema,
-                                metadata=local_execution_metadata(local_process)
+                                local_execution=local_execution_details(local_process)
                                 if local_process is not None
                                 else None,
                             )
@@ -600,11 +605,27 @@ class UiPathChatMessagesMapper:
         events: list[UiPathConversationMessageEvent] = []
 
         if not is_client_side:
+            # The client already ended a local call it couldn't run; the server result ends the
+            # server call that replaced it. Only exchanges with local robot tools can have one.
+            end_tool_call_id = message.tool_call_id
+            if self.local_robot_processes:
+                end_tool_call_id = (
+                    await self.get_server_fallback_call(message.tool_call_id)
+                    or end_tool_call_id
+                )
+                # The LLM's copy has a note about the fallback; the server call shows the job output.
+                if LOCAL_ROBOT_SERVER_OUTPUT in message.response_metadata:
+                    content_value = message.response_metadata[LOCAL_ROBOT_SERVER_OUTPUT]
+                    if isinstance(content_value, str):
+                        try:
+                            content_value = json.loads(content_value)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
             events.append(
                 UiPathConversationMessageEvent(
                     message_id=message_id,
                     tool_call=UiPathConversationToolCallEvent(
-                        tool_call_id=message.tool_call_id,
+                        tool_call_id=end_tool_call_id,
                         end=UiPathConversationToolCallEndEvent(
                             timestamp=self.get_timestamp(),
                             output=content_value,
@@ -642,6 +663,80 @@ class UiPathChatMessagesMapper:
             STORAGE_KEY_LOCAL_ROBOT_PROCESSES,
         )
         self.local_robot_processes = processes if isinstance(processes, dict) else {}
+
+    async def map_server_fallback_start_events(
+        self, local_tool_call_id: str, tool_name: str, tool_input: Any
+    ) -> tuple[str, list[UiPathConversationMessageEvent]] | None:
+        """startToolCall and executingToolCall for the server call that replaces a local call.
+
+        Returns None when the server call was already started (the job replayed the resume) or
+        the local call's message is unknown. The caller records the server call with
+        ``record_server_fallback_call`` once it has sent these events.
+        """
+        if self.storage is None:
+            return None
+        if await self.get_server_fallback_call(local_tool_call_id) is not None:
+            logger.info(
+                "[local-robot] Server call for %s already started; not starting it again",
+                local_tool_call_id,
+            )
+            return None
+        message_id = await self.peek_message_id_for_tool_call(local_tool_call_id)
+        if message_id is None:
+            logger.warning(
+                "[local-robot] No message for local tool call %s; not starting its server call",
+                local_tool_call_id,
+            )
+            return None
+
+        server_tool_call_id = server_fallback_tool_call_id(local_tool_call_id)
+        server_tool_call = ToolCall(
+            name=tool_name, args=tool_input or {}, id=server_tool_call_id
+        )
+        events = [
+            self.map_tool_call_to_tool_call_start_event(message_id, server_tool_call),
+            UiPathConversationMessageEvent(
+                message_id=message_id,
+                tool_call=UiPathConversationToolCallEvent(
+                    tool_call_id=server_tool_call_id,
+                    executing=UiPathConversationExecutingToolCallEvent(
+                        input=tool_input,
+                    ),
+                ),
+            ),
+        ]
+        return server_tool_call_id, events
+
+    async def record_server_fallback_call(
+        self, local_tool_call_id: str, server_tool_call_id: str
+    ) -> None:
+        """Remember the server call so its result ends it, and so it isn't started twice."""
+        if self.storage is None:
+            return
+        async with self._storage_lock:
+            calls = await self._get_server_fallback_calls()
+            calls[local_tool_call_id] = server_tool_call_id
+            await self.storage.set_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_SERVER_FALLBACK_CALLS,
+                calls,
+            )
+
+    async def get_server_fallback_call(self, local_tool_call_id: str) -> str | None:
+        """The server call that replaced this local call, if the client couldn't run it."""
+        if self.storage is None:
+            return None
+        return (await self._get_server_fallback_calls()).get(local_tool_call_id)
+
+    async def _get_server_fallback_calls(self) -> dict[str, str]:
+        assert self.storage is not None
+        calls = await self.storage.get_value(
+            self.runtime_id,
+            STORAGE_NAMESPACE_EVENT_MAPPER,
+            STORAGE_KEY_SERVER_FALLBACK_CALLS,
+        )
+        return dict(calls) if isinstance(calls, dict) else {}
 
     async def peek_message_id_for_tool_call(self, tool_call_id: str) -> str | None:
         """Look up the message ID for a tool call without removing it from storage.
@@ -716,7 +811,7 @@ class UiPathChatMessagesMapper:
         input_schema: Any | None = None,
         is_client_side_tool: bool | None = None,
         output_schema: Any | None = None,
-        metadata: dict[str, Any] | None = None,
+        local_execution: UiPathConversationLocalExecution | None = None,
     ) -> UiPathConversationMessageEvent:
         return UiPathConversationMessageEvent(
             message_id=message_id,
@@ -730,7 +825,7 @@ class UiPathChatMessagesMapper:
                     input_schema=input_schema,
                     is_client_side_tool=is_client_side_tool,
                     output_schema=output_schema,
-                    metadata=metadata,
+                    local_execution=local_execution,
                 ),
             ),
         )
