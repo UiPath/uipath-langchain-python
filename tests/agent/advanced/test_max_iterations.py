@@ -967,6 +967,7 @@ def test_a_refused_subagent_call_becomes_its_report() -> None:
     assert report.messages[-1].text == get_subagent_forced_answer_prompt()
     assert report.tool_choice == "none"
     [reply] = response.model_response.result
+    assert isinstance(reply, AIMessage)
     assert reply.text == "Checked A; B is left."
     assert not reply.tool_calls
     assert response.command is None
