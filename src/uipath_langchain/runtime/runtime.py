@@ -1,7 +1,7 @@
 import contextvars
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any, AsyncGenerator
 from uuid import uuid4
 
@@ -13,6 +13,13 @@ from langgraph.errors import EmptyInputError, GraphRecursionError, InvalidUpdate
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.pregel import Pregel
 from langgraph.types import Command, Interrupt, StateSnapshot
+from uipath.core.chat import (
+    UiPathConversationExecutingToolCallEvent,
+    UiPathConversationToolCallEvent,
+)
+from uipath.core.chat import (
+    UiPathConversationMessageEvent as UiPathChatMessageEvent,
+)
 from uipath.runtime import (
     UiPathBreakpointResult,
     UiPathExecuteOptions,
@@ -35,6 +42,14 @@ from uipath.runtime.events import (
 from uipath.runtime.schema import UiPathRuntimeSchema
 
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
+from uipath_langchain.agent.tools.local_robot import (
+    LOCAL_ROBOT_CAPABLE,
+    LocalRobotProcess,
+    exchange_local_robot_processes,
+    is_local_execution_fallback,
+    matches_configured_process,
+    parse_local_robot_inputs,
+)
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
@@ -140,6 +155,8 @@ class UiPathLangGraphRuntime:
         self.chat = UiPathChatMessagesMapper(self.runtime_id, storage)
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
+        self._local_robot_capable_tools = self._get_local_robot_capable_tools()
+        self._signaled_local_tool_calls: set[str] = set()
         self.chat.registered_tool_names = frozenset(
             tool.name for tool in self._iter_graph_tools(include_subgraphs=True)
         )
@@ -189,6 +206,7 @@ class UiPathLangGraphRuntime:
     ) -> UiPathRuntimeResult:
         """Execute the graph with the provided input and configuration."""
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -211,6 +229,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def stream(
@@ -247,9 +266,26 @@ class UiPathLangGraphRuntime:
             LangGraphRuntimeError: If execution fails
         """
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
+
+            # Start the server call for each local call the client couldn't run, before the
+            # resumed tool emits anything, so the client sees startToolCall before its result.
+            if self._local_robot_capable_tools and isinstance(graph_input, Command):
+                for (
+                    local_tool_call_id,
+                    server_tool_call_id,
+                    fallback_events,
+                ) in await self._map_server_fallback_starts(
+                    graph_input.resume, graph_config
+                ):
+                    for message_event in fallback_events:
+                        yield UiPathRuntimeMessageEvent(payload=message_event)
+                    await self.chat.record_server_fallback_call(
+                        local_tool_call_id, server_tool_call_id
+                    )
 
             # Track final chunk for result creation
             final_chunk: dict[Any, Any] | None = None
@@ -361,6 +397,16 @@ class UiPathLangGraphRuntime:
             # Get final state and create result
             result = await self._create_runtime_result(graph_config, graph_output)
 
+            # When the graph suspends for a local robot interrupt, emit executingToolCall so the client
+            # knows to run Robot.js. This fires after guardrails (the interrupt is inside the tool execution),
+            # unlike the mapper's executingToolCall which fires before guardrails for non-confirmed tools.
+            if (
+                self._local_robot_capable_tools
+                and result.status == UiPathRuntimeStatus.SUSPENDED
+            ):
+                for event in await self._emit_local_robot_executing_events(result):
+                    yield event
+
             # Yield the final result as last event
             yield result
 
@@ -370,6 +416,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def get_schema(self) -> UiPathRuntimeSchema:
@@ -459,7 +506,36 @@ class UiPathLangGraphRuntime:
             if messages and isinstance(messages, list):
                 graph_input["messages"] = self.chat.map_messages(messages)
         if options and options.resume:
+            if self._local_robot_capable_tools:
+                await self.chat.load_local_robot_processes()
+                processes = self._filter_local_robot_processes(
+                    self.chat.local_robot_processes
+                )
+                exchange_local_robot_processes.set(processes)
+                logger.log(
+                    logging.INFO if processes else logging.DEBUG,
+                    "[local-robot] Resuming; local robot tools: %s",
+                    list(processes),
+                )
             return Command(resume=graph_input)
+        if not self._local_robot_capable_tools:
+            return graph_input
+        if self.chat.storage is None:
+            logger.info("[local-robot] No storage; running process tools on the server")
+            return graph_input
+        parsed = (
+            parse_local_robot_inputs(graph_input)
+            if isinstance(graph_input, dict)
+            else {}
+        )
+        local_robot_processes = self._filter_local_robot_processes(parsed)
+        logger.log(
+            logging.INFO if local_robot_processes else logging.DEBUG,
+            "[local-robot] Job start; local robot tools: %s",
+            {name: p["releaseKey"] for name, p in local_robot_processes.items()},
+        )
+        await self.chat.set_local_robot_processes(local_robot_processes)
+        exchange_local_robot_processes.set(local_robot_processes)
         return graph_input
 
     async def _get_graph_state(
@@ -686,6 +762,170 @@ class UiPathLangGraphRuntime:
             if schema is not None:
                 schemas[tool.name] = schema
         return schemas
+
+    def _get_local_robot_capable_tools(self) -> dict[str, BaseTool]:
+        """Tools that carry LOCAL_ROBOT_CAPABLE metadata in this graph, by name.
+
+        Only conversational low-code agents' RPA process tools carry the flag, so every other
+        graph returns an empty dict and skips the local robot handling entirely.
+        """
+        return {
+            tool.name: tool
+            for tool in self._iter_graph_tools()
+            if (getattr(tool, "metadata", None) or {}).get(LOCAL_ROBOT_CAPABLE)
+        }
+
+    def _filter_local_robot_processes(
+        self, processes: Mapping[str, LocalRobotProcess]
+    ) -> dict[str, LocalRobotProcess]:
+        """Keep the entries for this graph's local robot capable tools that name their process.
+
+        Each entry's process name and folder must match the tool's configured ones, so the
+        chat mapper never marks a call for a mismatched entry client-side and it runs as a plain
+        server call. The process tool checks again before sending the call to the client.
+        """
+        filtered: dict[str, LocalRobotProcess] = {}
+        for name, process in processes.items():
+            tool = self._local_robot_capable_tools.get(name)
+            if tool is None:
+                logger.info(
+                    "[local-robot] Dropped %s: not a local robot capable tool in this graph",
+                    name,
+                )
+                continue
+            metadata = tool.metadata or {}
+            if not matches_configured_process(
+                process, metadata.get("display_name"), metadata.get("folder_path")
+            ):
+                # Names and release key only: folder paths name the user's personal workspace.
+                logger.warning(
+                    "[local-robot] Dropped %s: the entry doesn't match the configured process and folder (release %s); running on the server",
+                    name,
+                    process["releaseKey"],
+                )
+                continue
+            filtered[name] = process
+        return filtered
+
+    async def _emit_local_robot_executing_events(
+        self, result: UiPathRuntimeResult
+    ) -> list[UiPathRuntimeMessageEvent]:
+        """Emit executingToolCall for local robot interrupts so the client knows to run Robot.js.
+
+        Called when the graph suspends, after guardrails have passed and the tool's durable_interrupt
+        has fired. This is the equivalent of the mapper's executingToolCall for normal tools, but
+        deferred to after guardrails — the same pattern confirmation uses via the chat runtime.
+        """
+        events: list[UiPathRuntimeMessageEvent] = []
+        if not isinstance(result.output, dict):
+            return events
+
+        for interrupt_value in result.output.values():
+            if not isinstance(interrupt_value, Mapping):
+                continue
+            local_exec = interrupt_value.get("local_execution")
+            if not local_exec:
+                continue
+            tool_call_id = interrupt_value.get("tool_call_id")
+            if not tool_call_id:
+                continue
+            tool_name = interrupt_value.get("tool_name")
+            if tool_name not in self._local_robot_capable_tools:
+                continue
+            if tool_call_id in self._signaled_local_tool_calls:
+                continue
+
+            # Confirmed tools already received executingToolCall from the chat runtime
+            # when the user approved the confirmation prompt. Emitting another one here
+            # would cause the client to launch Robot.js a second time.
+            if tool_name in self.chat.tools_requiring_confirmation:
+                self._signaled_local_tool_calls.add(tool_call_id)
+                continue
+
+            message_id = await self.chat.peek_message_id_for_tool_call(tool_call_id)
+            if not message_id:
+                logger.warning(
+                    "[local-robot] Could not find message id for tool call %s; skipping executingToolCall",
+                    tool_call_id,
+                )
+                continue
+
+            logger.info(
+                "[local-robot] Emitting executingToolCall for %s (%s) after guardrails passed",
+                tool_name,
+                tool_call_id,
+            )
+            # The mapper already set isClientSideTool and localExecution on startToolCall.
+            # Here we emit executingToolCall (with the tool input) to signal the client to start
+            # Robot.js — deferred to after guardrails have passed.
+            self._signaled_local_tool_calls.add(tool_call_id)
+            events.append(
+                UiPathRuntimeMessageEvent(
+                    payload=UiPathChatMessageEvent(
+                        message_id=message_id,
+                        tool_call=UiPathConversationToolCallEvent(
+                            tool_call_id=tool_call_id,
+                            executing=UiPathConversationExecutingToolCallEvent(
+                                input=interrupt_value.get("input"),
+                            ),
+                        ),
+                    ),
+                )
+            )
+        return events
+
+    async def _map_server_fallback_starts(
+        self, resume: Any, graph_config: RunnableConfig
+    ) -> list[tuple[str, str, list[UiPathChatMessageEvent]]]:
+        """Server call events for each local robot interrupt the client resumed as unavailable.
+
+        The pending interrupt holds the local call's id, tool name and input (after any
+        confirmation edits). The tool reads the same resume value to start the server job, so the
+        runtime and the tool always agree on whether the call falls back.
+        """
+        if not isinstance(resume, Mapping):
+            return []
+        fallback_ids = [
+            interrupt_id
+            for interrupt_id, reply in resume.items()
+            if is_local_execution_fallback(reply)
+        ]
+        if not fallback_ids:
+            return []
+
+        graph_state = await self._get_graph_state(graph_config)
+        pending = {
+            interrupt.id: interrupt.value
+            for interrupt in (graph_state.interrupts if graph_state else ())
+            if isinstance(interrupt, Interrupt)
+        }
+
+        starts: list[tuple[str, str, list[UiPathChatMessageEvent]]] = []
+        for interrupt_id in fallback_ids:
+            request = pending.get(interrupt_id)
+            if not isinstance(request, Mapping) or not request.get("local_execution"):
+                continue
+            local_tool_call_id = request.get("tool_call_id")
+            tool_name = request.get("tool_name")
+            if (
+                not local_tool_call_id
+                or tool_name not in self._local_robot_capable_tools
+            ):
+                continue
+            mapped = await self.chat.map_server_fallback_start_events(
+                local_tool_call_id, tool_name, request.get("input")
+            )
+            if mapped is None:
+                continue
+            server_tool_call_id, events = mapped
+            logger.info(
+                "[local-robot] Client couldn't run %s (%s) locally; starting server call %s",
+                tool_name,
+                local_tool_call_id,
+                server_tool_call_id,
+            )
+            starts.append((local_tool_call_id, server_tool_call_id, events))
+        return starts
 
     def _get_client_side_tools(self) -> dict[str, ClientSideToolInfo]:
         """Build {tool_name: ClientSideToolInfo} for client-side tools."""
