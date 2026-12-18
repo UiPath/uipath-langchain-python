@@ -891,7 +891,6 @@ async def test_autonomous_turns_never_answer() -> None:
     assert len(calls) == 2
 
 
-@pytest.mark.asyncio
 class _ReportsWhenAsked(_ToolCallingFakeModel):
     """Delegates, then calls ping until an instruction says to reply in text."""
 
