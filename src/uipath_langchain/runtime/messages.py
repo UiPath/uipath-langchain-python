@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -42,6 +43,7 @@ from uipath.runtime import UiPathRuntimeStorageProtocol
 
 from uipath_langchain._utils._attachments import render_attachments_block
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
+from uipath_langchain.agent.contracts.tool_call_streaming import streams_tool_calls
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
 from ._citations import (
@@ -304,22 +306,26 @@ class UiPathChatMessagesMapper:
     async def map_event(
         self,
         message: BaseMessage,
+        metadata: Mapping[str, Any] | None = None,
     ) -> list[UiPathConversationMessageEvent] | None:
         """Convert LangGraph BaseMessage (chunk or full) into a UiPathConversationMessageEvent.
 
         Args:
             message: The LangChain message to convert
+            metadata: LangGraph's stream metadata for the message.
 
         Returns:
             A UiPathConversationMessageEvent if the message should be emitted, None otherwise.
         """
+        stream_tool_calls = streams_tool_calls(metadata)
+
         # --- Streaming AIMessageChunk (check before AIMessage since it's a subclass) ---
         if isinstance(message, AIMessageChunk):
-            return await self.map_ai_message_chunk_to_events(message)
+            return await self.map_ai_message_chunk_to_events(message, stream_tool_calls)
 
         # --- Full AIMessage (e.g. when PII-masking is enabled) ---
         if isinstance(message, AIMessage):
-            return await self.map_ai_message_to_events(message)
+            return await self.map_ai_message_to_events(message, stream_tool_calls)
 
         # --- ToolMessage ---
         if isinstance(message, ToolMessage):
@@ -370,7 +376,7 @@ class UiPathChatMessagesMapper:
             return None
 
     async def map_ai_message_chunk_to_events(
-        self, message: AIMessageChunk
+        self, message: AIMessageChunk, stream_tool_calls: bool = True
     ) -> list[UiPathConversationMessageEvent]:
         if message.id is None:  # Should we throw instead?
             return []
@@ -413,7 +419,8 @@ class UiPathChatMessagesMapper:
                         # Skip self-merge: OpenAI's chunk #1 carries the tool name, and adding
                         # a chunk to itself doubles string fields ("search_web" -> "search_websearch_web").
                         if (
-                            isinstance(self.current_message, AIMessageChunk)
+                            stream_tool_calls
+                            and isinstance(self.current_message, AIMessageChunk)
                             and self.current_message is not message
                         ):
                             self.current_message = self.current_message + message
@@ -432,7 +439,8 @@ class UiPathChatMessagesMapper:
 
             events.append(self.map_to_content_part_end_event(message.id))
             if (
-                self.current_message.tool_calls is not None
+                stream_tool_calls
+                and self.current_message.tool_calls is not None
                 and len(self.current_message.tool_calls) > 0
             ):
                 events.extend(
@@ -444,7 +452,7 @@ class UiPathChatMessagesMapper:
         return events
 
     async def map_ai_message_to_events(
-        self, message: AIMessage
+        self, message: AIMessage, stream_tool_calls: bool = True
     ) -> list[UiPathConversationMessageEvent]:
         """Handle a full AIMessage (non-streaming)."""
         if message.id is None or message.id in self.seen_message_ids:
@@ -466,7 +474,7 @@ class UiPathChatMessagesMapper:
             self._citation_stream_processor = CitationStreamProcessor()
 
         events.append(self.map_to_content_part_end_event(message.id))
-        if message.tool_calls:
+        if stream_tool_calls and message.tool_calls:
             events.extend(await self.map_current_message_to_start_tool_call_events())
         else:
             events.append(self.map_to_message_end_event(message.id))

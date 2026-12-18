@@ -13,6 +13,9 @@ from uipath.runtime import UiPathRuntimeStatus
 from uipath.runtime.errors import UiPathErrorCategory
 from uipath.runtime.events import UiPathRuntimeMessageEvent
 
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    DISABLE_TOOL_CALL_STREAMING_METADATA_KEY,
+)
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.chat.exceptions import ChatModelError, ChatModelErrorCode
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
@@ -110,7 +113,9 @@ class TestIsInsideToolCall:
         self.rt.graph.astream = astream  # type: ignore[method-assign]
         self.rt._get_graph_input = AsyncMock(return_value={})  # type: ignore[method-assign]
         self.rt._create_runtime_result = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-        self.rt.chat.map_event = AsyncMock(side_effect=lambda message: [message])  # type: ignore[method-assign]
+        self.rt.chat.map_event = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda message, metadata: [message]
+        )
 
         payloads = [
             event.payload
@@ -119,6 +124,24 @@ class TestIsInsideToolCall:
         ]
 
         assert payloads == [agent_message]
+
+    @pytest.mark.asyncio
+    async def test_stream_passes_the_message_metadata_to_the_mapper(self) -> None:
+        """The mapper reads marks such as disabled tool-call streaming from it."""
+        message = AIMessage(content="answer", id="answer")
+        metadata = {DISABLE_TOOL_CALL_STREAMING_METADATA_KEY: True}
+
+        async def astream(*args: Any, **kwargs: Any) -> Any:
+            yield (("advanced_agent:a",), "messages", (message, metadata))
+
+        self.rt.graph.astream = astream  # type: ignore[method-assign]
+        self.rt._get_graph_input = AsyncMock(return_value={})  # type: ignore[method-assign]
+        self.rt._create_runtime_result = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
+        self.rt.chat.map_event = AsyncMock(return_value=[])  # type: ignore[method-assign]
+
+        [_ async for _ in self.rt.stream()]
+
+        self.rt.chat.map_event.assert_awaited_once_with(message, metadata)
 
 
 # ---------------------------------------------------------------------------
