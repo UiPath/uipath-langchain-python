@@ -1137,6 +1137,7 @@ class BuiltInGuardrailMiddlewareMixin:
 
     def _tool_args_after_review(
         self,
+        tool_call: Mapping[str, Any],
         args: str | dict[str, Any],
         payload: str | dict[str, Any],
         modified: str | dict[str, Any] | None,
@@ -1200,7 +1201,9 @@ class BuiltInGuardrailMiddlewareMixin:
                 component=tool_name,
                 attachments=sent,
             )
-        return payload, self._tool_args_after_review(input_data, payload, modified)
+        return payload, self._tool_args_after_review(
+            tool_call, input_data, payload, modified
+        )
 
     async def _check_tool_output(
         self,

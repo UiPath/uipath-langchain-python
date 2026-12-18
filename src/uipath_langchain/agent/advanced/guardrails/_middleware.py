@@ -33,6 +33,7 @@ from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
 from uipath_langchain.agent.tools.internal_tools.workspace_path import (
     checking_workspace_reads,
 )
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
     _get_tool_message_content,
@@ -41,6 +42,7 @@ from uipath_langchain.guardrails.middlewares._base import (
 from ._create_file import (
     create_file_args_after_review,
     create_file_payload,
+    unchecked_rest,
 )
 from ._escalate import _publish_agent_input
 from ._filter import tool_output_is_object
@@ -131,12 +133,20 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
 
     def _tool_args_after_review(
         self,
+        tool_call: Mapping[str, Any],
         args: str | dict[str, Any],
         payload: str | dict[str, Any],
         modified: str | dict[str, Any] | None,
     ) -> str | dict[str, Any] | None:
+        tool = self._create_files.get(sanitize_tool_name(tool_call.get("name", "")))
+
+        def rest(file_path: str, shown: str) -> str:
+            if tool is None or tool.workspace is None:
+                return ""
+            return unchecked_rest(tool.workspace.cwd, file_path, shown)
+
         return create_file_args_after_review(
-            args, payload, modified, reviewed=self._pauses
+            args, payload, modified, reviewed=self._pauses, rest=rest
         )
 
     def _extract_tool_output_data(
