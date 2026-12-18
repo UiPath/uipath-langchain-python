@@ -14,6 +14,7 @@ from typing import (
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
 from jsonpath_ng.exceptions import JsonPathParserError  # type: ignore[import-untyped]
+from jsonschema import Draft202012Validator
 from langchain_core.messages import ToolCall
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.tools.base import ArgsSchema
@@ -260,14 +261,25 @@ def _static_argument_target(
         return None
     if not json_path.endswith("'][*][*]"):
         return json_path
-    if not isinstance(value, list) or not all(isinstance(row, list) for row in value):
+    if value is None:
         return None
 
-    # IS names the cells, but supplies the whole matrix. Validate the cell
-    # path before targeting the field.
-    _navigate_schema_inlining_refs(
-        schema, parse_jsonpath_segments(json_path), preserve_ref_description=True
+    # IS names the cells. Check the path first so stale bindings are still skipped,
+    # then validate the whole matrix before making the field optional.
+    segments = parse_jsonpath_segments(json_path)
+    _navigate_schema_inlining_refs(schema, segments, preserve_ref_description=True)
+    matrix = _navigate_schema_inlining_refs(
+        schema, segments[:-2], preserve_ref_description=True
     )
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(row, list) for row in value)
+        or not Draft202012Validator(schema).evolve(schema=matrix).is_valid(value)
+    ):
+        raise InvalidStaticArgError(
+            f"Static value for field '{segments[-3]}' must be a list of lists "
+            "matching the declared schema."
+        )
     return json_path.removesuffix("[*][*]")
 
 
