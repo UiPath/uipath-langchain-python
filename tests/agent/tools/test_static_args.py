@@ -424,22 +424,12 @@ class TestStaticArgsHandler:
         assert call["args"] == {"payload": expected}
 
     @pytest.mark.parametrize("variant", ["static", "argument"])
-    @pytest.mark.parametrize(
-        "value, valid",
-        [
-            (None, False),
-            ("scalar", False),
-            (["flat"], False),
-            ([["row"], "flat"], False),
-            ([], True),
-            ([[], ["row"]], True),
-        ],
-    )
-    def test_integration_matrix_binding_requires_rows(
-        self, variant: str, value: object, valid: bool
+    @pytest.mark.parametrize("value", [None, [], [[], [1, None]]])
+    def test_integration_matrix_binding_skips_only_none(
+        self, variant: str, value: object
     ) -> None:
         class ToolArgs(BaseModel):
-            values: list[list[str]]
+            values: list[list[int | None]]
 
         binding = (
             AgentToolStaticArgumentProperties(is_sensitive=False, value=value)
@@ -454,13 +444,13 @@ class TestStaticArgsHandler:
         tool.metadata = {"tool_type": "integration"}
         resolution = StaticArgsResolution({"rows": value})
         [offered] = resolution.pin([tool])
-        call = _make_tool_call(tool.name, {"values": [["model"]]})
+        call = _make_tool_call(tool.name, {"values": [[2]]})
         resolution.apply_to_response([call])
-        assert call["args"] == {"values": value if valid else [["model"]]}
+        assert call["args"] == {"values": value if value is not None else [[2]]}
         schema = offered.args_schema
         assert isinstance(schema, type)
         assert issubclass(schema, BaseModel)
-        assert schema.model_fields["values"].is_required() is not valid
+        assert schema.model_fields["values"].is_required() is (value is None)
 
     def test_process_double_wildcard_still_updates_each_element(self) -> None:
         class ToolArgs(BaseModel):

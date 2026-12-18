@@ -1310,6 +1310,50 @@ class TestCreateIntegrationToolWithArgumentProperties:
 
     @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
     @pytest.mark.usefixtures("schema_backend")
+    @pytest.mark.parametrize("variant", ["static", "argument"])
+    @pytest.mark.parametrize(
+        "value", ["[invalid", "[[1]]", "scalar", ["flat"], [["row"], "flat"], [[1]]]
+    )
+    def test_invalid_matrix_binding_raises_during_resolution(
+        self,
+        mock_uipath_cls: MagicMock,
+        resource_factory: Callable[..., AgentIntegrationToolResourceConfig],
+        variant: str,
+        value: object,
+    ) -> None:
+        matrix = {
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "string"}},
+        }
+        resource = resource_factory(
+            name="WriteRange",
+            input_schema={
+                "type": "object",
+                "properties": {"values": matrix},
+                "required": ["values"],
+            },
+            parameters=[
+                AgentIntegrationToolParameter(
+                    name="values[*][*]",
+                    type="string",
+                    field_location="body",
+                    field_variant=variant,
+                    value=value if variant == "static" else "{{rows}}",
+                )
+            ],
+        )
+        tool = create_integration_tool(resource)
+        with pytest.raises(AgentRuntimeError) as error:
+            StaticArgsResolution({"rows": value}).pin([tool])
+
+        assert error.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.INVALID_STATIC_ARGUMENT
+        )
+        assert "$['values'][*][*]" in error.value.error_info.detail
+        assert tool.name in error.value.error_info.detail
+
+    @patch("uipath_langchain.agent.tools.integration_tool.UiPath")
+    @pytest.mark.usefixtures("schema_backend")
     @pytest.mark.parametrize("supply_values", [False, True])
     async def test_omitted_optional_matrix_input_leaves_model_values_alone(
         self,
