@@ -8,9 +8,9 @@ from pathlib import Path
 
 from langchain_core.tools import ToolException
 
-_checked_reads: ContextVar[tuple[str, dict[str, bytes | None]] | None] = ContextVar(
-    "uipath_checked_workspace_reads", default=None
-)
+_checked_reads: ContextVar[
+    tuple[str, dict[str, bytes | None], dict[str, str]] | None
+] = ContextVar("uipath_checked_workspace_reads", default=None)
 
 
 def resolve_workspace_path(root: str | os.PathLike[str], file_path: str) -> Path:
@@ -45,7 +45,7 @@ def checking_workspace_reads(call_id: str) -> Iterator[None]:
     if current is not None and current[0] == call_id:
         yield
         return
-    token = _checked_reads.set((call_id, {}))
+    token = _checked_reads.set((call_id, {}, {}))
     try:
         yield
     finally:
@@ -75,3 +75,16 @@ def checked_read(file_path: str) -> tuple[bool, bytes | None]:
     if current is None or key not in current[1]:
         return False, None
     return True, current[1][key]
+
+
+def refuse_save(file_path: str, reason: str) -> None:
+    """Record that a check couldn't read ``file_path``, so the call must not save it."""
+    current = _checked_reads.get()
+    if current is not None:
+        current[2].setdefault(_virtual_path(file_path), reason)
+
+
+def refused_save(file_path: str) -> str | None:
+    """Why a check here refused to let ``file_path`` be saved, if it did."""
+    current = _checked_reads.get()
+    return None if current is None else current[2].get(_virtual_path(file_path))

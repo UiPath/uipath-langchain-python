@@ -2104,6 +2104,50 @@ def test_an_unedited_approval_adds_no_note(service: _Service, answer: Task) -> N
     assert _result_read(run, 1, "c1") == "result for a@b.com"
 
 
+def test_an_approval_that_lost_only_line_breaks_runs_the_call_as_sent(
+    service: _Service,
+) -> None:
+    service.failing = {"pii"}
+    runs: list[str] = []
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("a@b.com\nline 2", "c1")])),
+        [_lookup(runs)],
+        _escalating("pii", _TOOL, _PRE),
+    )
+    run.start()
+
+    run.answer(_reviewed({"query": "a@b.comline 2"}))
+
+    assert runs == ["a@b.com\nline 2"]
+    assert _NOTE not in _result_read(run, 1, "c1")
+
+
+def test_an_llm_check_in_the_model_call_does_not_read_the_note(
+    service: _Service,
+) -> None:
+    service.failing = {"pii"}
+    runs: list[str] = []
+    logged = UiPathPIIDetectionMiddleware(
+        name="logged",
+        scopes=[_LLM],
+        action=LogAction(),
+        entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+        stage=_PRE,
+    )
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("a@b.com", "c1")])),
+        [_lookup(runs)],
+        [*_escalating("pii", _TOOL, _PRE), *logged],
+    )
+    run.start()
+
+    run.answer(_reviewed({"query": "x"}))
+
+    assert _NOTE in _result_read(run, 1, "c1")
+    assert service.count("logged") == 2
+    assert not any(_NOTE in text for text in service.texts("logged"))
+
+
 def test_only_the_edited_one_of_two_calls_gets_a_note(service: _Service) -> None:
     service.failing_each = {"pii"}
     runs: list[str] = []

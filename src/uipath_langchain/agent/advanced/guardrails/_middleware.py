@@ -18,6 +18,7 @@ from uipath.platform.guardrails import (
     GuardrailScope,
 )
 from uipath.platform.guardrails.decorators import (
+    BlockAction,
     GuardrailAction,
     GuardrailExecutionStage,
 )
@@ -41,7 +42,6 @@ from uipath_langchain.guardrails.middlewares._base import (
 from ._create_file import (
     create_file_args_after_review,
     create_file_payload,
-    create_file_reviewed_payload,
 )
 from ._escalate import _publish_agent_input
 from ._filter import tool_output_is_object
@@ -123,7 +123,12 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
     ) -> str | dict[str, Any]:
         return await create_file_payload(
-            self._create_files, self._guardrail, self._name, tool_call, args
+            self._create_files,
+            self._guardrail,
+            self._name,
+            tool_call,
+            args,
+            enforced=self._pauses or isinstance(self.action, BlockAction),
         )
 
     def _tool_args_after_review(
@@ -132,16 +137,8 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         payload: str | dict[str, Any],
         modified: str | dict[str, Any] | None,
     ) -> str | dict[str, Any] | None:
-        return create_file_args_after_review(args, payload, modified)
-
-    def _reviewed_payload(
-        self,
-        tool_call: Mapping[str, Any],
-        payload: str | dict[str, Any],
-        modified: str | dict[str, Any],
-    ) -> str | dict[str, Any] | None:
-        return create_file_reviewed_payload(
-            self._create_files, tool_call, payload, modified
+        return create_file_args_after_review(
+            args, payload, modified, reviewed=self._pauses
         )
 
     def _extract_tool_output_data(

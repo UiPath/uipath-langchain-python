@@ -1,6 +1,7 @@
 """Tool input guardrails on an advanced agent's Create File with ``filePath``."""
 
 import asyncio
+import codecs
 import json
 import logging
 from collections.abc import Callable
@@ -317,7 +318,7 @@ def test_a_custom_rule_on_content_matches_the_file_text(
 
 
 @pytest.mark.parametrize(
-    "file_path", ["/missing.md", "../outside.md", "/link.md", "/binary.bin", "/big.md"]
+    "file_path", ["/missing.md", "../outside.md", "/link.md", "/binary.bin", "/big.bin"]
 )
 def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
     tmp_path: Path,
@@ -331,7 +332,9 @@ def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
     (tmp_path / "outside.md").write_text(_FLAG, newline="")
     (root / "link.md").symlink_to(tmp_path / "outside.md")
     (root / "binary.bin").write_bytes(b"\x89PNG\x00\xff" + _FLAG.encode())
-    (root / "big.md").write_text(_FLAG + "x" * MAX_CHECKED_FILE_BYTES, newline="")
+    (root / "big.bin").write_bytes(
+        b"\x89PNG\x00\xff" + _FLAG.encode() * MAX_CHECKED_FILE_BYTES
+    )
     run = _Run(root, [_guardrail(_BLOCK)], [_save(filePath=file_path)])
 
     with caplog.at_level(logging.WARNING):
@@ -341,6 +344,106 @@ def test_a_file_that_cannot_be_read_as_text_is_checked_as_its_arguments(
         {"fileName": "totals.md", "content": None, "filePath": file_path}
     ]
     assert "reads its arguments only" in caplog.text
+
+
+_FLAGGED = f"{_TABLE}mail {_FLAG}\n"
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        _FLAGGED.replace("mail", "\x00mail").encode(),
+        _FLAGGED.encode("utf-16"),
+        _FLAGGED.encode("utf-32"),
+        codecs.BOM_UTF8 + _FLAGGED.encode(),
+    ],
+    ids=["nul", "utf-16", "utf-32", "utf-8-bom"],
+)
+def test_text_with_nul_or_a_byte_order_mark_is_checked(
+    tmp_path: Path,
+    evaluated: list[Any],
+    created: list[dict[str, Any]],
+    written: bytes,
+) -> None:
+    (tmp_path / "totals.md").write_bytes(written)
+    run = _Run(tmp_path, [_guardrail(_BLOCK)], [_save(filePath="/totals.md")])
+
+    with pytest.raises(AgentRuntimeError):
+        run.start()
+
+    assert _inputs(evaluated)[0]["content"] == _FLAGGED
+    assert created == []
+
+
+def test_a_nul_written_with_write_file_does_not_skip_the_check(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
+    write = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "write_file",
+                "args": {"file_path": "/out.md", "content": f"\x00 contact {_FLAG}"},
+                "id": "w1",
+            }
+        ],
+    )
+    run = _Run(
+        tmp_path, [_guardrail(_BLOCK)], [write, _save(filePath="/out.md")], backend
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        run.start()
+    assert created == []
+
+
+_TOO_BIG = {
+    "ascii": _FLAG + "x" * MAX_CHECKED_FILE_BYTES,
+    "cut-mid-character": "x" + "\u00e9" * MAX_CHECKED_FILE_BYTES,
+}
+
+
+@pytest.mark.parametrize("text", list(_TOO_BIG.values()), ids=list(_TOO_BIG))
+@pytest.mark.parametrize("action", [_BLOCK, _ESCALATE], ids=["block", "escalate"])
+def test_a_text_file_too_big_to_check_is_not_saved(
+    tmp_path: Path, created: list[dict[str, Any]], action: dict[str, Any], text: str
+) -> None:
+    (tmp_path / "big.md").write_text(text, encoding="utf-8", newline="")
+    run = _Run(tmp_path, [_guardrail(action)], [_save(filePath="/big.md")])
+
+    result = run.start()
+
+    assert created == []
+    assert "the file is over 256 KB" in str(_tool_result(result).content)
+
+
+def test_a_log_check_lets_a_text_file_too_big_to_check_be_saved(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "big.md").write_text(_TOO_BIG["ascii"], newline="")
+    log = {"$actionType": "log", "severityLevel": "Warning"}
+    run = _Run(tmp_path, [_guardrail(log)], [_save(filePath="/big.md")])
+
+    run.start()
+
+    assert len(created) == 1
+
+
+def test_a_filter_that_removes_the_path_saves_no_file(
+    tmp_path: Path, created: list[dict[str, Any]]
+) -> None:
+    (tmp_path / "totals.md").write_text(_FLAGGED, newline="")
+    remove_path = {
+        "$actionType": "filter",
+        "fields": [{"path": "filePath", "source": "input"}],
+    }
+    run = _Run(tmp_path, [_guardrail(remove_path)], [_save(filePath="/totals.md")])
+
+    result = run.start()
+
+    assert created == []
+    assert _FLAG not in str(_tool_result(result).content)
 
 
 def test_a_content_call_is_checked_as_it_is(
@@ -411,7 +514,7 @@ def test_an_edited_content_is_saved_instead_of_the_file(
     assert [call["saved"] for call in created] == [edited]
 
 
-def test_an_edited_path_reads_the_reviewers_file(
+def test_an_edited_path_saves_the_approved_text(
     tmp_path: Path, created: list[dict[str, Any]]
 ) -> None:
     run = _escalated_run(tmp_path)
@@ -422,8 +525,8 @@ def test_an_edited_path_reads_the_reviewers_file(
         _reviewed({**_ORIGINAL, "content": _TABLE, "filePath": "/other.md"})
     )
 
-    assert _ran_with(final) == [{**_ORIGINAL, "filePath": "/other.md"}]
-    assert [call["saved"] for call in created] == ["other"]
+    assert _ran_with(final) == [{**_ORIGINAL, "content": _TABLE, "filePath": None}]
+    assert [call["saved"] for call in created] == [_TABLE]
 
 
 def test_the_resume_acts_on_the_saved_payload_without_reading_the_file(
@@ -545,8 +648,17 @@ def test_the_review_mapping_keeps_a_text_whose_path_was_cleared() -> None:
     shown = {**_ORIGINAL, "content": _TABLE}
 
     assert create_file_args_after_review(
-        _ORIGINAL, shown, {**shown, "filePath": None}
+        _ORIGINAL, shown, {**shown, "filePath": None}, reviewed=True
     ) == {**shown, "filePath": None}
+
+
+def test_an_action_that_removes_the_path_keeps_no_text_it_added() -> None:
+    shown = {**_ORIGINAL, "content": _TABLE}
+    without_path = {"fileName": "totals.md", "content": _TABLE}
+
+    assert create_file_args_after_review(
+        _ORIGINAL, shown, without_path, reviewed=False
+    ) == {"fileName": "totals.md"}
 
 
 def test_create_file_saves_the_text_its_check_read(
@@ -690,11 +802,12 @@ def test_a_second_create_file_tool_reads_its_own_file(
     assert created == []
 
 
-def test_an_approved_rename_saves_the_reviewed_file(
+def test_an_approved_rename_saves_the_reviewed_text(
     tmp_path: Path, created: list[dict[str, Any]]
 ) -> None:
     run = _escalated_run(tmp_path)
     run.start()
+    (tmp_path / "totals.md").write_text("| East | 2 |\n", newline="")
 
     final = run.resume(
         _reviewed({**_ORIGINAL, "content": _TABLE, "fileName": "renamed.md"})
@@ -787,7 +900,7 @@ def test_a_review_that_changes_only_line_breaks_is_an_edit() -> None:
     shown = {**args, "content": "a\nb\n"}
     reviewed = {**args, "content": "a\n\nb\n"}
 
-    assert create_file_args_after_review(args, shown, reviewed) == {
+    assert create_file_args_after_review(args, shown, reviewed, reviewed=True) == {
         **reviewed,
         "filePath": None,
     }

@@ -6,7 +6,7 @@ it. The note names the fields only: the values are in the rewritten call, and
 repeating them would have LLM input checks review the approved text again.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from langchain.agents.middleware import ModelRequest
@@ -60,14 +60,34 @@ def _noted(message: ToolMessage, note: str) -> ToolMessage:
     return message.model_copy(update={"content": noted})
 
 
-def with_review_notes(request: ModelRequest) -> ModelRequest:
-    """``request`` with a note on the result of each call a reviewer edited."""
+def _unnoted(message: ToolMessage, note: str) -> ToolMessage:
+    content = message.content
+    if isinstance(content, str):
+        if content == note:
+            unnoted: Any = ""
+        elif content.endswith(f"\n\n{note}"):
+            unnoted = content[: -len(note) - 2]
+        else:
+            return message
+    elif content and content[-1] == {"type": "text", "text": note}:
+        unnoted = content[:-1]
+    else:
+        return message
+    return message.model_copy(update={"content": unnoted})
+
+
+def _each_edited_result(
+    request: ModelRequest, change: Callable[[ToolMessage, str], ToolMessage]
+) -> list[AnyMessage] | None:
+    """The request's messages with ``change`` applied to the result of each call a
+    reviewer edited, and its note; None when nothing changed.
+    """
     state: Mapping[str, Any] = request.state or {}
     record: Mapping[str, Any] = (state.get(_OUTPUT_ACTIONS_KEY) or {}).get(
         EDITED_CALLS_KEY
     ) or {}
     if not record:
-        return request
+        return None
     messages: list[AnyMessage] = []
     changed = False
     for message in request.messages:
@@ -77,9 +97,21 @@ def with_review_notes(request: ModelRequest) -> ModelRequest:
             else None
         )
         if isinstance(message, ToolMessage) and edit:
-            noted = _noted(message, review_note(edit["fields"]))
-            changed = changed or noted is not message
-            messages.append(noted)
+            updated = change(message, review_note(edit["fields"]))
+            changed = changed or updated is not message
+            messages.append(updated)
         else:
             messages.append(message)
-    return request.override(messages=messages) if changed else request
+    return messages if changed else None
+
+
+def with_review_notes(request: ModelRequest) -> ModelRequest:
+    """``request`` with a note on the result of each call a reviewer edited."""
+    messages = _each_edited_result(request, _noted)
+    return request if messages is None else request.override(messages=messages)
+
+
+def without_review_notes(request: ModelRequest) -> list[AnyMessage]:
+    """The messages of ``request`` without the review notes, as checks read them."""
+    messages = _each_edited_result(request, _unnoted)
+    return list(request.messages) if messages is None else messages
