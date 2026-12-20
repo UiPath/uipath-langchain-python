@@ -24,9 +24,10 @@ from ...datafabric_query_tool import DataFabricQueryTool
 from ..models import DataFabricExecuteSqlInput
 from .ontology_service_client import OntologyServiceClient
 
-# The service's default page (no LIMIT) and its LIMIT cap. A page of exactly one of
-# these sizes may have been cut short; until the service reports it, say so.
-SERVICE_PAGE_SIZES = (50, 200)
+# The service's default page: what a statement with no LIMIT returns. A result of
+# exactly this size may have been cut short; until the service reports it, say so.
+# A LIMIT has no cap of the service's own, so no other size means a cut.
+SERVICE_DEFAULT_PAGE_SIZE = 50
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,8 @@ class OntologyServiceQueryExecutor:
             out["may_have_more"] = True
             out["note"] = (
                 "This page is full, so more rows may match. If the question needs "
-                "them, read the next page with ORDER BY and OFFSET."
+                "them, run the statement again with a LIMIT large enough to return "
+                "them all."
             )
         return out
 
@@ -92,7 +94,7 @@ def _may_have_more(result: Any, returned: int) -> bool:
         reported = getattr(result, "hasMore", None)
     if reported is not None:
         return bool(reported)
-    return returned in SERVICE_PAGE_SIZES
+    return returned == SERVICE_DEFAULT_PAGE_SIZE
 
 
 def create_service_execute_sql_tool(
