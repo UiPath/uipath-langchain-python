@@ -20,6 +20,7 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.action_center.tasks import TaskRecipientType
 from uipath.platform.guardrails import GuardrailAttachment
+from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
@@ -33,11 +34,17 @@ from uipath_langchain.agent.advanced.guardrails._escalate import (
     AgentJsonEscalateAction,
     _resolve_without_io,
 )
+from uipath_langchain.agent.advanced.job_attachments_middleware import (
+    JOB_ATTACHMENTS_STATE_KEY,
+)
 from uipath_langchain.agent.advanced.utils import create_state_with_input
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
+
+from ..attachments.fake_orchestrator import patch_orchestrator
+from .test_job_attachments_middleware import CHILD_ID, _reader
 
 _FLAG = "FLAG"
 
@@ -100,7 +107,11 @@ def _escalate_action(
     }
 
 
-def _pii(scopes: list[str], action: dict[str, Any] | None = None) -> Any:
+def _pii(
+    scopes: list[str],
+    action: dict[str, Any] | None = None,
+    detection_scope: str | None = None,
+) -> Any:
     selector: dict[str, Any] = {"scopes": scopes}
     if "Tool" in scopes:
         selector["matchNames"] = ["lookup", "other"]
@@ -122,6 +133,17 @@ def _pii(scopes: list[str], action: dict[str, Any] | None = None) -> Any:
                     "id": "entityThresholds",
                     "value": {"Email": 0.5},
                 },
+                *(
+                    [
+                        {
+                            "$parameterType": "enum",
+                            "id": "detectionScope",
+                            "value": detection_scope,
+                        }
+                    ]
+                    if detection_scope
+                    else []
+                ),
             ],
         }
     )
@@ -173,7 +195,10 @@ class _Run:
     """One agent thread: start it, then resume it."""
 
     def __init__(
-        self, script: list[AIMessage], middleware: tuple[list[Any], list[Any]]
+        self,
+        script: list[AIMessage],
+        middleware: tuple[list[Any], list[Any]],
+        tools: list[BaseTool] | None = None,
     ) -> None:
         self.calls: dict[str, list[str]] = {}
         self.model = _CountingModel(
@@ -182,7 +207,7 @@ class _Run:
         self.model.seen = []
         self.graph = create_advanced_agent(
             model=self.model,
-            tools=_tools(self.calls),
+            tools=tools or _tools(self.calls),
             middleware=middleware[0],
             subagent_middleware=middleware[1],
         )
@@ -1221,3 +1246,132 @@ def test_an_edit_of_a_forks_task_reaches_the_fork_after_a_resume() -> None:
     fork_prompt = run.model.prompts[1]
     assert fork_prompt.endswith("Act as a reviewer.\n\ncheck redacted")
     assert "prior conversation" in fork_prompt
+
+
+_CV_ID = "11111111-1111-1111-1111-111111111111"
+_HELD_CV: dict[str, Any] = {
+    JOB_ATTACHMENTS_STATE_KEY: {
+        _CV_ID: {"ID": _CV_ID, "FullName": "cv.pdf", "MimeType": "application/pdf"}
+    }
+}
+
+
+@pytest.fixture
+def flags_every_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake service: fails any check it is given a file with, and reads that file."""
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if ids
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if ids else "",
+            inspected_attachment_ids=ids,
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+
+
+def _llm_files_escalate() -> tuple[list[Any], list[Any]]:
+    converted = build_advanced_agent_guardrails(
+        [_pii(["Llm"], detection_scope="Files")]
+    )
+    return converted.main, converted.subagents
+
+
+def _files_listed(run: _Run, side: str = "Inputs") -> list[str]:
+    (task,) = run.interrupts()
+    return list(json.loads(task.value.data[side])["Files"])
+
+
+@pytest.mark.usefixtures("flags_every_file")
+def test_a_subagent_does_not_escalate_again_a_file_its_parent_approved() -> None:
+    run = _Run([_task("read the CV")], _llm_files_escalate())
+
+    run.start(**_HELD_CV)
+    assert _files_listed(run) == ["cv.pdf"]
+    final = run.resume(_APPROVE)
+
+    assert "__interrupt__" not in final
+    assert final["messages"][-1].content == "done"
+
+
+@pytest.mark.usefixtures("flags_every_file")
+def test_a_resumed_subagent_still_skips_the_files_its_parent_sent() -> None:
+    """The subagent's answer names the CV and is reviewed; once resumed, its next
+    input check doesn't send the CV again."""
+    read = _ai(
+        {"name": "read_document", "args": {"document": {"ID": _CV_ID}}, "id": "r1"}
+    )
+    run = _Run(
+        [_task("read the CV"), read],
+        _llm_files_escalate(),
+        tools=[_reader([])],
+    )
+
+    run.start(**_HELD_CV)
+    run.resume(_APPROVE)
+    assert _files_listed(run, "Outputs") == ["cv.pdf"]
+    final = run.resume(_APPROVE)
+
+    assert "__interrupt__" not in final
+    assert final["messages"][-1].content == "done"
+
+
+def test_a_file_a_subagent_escalated_on_is_not_sent_again_after_the_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The subagent hands back its record when it ends, the resumed run included,
+    so its parent's next check raises no second task for the same file."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent: list[list[str]] = []
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append(ids)
+        failed = CHILD_ID in ids
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+            inspected_attachment_ids=ids,
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+    converted = build_advanced_agent_guardrails(
+        [_pii(["Llm"], detection_scope="Files")], []
+    )
+    read = _ai(
+        {"name": "read_document", "args": {"document": {"ID": CHILD_ID}}, "id": "r1"}
+    )
+    run = _Run(
+        [_task("read the file"), read, AIMessage(content="read")],
+        (converted.main, converted.subagents),
+        tools=[_reader([])],
+    )
+
+    run.start()
+    assert len(run.interrupts()) == 1
+    run.resume(_APPROVE)
+
+    assert run.interrupts() == []
+    assert sent == [[], [], [CHILD_ID], []]

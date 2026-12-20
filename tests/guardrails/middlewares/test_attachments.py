@@ -34,6 +34,11 @@ from uipath.platform.guardrails.decorators import (
 )
 from uipath.platform.guardrails.guardrails import EnumParameterValue
 
+from tests.agent.multimodal._downloads import (
+    STREAM_DOWNLOAD,
+    streamed_download,
+    streamed_download_base64,
+)
 from uipath_langchain._utils._attachments import (
     ATTACHMENTS_BLOCK_PREFIX,
     ATTACHMENTS_BLOCK_SUFFIX,
@@ -64,6 +69,10 @@ from uipath_langchain.guardrails.middlewares._attachments import (
     output_references,
     registry_references,
     tool_result_references,
+)
+from uipath_langchain.guardrails.middlewares._base import (
+    files_sent_by_caller,
+    report_files_sent,
 )
 from uipath_langchain.guardrails.middlewares._verdicts import _FILES_SENT_KEY
 from uipath_langchain.guardrails.models import PIIDetectionEntity
@@ -321,10 +330,7 @@ class TestBuildRegistry:
         frames = [Image.new("RGB", (2, 2)), Image.new("RGB", (2, 2), "red")]
         frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
         tiff = base64.b64encode(buf.getvalue()).decode()
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            return_value=tiff,
-        ):
+        with patch(STREAM_DOWNLOAD, streamed_download_base64(tiff)):
             blocks = await build_file_content_blocks_for(
                 FileInfo(
                     url="https://blob.example.com/scan",
@@ -377,10 +383,7 @@ class TestBuildRegistry:
     async def test_reads_a_file_typed_by_its_content_as_its_content(
         self, name: str, declared: str, data: bytes, stored: str
     ) -> None:
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            return_value=base64.b64encode(data).decode(),
-        ):
+        with patch(STREAM_DOWNLOAD, streamed_download(data)):
             blocks = await build_file_content_blocks_for(
                 FileInfo(
                     url="https://blob/x",
@@ -1068,6 +1071,76 @@ class TestMessageHooks:
         assert _after(state, updates)[_FILES_SENT_KEY] == _sent_by(
             middleware, _HELD_ID, _OTHER_ID
         )
+
+    async def test_llm_pre_skips_the_files_a_caller_sent(
+        self, evaluate: MagicMock
+    ) -> None:
+        """A subagent's check: the caller's record counts, but isn't written."""
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        with files_sent_by_caller(_sent_by(middleware, _HELD_ID)):
+            updates = await call_model_hook(middleware, state)
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_OTHER_ID]
+        assert _files_sent(updates) == _sent_by(middleware, _OTHER_ID)
+
+    async def test_llm_pre_reads_every_callers_record_until_it_returns(
+        self, evaluate: MagicMock
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+        state = self._after_a_tool_call("It is a CV.")
+
+        with files_sent_by_caller(_sent_by(middleware, _HELD_ID)):
+            with files_sent_by_caller(_sent_by(middleware, _OTHER_ID)):
+                await call_model_hook(middleware, state)
+            await call_model_hook(middleware, state)
+        await call_model_hook(middleware, state)
+
+        nested, outer, after = evaluate.call_args_list
+        assert _forwarded(nested) == []
+        assert [a[0] for a in _forwarded(outer)] == [_OTHER_ID]
+        assert [a[0] for a in _forwarded(after)] == [_HELD_ID, _OTHER_ID]
+
+    async def test_llm_pre_skips_the_files_an_earlier_run_in_the_call_reported(
+        self, evaluate: MagicMock
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with files_sent_by_caller(None):
+            report_files_sent(_sent_by(middleware, _HELD_ID))
+            await call_model_hook(middleware, self._after_a_tool_call("It is a CV."))
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_OTHER_ID]
+
+    def test_a_run_hands_its_record_to_the_innermost_caller_only(self) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with files_sent_by_caller(None) as outer:
+            with files_sent_by_caller(None) as inner:
+                report_files_sent(_sent_by(middleware, _HELD_ID))
+                report_files_sent(_sent_by(middleware, _OTHER_ID))
+            report_files_sent(None)
+            report_files_sent(5)
+        report_files_sent(_sent_by(middleware, _HELD_ID))
+
+        assert inner == _sent_by(middleware, _HELD_ID, _OTHER_ID)
+        assert outer == {}
+
+    @pytest.mark.parametrize(
+        "record",
+        [None, 5, {"another check": [_HELD_ID]}],
+        ids=["none", "unreadable", "another-check"],
+    )
+    async def test_llm_pre_sends_every_file_a_callers_record_does_not_name(
+        self, evaluate: MagicMock, record: Any
+    ) -> None:
+        middleware = _pii([GuardrailScope.LLM], stage=_PRE)
+
+        with files_sent_by_caller(record):
+            await call_model_hook(middleware, self._after_a_tool_call("It is a CV."))
+
+        assert [a[0] for a in _forwarded(evaluate.call_args)] == [_HELD_ID, _OTHER_ID]
 
     @pytest.mark.parametrize(
         "message",

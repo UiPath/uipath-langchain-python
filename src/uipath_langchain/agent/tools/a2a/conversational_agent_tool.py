@@ -70,12 +70,12 @@ from uipath_langchain.agent.tools.tool_node import ToolWrapperReturnType
 from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
+from ._agent_card import select_protocol_version
 from .a2a_tool import (
     _TERMINAL_TASK_STATES,
     A2aStructuredToolWithWrapper,
     _build_description,
     _read_outcome,
-    _select_protocol_version,
 )
 from .long_running import A2aPollSettings, send_and_wait
 
@@ -962,7 +962,7 @@ def create_conversational_agent_tools_and_clients(
         agent_card = _build_agent_card(resource)
         # AgentHub serves conversational agents over both A2A 0.3 and 1.0.
         protocol_version = (
-            _select_protocol_version(resource.properties.cached_agent_card) or "1.0"
+            select_protocol_version(resource.properties.cached_agent_card) or "1.0"
         )
         a2a_client = ConversationalAgentA2aClient(
             agent_card,
