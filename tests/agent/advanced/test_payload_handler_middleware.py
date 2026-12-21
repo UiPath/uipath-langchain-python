@@ -38,6 +38,9 @@ from uipath_langchain.agent.advanced.agent import (
 from uipath_langchain.agent.advanced.job_attachments_middleware import (
     JobAttachmentsMiddleware,
 )
+from uipath_langchain.agent.advanced.subagent_files_middleware import (
+    SubagentFilesSentMiddleware,
+)
 from uipath_langchain.agent.advanced.tool_choice import ToolChoiceMiddleware
 from uipath_langchain.agent.advanced.unknown_tool_middleware import (
     UnknownToolMiddleware,
@@ -62,7 +65,10 @@ def _gemini() -> ChatGoogleGenerativeAI:
 
 
 def _request(
-    model: Any, tool_choice: Any = None, response_format: Any = None
+    model: Any,
+    tool_choice: Any = None,
+    response_format: Any = None,
+    model_settings: dict[str, Any] | None = None,
 ) -> ModelRequest[Any]:
     return ModelRequest(
         model=model,
@@ -70,6 +76,7 @@ def _request(
         tools=[echo],
         tool_choice=tool_choice,
         response_format=response_format,
+        model_settings=model_settings or {},
     )
 
 
@@ -98,6 +105,16 @@ class TestToolConfigInjection:
         )
 
         assert "tool_config" not in prepared.model_settings
+
+    def test_a_mode_chosen_upstream_is_left_alone(self) -> None:
+        """A spent conversational turn sets NONE; AUTO here would allow tool calls."""
+        chosen = {"function_calling_config": {"mode": "NONE"}}
+
+        prepared = _PayloadHandlerMiddleware()._prepare_request(
+            _request(_gemini(), model_settings={"tool_config": chosen})
+        )
+
+        assert prepared.model_settings["tool_config"] == chosen
 
     def test_response_format_is_left_alone(self) -> None:
         """create_agent derives tool_choice="any" from it, after this runs."""
@@ -1065,6 +1082,7 @@ class TestGeneralPurposeSubagentParity:
             _ProviderErrorMiddleware.__name__,
             _PayloadHandlerMiddleware.__name__,
             JobAttachmentsMiddleware.__name__,
+            SubagentFilesSentMiddleware().name,
             UnknownToolMiddleware.__name__,
         }
         names = [m.name for m in ours["middleware"]]

@@ -39,7 +39,13 @@ from langchain.agents.structured_output import (
 )
 from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
@@ -65,6 +71,9 @@ from uipath_langchain.agent.attachments.output_files import (
     check_output_files,
     get_output_file_fields,
 )
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    without_tool_call_streaming,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -75,6 +84,10 @@ from uipath_langchain.agent.exceptions import (
 )
 from uipath_langchain.agent.exceptions.llm import raise_for_llm_call_error
 from uipath_langchain.agent.messages.message_utils import replace_tool_calls
+from uipath_langchain.agent.react.conversational_forced_answer import (
+    with_answer_request,
+    with_subagent_answer_request,
+)
 from uipath_langchain.agent.react.conversational_output_node import (
     create_conversational_output_extractor,
 )
@@ -103,6 +116,7 @@ from .job_attachments_middleware import (
     dump_attachments,
 )
 from .static_args import binds_agent_input, check_static_args_order
+from .subagent_files_middleware import SubagentFilesSentMiddleware
 from .tool_choice import ToolChoiceMiddleware
 from .types import (
     AdvancedAgentGraphState,
@@ -440,6 +454,81 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         return _with_subagent_spend(result, task.calls)
 
 
+def _forced_answer_request(
+    request: ModelRequest[Any], messages: list[AnyMessage]
+) -> ModelRequest[Any]:
+    """The same call with ``messages`` swapped in and tool calling off."""
+    bound_tools = [tool for tool in request.tools if isinstance(tool, BaseTool)]
+    kwargs = dict(
+        get_payload_handler(request.model).get_tool_binding_kwargs(
+            tools=bound_tools, tool_choice="none"
+        )
+    )
+    # Pass both tool_choice="none" and also mark that any potential tool-calls should not
+    # be streamed to the chat. This is extra insurance for models without tool_choice="none" support.
+    overrides: dict[str, Any] = {
+        "messages": messages,
+        "model": without_tool_call_streaming(request.model),
+    }
+    if "tool_choice" in kwargs:
+        overrides["tool_choice"] = kwargs.pop("tool_choice")
+
+    # Handle Gemini's tool_config, which bind_tools receives via model_settings.
+    if kwargs:
+        overrides["model_settings"] = {**request.model_settings, **kwargs}
+    return request.override(**overrides)
+
+
+def _without_tool_calls(response: ModelResponse[Any]) -> ModelResponse[Any]:
+    """The reply with any potential tool calls dropped, so a spent turn cannot loop.
+
+    Works in conjunction with without_tool_call_streaming, which prevents tool-call events from being streamed as chat events.
+    """
+    result = [
+        replace_tool_calls(message, [])
+        if isinstance(message, AIMessage) and message.tool_calls
+        else message
+        for message in response.result
+    ]
+    return dataclasses.replace(response, result=result)
+
+
+def _is_max_iterations(error: AgentRuntimeError) -> bool:
+    return error.error_info.code.endswith(
+        AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS.value
+    )
+
+
+class _ConversationalMaxIterationsMiddleware(_MaxIterationsMiddleware):
+    """When reaching max-iterations, answer with a non-tool-calling response instead of raising an error."""
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        if self._spent(request.state) < self.budget.max_iterations:
+            return super().wrap_model_call(request, handler)
+        return _without_tool_calls(
+            handler(
+                _forced_answer_request(request, with_answer_request(request.messages))
+            )
+        )
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        if self._spent(request.state) < self.budget.max_iterations:
+            return await super().awrap_model_call(request, handler)
+        return _without_tool_calls(
+            await handler(
+                _forced_answer_request(request, with_answer_request(request.messages))
+            )
+        )
+
+
 class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
     """Charge a subagent's model calls, counted in its own state, to the turn's budget."""
 
@@ -524,6 +613,44 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
 
     async def aafter_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
         self._record(state)
+
+
+class _ConversationalSubagentIterationsMiddleware(_SubagentIterationsMiddleware):
+    """Turn a refused subagent call into one uncounted call for its report."""
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ExtendedModelResponse[Any]:
+        try:
+            return super().wrap_model_call(request, handler)
+        except AgentRuntimeError as error:
+            if not _is_max_iterations(error):
+                raise
+        report = handler(
+            _forced_answer_request(
+                request, with_subagent_answer_request(request.messages)
+            )
+        )
+        return ExtendedModelResponse(model_response=_without_tool_calls(report))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ExtendedModelResponse[Any]:
+        try:
+            return await super().awrap_model_call(request, handler)
+        except AgentRuntimeError as error:
+            if not _is_max_iterations(error):
+                raise
+        report = await handler(
+            _forced_answer_request(
+                request, with_subagent_answer_request(request.messages)
+            )
+        )
+        return ExtendedModelResponse(model_response=_without_tool_calls(report))
 
 
 @dataclass(frozen=True)
@@ -618,12 +745,19 @@ def _resolve_episodic_memory(
 
 
 def _iteration_budget_middleware(
-    max_iterations: int | None, initial_message_count_key: str | None
+    max_iterations: int | None,
+    initial_message_count_key: str | None,
+    force_answer_on_max_iterations: bool = False,
 ) -> tuple[list[AgentMiddleware[Any, Any]], list[AgentMiddleware[Any, Any]]]:
     """Middleware for the main agent and for its subagents, sharing one budget."""
     if max_iterations is None:
         return [], []
     budget = _IterationBudget(max_iterations)
+    if force_answer_on_max_iterations:
+        return (
+            [_ConversationalMaxIterationsMiddleware(budget, initial_message_count_key)],
+            [_ConversationalSubagentIterationsMiddleware(budget)],
+        )
     return (
         [_MaxIterationsMiddleware(budget, initial_message_count_key)],
         [_SubagentIterationsMiddleware(budget)],
@@ -741,7 +875,12 @@ class _PayloadHandlerMiddleware(AgentMiddleware[AgentState[Any], Any]):
         # create_agent derives the bound tool_choice after middleware runs, as
         # `"any" if structured_output_tools else request.tool_choice`, and
         # langchain_google_genai rejects a request carrying both that and a mode.
-        if request.tool_choice or request.response_format is not None:
+        if (
+            request.tool_choice
+            or request.response_format is not None
+            # Handles when tool_config is already resolved in upstream middleware (particularly _ConversationalMaxIterationsMiddleware)
+            or "tool_config" in request.model_settings
+        ):
             return request
         bound_tools = [tool for tool in request.tools if isinstance(tool, BaseTool)]
         tool_config = (
@@ -1084,6 +1223,7 @@ def create_advanced_agent(
     skills: Sequence[str] | None = None,
     max_iterations: int | None = None,
     initial_message_count_key: str | None = None,
+    force_answer_on_max_iterations: bool = False,
     unforced_tool_choice: bool = False,
     built_in_tools: ResolvedBuiltInTools | None = None,
     subagent_middleware: Sequence[AgentMiddleware[Any, Any]] = (),
@@ -1111,6 +1251,9 @@ def create_advanced_agent(
     calls under one check and count two of them. ``None`` leaves it uncapped.
     ``initial_message_count_key`` names the state field holding the message count
     at the start of the turn, for agents whose input carries earlier turns.
+    ``force_answer_on_max_iterations`` makes a spent turn answer instead of failing:
+    the main agent, and any subagent still working, get one more uncounted call
+    with tool calling off.
 
     ``unforced_tool_choice`` adds ``ToolChoiceMiddleware``, which sends the main
     agent's structured-output calls unforced on models that reject a forced tool
@@ -1164,6 +1307,7 @@ def create_advanced_agent(
         *([_ProviderErrorMiddleware()] if map_provider_errors else []),
         _PayloadHandlerMiddleware(),
         JobAttachmentsMiddleware(),
+        SubagentFilesSentMiddleware(),
     ]
     tool_filter: list[AgentMiddleware[Any, Any]] = []
     if built_in_tools is not None:
@@ -1174,7 +1318,9 @@ def create_advanced_agent(
     if subagents is not None:
         _disable_implicit_general_purpose(model, subagents)
     main_budget, subagent_budget = _iteration_budget_middleware(
-        max_iterations, initial_message_count_key
+        max_iterations,
+        initial_message_count_key,
+        force_answer_on_max_iterations,
     )
     resolved_subagents = _resolve_subagent_specs(
         subagents,
@@ -1527,6 +1673,8 @@ def create_conversational_advanced_agent_graph(
         skills=skills,
         max_iterations=max_iterations,
         initial_message_count_key=initial_message_count_key,
+        # When reaching max-iterations, produce a conversational message rather than throw an error
+        force_answer_on_max_iterations=True,
         built_in_tools=built_in_tools,
         subagent_middleware=subagent_middleware,
         isolated_subagent_middleware=isolated_subagent_middleware,

@@ -31,6 +31,7 @@ from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.escalate_action import EscalateAction
 
 from ._block import AgentJsonBlockAction
+from ._create_file import workspace_create_files
 from ._custom import AgentJsonCustomGuardrailMiddleware
 from ._escalate import AgentInputStateMiddleware, _convert_escalate_action
 from ._filter import FilterAction
@@ -170,11 +171,16 @@ def _convert_guardrail(
     scopes = list(checked.selector.scopes) if checked.selector else []
     hook_name = f"{_node_safe(guardrail.name)}_{index}"
     tool_names = _tool_names(checked, tools)
+    create_files = workspace_create_files(tools)
 
     def hooks(on: list[GuardrailScope]) -> list[Middleware]:
         if not on:
             return []
-        return list(middleware_class(checked, action, on, hook_name, tool_names))
+        return list(
+            middleware_class(
+                checked, action, on, hook_name, tool_names, create_files=create_files
+            )
+        )
 
     guarded = (
         frozenset(tool_names or ())
