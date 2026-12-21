@@ -177,6 +177,29 @@ def close_guardrail_container_under(span: Span) -> None:
         container.end(time.time_ns())
 
 
+def guardrail_container_under(span: Span) -> Span | None:
+    """The open container under ``span``, if any."""
+    with _state.lock:
+        container = _state.containers.get(span.get_span_context().span_id)
+    return container.span if container is not None else None
+
+
+def hold_guardrail_container_under(span: Span) -> Span | None:
+    """Stop grouping the open container under ``span`` and return it, unended.
+
+    For a runtime that keeps the container open across a pause and ends it
+    itself. Nothing here ends it afterwards, not even a shutdown.
+    """
+    with _state.lock:
+        container = _state.containers.pop(span.get_span_context().span_id, None)
+        if container is None:
+            return None
+        for waiting in _state.deferred.values():
+            if container in waiting:
+                waiting.remove(container)
+    return container.span
+
+
 def last_guardrail_check_end_under(span: Span) -> int | None:
     """When the last check of the open container under ``span`` ended, in ns."""
     with _state.lock:
