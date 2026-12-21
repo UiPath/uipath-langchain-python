@@ -5170,7 +5170,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.46"
+version = "0.22.47"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5190,6 +5190,7 @@ dependencies = [
     { name = "pillow" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
+    { name = "python-multipart" },
     { name = "rdflib" },
     { name = "uipath" },
     { name = "uipath-core" },
@@ -5269,6 +5270,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=13.0.0,<14.0.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "python-dotenv", specifier = ">=1.2.2,<2.0.0" },
+    { name = "python-multipart", specifier = ">=0.0.36" },
     { name = "rdflib", specifier = ">=7.0.0,<8.0.0" },
     { name = "uipath", specifier = ">=2.16.8,<2.17.0" },
     { name = "uipath-core", specifier = ">=0.6.1,<0.7.0" },
