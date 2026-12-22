@@ -10,6 +10,7 @@ from concurrent.futures import Future
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, TypedDict
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -454,6 +455,51 @@ async def test_client_connects_with_the_current_token_of_the_job(
         assert client._http_client.headers["Authorization"] == "Bearer current-token"
     finally:
         await client.dispose()
+
+
+async def test_call_after_a_failed_token_lookup_connects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = {"supportedInterfaces": [V03_HTTP_JSON]}
+    reply = {
+        "messageId": "reply-1",
+        "role": "ROLE_AGENT",
+        "content": [{"text": "pong"}],
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=card)
+        return httpx.Response(200, json={"message": reply})
+
+    transport, _ = _wire(monkeypatch, handle)
+    monkeypatch.setattr(
+        a2a_tool,
+        "get_access_token_async",
+        AsyncMock(side_effect=[TimeoutError("no answer"), "current-token"]),
+    )
+    resource = AgentA2aResourceConfig(
+        id="agent-id",
+        name="agent",
+        slug="agent",
+        folder_path="Shared",
+        description="Remote agent",
+        cached_agent_card=GOOGLE_CARD,
+    )
+    tools, clients = create_a2a_tools_and_clients([resource])
+    try:
+        failed = json.loads(await tools[0].ainvoke({"message": "ping"}))
+        assert failed == {"agent_response": "Error: no answer", "task_state": "error"}
+        assert transport.requests == []
+
+        answered = json.loads(await tools[0].ainvoke({"message": "ping"}))
+        assert answered == {"agent_response": "pong", "task_state": "completed"}
+        assert [(r.method, r.headers["Authorization"]) for r in transport.requests] == [
+            ("GET", "Bearer current-token"),
+            ("POST", "Bearer current-token"),
+        ]
+    finally:
+        await clients[0].dispose()
 
 
 async def test_probe_asks_for_0_3_when_agenthub_has_no_1_0_interface(
