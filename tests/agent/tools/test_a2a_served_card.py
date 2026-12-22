@@ -7,10 +7,10 @@ interface for the requested ``A2A-Version``.
 
 import json
 from concurrent.futures import Future
+from contextlib import contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, TypedDict
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -212,10 +212,13 @@ def _wire(
 
     sdk = SimpleNamespace(
         remote_a2a=SimpleNamespace(retrieve_async=_retrieve),
-        _config=SimpleNamespace(base_url="https://alpha.uipath.com/org/tenant"),
+        _config=SimpleNamespace(
+            secret=token, base_url="https://alpha.uipath.com/org/tenant"
+        ),
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", token)
+    monkeypatch.delenv("UNATTENDED_USER_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     transport = _Transport(handler)
     monkeypatch.setattr(
@@ -234,6 +237,25 @@ def _wire(
 
     monkeypatch.setattr(ClientFactory, "create", _create)
     return transport, captured
+
+
+@contextmanager
+def _job_host(answer: str | Exception) -> Iterator[None]:
+    """A job host that answers each token request with ``answer``, or fails with it."""
+
+    def request(scopes: str | None) -> Future[Any]:
+        future: Future[Any] = Future()
+        if isinstance(answer, Exception):
+            future.set_exception(answer)
+        else:
+            future.set_result(answer)
+        return future
+
+    uninstall = install_job_access_token(request)
+    try:
+        yield
+    finally:
+        uninstall()
 
 
 def _only_interface(captured: dict[str, Any]) -> AgentInterface:
@@ -310,9 +332,20 @@ class _RunState(TypedDict, total=False):
     text: str
 
 
-@pytest.mark.parametrize("expired", [False, True], ids=["completed", "google-404"])
+@pytest.mark.parametrize(
+    ("expired", "host_answer", "sent"),
+    [
+        (False, "current-token", "current-token"),
+        (True, "current-token", "current-token"),
+        (False, TimeoutError("no answer"), "starting-token"),
+    ],
+    ids=["completed", "google-404", "host-fails"],
+)
 async def test_timer_resume_keeps_the_send_route_with_a_fresh_client(
-    monkeypatch: pytest.MonkeyPatch, expired: bool
+    monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
+    host_answer: str | Exception,
+    sent: str,
 ) -> None:
     working = {"id": "task1", "status": {"state": "TASK_STATE_WORKING"}}
     poll_url = f"{REST_URL}/v1/tasks/task1"
@@ -363,11 +396,12 @@ async def test_timer_resume_keeps_the_send_route_with_a_fresh_client(
     interrupt = result["__interrupt__"][0]
     assert [r.method for r in first.requests] == ["GET", "POST", "GET"]
 
-    second, _ = _wire(monkeypatch, resumed, token="new-token")
+    second, _ = _wire(monkeypatch, resumed, token="starting-token")
     wake = {"resumeTime": interrupt.value.resume_time.isoformat()}
-    final = await graph.ainvoke(Command(resume={interrupt.id: wake}), config)
+    with _job_host(host_answer):
+        final = await graph.ainvoke(Command(resume={interrupt.id: wake}), config)
     assert [(r.method, str(r.url)) for r in second.requests] == [("GET", poll_url)]
-    assert second.requests[0].headers["Authorization"] == "Bearer new-token"
+    assert second.requests[0].headers["Authorization"] == f"Bearer {sent}"
     assert second.requests[0].headers["A2A-Version"] == "0.3"
     assert first.closed
     assert second.closed
@@ -424,23 +458,19 @@ async def test_probe_reads_the_served_card_with_the_bearer_token(
     await client.dispose()
 
 
-@pytest.fixture
-def job_host() -> Iterator[None]:
-    def request(scopes: str | None) -> Future[Any]:
-        answer: Future[Any] = Future()
-        answer.set_result("current-token")
-        return answer
-
-    uninstall = install_job_access_token(request)
-    yield
-    uninstall()
-
-
 @pytest.mark.parametrize(
     "endpoint", [None, V1_HTTP_JSON], ids=["discovered", "restored"]
 )
+@pytest.mark.parametrize(
+    ("host_answer", "sent"),
+    [("current-token", "current-token"), (TimeoutError("no answer"), "starting-token")],
+    ids=["host-answers", "host-fails"],
+)
 async def test_client_connects_with_the_current_token_of_the_job(
-    monkeypatch: pytest.MonkeyPatch, job_host: None, endpoint: dict[str, Any] | None
+    monkeypatch: pytest.MonkeyPatch,
+    host_answer: str | Exception,
+    sent: str,
+    endpoint: dict[str, Any] | None,
 ) -> None:
     card = {"supportedInterfaces": [V1_JSONRPC]}
     _wire(
@@ -450,56 +480,12 @@ async def test_client_connects_with_the_current_token_of_the_job(
     )
     client = A2aClient(AgentCard(name="Agent"), resource_name="agent")
     try:
-        await client.get(endpoint)
+        with _job_host(host_answer):
+            await client.get(endpoint)
         assert client._http_client is not None
-        assert client._http_client.headers["Authorization"] == "Bearer current-token"
+        assert client._http_client.headers["Authorization"] == f"Bearer {sent}"
     finally:
         await client.dispose()
-
-
-async def test_call_after_a_failed_token_lookup_connects(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    card = {"supportedInterfaces": [V03_HTTP_JSON]}
-    reply = {
-        "messageId": "reply-1",
-        "role": "ROLE_AGENT",
-        "content": [{"text": "pong"}],
-    }
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json=card)
-        return httpx.Response(200, json={"message": reply})
-
-    transport, _ = _wire(monkeypatch, handle)
-    monkeypatch.setattr(
-        a2a_tool,
-        "get_access_token_async",
-        AsyncMock(side_effect=[TimeoutError("no answer"), "current-token"]),
-    )
-    resource = AgentA2aResourceConfig(
-        id="agent-id",
-        name="agent",
-        slug="agent",
-        folder_path="Shared",
-        description="Remote agent",
-        cached_agent_card=GOOGLE_CARD,
-    )
-    tools, clients = create_a2a_tools_and_clients([resource])
-    try:
-        failed = json.loads(await tools[0].ainvoke({"message": "ping"}))
-        assert failed == {"agent_response": "Error: no answer", "task_state": "error"}
-        assert transport.requests == []
-
-        answered = json.loads(await tools[0].ainvoke({"message": "ping"}))
-        assert answered == {"agent_response": "pong", "task_state": "completed"}
-        assert [(r.method, r.headers["Authorization"]) for r in transport.requests] == [
-            ("GET", "Bearer current-token"),
-            ("POST", "Bearer current-token"),
-        ]
-    finally:
-        await clients[0].dispose()
 
 
 async def test_probe_asks_for_0_3_when_agenthub_has_no_1_0_interface(

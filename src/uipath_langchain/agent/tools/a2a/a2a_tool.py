@@ -128,8 +128,16 @@ class A2aClient:
         from uipath.platform import UiPath
 
         sdk = UiPath()
+        try:
+            token = await get_access_token_async()
+        except Exception:
+            # As the SDK's own requests do: the token we have may still be valid.
+            logger.warning(
+                "Could not get the job's current access token", exc_info=True
+            )
+            token = sdk._config.secret
         client_kwargs = get_httpx_client_kwargs(
-            headers={"Authorization": f"Bearer {await get_access_token_async()}"},
+            headers={"Authorization": f"Bearer {token}"},
         )
         client_kwargs["timeout"] = httpx.Timeout(300.0, connect=10.0)
         http_client = httpx.AsyncClient(**client_kwargs)
