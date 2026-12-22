@@ -387,7 +387,6 @@ def _create_guardrail_node(
     termination_mode: GuardrailTerminationMode | None = None,
     attachment_source: AttachmentSource | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
-    reads_text_when_present: bool = False,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
     """Private factory for guardrail evaluation nodes.
 
@@ -400,10 +399,9 @@ def _create_guardrail_node(
     read under its node's name and settings, so it sends each held file once; a
     failed check leaves them in ``guardrail_files_sent_pending`` for an action that
     lets the run continue. ``enforcement_context`` is sent with a built-in check for
-    the service's evaluation span. On the LLM scope, or with
-    ``reads_text_when_present``, a built-in check with neither text nor files
+    the service's evaluation span. A built-in check with neither text nor files
     passes without an evaluation, and one with files but no text evaluates
-    ``NO_TEXT_PLACEHOLDER``.
+    ``NO_TEXT_PLACEHOLDER``; whitespace counts as no text.
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
@@ -413,7 +411,6 @@ def _create_guardrail_node(
         and execution_stage == ExecutionStage.PRE_EXECUTION
         else None
     )
-    skips_empty_text = scope == GuardrailScope.LLM or reads_text_when_present
 
     metadata: dict[str, Any] = {
         "tool_name": tool_name,
@@ -458,7 +455,9 @@ def _create_guardrail_node(
                 attachments = await _resolve_attachments(
                     state, guardrail, attachment_source, files_check
                 )
-                if skips_empty_text and not payload:
+                # The guardrails API rejects a blank input (HTTP 400); a blank
+                # payload is not a violation, so there is nothing to evaluate.
+                if not payload.strip():
                     if not attachments:
                         return _create_validation_command(
                             _NOTHING_TO_CHECK, success_node, failure_node
@@ -584,7 +583,6 @@ def create_agent_init_guardrail_node(
         termination_mode=termination_mode,
         attachment_source=None if io is None else io.input_files,
         enforcement_context=enforcement_context,
-        reads_text_when_present=io is not None,
     )
 
 
@@ -616,7 +614,6 @@ def create_agent_terminate_guardrail_node(
         termination_mode=termination_mode,
         attachment_source=_agent_result if io is None else io.output_files,
         enforcement_context=enforcement_context,
-        reads_text_when_present=io is not None,
     )
 
 
