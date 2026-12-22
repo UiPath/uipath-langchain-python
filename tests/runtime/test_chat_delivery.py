@@ -6,7 +6,7 @@ here are the ones a chat host gets.
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Annotated, Any, TypedDict
 from uuid import uuid4
 
@@ -77,6 +77,7 @@ class _Model(BaseChatModel):
 
     replies: list[Any]
     streams: bool = False
+    seen: list[list[BaseMessage]] = Field(default_factory=list)
 
     @property
     def _llm_type(self) -> str:
@@ -98,6 +99,7 @@ class _Model(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
+        self.seen.append(messages)
         return ChatResult(generations=[ChatGeneration(message=self._next())])
 
     async def _astream(
@@ -157,7 +159,7 @@ class _Service:
     def __init__(
         self,
         fails: Callable[[str, str], bool],
-        verdict: GuardrailValidationResult,
+        verdict: GuardrailValidationResult | Exception,
     ) -> None:
         self.fails = fails
         self.verdict = verdict
@@ -166,13 +168,17 @@ class _Service:
 
     def evaluate_guardrail(self, text: str, guardrail: Any, **kwargs: Any) -> Any:
         self.calls.append((guardrail.name, text))
-        return self.verdict if self.fails(guardrail.name, text) else PASSED
+        if not self.fails(guardrail.name, text):
+            return PASSED
+        if isinstance(self.verdict, Exception):
+            raise self.verdict
+        return self.verdict
 
 
 def _serve(
     monkeypatch: pytest.MonkeyPatch,
     fails: Callable[[str, str], bool] = lambda name, text: False,
-    verdict: GuardrailValidationResult = FAILED,
+    verdict: GuardrailValidationResult | Exception = FAILED,
 ) -> _Service:
     service = _Service(fails, verdict)
     monkeypatch.setattr(
@@ -361,12 +367,13 @@ async def _stream(
     text: str = "Hi",
     resume: Any = None,
     on_part: Callable[[tuple[Any, ...]], None] | None = None,
+    history: Sequence[BaseMessage] = (),
 ) -> _Run:
     run = _Run()
     graph_input = (
         resume
         if resume is not None
-        else {"messages": [HumanMessage(text, id=f"user-{uuid4()}")]}
+        else {"messages": [*history, HumanMessage(text, id=f"user-{uuid4()}")]}
     )
     options = UiPathStreamOptions(resume=True) if resume is not None else None
     try:
@@ -388,6 +395,23 @@ def _assert_blocked(run: _Run) -> None:
     assert isinstance(run.error, AgentRuntimeError), run.error
     assert run.error.error_info.code == AgentRuntimeError.full_code(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+
+
+def _assert_unchecked(run: _Run) -> None:
+    assert isinstance(run.error, AgentRuntimeError), run.error
+    assert run.error.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+    )
+
+
+def _service_error() -> UiPathAPIError:
+    return UiPathAPIError.from_response(
+        httpx.Response(
+            500,
+            request=httpx.Request("POST", f"http://guardrails/{SECRET}"),
+            json={"message": f"failed on {SECRET}"},
+        )
     )
 
 
@@ -455,6 +479,7 @@ async def test_a_check_that_could_not_be_done_follows_the_side_it_checks(
 
     run = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE))
 
+    _assert_unchecked(run)
     assert run.outcome == outcome
     assert bool(run.chat) == (outcome == "kept")
 
@@ -717,6 +742,76 @@ async def test_a_tool_check_that_could_not_be_done(
 
     assert run.outcome == "kept"
     assert run.note() == note
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "failing", "outcome", "note"),
+    [
+        ("Agent", "Hi", "reverted", None),
+        ("Llm", "Hi", "reverted", None),
+        (
+            "Llm",
+            "Hello",
+            "kept",
+            "LLM call blocked: an output guardrail could not be checked",
+        ),
+        (
+            "Agent",
+            "Hello",
+            "kept",
+            "Response blocked: an output guardrail could not be checked",
+        ),
+    ],
+)
+async def test_a_failing_guardrail_service_ends_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    failing: str,
+    outcome: str,
+    note: str | None,
+) -> None:
+    _serve(monkeypatch, lambda name, text: failing in text, _service_error())
+    graph = _graph(_Model(replies=[_answer("Hello")]), guardrails=[_guardrail(scope)])
+
+    run = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE))
+
+    _assert_unchecked(run)
+    assert run.outcome == outcome
+    if note is None:
+        assert run.chat == []
+    else:
+        assert run.note() == note
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_whose_output_check_fails_does_not_run_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[str] = []
+
+    async def send(to: str = "") -> str:
+        sent.append(to)
+        return "sent"
+
+    _serve(monkeypatch, lambda name, text: "sent" in text, _service_error())
+    graph = _graph(
+        _Model(
+            replies=[_answer("", ("Send_Email", {"to": "c"}, f"c{n}")) for n in "12"]
+        ),
+        [_tool("Send_Email", send)],
+        [_guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert sent == ["c"]
+    _assert_unchecked(run)
+    assert run.outcome == "kept"
+    assert run.note() == "Send Email blocked: an output guardrail could not be checked"
+    run.assert_closed()
     run.assert_never_sent(SECRET)
 
 
@@ -1345,3 +1440,126 @@ async def test_held_text_takes_the_edited_version(
     assert run.error is None
     assert run.texts() == {"m1": "Mail ***"}
     run.assert_never_sent(SECRET)
+
+
+# Messages that never got an answer, as the user stopped the run or it failed.
+
+
+def _user_texts(model: _Model) -> list[Any]:
+    return [m.content for m in model.seen[-1] if isinstance(m, HumanMessage)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["Agent", "Llm"])
+@pytest.mark.parametrize("verdict", [FAILED, _service_error()], ids=["blocks", "fails"])
+async def test_an_unanswered_message_a_guardrail_blocks_is_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    verdict: GuardrailValidationResult | Exception,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text, verdict)
+    model = _Model(replies=[_answer("Hello")])
+    graph = _graph(model, guardrails=[_guardrail(scope)])
+
+    run = await _stream(
+        _runtime(graph, ChatHoldBack.EXCHANGE),
+        "Answer my previous message",
+        history=[HumanMessage(f"Mail {SECRET}", id="u1")],
+    )
+
+    assert run.error is None
+    assert list(run.texts().values()) == ["Hello"]
+    assert _user_texts(model) == ["Answer my previous message"]
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_message_stays_left_out_once_a_later_one_was_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    model = _Model(replies=[_answer("Hello")])
+    graph = _graph(model, guardrails=[_guardrail("Llm")])
+
+    run = await _stream(
+        _runtime(graph),
+        "And now?",
+        history=[
+            HumanMessage(f"Mail {SECRET}", id="u1"),
+            HumanMessage("Hi", id="u2"),
+            _answer("Hi there", message_id="a1"),
+        ],
+    )
+
+    assert run.error is None
+    assert _user_texts(model) == ["Hi", "And now?"]
+
+
+@pytest.mark.asyncio
+async def test_unanswered_messages_that_pass_reach_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _serve(monkeypatch)
+    model = _Model(replies=[_answer("Hello")])
+    graph = _graph(
+        model, guardrails=[_guardrail("Agent", validator="user_prompt_attacks")]
+    )
+
+    await _stream(
+        _runtime(graph),
+        "Try again",
+        history=[
+            HumanMessage("Answered", id="u1"),
+            _answer("Yes", message_id="a1"),
+            HumanMessage("Stopped", id="u2"),
+        ],
+    )
+
+    assert _user_texts(model) == ["Answered", "Stopped", "Try again"]
+    assert service.calls == [("Agent", "Stopped"), ("Agent", "Try again")]
+
+
+@pytest.mark.asyncio
+async def test_a_file_of_a_message_left_out_is_not_the_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(_Model(replies=[_answer("Hello")]), guardrails=[_guardrail("Agent")])
+    attachment = {
+        "id": str(uuid4()),
+        "full_name": "invoice.pdf",
+        "mime_type": "application/pdf",
+    }
+    config: Any = {"configurable": {"thread_id": "run"}}
+
+    await graph.ainvoke(
+        {
+            "messages": [
+                HumanMessage(
+                    SECRET, id="u1", additional_kwargs={"attachments": [attachment]}
+                ),
+                HumanMessage("Hi", id="u2"),
+            ]
+        },
+        config,
+    )
+
+    state = (await graph.aget_state(config)).values
+    assert state["inner_state"].job_attachments == {}
+
+
+@pytest.mark.asyncio
+async def test_without_chat_guardrails_unanswered_messages_are_not_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _serve(monkeypatch)
+    model = _Model(replies=[_answer("Hello")])
+    graph = _graph(
+        model, guardrails=[_guardrail("Agent")], conversational_guardrails=False
+    )
+
+    await _stream(
+        _runtime(graph, None), "Hi", history=[HumanMessage("Stopped", id="u1")]
+    )
+
+    assert _user_texts(model) == ["Stopped", "Hi"]
+    assert "Stopped" not in [text for _, text in service.calls]

@@ -53,7 +53,6 @@ from ..exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
-    is_guardrail_error,
 )
 from ..exceptions.guardrail_block import GuardrailBlock, set_guardrail_block
 
@@ -465,16 +464,15 @@ def _create_guardrail_node(
             )
 
         except Exception as exc:
-            if is_guardrail_error(exc):
-                set_guardrail_block(
-                    exc,
-                    GuardrailBlock(
-                        scope=scope,
-                        output=execution_stage == ExecutionStage.POST_EXECUTION,
-                        component=tool_name,
-                        unchecked=True,
-                    ),
-                )
+            set_guardrail_block(
+                exc,
+                GuardrailBlock(
+                    scope=scope,
+                    output=execution_stage == ExecutionStage.POST_EXECUTION,
+                    component=tool_name,
+                    unchecked=True,
+                ),
+            )
             logger.error(
                 "Failed to evaluate guardrail '%s': %s",
                 guardrail.name,

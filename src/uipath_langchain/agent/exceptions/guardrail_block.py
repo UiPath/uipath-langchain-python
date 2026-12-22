@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 
 from uipath.platform.guardrails import GuardrailScope
+from uipath.runtime.errors import UiPathErrorCategory
+
+from .exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 
 _ATTRIBUTE = "guardrail_block"
 
@@ -40,3 +43,20 @@ def set_guardrail_block(error: BaseException, block: GuardrailBlock) -> None:
 
 def get_guardrail_block(error: BaseException) -> GuardrailBlock | None:
     return getattr(error, _ATTRIBUTE, None)
+
+
+def unchecked_guardrail_error(error: Exception) -> Exception:
+    """``error`` with the code of a check that could not be done, if it is one."""
+    block = get_guardrail_block(error)
+    if block is None or not block.unchecked:
+        return error
+    info = error.error_info if isinstance(error, AgentRuntimeError) else None
+    unchecked = AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title=info.title if info else "The guardrail could not be checked",
+        detail=info.detail if info else str(error),
+        category=info.category if info else UiPathErrorCategory.SYSTEM,
+        should_wrap=info is None,
+    )
+    set_guardrail_block(unchecked, block)
+    return unchecked

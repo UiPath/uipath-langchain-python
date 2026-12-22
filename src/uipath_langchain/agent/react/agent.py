@@ -30,6 +30,7 @@ from ..exceptions import (
 from ..exceptions.guardrail_block import get_guardrail_block
 from ..guardrails.actions import GuardrailAction
 from ..guardrails.agent_scope import CHAT_AGENT_SCOPE
+from ..guardrails.unanswered_messages import leave_out_blocked_messages
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
 from ..tools.structured_tool_with_output_type import StructuredToolWithOutputType
 from .conversational_output_node import (
@@ -75,12 +76,13 @@ OutputT = TypeVar("OutputT", bound=BaseModel)
 
 
 def _chat_tool_error_message(tool: BaseTool) -> Callable[[Exception], str | None]:
-    """A guarded chat's tool errors: a guardrail ends the run, the rest go back."""
+    """A guarded chat's tool errors: a guardrail that blocks or fails ends the run,
+    the rest go back."""
 
     def message(error: Exception) -> str | None:
-        if not is_guardrail_error(error):
-            return str(error)
         block = get_guardrail_block(error)
+        if block is None and not is_guardrail_error(error):
+            return str(error)
         if block is not None and block.scope == GuardrailScope.TOOL:
             block.display_name = (tool.metadata or {}).get("display_name")
         return None
@@ -197,6 +199,11 @@ def create_agent(
 
     chat_guardrails = config.is_conversational and config.conversational_guardrails
     agent_scope = CHAT_AGENT_SCOPE if chat_guardrails else None
+    guarded_init_node = (
+        leave_out_blocked_messages(init_node, guardrails)
+        if chat_guardrails
+        else init_node
+    )
 
     processed_tool_nodes: dict[str, RunnableCallable] = dict(tool_nodes_with_guardrails)
     if chat_guardrails:
@@ -238,7 +245,7 @@ def create_agent(
         CompleteAgentGraphState, input_schema=input_schema, output_schema=output_schema
     )
     init_with_guardrails_subgraph = create_agent_init_guardrails_subgraph(
-        (AgentGraphNode.GUARDED_INIT, init_node),
+        (AgentGraphNode.GUARDED_INIT, guarded_init_node),
         guardrails,
         input_schema=input_schema,
         io=agent_scope,

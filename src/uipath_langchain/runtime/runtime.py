@@ -41,7 +41,10 @@ from uipath_langchain._utils._tool_call_record import (
     stop_recording,
 )
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
-from uipath_langchain.agent.exceptions import is_guardrail_error
+from uipath_langchain.agent.exceptions import (
+    is_guardrail_error,
+    unchecked_guardrail_error,
+)
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
@@ -425,10 +428,11 @@ class UiPathLangGraphRuntime:
             yield result
 
         except Exception as e:
-            error = self.create_runtime_error(e)
+            cause = e if delivery is None else unchecked_guardrail_error(e)
+            error = self.create_runtime_error(cause)
             if delivery is not None:
                 async for event in self._end_failed_chat(
-                    delivery, e, error, graph_config
+                    delivery, cause, error, graph_config
                 ):
                     yield event
             if error is e:
