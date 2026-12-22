@@ -16,6 +16,7 @@ from uipath.agent.models.agent import (
     BaseAgentResourceConfig,
     LowCodeAgentDefinition,
 )
+from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
@@ -30,6 +31,10 @@ from .process_tool import create_process_tool
 from .utils import stamp_resource_id
 
 logger = getLogger(__name__)
+
+# Gates the tools that run an ontology's operations. Separate from the query tool's
+# flag: agents that query an ontology today must not gain tools that write.
+ONTOLOGY_OPERATION_TOOLS_FF = "OntologyOperationToolsEnabled"
 
 
 def _is_user_token() -> bool:
@@ -107,7 +112,17 @@ async def _build_tool_for_resource(
         return create_process_tool(resource, run_as_me=run_as_me)
 
     elif isinstance(resource, AgentContextResourceConfig):
-        return create_context_tool(resource, llm=llm, agent=agent)
+        tool = create_context_tool(resource, llm=llm, agent=agent)
+        if resource.is_datafabric_ontology and FeatureFlags.is_flag_enabled(
+            ONTOLOGY_OPERATION_TOOLS_FF, default=False
+        ):
+            from .ontology.ontology_operations import (
+                create_ontology_operation_tools,
+            )
+
+            operations = await create_ontology_operation_tools(resource)
+            return [tool, *operations] if tool else operations
+        return tool
 
     elif isinstance(resource, AgentEscalationResourceConfig):
         return create_escalation_tool(resource, agent=agent)
