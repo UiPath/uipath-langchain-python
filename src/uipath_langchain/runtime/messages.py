@@ -73,6 +73,8 @@ class UiPathChatMessagesMapper:
         self.tools_requiring_confirmation: dict[str, Any] = {}
         self.client_side_tools: dict[str, ClientSideToolInfo] = {}
         self.registered_tool_names: frozenset[str] = frozenset()
+        # Set by a runtime that sends each tool call itself, when the tool starts.
+        self.defers_tool_calls = False
         self.seen_message_ids: set[str] = set()
         self._attachment_metadata: dict[str, dict[str, str]] = {}
         self._storage_lock = asyncio.Lock()
@@ -465,13 +467,9 @@ class UiPathChatMessagesMapper:
         events: list[UiPathConversationMessageEvent] = []
         events.append(self.map_to_message_start_event(message.id))
 
-        text = self._extract_text(message.content)
-        if text:
-            for chunk in self._citation_stream_processor.add_chunk(text):
-                events.append(self._chunk_to_message_event(message.id, chunk))
-            for chunk in self._citation_stream_processor.finalize():
-                events.append(self._chunk_to_message_event(message.id, chunk))
-            self._citation_stream_processor = CitationStreamProcessor()
+        events.extend(
+            self.map_text_to_events(message.id, self._extract_text(message.content))
+        )
 
         events.append(self.map_to_content_part_end_event(message.id))
         if stream_tool_calls and message.tool_calls:
@@ -483,6 +481,8 @@ class UiPathChatMessagesMapper:
 
     async def map_current_message_to_start_tool_call_events(self):
         events: list[UiPathConversationMessageEvent] = []
+        if self.defers_tool_calls:
+            return events
         if (
             self.current_message
             and self.current_message.id is not None
@@ -509,44 +509,11 @@ class UiPathChatMessagesMapper:
                         tool_call_id_to_message_id_map[tool_call_id] = (
                             self.current_message.id
                         )
-
-                        tool_name = tool_call["name"]
-                        require_confirmation = (
-                            tool_name in self.tools_requiring_confirmation
-                        )
-                        input_schema = self.tools_requiring_confirmation.get(tool_name)
-                        is_client_side = tool_name in self.client_side_tools
-                        output_schema = (
-                            self.client_side_tools[tool_name].get("output_schema")
-                            if is_client_side
-                            else None
-                        )
-                        events.append(
-                            self.map_tool_call_to_tool_call_start_event(
-                                self.current_message.id,
-                                tool_call,
-                                require_confirmation=require_confirmation or None,
-                                input_schema=input_schema,
-                                is_client_side_tool=is_client_side or None,
-                                output_schema=output_schema,
+                        events.extend(
+                            self.map_tool_call_to_events(
+                                self.current_message.id, tool_call
                             )
                         )
-
-                        # Emit executingToolCall for tools without confirmation.
-                        # Confirmed tools get executingToolCall from the runtime
-                        # loop after the confirmation resumes.
-                        if not require_confirmation:
-                            events.append(
-                                UiPathConversationMessageEvent(
-                                    message_id=self.current_message.id,
-                                    tool_call=UiPathConversationToolCallEvent(
-                                        tool_call_id=tool_call["id"],
-                                        executing=UiPathConversationExecutingToolCallEvent(
-                                            input=tool_call["args"],
-                                        ),
-                                    ),
-                                )
-                            )
 
                 if self.storage is not None:
                     await self.storage.set_value(
@@ -557,6 +524,81 @@ class UiPathChatMessagesMapper:
                     )
 
         return events
+
+    def map_tool_call_to_events(
+        self, message_id: str, tool_call: ToolCall
+    ) -> list[UiPathConversationMessageEvent]:
+        """The events announcing a tool call."""
+        tool_name = tool_call["name"]
+        require_confirmation = tool_name in self.tools_requiring_confirmation
+        input_schema = self.tools_requiring_confirmation.get(tool_name)
+        is_client_side = tool_name in self.client_side_tools
+        output_schema = (
+            self.client_side_tools[tool_name].get("output_schema")
+            if is_client_side
+            else None
+        )
+        events = [
+            self.map_tool_call_to_tool_call_start_event(
+                message_id,
+                tool_call,
+                require_confirmation=require_confirmation or None,
+                input_schema=input_schema,
+                is_client_side_tool=is_client_side or None,
+                output_schema=output_schema,
+            )
+        ]
+
+        # Emit executingToolCall for tools without confirmation.
+        # Confirmed tools get executingToolCall from the runtime
+        # loop after the confirmation resumes.
+        if not require_confirmation:
+            events.append(
+                UiPathConversationMessageEvent(
+                    message_id=message_id,
+                    tool_call=UiPathConversationToolCallEvent(
+                        tool_call_id=tool_call["id"],
+                        executing=UiPathConversationExecutingToolCallEvent(
+                            input=tool_call["args"],
+                        ),
+                    ),
+                )
+            )
+        return events
+
+    def map_tool_result_to_event(
+        self, message_id: str, tool_call_id: str, content: Any, is_error: bool
+    ) -> UiPathConversationMessageEvent:
+        """The event ending a tool call with its result."""
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except (json.JSONDecodeError, TypeError):
+                # Keep as string if not valid JSON
+                pass
+        return UiPathConversationMessageEvent(
+            message_id=message_id,
+            tool_call=UiPathConversationToolCallEvent(
+                tool_call_id=tool_call_id,
+                end=UiPathConversationToolCallEndEvent(
+                    timestamp=self.get_timestamp(),
+                    output=content,
+                    is_error=is_error,
+                ),
+            ),
+        )
+
+    def map_text_to_events(
+        self, message_id: str, text: str
+    ) -> list[UiPathConversationMessageEvent]:
+        """The chunk events of a whole answer's text, citations included."""
+        if not text:
+            return []
+        processor = CitationStreamProcessor()
+        return [
+            self._chunk_to_message_event(message_id, chunk)
+            for chunk in [*processor.add_chunk(text), *processor.finalize()]
+        ]
 
     async def map_tool_message_to_events(
         self, message: ToolMessage
@@ -571,14 +613,6 @@ class UiPathChatMessagesMapper:
             )
             return []
 
-        content_value: Any = message.content
-        if isinstance(content_value, str):
-            try:
-                content_value = json.loads(content_value)
-            except (json.JSONDecodeError, TypeError):
-                # Keep as string if not valid JSON
-                pass
-
         # Suppress endToolCall for client-side tools — the client already has the result (it produced it).
         is_client_side = message.response_metadata.get(
             IS_CONVERSATIONAL_CLIENT_SIDE_TOOL, False
@@ -587,16 +621,11 @@ class UiPathChatMessagesMapper:
 
         if not is_client_side:
             events.append(
-                UiPathConversationMessageEvent(
-                    message_id=message_id,
-                    tool_call=UiPathConversationToolCallEvent(
-                        tool_call_id=message.tool_call_id,
-                        end=UiPathConversationToolCallEndEvent(
-                            timestamp=self.get_timestamp(),
-                            output=content_value,
-                            is_error=message.status == "error",
-                        ),
-                    ),
+                self.map_tool_result_to_event(
+                    message_id,
+                    message.tool_call_id,
+                    message.content,
+                    message.status == "error",
                 )
             )
 

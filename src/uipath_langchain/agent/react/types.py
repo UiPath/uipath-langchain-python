@@ -144,6 +144,14 @@ class AgentGraphConfig(BaseModel):
     is_conversational: bool = Field(
         default=False, description="If set, creates a graph for conversational agents"
     )
+    conversational_guardrails: bool = Field(
+        default=False,
+        description=(
+            "With is_conversational, guardrails guard a chat: agent-scope checks "
+            "read the user's message and the reply, and a tool error meant to end "
+            "the run ends the exchange instead of going back to the model."
+        ),
+    )
     tool_choice: Literal["auto", "any"] = Field(
         default="auto",
         description="The tool choice to use for the LLM. 'auto' means the LLM will choose the tool, 'any' means the LLM will return multiple tool calls in a single response.",

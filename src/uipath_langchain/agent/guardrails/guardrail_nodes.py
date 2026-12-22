@@ -27,6 +27,7 @@ from uipath_langchain.agent.attachments.job_attachments import (
     files_sent_key,
     unsent_attachments,
 )
+from uipath_langchain.agent.guardrails.agent_scope import AgentScopeIO
 from uipath_langchain.agent.guardrails.attachment_refs import (
     resolve_guardrail_attachments,
     resolve_referenced_attachments,
@@ -52,7 +53,9 @@ from ..exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
+    is_guardrail_error,
 )
+from ..exceptions.guardrail_block import GuardrailBlock, set_guardrail_block
 
 logger = logging.getLogger(__name__)
 
@@ -348,6 +351,7 @@ def _create_guardrail_node(
     termination_mode: GuardrailTerminationMode | None = None,
     attachment_source: AttachmentSource | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    reads_text_when_present: bool = False,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
     """Private factory for guardrail evaluation nodes.
 
@@ -360,9 +364,10 @@ def _create_guardrail_node(
     read under its node's name and settings, so it sends each held file once; a
     failed check leaves them in ``guardrail_files_sent_pending`` for an action that
     lets the run continue. ``enforcement_context`` is sent with a built-in check for
-    the service's evaluation span. On the LLM scope a built-in check with neither
-    text nor files passes without an evaluation, and one with files but no text
-    evaluates ``NO_TEXT_PLACEHOLDER``.
+    the service's evaluation span. On the LLM scope, or with
+    ``reads_text_when_present``, a built-in check with neither text nor files
+    passes without an evaluation, and one with files but no text evaluates
+    ``NO_TEXT_PLACEHOLDER``.
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
@@ -372,6 +377,7 @@ def _create_guardrail_node(
         and execution_stage == ExecutionStage.PRE_EXECUTION
         else None
     )
+    skips_empty_text = scope == GuardrailScope.LLM or reads_text_when_present
 
     metadata: dict[str, Any] = {
         "tool_name": tool_name,
@@ -416,7 +422,7 @@ def _create_guardrail_node(
                 attachments = await _resolve_attachments(
                     state, guardrail, attachment_source, files_check
                 )
-                if scope == GuardrailScope.LLM and not payload:
+                if skips_empty_text and not payload:
                     if not attachments:
                         return _create_validation_command(
                             _NOTHING_TO_CHECK, success_node, failure_node
@@ -459,6 +465,16 @@ def _create_guardrail_node(
             )
 
         except Exception as exc:
+            if is_guardrail_error(exc):
+                set_guardrail_block(
+                    exc,
+                    GuardrailBlock(
+                        scope=scope,
+                        output=execution_stage == ExecutionStage.POST_EXECUTION,
+                        component=tool_name,
+                        unchecked=True,
+                    ),
+                )
             logger.error(
                 "Failed to evaluate guardrail '%s': %s",
                 guardrail.name,
@@ -514,7 +530,10 @@ def create_agent_init_guardrail_node(
     *,
     termination_mode: GuardrailTerminationMode | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    io: AgentScopeIO | None = None,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
+    """An agent input check: on the last message, or on what ``io`` reads."""
+
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
         if not state.messages:
             return ""
@@ -524,11 +543,13 @@ def create_agent_init_guardrail_node(
         guardrail,
         GuardrailScope.AGENT,
         execution_stage,
-        _payload_generator,
+        _payload_generator if io is None else io.input_text,
         success_node,
         failure_node,
         termination_mode=termination_mode,
+        attachment_source=None if io is None else io.input_files,
         enforcement_context=enforcement_context,
+        reads_text_when_present=io is not None,
     )
 
 
@@ -540,7 +561,10 @@ def create_agent_terminate_guardrail_node(
     *,
     termination_mode: GuardrailTerminationMode | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    io: AgentScopeIO | None = None,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
+    """An agent output check: on the agent's result, or on what ``io`` reads."""
+
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
         return str(state.inner_state.agent_result)
 
@@ -551,12 +575,13 @@ def create_agent_terminate_guardrail_node(
         guardrail,
         GuardrailScope.AGENT,
         execution_stage,
-        _payload_generator,
+        _payload_generator if io is None else io.output_text,
         success_node,
         failure_node,
         termination_mode=termination_mode,
-        attachment_source=_agent_result,
+        attachment_source=_agent_result if io is None else io.output_files,
         enforcement_context=enforcement_context,
+        reads_text_when_present=io is not None,
     )
 
 

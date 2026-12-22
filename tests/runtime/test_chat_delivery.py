@@ -1,0 +1,1287 @@
+"""A guarded chat run, through the react graph and the runtime.
+
+Only the model and the guardrails service are fakes: the chat events asserted
+here are the ones a chat host gets.
+"""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable
+from typing import Annotated, Any, TypedDict
+from uuid import uuid4
+
+import httpx
+import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.messages.content import create_tool_call
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
+from pydantic import BaseModel, Field
+from uipath.core.guardrails import (
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
+from uipath.llm_client import UiPathAPIError
+from uipath.platform.guardrails import BuiltInValidatorGuardrail
+from uipath.runtime import (
+    UiPathRuntimeResult,
+    UiPathRuntimeStatus,
+    UiPathStreamOptions,
+)
+from uipath.runtime.events import UiPathRuntimeMessageEvent
+
+from uipath_langchain.agent.exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+)
+from uipath_langchain.agent.guardrails.actions import BlockAction, GuardrailAction
+from uipath_langchain.agent.react.agent import create_agent
+from uipath_langchain.agent.react.types import AgentGraphConfig, AgentGraphState
+from uipath_langchain.agent.tools.tool_node import UiPathToolNode
+from uipath_langchain.chat.hitl import (
+    IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
+    REQUIRE_CONVERSATIONAL_CONFIRMATION,
+)
+from uipath_langchain.runtime.chat_guardrails import ChatGuardrails, ChatHoldBack
+from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
+
+SECRET = "jane@example.com"
+PII_REASON = f"PII detected: Email: {SECRET} (total: 1 detections)"
+
+PASSED = GuardrailValidationResult(
+    result=GuardrailValidationResultType.PASSED, reason=""
+)
+FAILED = GuardrailValidationResult(
+    result=GuardrailValidationResultType.VALIDATION_FAILED, reason=PII_REASON
+)
+
+
+class _Output(BaseModel):
+    uipath__agent_response_messages: list[Any] = Field(default_factory=list)
+
+
+class _Model(BaseChatModel):
+    """Answers in turn; streams each answer in two chunks."""
+
+    replies: list[Any]
+    streams: bool = False
+
+    @property
+    def _llm_type(self) -> str:
+        return "fake"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self
+
+    def _next(self) -> AIMessage:
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: Any = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        return ChatResult(generations=[ChatGeneration(message=self._next())])
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: Any = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        reply = self._next()
+        message_id = reply.id or str(uuid4())
+        text = str(reply.content)
+        half = len(text) // 2
+        calls = [
+            {
+                "name": call["name"],
+                "args": json.dumps(call["args"]),
+                "id": call["id"],
+                "index": index,
+            }
+            for index, call in enumerate(reply.tool_calls)
+        ]
+        for chunk in (
+            AIMessageChunk(content=text[:half], id=message_id),
+            AIMessageChunk(
+                content=text[half:],
+                id=message_id,
+                tool_call_chunks=calls,
+                chunk_position="last",
+            ),
+        ):
+            generation = ChatGenerationChunk(message=chunk)
+            if run_manager is not None:
+                await run_manager.on_llm_new_token(chunk.text, chunk=generation)
+            yield generation
+
+    def _should_stream(self, **kwargs: Any) -> bool:
+        return self.streams
+
+
+def _answer(
+    text: str, *calls: tuple[str, dict[str, Any], str], message_id: str | None = None
+) -> AIMessage:
+    return AIMessage(
+        content=text,
+        id=message_id,
+        tool_calls=[
+            create_tool_call(name=name, args=args, id=call_id)
+            for name, args, call_id in calls
+        ],
+    )
+
+
+class _Service:
+    """The guardrails service: fails a check when ``fails`` says so."""
+
+    def __init__(
+        self,
+        fails: Callable[[str, str], bool],
+        verdict: GuardrailValidationResult,
+    ) -> None:
+        self.fails = fails
+        self.verdict = verdict
+        self.calls: list[tuple[str, str]] = []
+        self.guardrails = self
+
+    def evaluate_guardrail(self, text: str, guardrail: Any, **kwargs: Any) -> Any:
+        self.calls.append((guardrail.name, text))
+        return self.verdict if self.fails(guardrail.name, text) else PASSED
+
+
+def _serve(
+    monkeypatch: pytest.MonkeyPatch,
+    fails: Callable[[str, str], bool] = lambda name, text: False,
+    verdict: GuardrailValidationResult = FAILED,
+) -> _Service:
+    service = _Service(fails, verdict)
+    monkeypatch.setattr(
+        "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath", lambda: service
+    )
+    return service
+
+
+def _guardrail(
+    scope: str,
+    name: str | None = None,
+    validator: str = "pii_detection",
+    tools: list[str] | None = None,
+) -> tuple[BuiltInValidatorGuardrail, BlockAction]:
+    return (
+        BuiltInValidatorGuardrail.model_validate(
+            {
+                "$guardrailType": "builtInValidator",
+                "id": name or scope,
+                "name": name or scope,
+                "description": "Personal data",
+                "enabledForEvals": True,
+                "selector": {"scopes": [scope], "matchNames": tools},
+                "validatorType": validator,
+                "validatorParameters": [
+                    {
+                        "$parameterType": "enum-list",
+                        "id": "entities",
+                        "value": ["Email", "PhoneNumber"],
+                    }
+                ],
+            }
+        ),
+        BlockAction("the builder's reason"),
+    )
+
+
+def _tool(
+    name: str,
+    run: Callable[..., Any] | None = None,
+    **metadata: Any,
+) -> StructuredTool:
+    async def default(to: str = "") -> str:
+        return f"{name} done"
+
+    tool = StructuredTool.from_function(
+        coroutine=run or default, name=name, description="x"
+    )
+    tool.metadata = metadata or None
+    return tool
+
+
+class _Storage:
+    """Keeps values as a real store does, serialized."""
+
+    def __init__(self) -> None:
+        self.values: dict[Any, str] = {}
+
+    async def set_value(
+        self, runtime_id: str, namespace: str, key: str, value: Any
+    ) -> None:
+        self.values[(runtime_id, namespace, key)] = json.dumps(value)
+
+    async def get_value(self, runtime_id: str, namespace: str, key: str) -> Any:
+        value = self.values.get((runtime_id, namespace, key))
+        return None if value is None else json.loads(value)
+
+
+def _graph(
+    model: _Model,
+    tools: list[Any] | None = None,
+    guardrails: list[Any] | None = None,
+    checkpointer: InMemorySaver | None = None,
+    conversational_guardrails: bool = True,
+) -> Any:
+    return create_agent(
+        model,
+        tools or [],
+        [SystemMessage("You help.")],
+        output_schema=_Output,
+        guardrails=guardrails,
+        config=AgentGraphConfig(
+            is_conversational=True,
+            conversational_guardrails=conversational_guardrails,
+        ),
+    ).compile(checkpointer=checkpointer or InMemorySaver())
+
+
+def _runtime(
+    graph: Any,
+    hold_back: ChatHoldBack | None = ChatHoldBack.NONE,
+    storage: _Storage | None = None,
+) -> UiPathLangGraphRuntime:
+    return UiPathLangGraphRuntime(
+        graph=graph,
+        runtime_id="run",
+        storage=storage or _Storage(),
+        chat_guardrails=None
+        if hold_back is None
+        else ChatGuardrails(hold_back=hold_back),
+    )
+
+
+def _describe(event: Any) -> list[tuple[Any, ...]]:
+    """One chat event as short tuples, in the order a chat applies its parts."""
+    mid = event.message_id
+    parts: list[tuple[Any, ...]] = []
+    if event.start is not None:
+        parts.append(("start", mid))
+    if event.content_part is not None:
+        if event.content_part.chunk is not None:
+            parts.append(("text", mid, event.content_part.chunk.data))
+        if event.content_part.end is not None:
+            parts.append(("text_end", mid))
+    call = event.tool_call
+    if call is not None:
+        if call.start is not None:
+            parts.append(("card", call.tool_call_id, call.start.input))
+        if call.executing is not None:
+            parts.append(("executing", call.tool_call_id))
+        if call.end is not None:
+            parts.append(
+                ("result", call.tool_call_id, call.end.output, call.end.is_error)
+            )
+    if event.end is not None:
+        parts.append(("end", mid))
+    return parts
+
+
+class _Run:
+    def __init__(self) -> None:
+        self.chat: list[tuple[Any, ...]] = []
+        self.payloads: list[Any] = []
+        self.result: UiPathRuntimeResult | None = None
+        self.error: Exception | None = None
+
+    @property
+    def outcome(self) -> str | None:
+        return getattr(self.error, "exchange_outcome", None)
+
+    def of(self, kind: str) -> list[tuple[Any, ...]]:
+        return [part for part in self.chat if part[0] == kind]
+
+    def texts(self) -> dict[str, str]:
+        texts: dict[str, str] = {}
+        for _, message_id, data in self.of("text"):
+            texts[message_id] = texts.get(message_id, "") + data
+        return texts
+
+    def note(self) -> str:
+        """The text of the closing note: its own message, the last of the run."""
+        message_id = self.chat[-1][1]
+        assert [part[0] for part in self.chat if part[1] == message_id] == [
+            "start",
+            "text",
+            "text_end",
+            "end",
+        ]
+        return self.texts()[message_id]
+
+    def assert_closed(self) -> None:
+        """Every message and card the chat got was ended."""
+        assert {p[1] for p in self.of("start")} == {p[1] for p in self.of("end")}
+        assert {p[1] for p in self.of("card")} == {p[1] for p in self.of("result")}
+
+    def replaced(self) -> list[tuple[str, bool]]:
+        """Each tool end as serialized: its call, and whether it is marked as
+        replacing a result already sent."""
+        ends = []
+        for payload in self.payloads:
+            tool_call = payload.model_dump(by_alias=True)["toolCall"]
+            if tool_call and tool_call["endToolCall"]:
+                metadata = tool_call["endToolCall"]["metaData"]
+                assert metadata in (None, {"resultReplaced": True})
+                ends.append((tool_call["toolCallId"], metadata is not None))
+        return ends
+
+    def assert_never_sent(self, value: str) -> None:
+        sent = "".join(payload.model_dump_json() for payload in self.payloads)
+        assert value not in sent
+
+
+async def _stream(
+    runtime: UiPathLangGraphRuntime,
+    text: str = "Hi",
+    resume: Any = None,
+    on_part: Callable[[tuple[Any, ...]], None] | None = None,
+) -> _Run:
+    run = _Run()
+    graph_input = (
+        resume
+        if resume is not None
+        else {"messages": [HumanMessage(text, id=f"user-{uuid4()}")]}
+    )
+    options = UiPathStreamOptions(resume=True) if resume is not None else None
+    try:
+        async for event in runtime.stream(graph_input, options=options):
+            if isinstance(event, UiPathRuntimeResult):
+                run.result = event
+            elif isinstance(event, UiPathRuntimeMessageEvent):
+                run.payloads.append(event.payload)
+                for part in _describe(event.payload):
+                    run.chat.append(part)
+                    if on_part:
+                        on_part(part)
+    except Exception as e:
+        run.error = e
+    return run
+
+
+def _assert_blocked(run: _Run) -> None:
+    assert isinstance(run.error, AgentRuntimeError), run.error
+    assert run.error.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+
+
+def _gateway_block() -> UiPathAPIError:
+    return UiPathAPIError.from_response(
+        httpx.Response(
+            400,
+            request=httpx.Request("POST", "http://gateway/"),
+            json={"message": "Request rejected due to Centralized guardrails"},
+            headers={"X-UiPath-LlmGateway-ErrorCode": "3040"},
+        )
+    )
+
+
+def _lookup_then_send(*last: Any) -> _Model:
+    return _Model(
+        replies=[
+            _answer("Looking up.", ("Look_Up", {"to": "c"}, "c1"), message_id="m1"),
+            _answer("Sending.", ("Send_Email", {"to": SECRET}, "c2"), message_id="m2"),
+            *last,
+        ]
+    )
+
+
+# No tool ran: the exchange is reverted and nothing is said.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_back", list(ChatHoldBack))
+@pytest.mark.parametrize("scope", ["Agent", "Llm"])
+async def test_a_blocked_input_reverts_the_exchange(
+    monkeypatch: pytest.MonkeyPatch, scope: str, hold_back: ChatHoldBack
+) -> None:
+    _serve(monkeypatch, lambda name, text: True)
+    graph = _graph(_Model(replies=[]), guardrails=[_guardrail(scope)])
+
+    run = await _stream(_runtime(graph, hold_back), SECRET)
+
+    _assert_blocked(run)
+    assert run.outcome == "reverted"
+    assert run.chat == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "hold_back"),
+    [("Llm", ChatHoldBack.TURN), ("Agent", ChatHoldBack.EXCHANGE)],
+)
+async def test_a_blocked_answer_is_never_sent_and_reverts(
+    monkeypatch: pytest.MonkeyPatch, scope: str, hold_back: ChatHoldBack
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _Model(replies=[_answer(f"Mail {SECRET}")]), guardrails=[_guardrail(scope)]
+    )
+
+    run = await _stream(_runtime(graph, hold_back))
+
+    _assert_blocked(run)
+    assert run.outcome == "reverted"
+    assert run.chat == []
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_tool_input_before_any_tool_ran_reverts_with_no_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: True)
+    graph = _graph(
+        _Model(replies=[_answer("", ("Send_Email", {"to": SECRET}, "c1"))]),
+        [_tool("Send_Email")],
+        [_guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert run.outcome == "reverted"
+    assert run.of("card") == []
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_an_llm_output_block_hides_the_answer_and_its_tool_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: "Sending" in text)
+    graph = _graph(
+        _lookup_then_send(),
+        [_tool("Look_Up"), _tool("Send_Email")],
+        [_guardrail("Llm")],
+    )
+
+    run = await _stream(_runtime(graph, ChatHoldBack.TURN))
+
+    _assert_blocked(run)
+    assert run.outcome == "kept"
+    assert [part[1] for part in run.of("card")] == ["c1"]
+    assert run.of("result") == [("result", "c1", "Look_Up done", False)]
+    assert run.note() == "LLM call blocked by an output guardrail: PII (email)"
+    run.assert_closed()
+    run.assert_never_sent("Sending")
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_input_block_after_a_tool_ran_keeps_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _lookup_then_send(),
+        [_tool("Look_Up"), _tool("Send_Email", display_name="Send Email")],
+        [_guardrail("Tool", "Secret name", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert run.outcome == "kept"
+    assert [part[1] for part in run.of("card")] == ["c1"]
+    assert run.note() == "Send Email blocked by an input guardrail: PII (email)"
+    run.assert_closed()
+    run.assert_never_sent(SECRET)
+    run.assert_never_sent("Secret name")
+    run.assert_never_sent("builder")
+    assert isinstance(run.error, AgentRuntimeError)
+    assert "Secret name" in run.error.error_info.detail
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_tool_output_is_replaced_by_the_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def look_up(to: str = "") -> str:
+        return f"Their address is {SECRET}"
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {"to": "c"}, "c1"))]),
+        [_tool("Look_Up", look_up)],
+        [_guardrail("Tool", tools=["Look_Up"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    note = "Look Up blocked by an output guardrail: PII (email)"
+    assert run.outcome == "kept"
+    assert run.of("result") == [("result", "c1", note, True)]
+    assert run.replaced() == [("c1", False)]
+    assert run.note() == note
+    assert [p[0] for p in run.chat[:8]] == [
+        "start",
+        "text_end",
+        "card",
+        "executing",
+        "result",
+        "end",
+        "start",
+        "text",
+    ]
+    run.assert_closed()
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_an_llm_input_block_replaces_every_result_of_the_last_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def look_up(to: str = "") -> str:
+        return f"Found {SECRET}" if to == "b" else "Found nothing"
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    model = _Model(
+        replies=[
+            _answer(
+                "",
+                ("Look_Up", {"to": "a"}, "c1"),
+                ("Look_Up", {"to": "b"}, "c2"),
+                message_id="m1",
+            )
+        ]
+    )
+    graph = _graph(model, [_tool("Look_Up", look_up)], [_guardrail("Llm")])
+
+    run = await _stream(_runtime(graph, ChatHoldBack.TURN))
+
+    _assert_blocked(run)
+    note = "LLM call blocked by an input guardrail: PII (email)"
+    assert run.outcome == "kept"
+    stored = {part[1]: part[2:] for part in run.of("result")}
+    assert stored == {"c1": (note, True), "c2": (note, True)}
+    assert run.replaced() == [("c1", False), ("c2", False), ("c1", True), ("c2", True)]
+    assert run.note() == note
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_policy_block_replaces_the_last_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {"to": "c"}, "c1")), _gateway_block()]),
+        [_tool("Look_Up")],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert run.outcome == "kept"
+    assert run.of("result")[-1] == (
+        "result",
+        "c1",
+        "LLM call blocked by a guardrail",
+        True,
+    )
+    assert run.note() == "LLM call blocked by a guardrail"
+    assert run.replaced() == [("c1", False), ("c1", True)]
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_policy_block_before_any_tool_reverts() -> None:
+    graph = _graph(_Model(replies=[_gateway_block()]))
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert (run.outcome, run.chat) == ("reverted", [])
+
+
+@pytest.mark.asyncio
+async def test_an_agent_output_block_after_a_tool_keeps_results_and_no_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: "done" in text)
+    graph = _graph(
+        _Model(
+            replies=[
+                _answer("Checking.", ("Look_Up", {"to": "c"}, "c1")),
+                _answer("All done."),
+            ]
+        ),
+        [_tool("Look_Up")],
+        [_guardrail("Agent", validator="harmful_content")],
+    )
+
+    run = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE))
+
+    _assert_blocked(run)
+    assert run.outcome == "kept"
+    assert run.of("result") == [("result", "c1", "Look_Up done", False)]
+    assert run.note() == "Response blocked by an output guardrail: harmful content"
+    assert len(run.texts()) == 1
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verdict", "note"),
+    [
+        (
+            GuardrailValidationResult(
+                result=GuardrailValidationResultType.VALIDATION_FAILED,
+                reason=f"Service failed on {SECRET}",
+                error_type="provider_error",
+            ),
+            "Send Email blocked: an input guardrail could not be checked",
+        ),
+        (
+            GuardrailValidationResult(
+                result=GuardrailValidationResultType.FEATURE_DISABLED,
+                reason="off",
+            ),
+            "Send Email blocked: an input guardrail could not be checked",
+        ),
+    ],
+    ids=["failed-closed", "feature-disabled"],
+)
+async def test_a_tool_check_that_could_not_be_done(
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: GuardrailValidationResult,
+    note: str,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text, verdict)
+    graph = _graph(
+        _lookup_then_send(),
+        [_tool("Look_Up"), _tool("Send_Email")],
+        [_guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.outcome == "kept"
+    assert run.note() == note
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_the_guardrail_did_not_block_still_goes_back_to_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken(to: str = "") -> str:
+        raise RuntimeError("upstream 503")
+
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {}, "c1")), _answer("Sorry.")]),
+        [_tool("Look_Up", broken)],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.error is None
+    assert run.of("result") == [("result", "c1", "upstream 503", True)]
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_block_after_a_failed_tool_keeps_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken(to: str = "") -> str:
+        raise RuntimeError("upstream 503")
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _lookup_then_send(),
+        [_tool("Look_Up", broken), _tool("Send_Email")],
+        [_guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.outcome == "kept"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_state_keeps_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: True)
+    graph = _graph(_Model(replies=[]), guardrails=[_guardrail("Agent")])
+
+    async def unreadable(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("storage is down")
+
+    monkeypatch.setattr(graph, "aget_state", unreadable)
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert run.outcome == "kept"
+
+
+@pytest.mark.asyncio
+async def test_failing_to_close_the_chat_still_raises_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _lookup_then_send(),
+        [_tool("Look_Up"), _tool("Send_Email")],
+        [_guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    def fails(*args: Any) -> Any:
+        raise RuntimeError("cannot close")
+
+    monkeypatch.setattr(
+        "uipath_langchain.runtime.chat_delivery.ChatDelivery.close", fails
+    )
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert run.outcome == "kept"
+
+
+@pytest.mark.asyncio
+async def test_another_failure_says_nothing_about_the_exchange() -> None:
+    graph = _graph(_Model(replies=[ValueError("boom")]))
+
+    run = await _stream(_runtime(graph))
+
+    assert run.error is not None
+    assert not hasattr(run.error, "exchange_outcome")
+
+
+# When things reach the chat.
+
+
+@pytest.mark.asyncio
+async def test_without_an_output_check_text_streams_as_it_arrives() -> None:
+    graph = _graph(
+        _Model(replies=[_answer("Hello there", message_id="m1")], streams=True)
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert [part[2] for part in run.of("text")] == ["Hello", " there"]
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_back", list(ChatHoldBack))
+async def test_a_passing_run_sends_everything_once(
+    monkeypatch: pytest.MonkeyPatch, hold_back: ChatHoldBack
+) -> None:
+    _serve(monkeypatch)
+    graph = _graph(
+        _lookup_then_send(_answer("All done.", message_id="m3")),
+        [_tool("Look_Up"), _tool("Send_Email")],
+        [_guardrail("Llm"), _guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph, hold_back))
+
+    assert run.error is None
+    assert run.texts() == {"m1": "Looking up.", "m2": "Sending.", "m3": "All done."}
+    assert [part[1] for part in run.of("card")] == ["c1", "c2"]
+    assert [part[1] for part in run.of("result")] == ["c1", "c2"]
+    assert len(run.of("start")) == len(run.of("end")) == 3
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_turns_text_waits_for_its_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+
+    def checked(name: str, text: str) -> bool:
+        order.append("check")
+        return False
+
+    _serve(monkeypatch, checked)
+    graph = _graph(
+        _Model(replies=[_answer("Hello there")], streams=True),
+        guardrails=[_guardrail("Llm")],
+    )
+
+    await _stream(
+        _runtime(graph, ChatHoldBack.TURN),
+        on_part=lambda part: order.append(part[0]),
+    )
+
+    assert order == ["check", "check", "start", "text", "text_end", "end"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_is_sent_while_the_tool_runs_and_its_result_after_it() -> None:
+    card_seen = asyncio.Event()
+
+    async def slow(to: str = "") -> str:
+        await asyncio.wait_for(card_seen.wait(), timeout=10)
+        return "done"
+
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {"to": "c"}, "c1")), _answer("Ok")]),
+        [_tool("Look_Up", slow)],
+    )
+
+    run = await _stream(
+        _runtime(graph, ChatHoldBack.EXCHANGE),
+        on_part=lambda part: card_seen.set() if part[0] == "card" else None,
+    )
+
+    assert run.error is None
+    assert run.of("result") == [("result", "c1", "done", False)]
+    kinds = [part[0] for part in run.chat]
+    assert kinds.index("result") < kinds.index("text")
+
+
+@pytest.mark.asyncio
+async def test_a_card_carries_the_arguments_the_tool_gets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uipath.core.guardrails.guardrails import FieldReference, FieldSource
+
+    from uipath_langchain.agent.guardrails.actions import FilterAction
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    guardrail, _ = _guardrail("Tool", tools=["Send_Email"])
+    graph = _graph(
+        _Model(
+            replies=[
+                _answer("", ("Send_Email", {"to": "c", "cc": SECRET}, "c1")),
+                _answer("Sent."),
+            ]
+        ),
+        [_tool("Send_Email")],
+        [
+            (
+                guardrail,
+                FilterAction(
+                    fields=[FieldReference(path="cc", source=FieldSource.INPUT)]
+                ),
+            )
+        ],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.of("card") == [("card", "c1", {"to": "c"})]
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_without_chat_guardrails_the_card_comes_with_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[str] = []
+
+    async def look_up(to: str = "") -> str:
+        started.append("tool")
+        return "done"
+
+    order: list[str] = []
+    graph = _graph(
+        _Model(
+            replies=[
+                _answer("Looking.", ("Look_Up", {"to": "c"}, "c1"), message_id="m1"),
+                _answer("Ok", message_id="m2"),
+            ]
+        ),
+        [_tool("Look_Up", look_up)],
+        conversational_guardrails=False,
+    )
+
+    run = await _stream(
+        _runtime(graph, None), on_part=lambda part: order.append(part[0])
+    )
+
+    assert run.chat == [
+        ("start", "m1"),
+        ("text", "m1", "Looking."),
+        ("text_end", "m1"),
+        ("card", "c1", {"to": "c"}),
+        ("executing", "c1"),
+        ("result", "c1", "done", False),
+        ("end", "m1"),
+        ("start", "m2"),
+        ("text", "m2", "Ok"),
+        ("text_end", "m2"),
+        ("end", "m2"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_without_chat_guardrails_a_blocked_tool_goes_back_to_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _Model(
+            replies=[
+                _answer("", ("Send_Email", {"to": SECRET}, "c1")),
+                _answer("I could not."),
+            ]
+        ),
+        [_tool("Send_Email")],
+        [_guardrail("Tool", tools=["Send_Email"])],
+        conversational_guardrails=False,
+    )
+
+    run = await _stream(_runtime(graph, None))
+
+    assert run.error is None
+    assert [part[0] for part in run.chat][:4] == [
+        "start",
+        "text_end",
+        "card",
+        "executing",
+    ]
+    assert run.of("result")[0][3] is True
+
+
+# Confirmation: the run pauses and is streamed again, maybe by another process.
+
+
+def _confirmed_run(
+    model: _Model, guardrails: list[Any], tools: list[Any] | None = None
+) -> tuple[Any, _Storage]:
+    metadata: dict[str, Any] = {REQUIRE_CONVERSATIONAL_CONFIRMATION: True}
+    confirmed = _tool("Send_Email", **metadata)
+    graph = _graph(model, [*(tools or []), confirmed], guardrails)
+    return graph, _Storage()
+
+
+def _approval(run: _Run, approved: bool = True) -> dict[str, Any]:
+    assert run.result is not None
+    assert run.result.status == UiPathRuntimeStatus.SUSPENDED, run.error
+    assert isinstance(run.result.output, dict)
+    return {key: {"approved": approved} for key in run.result.output}
+
+
+@pytest.mark.asyncio
+async def test_a_confirmation_shows_the_card_and_keeps_the_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    model = _Model(
+        replies=[
+            _answer("Sending.", ("Send_Email", {"to": "c"}, "c1"), message_id="m1"),
+            _answer("Sent.", message_id="m2"),
+        ]
+    )
+    graph, storage = _confirmed_run(
+        model, [_guardrail("Agent"), _guardrail("Tool", tools=["Send_Email"])]
+    )
+
+    paused = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE, storage))
+
+    assert paused.chat == [("start", "m1"), ("card", "c1", {"to": "c"})]
+    assert paused.payloads[-1].tool_call.start.require_confirmation is True
+
+    resumed = await _stream(
+        _runtime(graph, ChatHoldBack.EXCHANGE, storage), resume=_approval(paused)
+    )
+
+    assert resumed.error is None
+    assert resumed.of("card") == []
+    assert resumed.of("result")[0][1] == "c1"
+    assert resumed.texts() == {"m1": "Sending.", "m2": "Sent."}
+    assert [part[1] for part in resumed.of("end")] == ["m1", "m2"]
+
+
+@pytest.mark.asyncio
+async def test_a_block_after_a_resume_closes_what_the_chat_already_got(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: "Sent" in text)
+    model = _Model(
+        replies=[
+            _answer("Sending.", ("Send_Email", {"to": "c"}, "c1"), message_id="m1"),
+            _answer("Sent.", message_id="m2"),
+        ]
+    )
+    graph, storage = _confirmed_run(model, [_guardrail("Agent")])
+    paused = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE, storage))
+
+    resumed = await _stream(
+        _runtime(graph, ChatHoldBack.EXCHANGE, storage), resume=_approval(paused)
+    )
+
+    assert resumed.outcome == "kept"
+    assert resumed.of("end")[0] == ("end", "m1")
+    assert resumed.note() == "Response blocked by an output guardrail: PII (email)"
+    resumed.assert_never_sent("Sending.")
+    resumed.assert_never_sent("Sent.")
+
+
+@pytest.mark.asyncio
+async def test_a_tool_that_ran_before_the_suspension_keeps_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    model = _Model(
+        replies=[
+            _answer("", ("Look_Up", {"to": "c"}, "c1")),
+            _answer("", ("Send_Email", {"to": "c"}, "c2")),
+            _answer(f"Mail {SECRET}"),
+        ]
+    )
+    graph, storage = _confirmed_run(model, [_guardrail("Llm")], [_tool("Look_Up")])
+    paused = await _stream(_runtime(graph, ChatHoldBack.TURN, storage))
+    assert paused.of("result") == [("result", "c1", "Look_Up done", False)]
+
+    resumed = await _stream(
+        _runtime(graph, ChatHoldBack.TURN, storage),
+        resume=_approval(paused, approved=False),
+    )
+
+    assert resumed.outcome == "kept"
+    assert resumed.note() == "LLM call blocked by an output guardrail: PII (email)"
+    resumed.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_a_confirmation_card_that_never_ran_does_not_keep_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _serve(monkeypatch)
+    model = _Model(replies=[_answer("", ("Send_Email", {"to": "c"}, "c1"))])
+    graph, storage = _confirmed_run(model, [_guardrail("Tool", tools=["Send_Email"])])
+    paused = await _stream(_runtime(graph, storage=storage))
+    assert [part[1] for part in paused.of("card")] == ["c1"]
+    # The input check passed before the confirmation; its output check now fails.
+    monkeypatch.setattr(service, "fails", lambda name, text: True)
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage), resume=_approval(paused, approved=False)
+    )
+
+    assert resumed.outcome == "reverted"
+    assert resumed.chat == []
+
+
+# A sibling running when another call is blocked.
+
+
+class _Parallel(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+
+
+@pytest.mark.asyncio
+async def test_a_sibling_still_running_is_closed_as_stopped() -> None:
+    running = asyncio.Event()
+
+    async def slow(to: str = "") -> str:
+        running.set()
+        await asyncio.sleep(30)
+        return "never"
+
+    async def blocked(state: _Parallel) -> dict[str, Any]:
+        await running.wait()
+        await asyncio.sleep(0.05)
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+            title="Guardrail violation",
+            detail="Blocked.",
+        )
+
+    def answer(state: _Parallel) -> dict[str, Any]:
+        return {"messages": [_answer("", ("Slow", {}, "c1"), message_id="m1")]}
+
+    slow_node = UiPathToolNode(_tool("Slow", slow))
+
+    async def run_slow(state: _Parallel) -> Any:
+        return await slow_node.ainvoke(AgentGraphState(messages=state["messages"]))
+
+    builder = StateGraph(_Parallel)
+    builder.add_node("agent", answer)
+    builder.add_node("Slow", run_slow)
+    builder.add_node("guard", blocked)
+    builder.add_edge(START, "agent")
+    builder.add_edge("agent", "Slow")
+    builder.add_edge("agent", "guard")
+    builder.add_edge("Slow", END)
+    builder.add_edge("guard", END)
+
+    run = await _stream(_runtime(builder.compile(checkpointer=InMemorySaver())))
+
+    assert run.outcome == "kept"
+    assert run.of("result") == [("result", "c1", "Stopped before it finished.", True)]
+    assert run.replaced() == [("c1", False)]
+    assert run.note() == "Request blocked by a guardrail"
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_nested_graphs_tool_calls_are_not_the_runs() -> None:
+    inner = _graph(
+        _Model(replies=[_answer("", ("Inner", {}, "i1")), _answer("inner answer")]),
+        [_tool("Inner")],
+    )
+
+    async def delegate(to: str = "") -> str:
+        await inner.ainvoke({"messages": [HumanMessage("go")]}, _thread())
+        return "delegated"
+
+    graph = _graph(
+        _Model(replies=[_answer("", ("Delegate", {}, "c1")), _answer("Ok")]),
+        [_tool("Delegate", delegate)],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert [part[1] for part in run.of("card")] == ["c1"]
+    run.assert_closed()
+
+
+def _thread() -> Any:
+    return {"configurable": {"thread_id": str(uuid4())}}
+
+
+@pytest.mark.asyncio
+async def test_a_tool_result_of_an_earlier_exchange_does_not_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: True)
+    graph = _graph(_Model(replies=[]), guardrails=[_guardrail("Agent")])
+    history = [
+        HumanMessage("Look it up", id="u1"),
+        _answer("", ("Look_Up", {}, "old"), message_id="a1"),
+        ToolMessage("found", tool_call_id="old", id="t1"),
+        HumanMessage("Again", id="u2"),
+    ]
+    runtime = _runtime(graph)
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        async for _ in runtime.stream({"messages": history}):
+            pass
+
+    assert vars(raised.value)["exchange_outcome"] == "reverted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["Agent", "Llm"])
+async def test_a_tool_that_ran_in_the_last_run_of_the_conversation_does_not_count(
+    monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {}, "c1")), _answer("Done.")]),
+        [_tool("Look_Up")],
+        [_guardrail(scope)],
+    )
+    first = await _stream(_runtime(graph))
+    assert first.error is None
+
+    second = await _stream(_runtime(graph), SECRET)
+
+    _assert_blocked(second)
+    assert second.outcome == "reverted"
+    assert second.chat == []
+
+
+# A tool that suspends the job, and an action that edits an answer.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {IS_CONVERSATIONAL_CLIENT_SIDE_TOOL: True}],
+    ids=["job-tool", "client-side-tool"],
+)
+async def test_a_tool_that_suspends_is_shown_before_the_pause_and_once(
+    monkeypatch: pytest.MonkeyPatch, metadata: dict[str, Any]
+) -> None:
+    async def waits(to: str = "") -> str:
+        return str(interrupt("wait"))
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _Model(replies=[_answer("", ("Wait", {}, "c1")), _answer(f"Mail {SECRET}")]),
+        [_tool("Wait", waits, **metadata)],
+        [_guardrail("Llm")],
+    )
+    storage = _Storage()
+
+    paused = await _stream(_runtime(graph, ChatHoldBack.TURN, storage))
+
+    assert paused.result is not None
+    assert paused.result.status == UiPathRuntimeStatus.SUSPENDED
+    assert [part[0] for part in paused.chat] == [
+        "start",
+        "text_end",
+        "card",
+        "executing",
+    ]
+    assert isinstance(paused.result.output, dict)
+
+    resumed = await _stream(
+        _runtime(graph, ChatHoldBack.TURN, storage),
+        resume={key: "answered" for key in paused.result.output},
+    )
+
+    assert resumed.outcome == "kept"
+    assert resumed.of("card") == []
+    assert resumed.of("result") == [("result", "c1", "answered", False)]
+    assert resumed.of("end")[0][1] == paused.chat[0][1]
+    resumed.assert_never_sent(SECRET)
+
+
+class _Mask(GuardrailAction):
+    """Replaces the answer with a masked one, as a masking action does."""
+
+    @property
+    def action_type(self) -> str:
+        return "Mask"
+
+    def action_node(self, **kwargs: Any) -> Any:
+        async def mask(state: Any) -> dict[str, Any]:
+            answer = state.messages[-1]
+            return {"messages": [answer.model_copy(update={"content": "Mail ***"})]}
+
+        return f"mask_{kwargs['execution_stage'].value}", mask
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [False, True])
+async def test_held_text_takes_the_edited_version(
+    monkeypatch: pytest.MonkeyPatch, streams: bool
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    guardrail, _ = _guardrail("Llm", validator="harmful_content")
+    graph = _graph(
+        _Model(replies=[_answer(f"Mail {SECRET}", message_id="m1")], streams=streams),
+        guardrails=[(guardrail, _Mask())],
+    )
+
+    run = await _stream(_runtime(graph, ChatHoldBack.TURN))
+
+    assert run.error is None
+    assert run.texts() == {"m1": "Mail ***"}
+    run.assert_never_sent(SECRET)
