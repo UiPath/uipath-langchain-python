@@ -7,13 +7,13 @@ host learns of it while the tool is still running.
 """
 
 import contextvars
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 from langchain_core.tools import BaseTool
 from langgraph.config import get_stream_writer
@@ -25,7 +25,8 @@ TOOL_CALLS_CHANGED = "uipath_tool_calls_changed"
 class ToolCallEntry:
     """A call whose input checks passed; ``executing`` once the tool is invoked.
 
-    ``guarded`` when the tool has guardrails of its own.
+    ``guarded`` when the tool has guardrails of its own. ``returned`` is what it
+    answered before they ran, which may change the message in place.
     """
 
     call_id: str
@@ -34,6 +35,7 @@ class ToolCallEntry:
     tool: BaseTool
     guarded: bool = False
     executing: bool = False
+    returned: Any = None
 
 
 class ToolCallRecord:
@@ -74,15 +76,27 @@ def record_reached(
     _changed()
 
 
+def record_returned(call: ToolCall, messages: Iterable[Any]) -> None:
+    """Record what the tool answered, before its output checks."""
+    entry = _entry(call)
+    if entry is None:
+        return
+    for message in messages:
+        if isinstance(message, ToolMessage) and message.tool_call_id == call["id"]:
+            entry.returned = deepcopy(message.content)
+
+
+def _entry(call: ToolCall) -> ToolCallEntry | None:
+    record = _record.get()
+    if record is None or _inside_tool.get():
+        return None
+    return record.entries.get(call["id"] or "")
+
+
 @contextmanager
 def executing_tool_call(call: ToolCall) -> Iterator[None]:
     """Mark the reached call as invoked, with the arguments the tool gets."""
-    record = _record.get()
-    entry = (
-        record.entries.get(call["id"] or "")
-        if record is not None and not _inside_tool.get()
-        else None
-    )
+    entry = _entry(call)
     if entry is not None:
         entry.args = deepcopy(call["args"])
         entry.executing = True

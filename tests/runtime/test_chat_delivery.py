@@ -408,6 +408,7 @@ async def _stream(
     resume: Any = None,
     on_part: Callable[[tuple[Any, ...]], None] | None = None,
     history: Sequence[BaseMessage] = (),
+    delay: float = 0,
 ) -> _Run:
     run = _Run()
     graph_input = (
@@ -426,6 +427,7 @@ async def _stream(
                     run.chat.append(part)
                     if on_part:
                         on_part(part)
+            await asyncio.sleep(delay)
     except Exception as e:
         run.error = e
     return run
@@ -742,7 +744,8 @@ async def test_a_checked_call_shows_its_trace_once_its_output_passed(
 
 
 @pytest.mark.asyncio
-async def test_a_filtered_output_keeps_its_trace_hidden() -> None:
+@pytest.mark.parametrize("delay", [0, 0.05], ids=["fast-chat", "slow-chat"])
+async def test_a_filtered_output_keeps_its_trace_hidden(delay: float) -> None:
     async def look_up(to: str = "") -> dict[str, str]:
         return {"name": "Jane", "email": SECRET}
 
@@ -752,7 +755,8 @@ async def test_a_filtered_output_keeps_its_trace_hidden() -> None:
         [_filter_email("Look_Up")],
     )
 
-    run = await _stream(_runtime(graph))
+    # A slow chat gets the tool's message once the guardrail has changed it.
+    run = await _stream(_runtime(graph), delay=delay)
 
     assert run.error is None
     assert "Jane" in str(run.of("result"))
@@ -1556,6 +1560,75 @@ async def test_a_tool_that_suspends_is_shown_before_the_pause_and_once(
     assert resumed.of("card") == []
     assert resumed.of("result") == [("result", "c1", "answered", False)]
     assert resumed.of("end")[0][1] == paused.chat[0][1]
+    resumed.assert_never_sent(SECRET)
+
+
+class _Review(GuardrailAction):
+    """Pauses the run for a person, who changes or rejects what was checked."""
+
+    @property
+    def action_type(self) -> str:
+        return "Review"
+
+    def action_node(self, **kwargs: Any) -> Any:
+        async def review(state: Any) -> dict[str, Any]:
+            if interrupt("review") == "reject":
+                raise AgentRuntimeError(
+                    code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+                    title="Rejected",
+                    detail="Rejected.",
+                )
+            state.messages[-1].content = "Reviewed"
+            return {"messages": state.messages}
+
+        return f"review_{kwargs['execution_stage'].value}", review
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_side", [False, True], ids=["tool", "client-side"])
+@pytest.mark.parametrize(
+    ("answer", "result"),
+    [
+        ("change", ("result", "c1", "Reviewed", False)),
+        ("reject", ("result", "c1", "Stopped before it finished.", True)),
+    ],
+)
+async def test_an_output_checked_across_a_pause_stays_hidden_and_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    result: tuple[Any, ...],
+    client_side: bool,
+) -> None:
+    async def look_up(to: str = "") -> str:
+        return f"Found {SECRET}"
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    tool = (
+        _client_side_tool("Look_Up", f"Found {SECRET}")
+        if client_side
+        else _tool("Look_Up", look_up)
+    )
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {}, "c1")), _answer("Done")]),
+        [tool],
+        [(_guardrail("Tool", tools=["Look_Up"])[0], _Review())],
+    )
+    storage = _Storage()
+
+    paused = await _stream(_runtime(graph, storage=storage))
+
+    assert paused.result is not None
+    assert paused.trace_hidden() == [("start", "c1", True)]
+    assert isinstance(paused.result.output, dict)
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage),
+        resume={key: answer for key in paused.result.output},
+    )
+
+    assert resumed.of("result") == [result]
+    assert resumed.trace_hidden() == [("end", "c1", True)]
+    assert resumed.replaced() == [("c1", client_side)]
     resumed.assert_never_sent(SECRET)
 
 

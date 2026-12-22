@@ -66,6 +66,9 @@ class _Call:
     message_id: str
     name: str
     args: dict[str, Any]
+    # Whether the tool has checks of its own; not known until it is reached.
+    guarded: bool = True
+    from_chat: bool = False
     sent: bool = False
     done: bool = False
 
@@ -91,8 +94,6 @@ class ChatDelivery:
         self._calls: dict[str, _Call] = {}
         self._streamed: set[str] = set()
         self._results: dict[str, ToolMessage] = {}
-        # What the tools returned, before their checks.
-        self._returned: dict[str, Any] = {}
         self._finished: list[str] = []
         self._ran = False
         # A conversation's state still has the count of its last exchange until
@@ -108,7 +109,8 @@ class ChatDelivery:
         """A message the graph streams."""
         if isinstance(message, ToolMessage):
             self._results[message.tool_call_id] = message
-            self._returned[message.tool_call_id] = message.content
+            if call := self._calls.get(message.tool_call_id):
+                call.from_chat = _is_from_chat(message)
             return []
         if not isinstance(message, AIMessage) or message.id is None:
             return []
@@ -187,6 +189,7 @@ class ChatDelivery:
         call = self._calls.get(entry.call_id)
         if call is None:
             return []
+        call.guarded = entry.guarded
         self._ran = self._ran or entry.executing
         confirmation = get_confirmation_schema(entry.tool)
         if call.sent or not (entry.executing or confirmation is not None):
@@ -242,9 +245,8 @@ class ChatDelivery:
         call.sent = True
         tool_call = ToolCall(name=call.name, args=call.args, id=call_id)
         events = self._mapper.map_tool_call_to_events(call.message_id, tool_call)
-        entry = self._record.entries.get(call_id)
         # The trace has the output before the tool's own checks ran.
-        if entry is None or entry.guarded:
+        if call.guarded:
             for event in events:
                 if event.tool_call and event.tool_call.start:
                     event.tool_call.start.metadata = {"traceHidden": True}
@@ -287,8 +289,10 @@ class ChatDelivery:
             events += self._send_call(call_id, call)
         call.done = True
         from_chat = _is_from_chat(result)
-        # A guardrail changed it; the trace still has what the tool returned.
-        changed = self._returned.get(call_id, result.content) != result.content
+        entry = self._record.entries.get(call_id)
+        # The tool's checks may have changed it, and the trace has what the tool
+        # returned. That isn't known when the run was paused in between.
+        changed = call.guarded and (entry is None or entry.returned != result.content)
         if changed or not from_chat:
             events.append(
                 self._end_call(
@@ -409,11 +413,14 @@ class ChatDelivery:
                 content = note if _is_about(block, call.name) else STOPPED_TOOL_CALL
             else:
                 continue
-            result = self._results.get(call_id)
-            stored = call.done or (result is not None and _is_from_chat(result))
             events.append(
                 self._end_call(
-                    call_id, call, content, True, replaces=stored, hide_trace=True
+                    call_id,
+                    call,
+                    content,
+                    True,
+                    replaces=call.done or call.from_chat,
+                    hide_trace=True,
                 )
             )
 
