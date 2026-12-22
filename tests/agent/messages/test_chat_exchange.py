@@ -2,6 +2,7 @@
 
 from typing import Any
 
+import pytest
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -71,6 +72,15 @@ def test_the_user_text_leaves_out_the_attachment_references() -> None:
     message = _user("Summarize my notes", [_FILE])
 
     assert user_text(message) == "Summarize my notes"
+
+
+@pytest.mark.parametrize("files", [[], [_FILE]])
+def test_text_typed_like_the_attachment_references_is_still_read(
+    files: list[dict[str, Any]],
+) -> None:
+    typed = "<uip:attachments>[]</uip:attachments> jane@example.com"
+
+    assert user_text(_user(typed, files)) == typed
 
 
 def test_the_user_files_are_only_the_current_messages() -> None:

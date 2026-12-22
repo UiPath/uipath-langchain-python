@@ -10,7 +10,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
-from ..._utils._attachments import ATTACHMENTS_BLOCK_PREFIX
+from ..._utils._attachments import render_attachments_block
 from .guardrail_payloads import _joined, _Part, _read
 
 
@@ -39,13 +39,14 @@ def user_message(
     return None
 
 
-def _typed_parts(message: BaseMessage) -> list[_Part]:
+def _typed_parts(message: HumanMessage) -> list[_Part]:
     """The text the user typed: the runtime's block of attachment references is
-    for the model, and the files themselves are checked as files."""
+    for the model, and the files themselves are checked as files. The block is
+    told by its exact text, as a user can type its tags."""
+    files = user_files(message)
+    references = render_attachments_block(files) if files else None
     return [
-        part
-        for part in _read([message])
-        if part.editable and not part.text.startswith(ATTACHMENTS_BLOCK_PREFIX)
+        part for part in _read([message]) if part.editable and part.text != references
     ]
 
 

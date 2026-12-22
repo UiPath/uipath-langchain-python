@@ -20,6 +20,7 @@ from ..messages.chat_exchange import (
     user_message,
     user_text,
 )
+from ..messages.guardrail_payloads import payload_text
 from ..react.types import AgentGuardrailsGraphState
 
 StateReader = Callable[[AgentGuardrailsGraphState], Any]
@@ -58,15 +59,19 @@ def _input_files(state: AgentGuardrailsGraphState) -> list[dict[str, Any]] | Non
 
 
 def _output_text(state: AgentGuardrailsGraphState) -> str:
-    return reply_text(state.messages, _start(state))
+    text = reply_text(state.messages, _start(state))
+    fields = state.inner_state.conversational_output
+    parts = [text, payload_text(fields) if fields else ""]
+    return "\n".join(part for part in parts if part)
 
 
 def _output_files(state: AgentGuardrailsGraphState) -> list[Any]:
-    return [
+    calls = [
         call["args"]
         for answer in reply(state.messages, _start(state))
         for call in answer.tool_calls
     ]
+    return [*calls, state.inner_state.conversational_output]
 
 
 CHAT_AGENT_SCOPE = AgentScopeIO(
@@ -75,4 +80,5 @@ CHAT_AGENT_SCOPE = AgentScopeIO(
     output_text=_output_text,
     output_files=_output_files,
 )
-"""A conversational agent's exchange: the user's message in, the reply out."""
+"""A conversational agent's exchange: the user's message in, the reply out, with
+the output fields the agent declares."""

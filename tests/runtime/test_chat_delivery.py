@@ -247,12 +247,13 @@ def _graph(
     guardrails: list[Any] | None = None,
     checkpointer: InMemorySaver | None = None,
     conversational_guardrails: bool = True,
+    output_schema: type[BaseModel] = _Output,
 ) -> Any:
     return create_agent(
         model,
         tools or [],
         [SystemMessage("You help.")],
-        output_schema=_Output,
+        output_schema=output_schema,
         guardrails=guardrails,
         config=AgentGraphConfig(
             is_conversational=True,
@@ -722,6 +723,28 @@ async def test_a_block_after_a_failed_tool_keeps_the_exchange(
     run = await _stream(_runtime(graph))
 
     assert run.outcome == "kept"
+
+
+class _OutputWithFields(_Output):
+    contact: str
+
+
+@pytest.mark.asyncio
+async def test_an_agent_output_check_reads_the_custom_output_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    fields = _answer("", ("set_conversational_output", {"contact": SECRET}, "fields"))
+    graph = _graph(
+        _Model(replies=[_answer("All set."), fields]),
+        guardrails=[_guardrail("Agent")],
+        output_schema=_OutputWithFields,
+    )
+
+    run = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE))
+
+    _assert_blocked(run)
+    assert run.chat == []
 
 
 @pytest.mark.asyncio
