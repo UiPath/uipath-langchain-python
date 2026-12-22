@@ -20,7 +20,10 @@ def closing_note(block: GuardrailBlock | None, unchecked: bool) -> str:
         return "LLM call blocked by a guardrail"
 
     if block.scope == GuardrailScope.TOOL:
-        subject = block.display_name or (block.component or "Tool").replace("_", " ")
+        subject = block.display_name or "Tool"
+        # Some tools have only their sanitized name to show.
+        if block.component and subject in (block.component, "Tool"):
+            subject = block.component.replace("_", " ")
     elif block.scope == GuardrailScope.LLM:
         subject = "LLM call"
     else:

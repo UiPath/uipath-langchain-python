@@ -29,6 +29,14 @@ _AGENT = GuardrailScope.AGENT
             "Send Email blocked by an output guardrail",
         ),
         (
+            GuardrailBlock(
+                scope=_TOOL,
+                component="Send_Email",
+                display_name="Send_Email",
+            ),
+            "Send Email blocked by an input guardrail",
+        ),
+        (
             GuardrailBlock(scope=_LLM, detail="PII (email)"),
             "LLM call blocked by an input guardrail: PII (email)",
         ),
