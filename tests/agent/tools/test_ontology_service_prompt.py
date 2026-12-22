@@ -58,9 +58,16 @@ def test_rules_rule_out_subqueries_and_allow_sorting_by_an_expression():
     assert "ORDER BY a.x + a.y DESC" in ONTOLOGY_RUNTIME_SQL_RULES
 
 
-def test_rules_warn_that_whole_number_division_gives_zero():
-    assert "gives 0, not a fraction" in ONTOLOGY_RUNTIME_SQL_RULES
-    assert "There is no CAST" in ONTOLOGY_RUNTIME_SQL_RULES
+def test_rules_give_the_cast_that_turns_a_whole_number_division_into_a_fraction():
+    assert "3 / 4 is 0" in ONTOLOGY_RUNTIME_SQL_RULES
+    assert "CAST(o.paidCount AS REAL) / o.orderCount" in ONTOLOGY_RUNTIME_SQL_RULES
+    assert "There is no CAST" not in ONTOLOGY_RUNTIME_SQL_RULES
+
+
+def test_rules_give_the_having_form_for_a_filter_on_a_sum_of_two_properties():
+    assert "HAVING SUM(o.netAmount) + SUM(o.taxAmount) > 500" in (
+        ONTOLOGY_RUNTIME_SQL_RULES
+    )
 
 
 def test_rules_ask_for_the_whole_answer_in_one_statement_not_in_pages():

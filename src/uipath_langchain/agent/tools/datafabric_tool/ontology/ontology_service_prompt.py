@@ -99,11 +99,18 @@ Work through these before the first statement. Keep the plan short.
 - Never COUNT the property you group by (`COUNT(c.city) ... GROUP BY c.city` is
   refused). Count the object's key property instead.
 - The only functions are LOWER, UPPER, LENGTH, SUBSTRING, CONCAT and COALESCE.
-  There is no CAST and there are no date functions.
-- Dividing one whole-number property by another gives 0, not a fraction, and
-  multiplying by 1.0 does not change that. For a ratio of two whole-number
-  properties, return both numbers and work the ratio out from the rows.
-  Properties declared as decimals divide correctly.
+  There are no date functions. The only CAST is of a number to REAL, for a
+  fraction.
+- Dividing one whole number by another gives a whole number: 3 / 4 is 0. For a
+  fraction, cast the number being divided:
+  `CAST(o.paidCount AS REAL) / o.orderCount`, or `CAST(COUNT(o.orderId) AS REAL) / 12`.
+  Use the same expression in ORDER BY when the question ranks by the fraction.
+  Properties declared as decimals divide correctly without a cast.
+- A filter cannot compare a sum of two properties
+  (`WHERE o.netAmount + o.taxAmount > 500` is refused). Group by the object's
+  key property and compare the sums in HAVING:
+  `SELECT o.orderId FROM SalesOrder o WHERE o.netAmount IS NOT NULL
+  GROUP BY o.orderId HAVING SUM(o.netAmount) + SUM(o.taxAmount) > 500`.
 - A CASE needs an ELSE. LIKE takes '%text%', 'text%' or '%text'. IN takes a list
   of values.
 - There are no subqueries, no EXISTS and no UNION. Answer in one flat SELECT, or
@@ -140,8 +147,8 @@ Work through these before the first statement. Keep the plan short.
 - A statement that returns no rows, or a top row with an empty value, is a
   finding, not an answer. Check the filter values and the join before you
   conclude there is nothing. Do not loosen a filter to LIKE to get rows.
-- When the engine cannot compute something (a ratio of whole numbers, a filter
-  on a computed value), read the rows you need in one statement with a LIMIT
+- When the engine cannot compute something (a filter on a computed value that
+  HAVING cannot express), read the rows you need in one statement with a LIMIT
   that covers them, work the answer out from those rows, and say so.
 
 ## The final statement
