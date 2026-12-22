@@ -25,6 +25,12 @@ class GuardrailBlock:
     policy: bool = False
     """The LLM gateway's policy blocked a call; it doesn't say on what."""
 
+    @property
+    def from_agent(self) -> bool:
+        """Whether the agent, not the user, produced what was blocked: an answer, or
+        a tool's input or result."""
+        return not self.policy and (self.output or self.scope == GuardrailScope.TOOL)
+
 
 def set_guardrail_block(error: BaseException, block: GuardrailBlock) -> None:
     """Describe the block on ``error``; what was said first stays."""

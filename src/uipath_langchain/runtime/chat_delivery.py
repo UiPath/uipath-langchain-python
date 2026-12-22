@@ -2,9 +2,10 @@
 
 An answer's text is held until the output checks covering it pass. A tool call
 is sent once its input checks passed, when the tool starts or asks to be
-confirmed, and its result once its step ended. A run a guardrail ends is either
-reverted, when no tool ran, or kept: what the chat got is then closed with a
-note saying what was blocked.
+confirmed, and its result once its step ended. A run a guardrail ends is
+reverted when no tool ran and the user's own content was blocked. Otherwise it is
+kept: what the chat got is closed with a note saying what was blocked, which also
+tells the model not to try the same again.
 """
 
 import logging
@@ -324,14 +325,21 @@ class ChatDelivery:
                 events.append(self._mapper.map_to_message_end_event(message_id))
         return events
 
-    def outcome(self, state: Mapping[str, Any] | None) -> ExchangeOutcome:
+    def outcome(
+        self, error: BaseException, state: Mapping[str, Any] | None
+    ) -> ExchangeOutcome:
         """Whether the chat keeps the exchange a guardrail ended.
 
         Args:
+            error: The error that ended the run. When it doesn't say what was
+                blocked, it is taken to be the user's content: that would block
+                every later turn if it were kept.
             state: The graph's state values, or ``None`` when they can't be read.
         """
+        block = get_guardrail_block(error)
         if (
             state is None
+            or (block is not None and block.from_agent)
             or self._ran
             or any(entry.executing for entry in self._record.entries.values())
             or _exchange_results(

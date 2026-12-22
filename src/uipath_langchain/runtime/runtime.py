@@ -456,7 +456,7 @@ class UiPathLangGraphRuntime:
                 if graph_config is None
                 else await self._readable_values(graph_config)
             )
-            outcome = delivery.outcome(state)
+            outcome = delivery.outcome(cause, state)
             error.exchange_outcome = outcome  # type: ignore[attr-defined]
             if outcome == "kept":
                 try:

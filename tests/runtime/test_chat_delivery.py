@@ -412,7 +412,7 @@ def _lookup_then_send(*last: Any) -> _Model:
     )
 
 
-# No tool ran: the exchange is reverted and nothing is said.
+# No tool ran: only the user's own content is reverted.
 
 
 @pytest.mark.asyncio
@@ -433,10 +433,38 @@ async def test_a_blocked_input_reverts_the_exchange(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("scope", "side", "outcome"),
+    [
+        ("Agent", "input", "reverted"),
+        ("Llm", "input", "reverted"),
+        ("Llm", "output", "kept"),
+        ("Agent", "output", "kept"),
+    ],
+)
+async def test_a_check_that_could_not_be_done_follows_the_side_it_checks(
+    monkeypatch: pytest.MonkeyPatch, scope: str, side: str, outcome: str
+) -> None:
+    failed = GuardrailValidationResult(
+        result=GuardrailValidationResultType.VALIDATION_FAILED,
+        reason="service is down",
+        error_type="provider_error",
+    )
+    checked = "Hi" if side == "input" else "Hello"
+    _serve(monkeypatch, lambda name, text: checked in text, failed)
+    graph = _graph(_Model(replies=[_answer("Hello")]), guardrails=[_guardrail(scope)])
+
+    run = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE))
+
+    assert run.outcome == outcome
+    assert bool(run.chat) == (outcome == "kept")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("scope", "hold_back"),
     [("Llm", ChatHoldBack.TURN), ("Agent", ChatHoldBack.EXCHANGE)],
 )
-async def test_a_blocked_answer_is_never_sent_and_reverts(
+async def test_a_blocked_answer_is_never_sent_and_leaves_a_note(
     monkeypatch: pytest.MonkeyPatch, scope: str, hold_back: ChatHoldBack
 ) -> None:
     _serve(monkeypatch, lambda name, text: SECRET in text)
@@ -447,12 +475,15 @@ async def test_a_blocked_answer_is_never_sent_and_reverts(
     run = await _stream(_runtime(graph, hold_back))
 
     _assert_blocked(run)
-    assert run.outcome == "reverted"
-    assert run.chat == []
+    assert run.outcome == "kept"
+    subject = "LLM call" if scope == "Llm" else "Response"
+    assert run.note() == f"{subject} blocked by an output guardrail: PII (email)"
+    assert len(run.of("start")) == 1
+    run.assert_never_sent(SECRET)
 
 
 @pytest.mark.asyncio
-async def test_a_blocked_tool_input_before_any_tool_ran_reverts_with_no_card(
+async def test_a_blocked_tool_input_before_any_tool_ran_leaves_a_note_and_no_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _serve(monkeypatch, lambda name, text: True)
@@ -465,8 +496,10 @@ async def test_a_blocked_tool_input_before_any_tool_ran_reverts_with_no_card(
     run = await _stream(_runtime(graph))
 
     _assert_blocked(run)
-    assert run.outcome == "reverted"
+    assert run.outcome == "kept"
     assert run.of("card") == []
+    assert run.note() == "Send Email blocked by an input guardrail: PII (email)"
+    run.assert_closed()
     run.assert_never_sent(SECRET)
 
 
@@ -744,7 +777,9 @@ async def test_an_agent_output_check_reads_the_custom_output_fields(
     run = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE))
 
     _assert_blocked(run)
-    assert run.chat == []
+    assert run.note() == "Response blocked by an output guardrail: PII (email)"
+    run.assert_never_sent("All set.")
+    run.assert_never_sent(SECRET)
 
 
 @pytest.mark.asyncio
@@ -1090,7 +1125,7 @@ async def test_a_tool_that_ran_before_the_suspension_keeps_the_exchange(
 
 
 @pytest.mark.asyncio
-async def test_a_confirmation_card_that_never_ran_does_not_keep_the_exchange(
+async def test_a_block_after_a_rejected_confirmation_closes_its_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = _serve(monkeypatch)
@@ -1105,8 +1140,10 @@ async def test_a_confirmation_card_that_never_ran_does_not_keep_the_exchange(
         _runtime(graph, storage=storage), resume=_approval(paused, approved=False)
     )
 
-    assert resumed.outcome == "reverted"
-    assert resumed.chat == []
+    note = "Send Email blocked by an output guardrail: PII (email)"
+    assert resumed.outcome == "kept"
+    assert resumed.of("result") == [("result", "c1", note, True)]
+    assert resumed.note() == note
 
 
 # A sibling running when another call is blocked.
