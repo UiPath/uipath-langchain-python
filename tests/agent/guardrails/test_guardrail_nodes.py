@@ -2515,6 +2515,70 @@ class TestGuardrailNodeAttachments:
         assert len(calls) == 1
 
     @pytest.mark.asyncio
+    async def test_centralized_block_of_the_retry_without_files_stops_the_run(
+        self, monkeypatch
+    ):
+        """Also when the action handles a check that could not be done."""
+        import httpx
+        from uipath.platform.errors import EnrichedException
+        from uipath.platform.guardrails import GuardrailAttachment
+
+        from uipath_langchain.agent.exceptions import (
+            AgentRuntimeError,
+            AgentRuntimeErrorCode,
+        )
+        from uipath_langchain.agent.guardrails.guardrail_nodes import (
+            route_failed_check_to_action,
+        )
+
+        def rejection(**response: Any) -> EnrichedException:
+            request = httpx.Request("POST", "https://x/validate")
+            error = httpx.HTTPStatusError(
+                "400", request=request, response=httpx.Response(400, **response)
+            )
+            error.response.request = request
+            enriched = EnrichedException(error)
+            enriched.__cause__ = error
+            return enriched
+
+        class RejectingFiles:
+            def evaluate_guardrail(self, text, guardrail, *, attachments=None, **_):
+                if attachments:
+                    raise rejection(text="bad")
+                raise rejection(headers={"X-UiPath-LlmGateway-ErrorCode": "3040"})
+
+        class FakeUiPath:
+            guardrails = RejectingFiles()
+
+        monkeypatch.setattr(
+            "uipath_langchain.agent.guardrails.guardrail_nodes.UiPath",
+            lambda: FakeUiPath(),
+        )
+        self._patch_resolver(
+            monkeypatch,
+            [
+                GuardrailAttachment(
+                    id=self._UUID, file_name="cv.pdf", mime_type="application/pdf"
+                )
+            ],
+        )
+        _, node = create_agent_init_guardrail_node(
+            guardrail=self._judge_guardrail(),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await route_failed_check_to_action(node, "ok", "nope")(
+                self._state_with_attachment()
+            )
+
+        assert raised.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+        )
+
+    @pytest.mark.asyncio
     async def test_payload_generator_runs_once_per_evaluation(self, monkeypatch):
         """Regression guard: the generator used to run twice — once for observability
         metadata and once inside the evaluator — which would double every resolution."""

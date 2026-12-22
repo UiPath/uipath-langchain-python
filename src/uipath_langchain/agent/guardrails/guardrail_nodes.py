@@ -136,19 +136,27 @@ async def _evaluate_builtin_guardrail(
         if enforcement_context
         else {}
     )
+
+    async def evaluate(
+        files: list[GuardrailAttachment] | None,
+    ) -> GuardrailValidationResult:
+        try:
+            return await asyncio.to_thread(
+                uipath.guardrails.evaluate_guardrail,
+                text,
+                guardrail,
+                attachments=files,
+                termination_mode=termination_mode,
+                **enforcement_kwargs,
+            )
+        except EnrichedException as exc:
+            if (blocked := centralized_guardrail_error(exc)) is not None:
+                raise blocked from exc
+            raise
+
     try:
-        result = await asyncio.to_thread(
-            uipath.guardrails.evaluate_guardrail,
-            text,
-            guardrail,
-            attachments=attachments,
-            termination_mode=termination_mode,
-            **enforcement_kwargs,
-        )
-        return result, attachments
+        return await evaluate(attachments), attachments
     except EnrichedException as exc:
-        if (blocked := centralized_guardrail_error(exc)) is not None:
-            raise blocked from exc
         # Any other 400 with attachments means the references were rejected; a file
         # must never fail the run, so evaluate the text alone.
         if not attachments or exc.status_code != 400:
@@ -166,15 +174,7 @@ async def _evaluate_builtin_guardrail(
             "re-evaluating without attachments.",
             guardrail.name,
         )
-        result = await asyncio.to_thread(
-            uipath.guardrails.evaluate_guardrail,
-            text,
-            guardrail,
-            attachments=None,
-            termination_mode=termination_mode,
-            **enforcement_kwargs,
-        )
-        return result, None
+        return await evaluate(None), None
 
 
 def _flagged_file_names(
