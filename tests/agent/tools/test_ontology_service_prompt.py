@@ -64,6 +64,12 @@ def test_rules_give_the_cast_that_turns_a_whole_number_division_into_a_fraction(
     assert "There is no CAST" not in ONTOLOGY_RUNTIME_SQL_RULES
 
 
+def test_rules_give_the_having_form_for_a_filter_on_a_sum_of_two_properties():
+    assert "HAVING SUM(o.netAmount) + SUM(o.taxAmount) > 500" in (
+        ONTOLOGY_RUNTIME_SQL_RULES
+    )
+
+
 def test_rules_ask_for_the_whole_answer_in_one_statement_not_in_pages():
     assert "thousands of rows are fine" in ONTOLOGY_RUNTIME_SQL_RULES
     assert "Do not split an answer into pages" in ONTOLOGY_RUNTIME_SQL_RULES
