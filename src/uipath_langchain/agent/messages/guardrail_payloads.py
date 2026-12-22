@@ -10,7 +10,7 @@ node.
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, NamedTuple, TypedDict, TypeVar
 
 from langchain_core.messages import (
@@ -21,6 +21,8 @@ from langchain_core.messages import (
     ToolCall,
     ToolMessage,
 )
+
+from uipath_langchain._utils._attachments import ATTACHMENT_ID_EXTRA
 
 from .message_utils import review_values_equal, tool_call_metadata
 
@@ -60,7 +62,8 @@ def read_fork_task(state: Mapping[str, Any] | None) -> ForkTask | None:
     return ForkTask(message_id=message_id, start=start)
 
 
-# Files and media go to the guardrail as attachments.
+# Files and media are never read as text. A job attachment goes to the guardrail
+# as a file; other media can't be sent (see ``unread_media``).
 _MEDIA = frozenset(
     {
         "image",
@@ -289,6 +292,46 @@ def new_input(
             start = index
             break
     return [m for m in messages[start:] if not isinstance(m, SystemMessage)]
+
+
+def _attachment_id(part: dict[str, Any]) -> str | None:
+    extras = part.get("extras")
+    attachment_id = (
+        extras.get(ATTACHMENT_ID_EXTRA) if isinstance(extras, dict) else None
+    )
+    return str(attachment_id).lower() if attachment_id else None
+
+
+def unread_media(
+    messages: Sequence[BaseMessage],
+    registry_ids: Collection[str],
+    task: ForkTask | None = None,
+) -> list[dict[str, Any]]:
+    """The media in the model's new input that a guardrail cannot read.
+
+    A check sends a file to the guardrail only as a job attachment of the run. Every
+    other media part of the new input (see :func:`new_input`), inline data or a URL,
+    is returned: one that carries no attachment id, or one whose id the run does not
+    hold.
+
+    Args:
+        messages: The conversation the model gets.
+        registry_ids: The ids of the job attachments the run holds, in any case.
+        task: The fork's task, in a fork (see :func:`new_input`).
+
+    Returns:
+        The unread media parts, in order; empty when there are none.
+    """
+    held = {str(attachment_id).lower() for attachment_id in registry_ids}
+    return [
+        part
+        for message in new_input(messages, task)
+        if isinstance(message.content, list)
+        for part in message.content
+        if isinstance(part, dict)
+        and _kind(part) in _MEDIA
+        and _attachment_id(part) not in held
+    ]
 
 
 class _InputNode(NamedTuple):

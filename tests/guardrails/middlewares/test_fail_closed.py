@@ -450,3 +450,110 @@ def test_an_output_check_error_survives_the_checkpoint(
     assert info.category == UiPathErrorCategory.SYSTEM
     assert info.detail.count("could not be evaluated") == 1
     assert (len(run.model.calls), len(run.tool_runs)) == (1, 0)
+
+
+_PNG = "iVBORw0KGgo="
+
+
+class _InlineFileRun:
+    """An agent whose LLM input check asks for files, and a service that counts."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        detection_scope: str,
+        action: GuardrailAction,
+        tool_result: list[dict[str, Any]],
+    ) -> None:
+        self.evaluations: list[Any] = []
+        self.model = _Model(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"name": "screenshot", "args": {}, "id": "c1"}],
+                    ),
+                    AIMessage(content="Image received."),
+                ]
+            )
+        )
+        self.model.calls = []
+
+        def evaluate(input_data: Any, guardrail: Any, **options: Any) -> Any:
+            self.evaluations.append(input_data)
+            return _PASSED
+
+        monkeypatch.setattr(
+            BuiltInGuardrailMiddlewareMixin,
+            "_get_uipath",
+            lambda self: SimpleNamespace(
+                guardrails=SimpleNamespace(evaluate_guardrail=evaluate)
+            ),
+        )
+        self.graph = create_agent(
+            model=self.model,
+            tools=[
+                StructuredTool.from_function(
+                    func=lambda: tool_result,
+                    name="screenshot",
+                    description="Take a screenshot.",
+                )
+            ],
+            middleware=list(
+                UiPathPIIDetectionMiddleware(
+                    scopes=[GuardrailScope.LLM],
+                    stage=_PRE,
+                    action=action,
+                    entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL, 0.5)],
+                    detection_scope=detection_scope,
+                    name="pii",
+                )
+            ),
+        )
+
+    def start(self, content: Any) -> dict[str, Any]:
+        return asyncio.run(
+            self.graph.ainvoke({"messages": [{"role": "user", "content": content}]})
+        )
+
+
+def _assert_could_not_check(error: AgentRuntimeError) -> None:
+    info = error.error_info
+    assert info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+    )
+    assert info.title == "The guardrail could not check an inline file"
+    assert info.category == UiPathErrorCategory.USER
+    assert "'pii'" in info.detail
+
+
+@pytest.mark.parametrize(
+    "action",
+    [BlockAction(), LogAction(), EscalateAction(app_name="Review")],
+    ids=["block", "log", "escalate"],
+)
+def test_an_inline_image_ends_the_run_before_the_model_reads_it(
+    monkeypatch: pytest.MonkeyPatch, action: GuardrailAction
+) -> None:
+    run = _InlineFileRun(monkeypatch, "Files", action, [])
+    image = {"type": "image", "base64": _PNG, "mime_type": "image/png"}
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        run.start([image])
+
+    _assert_could_not_check(exc_info.value)
+    assert (len(run.model.calls), len(run.evaluations)) == (0, 0)
+
+
+def test_an_image_a_tool_returned_ends_the_run_before_the_next_model_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = {"type": "image", "data": _PNG, "mimeType": "image/png"}
+    run = _InlineFileRun(monkeypatch, "Both", BlockAction(), [image])
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        run.start("Take a screenshot.")
+
+    _assert_could_not_check(exc_info.value)
+    assert len(run.model.calls) == 1
+    assert run.evaluations == ['{"User prompt": "Take a screenshot."}']

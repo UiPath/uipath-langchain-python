@@ -23,6 +23,7 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     message_text,
     new_input,
     payload_text,
+    unread_media,
     with_tool_calls,
 )
 
@@ -220,6 +221,63 @@ class TestNewInput:
         assert input_payload(_turn("", "john.roe@example.com")) == {
             "lookup": "john.roe@example.com"
         }
+
+
+_HELD = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
+_NOT_HELD = "5d1e2f3a-4b5c-4d6e-8f70-819a2b3c4d5e"
+_PNG = "iVBORw0KGgo="
+
+
+def _tagged_image(attachment_id: str) -> dict[str, Any]:
+    return {
+        "type": "image",
+        "base64": _PNG,
+        "mime_type": "image/png",
+        "extras": {"uipath_attachment_id": attachment_id, "uipath_file_name": "a.png"},
+    }
+
+
+class TestUnreadMedia:
+    _INLINE = {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{_PNG}"},
+    }
+    _MCP_IMAGE = {"type": "image", "data": _PNG, "mimeType": "image/png"}
+
+    def test_an_untagged_image_in_the_users_input_is_unread(self) -> None:
+        messages = [
+            SystemMessage("system prompt"),
+            HumanMessage(content=[{"type": "text", "text": "hi"}, self._INLINE]),
+        ]
+
+        assert unread_media(messages, set()) == [self._INLINE]
+
+    def test_an_image_a_tool_returned_after_the_last_answer_is_unread(self) -> None:
+        messages: list[BaseMessage] = [
+            HumanMessage(content=[self._INLINE]),
+            AIMessage("", tool_calls=_calls({"q": "a"})),
+            ToolMessage(content=[self._MCP_IMAGE], tool_call_id="c0"),
+        ]
+
+        assert unread_media(messages, set()) == [self._MCP_IMAGE]
+
+    def test_a_job_attachment_the_run_holds_is_read(self) -> None:
+        messages = [HumanMessage(content=[_tagged_image(_HELD.upper())])]
+
+        assert unread_media(messages, {_HELD}) == []
+
+    def test_a_block_tagged_with_an_attachment_the_run_does_not_hold_is_unread(
+        self,
+    ) -> None:
+        block = _tagged_image(_NOT_HELD)
+        messages = [HumanMessage(content=[_tagged_image(_HELD), block])]
+
+        assert unread_media(messages, [_HELD]) == [block]
+
+    def test_text_and_string_content_hold_no_media(self) -> None:
+        messages = [HumanMessage("data:image/png;base64,iVBORw0KGgo=")]
+
+        assert unread_media(messages, set()) == []
 
 
 class TestMessageText:

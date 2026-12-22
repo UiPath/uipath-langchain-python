@@ -19,6 +19,7 @@ from uipath.platform.guardrails import (
     GuardrailAttachment,
     GuardrailScope,
     GuardrailTerminationMode,
+    detection_scope_includes_files,
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -45,6 +46,7 @@ from uipath_langchain.agent.guardrails.utils import (
 from uipath_langchain.agent.messages.guardrail_payloads import (
     NO_TEXT_PLACEHOLDER,
     payload_text,
+    unread_media,
 )
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
 
@@ -52,6 +54,7 @@ from ..exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
+    unread_files_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -362,7 +365,9 @@ def _create_guardrail_node(
     lets the run continue. ``enforcement_context`` is sent with a built-in check for
     the service's evaluation span. A built-in check with neither text nor files
     passes without an evaluation, and one with files but no text evaluates
-    ``NO_TEXT_PLACEHOLDER``; whitespace counts as no text.
+    ``NO_TEXT_PLACEHOLDER``; whitespace counts as no text. An LLM input check that
+    asks for files ends the run, unevaluated, when the new input holds media that
+    is not a job attachment (see :func:`unread_media`).
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
@@ -411,6 +416,14 @@ def _create_guardrail_node(
                     output_data_extractor,
                 )
             elif isinstance(guardrail, BuiltInValidatorGuardrail):
+                if files_check is not None and detection_scope_includes_files(
+                    guardrail
+                ):
+                    unread = unread_media(
+                        state.messages, state.inner_state.job_attachments.keys()
+                    )
+                    if unread:
+                        raise unread_files_error(guardrail.name, len(unread))
                 # Generate and store payload for observability
                 payload = payload_generator(state)
                 attachments = await _resolve_attachments(

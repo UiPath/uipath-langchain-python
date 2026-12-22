@@ -23,6 +23,7 @@ from uipath.core.guardrails import (
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailAttachment
 
 from uipath_langchain.agent.attachments.job_attachments import files_sent_key
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.guardrails.guardrail_nodes import (
     _create_guardrail_node,
     create_agent_init_guardrail_node,
@@ -2281,6 +2282,89 @@ class TestGuardrailNodeAttachments:
 
         assert fake.guardrails.last_text == NO_TEXT_PLACEHOLDER
         assert fake.guardrails.last_attachments
+
+    _PNG = "iVBORw0KGgo="
+
+    def _llm_input_node(
+        self, monkeypatch: MonkeyPatch, detection_scope: str
+    ) -> tuple[FakeGuardrails, Any]:
+        fake = _patch_uipath(monkeypatch, reason="ok")
+        _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail(detection_scope),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+        return fake.guardrails, node
+
+    @staticmethod
+    def _holding_no_file(*messages: AnyMessage) -> AgentGuardrailsGraphState:
+        return AgentGuardrailsGraphState(
+            messages=list(messages), inner_state=InnerAgentGuardrailsGraphState()
+        )
+
+    @staticmethod
+    def _assert_could_not_check(error: AgentRuntimeError) -> None:
+        assert error.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+        assert error.error_info.title == "The guardrail could not check an inline file"
+        assert "'Protected code'" in error.error_info.detail
+
+    @pytest.mark.asyncio
+    async def test_an_inline_image_alone_ends_the_run_unevaluated(self, monkeypatch):
+        service, node = self._llm_input_node(monkeypatch, "Files")
+        image = {"type": "image", "base64": self._PNG, "mime_type": "image/png"}
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await node(self._holding_no_file(HumanMessage(content=[image])))
+
+        self._assert_could_not_check(exc_info.value)
+        assert service.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_an_inline_image_with_text_ends_the_run_unevaluated(
+        self, monkeypatch
+    ):
+        service, node = self._llm_input_node(monkeypatch, "Both")
+        message = HumanMessage(
+            content=[
+                {"type": "text", "text": "Describe this image."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{self._PNG}"},
+                },
+            ]
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await node(self._holding_no_file(message))
+
+        self._assert_could_not_check(exc_info.value)
+        assert service.call_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("detection_scope", ["Files", "Text"])
+    async def test_an_image_a_tool_returned_ends_only_a_files_check(
+        self, monkeypatch, detection_scope
+    ):
+        service, node = self._llm_input_node(monkeypatch, detection_scope)
+        call = {"name": "screenshot", "args": {}, "id": "c1"}
+        image = {"type": "image", "data": self._PNG, "mimeType": "image/png"}
+        state = self._holding_no_file(
+            HumanMessage("Take a screenshot."),
+            AIMessage(content="", tool_calls=[call]),
+            ToolMessage(content=[image], name="screenshot", tool_call_id="c1"),
+        )
+
+        if detection_scope == "Text":
+            command = await node(state)
+            assert command.goto == "ok"
+        else:
+            with pytest.raises(AgentRuntimeError) as exc_info:
+                await node(state)
+            self._assert_could_not_check(exc_info.value)
+        assert service.call_count == 0
 
     @pytest.mark.asyncio
     async def test_an_agent_init_check_with_files_but_no_text_sends_the_placeholder(

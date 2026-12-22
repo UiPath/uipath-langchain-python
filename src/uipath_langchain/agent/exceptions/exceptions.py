@@ -221,3 +221,16 @@ def llm_raised_error(message: str, details: str) -> AgentRuntimeError:
         detail=details,
         category=UiPathErrorCategory.USER,
     )
+
+
+def unread_files_error(guardrail_name: str, count: int) -> AgentRuntimeError:
+    """The termination error raised when a guardrail that checks files meets inline
+    files it cannot read: only a job attachment reaches the guardrail as a file."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+        title="The guardrail could not check an inline file",
+        detail=f"Guardrail '{guardrail_name}': the model's new input holds {count} "
+        "inline file(s) that are not job attachments, so the guardrail cannot read "
+        "them.",
+        category=UiPathErrorCategory.USER,
+    )

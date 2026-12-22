@@ -72,6 +72,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
+    unread_files_error,
 )
 from uipath_langchain.agent.messages.guardrail_payloads import (
     ForkTask,
@@ -82,6 +83,7 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     input_payload,
     payload_text,
     read_fork_task,
+    unread_media,
 )
 
 from .._action_context import (
@@ -2079,13 +2081,36 @@ class BuiltInGuardrailMiddlewareMixin:
             return partial(self._save_input_verdict, f"{hook_name}_input_action")
         return self._run_input_check
 
+    def _refuse_unread_media(
+        self, messages: Sequence[BaseMessage], state: Mapping[str, Any] | None
+    ) -> None:
+        """End the run when an LLM input check that asks for files meets media in
+        the new input it cannot read: inline data or a URL, not a held file.
+
+        An action's node replays a verdict the check reached past this point.
+        """
+        review = _review.get()
+        if (
+            (review is not None and review.verdict is not None)
+            or not isinstance(self._guardrail, BuiltInValidatorGuardrail)
+            or self.detection_scope is DetectionScope.TEXT
+            or not detection_scope_includes_files(self._guardrail)
+        ):
+            return
+        registry = build_registry(_with_held_results(state))
+        unread = unread_media(messages, registry.keys(), read_fork_task(state))
+        if unread:
+            raise unread_files_error(self._name, len(unread))
+
     def _check_model_input(self, request: ModelRequest) -> dict[str, Any]:
         """Check the messages the model gets (Log only: no edits, no raise).
 
         Returns the state update recording the files the check sent.
         """
+        messages = cast(list[BaseMessage], without_review_notes(request))
+        self._refuse_unread_media(messages, request.state)
         sent = self._check_messages(
-            cast(list[BaseMessage], without_review_notes(request)),
+            messages,
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
             attachments=self._attachments_for(
@@ -2108,6 +2133,7 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         viewed = _as_released(state)
         checked = [view.message.model_copy() for view in viewed]
+        self._refuse_unread_media(checked, state)
         sent = self._check_messages(
             checked,
             scope=GuardrailScope.LLM,
