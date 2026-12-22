@@ -6,6 +6,7 @@ here are the ones a chat host gets.
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Annotated, Any, TypedDict
 from uuid import uuid4
@@ -41,6 +42,7 @@ from uipath.core.guardrails import (
     UniversalRule,
 )
 from uipath.llm_client import UiPathAPIError
+from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import BuiltInValidatorGuardrail
 from uipath.runtime import (
     UiPathRuntimeResult,
@@ -57,6 +59,7 @@ from uipath_langchain.agent.guardrails.actions import (
     BlockAction,
     FilterAction,
     GuardrailAction,
+    LogAction,
 )
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.types import AgentGraphConfig, AgentGraphState
@@ -938,6 +941,68 @@ async def test_a_failing_guardrail_service_ends_the_exchange(
     else:
         assert run.note() == note
     run.assert_never_sent(SECRET)
+
+
+def _logged_run(scope: str, conversational_guardrails: bool = True) -> Any:
+    async def look_up(to: str = "") -> str:
+        return "Found them"
+
+    tools = ["Look_Up"] if scope == "Tool" else None
+    return _graph(
+        _Model(replies=[_answer("", ("Look_Up", {"to": "c"}, "c1")), _answer("Done")]),
+        [_tool("Look_Up", look_up)],
+        [(_guardrail(scope, tools=tools)[0], LogAction("logged"))],
+        conversational_guardrails=conversational_guardrails,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["Agent", "Llm", "Tool"])
+async def test_a_guardrail_that_only_logs_never_ends_the_exchange(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, scope: str
+) -> None:
+    service = _serve(monkeypatch, lambda name, text: True, _service_error())
+
+    with caplog.at_level(logging.INFO):
+        run = await _stream(_runtime(_logged_run(scope)))
+
+    assert run.error is None
+    assert run.of("result") == [("result", "c1", "Found them", False)]
+    assert list(run.texts().values()) == ["Done"]
+    # Each failed check was logged by the action, as a violation is.
+    assert caplog.messages.count("logged") == len(service.calls) >= 2
+
+
+@pytest.mark.asyncio
+async def test_a_policy_block_of_a_logging_guardrails_own_check_ends_the_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rejected = httpx.Response(
+        400,
+        request=httpx.Request("POST", "http://guardrails"),
+        json={"errorCode": 3040, "message": "Blocked by the policy"},
+        headers={"X-UiPath-LlmGateway-ErrorCode": "3040"},
+    )
+    error = httpx.HTTPStatusError("400", request=rejected.request, response=rejected)
+    blocked = EnrichedException(error)
+    blocked.__cause__ = error
+    _serve(monkeypatch, lambda name, text: True, blocked)
+
+    run = await _stream(_runtime(_logged_run("Agent")))
+
+    _assert_blocked(run)
+    assert run.outcome == "reverted"
+
+
+@pytest.mark.asyncio
+async def test_without_chat_guardrails_a_logging_guardrails_failed_check_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: True, _service_error())
+
+    run = await _stream(_runtime(_logged_run("Agent", False), None))
+
+    assert run.error is not None
 
 
 @pytest.mark.asyncio

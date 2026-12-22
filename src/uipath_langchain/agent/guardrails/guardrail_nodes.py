@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import re
+from functools import wraps
 from typing import Any, Callable
 
 from langgraph.types import Command
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -54,7 +56,11 @@ from ..exceptions import (
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
 )
-from ..exceptions.guardrail_block import GuardrailBlock, set_guardrail_block
+from ..exceptions.guardrail_block import (
+    GuardrailBlock,
+    get_guardrail_block,
+    set_guardrail_block,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -293,6 +299,37 @@ def _create_validation_command(
         or f"Guardrail validation returned unexpected result: {guardrail_result.result.value}",
         category=UiPathErrorCategory.DEPLOYMENT,
     )
+
+
+def route_failed_check_to_action(
+    node: Callable[[AgentGuardrailsGraphState], Any],
+    success_node: str,
+    action_node: str,
+) -> Callable[[AgentGuardrailsGraphState], Any]:
+    """Send a check that raises to the action, like one the service couldn't do.
+
+    An AI Trust Layer policy that blocks the check's own call still ends the run.
+    """
+
+    @wraps(node)
+    async def guarded(state: AgentGuardrailsGraphState) -> Any:
+        try:
+            return await node(state)
+        except Exception as exc:
+            block = get_guardrail_block(exc)
+            if block is None or not block.unchecked:
+                raise
+            return _create_validation_command(
+                GuardrailValidationResult(
+                    result=GuardrailValidationResultType.VALIDATION_FAILED,
+                    reason=str(exc) or type(exc).__name__,
+                    error_type=GuardrailValidationErrorType.INTERNAL_ERROR,
+                ),
+                success_node,
+                action_node,
+            )
+
+    return guarded
 
 
 AttachmentSource = Callable[[AgentGuardrailsGraphState], Any]

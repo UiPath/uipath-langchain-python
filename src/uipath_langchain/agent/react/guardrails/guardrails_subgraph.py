@@ -24,6 +24,7 @@ from uipath_langchain.agent.guardrails.guardrail_nodes import (
     create_agent_terminate_guardrail_node,
     create_llm_guardrail_node,
     create_tool_guardrail_node,
+    route_failed_check_to_action,
 )
 from uipath_langchain.agent.guardrails.stages import (
     VALIDATOR_ALLOWED_STAGES,
@@ -202,6 +203,10 @@ def _build_guardrail_node_chain(
             action_type=action.action_type,
         ),
     )
+    if action.handles_failed_check:
+        guardrail_node = route_failed_check_to_action(
+            guardrail_node, next_node, first_fail_node_name
+        )
 
     guardrail_node_metadata = getattr(guardrail_node, "__metadata__", None) or {}
     guardrail_node_metadata = {

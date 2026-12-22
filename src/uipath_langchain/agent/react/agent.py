@@ -193,11 +193,16 @@ def create_agent(
             ):
                 node.awrapper = cas_deep_rag_citation_wrapper
 
+    chat_guardrails = config.is_conversational and config.conversational_guardrails
+    if chat_guardrails:
+        guardrails = [
+            (guardrail, action.for_chat()) for guardrail, action in guardrails or []
+        ]
+
     tool_nodes_with_guardrails = create_tools_guardrails_subgraph(
         tool_nodes, guardrails, input_schema=input_schema
     )
 
-    chat_guardrails = config.is_conversational and config.conversational_guardrails
     agent_scope = CHAT_AGENT_SCOPE if chat_guardrails else None
     guarded_init_node = (
         leave_out_blocked_messages(init_node, guardrails)

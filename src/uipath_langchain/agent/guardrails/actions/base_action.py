@@ -37,6 +37,13 @@ def files_let_through(state: "AgentGuardrailsGraphState") -> dict[str, Any]:
 class GuardrailAction(ABC):
     """Extensible action interface producing a node to enforce the action on guardrail validation failure."""
 
+    handles_failed_check: bool = False
+    """Whether the action also runs when the check raises, instead of ending the run."""
+
+    def for_chat(self) -> "GuardrailAction":
+        """The action as a guarded chat applies it."""
+        return self
+
     @property
     @abstractmethod
     def action_type(self) -> str:
