@@ -296,9 +296,9 @@ def new_input(
 
 def _attachment_id(part: dict[str, Any]) -> str | None:
     extras = part.get("extras")
-    attachment_id = (
-        extras.get(ATTACHMENT_ID_EXTRA) if isinstance(extras, dict) else None
-    )
+    if not isinstance(extras, dict):
+        return None
+    attachment_id = extras.get(ATTACHMENT_ID_EXTRA)
     return str(attachment_id).lower() if attachment_id else None
 
 

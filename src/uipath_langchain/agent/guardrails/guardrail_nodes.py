@@ -377,6 +377,11 @@ def _create_guardrail_node(
         and execution_stage == ExecutionStage.PRE_EXECUTION
         else None
     )
+    refuses_unread_media = (
+        files_check is not None
+        and isinstance(guardrail, BuiltInValidatorGuardrail)
+        and detection_scope_includes_files(guardrail)
+    )
 
     metadata: dict[str, Any] = {
         "tool_name": tool_name,
@@ -416,9 +421,7 @@ def _create_guardrail_node(
                     output_data_extractor,
                 )
             elif isinstance(guardrail, BuiltInValidatorGuardrail):
-                if files_check is not None and detection_scope_includes_files(
-                    guardrail
-                ):
+                if refuses_unread_media:
                     unread = unread_media(
                         state.messages, state.inner_state.job_attachments.keys()
                     )
