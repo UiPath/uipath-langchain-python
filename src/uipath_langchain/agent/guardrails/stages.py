@@ -39,15 +39,24 @@ def runs_at_stage(guardrail: BaseGuardrail, stage: ExecutionStage) -> bool:
     return True
 
 
-def checks_output(guardrails: Iterable[object], scope: GuardrailScope) -> bool:
-    """Whether any of the guardrails checks the agent's or the model's output.
+def checks_input(guardrails: Iterable[object], scope: GuardrailScope) -> bool:
+    """Whether any of the guardrails checks the agent's or the model's input."""
+    return _checks(guardrails, scope, ExecutionStage.PRE_EXECUTION)
 
-    For Agent or LLM ``scope``, where only built-in validators check.
-    """
+
+def checks_output(guardrails: Iterable[object], scope: GuardrailScope) -> bool:
+    """Whether any of the guardrails checks the agent's or the model's output."""
+    return _checks(guardrails, scope, ExecutionStage.POST_EXECUTION)
+
+
+def _checks(
+    guardrails: Iterable[object], scope: GuardrailScope, stage: ExecutionStage
+) -> bool:
+    """For Agent or LLM ``scope``, where only built-in validators check."""
     return any(
         isinstance(guardrail, BuiltInValidatorGuardrail)
         and guardrail.selector is not None
         and scope in guardrail.selector.scopes
-        and runs_at_stage(guardrail, ExecutionStage.POST_EXECUTION)
+        and runs_at_stage(guardrail, stage)
         for guardrail in guardrails
     )

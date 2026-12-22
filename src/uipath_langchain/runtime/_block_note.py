@@ -8,6 +8,7 @@ from uipath.platform.guardrails import GuardrailScope
 from uipath_langchain.agent.exceptions.guardrail_block import GuardrailBlock
 
 STOPPED_TOOL_CALL = "Stopped before it finished."
+UNCHECKED_RESULT = "Ran, but its result could not be checked."
 
 
 def closing_note(block: GuardrailBlock | None, unchecked: bool) -> str:

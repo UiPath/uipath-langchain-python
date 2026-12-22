@@ -147,6 +147,17 @@ def request_approval(
     return confirmation.input if confirmation.input is not None else tool_args
 
 
+def cancelled_confirmation(call: ToolCall) -> ConfirmationResult:
+    """The result of a call the user rejected."""
+    cancelled_msg = ToolMessage(
+        content=json.dumps({"meta": CANCELLED_MESSAGE}),
+        name=call["name"],
+        tool_call_id=call["id"],
+    )
+    cancelled_msg.response_metadata[CONVERSATIONAL_APPROVED_TOOL_ARGS] = call["args"]
+    return ConfirmationResult(cancelled=cancelled_msg, args_modified=False)
+
+
 # for conversational low code agents
 def request_conversational_tool_confirmation(
     call: ToolCall, tool: BaseTool
@@ -160,15 +171,7 @@ def request_conversational_tool_confirmation(
         {**original_args, "tool_call_id": call["id"]}, tool
     )
     if approved_args is None:
-        cancelled_msg = ToolMessage(
-            content=json.dumps({"meta": CANCELLED_MESSAGE}),
-            name=call["name"],
-            tool_call_id=call["id"],
-        )
-        cancelled_msg.response_metadata[CONVERSATIONAL_APPROVED_TOOL_ARGS] = (
-            original_args
-        )
-        return ConfirmationResult(cancelled=cancelled_msg, args_modified=False)
+        return cancelled_confirmation(call)
 
     # Mutate call args so the tool executes with the approved values
     call["args"] = approved_args

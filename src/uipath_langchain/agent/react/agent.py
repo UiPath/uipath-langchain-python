@@ -200,7 +200,10 @@ def create_agent(
         ]
 
     tool_nodes_with_guardrails = create_tools_guardrails_subgraph(
-        tool_nodes, guardrails, input_schema=input_schema
+        tool_nodes,
+        guardrails,
+        input_schema=input_schema,
+        recheck_edited_input=chat_guardrails,
     )
 
     agent_scope = CHAT_AGENT_SCOPE if chat_guardrails else None

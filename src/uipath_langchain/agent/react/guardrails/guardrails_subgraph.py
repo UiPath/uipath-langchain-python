@@ -1,10 +1,10 @@
 from functools import partial
-from typing import Any, Mapping, Protocol, Sequence, TypeVar
+from typing import Any, Callable, Mapping, Protocol, Sequence, TypeVar
 
 from langgraph._internal._runnable import RunnableCallable
 from langgraph.constants import END, START
 from langgraph.graph import StateGraph
-from langgraph.types import Overwrite
+from langgraph.types import Command, Overwrite
 from pydantic import BaseModel
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import (
@@ -59,6 +59,9 @@ class GuardrailNodeFactory(Protocol):
 
 _VALIDATOR_ALLOWED_STAGES = VALIDATOR_ALLOWED_STAGES
 
+ConfirmCall = Callable[[Any], dict[str, Any] | None]
+"""Asks the user about a tool call; the state update with the answer, if it asked."""
+
 
 def _filter_guardrails_by_stage(
     guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
@@ -79,6 +82,7 @@ def _create_guardrails_subgraph(
     execution_stages: Sequence[ExecutionStage],
     node_factory: GuardrailNodeFactory = create_llm_guardrail_node,
     input_schema: type[BaseModel] | None = None,
+    confirm: ConfirmCall | None = None,
 ):
     """Build a subgraph that enforces guardrails around an inner node.
 
@@ -90,6 +94,8 @@ def _create_guardrails_subgraph(
     - If ``ExecutionStage.POST_EXECUTION`` is included, the graph links
       inner -> first post-guardrail node -> ... -> END.
       Otherwise, it directly links inner -> END.
+    - With ``confirm``, the user is asked between the pre-execution guardrails and
+      the inner node, and an input they edited goes through those guardrails again.
 
     No static edges are added between guardrail nodes; each evaluation node routes
     dynamically to its configured success/failure targets. Failure nodes are added
@@ -106,15 +112,25 @@ def _create_guardrails_subgraph(
         pre_guardrails = _filter_guardrails_by_stage(
             guardrails, ExecutionStage.PRE_EXECUTION
         )
+        checked_name = inner_name
+        if confirm is not None and pre_guardrails:
+            checked_name = f"{inner_name}_confirmation"
         first_pre_exec_guardrail_node = _build_guardrail_node_chain(
             subgraph,
             pre_guardrails,
             scope,
             ExecutionStage.PRE_EXECUTION,
             node_factory,
-            inner_name,
+            checked_name,
             inner_name,
         )
+        if confirm is not None and checked_name != inner_name:
+            subgraph.add_node(
+                checked_name,
+                _create_confirmation_node(
+                    confirm, inner_name, first_pre_exec_guardrail_node
+                ),
+            )
         subgraph.add_edge(START, first_pre_exec_guardrail_node)
     else:
         subgraph.add_edge(START, inner_name)
@@ -138,6 +154,17 @@ def _create_guardrails_subgraph(
         subgraph.add_edge(inner_name, END)
 
     return subgraph.compile()
+
+
+def _create_confirmation_node(
+    confirm: ConfirmCall, inner_name: str, first_check: str
+) -> Any:
+    def node(state: AgentGuardrailsGraphState) -> Command[Any]:
+        update = confirm(state) or {}
+        edited = "messages" in update
+        return Command(goto=first_check if edited else inner_name, update=update)
+
+    return node
 
 
 def _build_guardrail_node_chain(
@@ -310,26 +337,39 @@ def create_tools_guardrails_subgraph(
     tool_nodes: Mapping[str, RunnableCallable],
     guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
     input_schema: type[BaseModel] | None = None,
+    recheck_edited_input: bool = False,
 ) -> dict[str, RunnableCallable]:
     """Create tool nodes with guardrails applied.
     Args:
         tool_nodes: Mapping of tool name to a LangGraph `ToolNode`.
         guardrails: Optional sequence of (guardrail, action) tuples.
         input_schema: Optional input schema to include in state.
+        recheck_edited_input: Whether an input the user edits while confirming the
+            call goes through the input guardrails again.
 
     Returns:
         A mapping of tool name to either the original `ToolNode` or a compiled subgraph
         that enforces the matching tool guardrails.
     """
+    from uipath_langchain.agent.tools.tool_node import UiPathToolNode
+
     result: dict[str, RunnableCallable] = {}
     for tool_name, tool_node in tool_nodes.items():
         metadata = _tool_metadata(tool_node)
+        confirm = None
+        if (
+            recheck_edited_input
+            and isinstance(tool_node, UiPathToolNode)
+            and tool_node.requires_confirmation
+        ):
+            confirm = tool_node.confirm
         subgraph = create_tool_guardrails_subgraph(
             (tool_name, tool_node),
             guardrails,
             input_schema=input_schema,
             tool_type=metadata.get("tool_type") if metadata else None,
             display_name=metadata.get("display_name") if metadata else None,
+            confirm=confirm,
         )
         result[tool_name] = subgraph
 
@@ -478,6 +518,7 @@ def create_tool_guardrails_subgraph(
     input_schema: type[BaseModel] | None = None,
     tool_type: str | None = None,
     display_name: str | None = None,
+    confirm: ConfirmCall | None = None,
 ):
     """Create a guarded tool node.
 
@@ -490,6 +531,8 @@ def create_tool_guardrails_subgraph(
             selector naming an MCP tool holds that name sanitized, not the qualified
             key, and ``guardrails_factory`` accepts it when validating the same
             selector.
+        confirm: Asks the user about the call before the tool runs, when an input
+            they edit has to be checked again.
 
     Returns:
         Either the original tool node callable (if no matching guardrails) or a compiled
@@ -522,4 +565,5 @@ def create_tool_guardrails_subgraph(
             create_tool_guardrail_node, tool_name=tool_name, tool_type=tool_type
         ),
         input_schema=input_schema,
+        confirm=confirm,
     )

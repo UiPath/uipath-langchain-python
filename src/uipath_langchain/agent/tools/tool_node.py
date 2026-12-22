@@ -25,7 +25,8 @@ from uipath_langchain.agent.exceptions import (
     AgentStartupError,
     AgentStartupErrorCode,
 )
-from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.messages.message_utils import replace_tool_calls
+from uipath_langchain.agent.react.types import AgentGraphState, ToolConfirmation
 from uipath_langchain.agent.react.utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
@@ -33,6 +34,8 @@ from uipath_langchain.agent.react.utils import (
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     REQUIRE_CONVERSATIONAL_CONFIRMATION,
+    ConfirmationResult,
+    cancelled_confirmation,
     request_conversational_tool_confirmation,
 )
 
@@ -97,9 +100,7 @@ class UiPathToolNode(RunnableCallable):
         self._record_reached(state, call)
 
         # prompt user for approval if tool requires confirmation
-        conversational_confirmation = request_conversational_tool_confirmation(
-            call, self.tool
-        )
+        conversational_confirmation = self._confirmation(state, call)
         if conversational_confirmation:
             if conversational_confirmation.cancelled:
                 # tool confirmation rejected
@@ -132,9 +133,7 @@ class UiPathToolNode(RunnableCallable):
         self._record_reached(state, call)
 
         # prompt user for approval if tool requires confirmation
-        conversational_confirmation = request_conversational_tool_confirmation(
-            call, self.tool
-        )
+        conversational_confirmation = self._confirmation(state, call)
         if conversational_confirmation:
             if conversational_confirmation.cancelled:
                 # tool confirmation rejected
@@ -158,6 +157,56 @@ class UiPathToolNode(RunnableCallable):
             conversational_confirmation.annotate_result(output)
         self._record_returned(call, output)
         return output
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return bool((self.tool.metadata or {}).get(REQUIRE_CONVERSATIONAL_CONFIRMATION))
+
+    def confirm(self, state: AgentGraphState) -> dict[str, Any] | None:
+        """Ask the user about the current call ahead of running it.
+
+        Returns the state update with the answer and the arguments as edited, or
+        None when there is nothing left to ask.
+        """
+        call = self._extract_tool_call(state)
+        message = find_latest_ai_message(state.messages)
+        if call is None or message is None or self._answer(state, call) is not None:
+            return None
+
+        self._record_reached(state, call)
+        asked = call.copy()
+        confirmation = request_conversational_tool_confirmation(asked, self.tool)
+        if confirmation is None:
+            return None
+
+        answer = ToolConfirmation(
+            tool_call_id=str(call["id"]),
+            approved=confirmation.cancelled is None,
+            edited=confirmation.args_modified,
+        )
+        update: dict[str, Any] = {"inner_state": {"tool_confirmation": answer}}
+        if answer.edited:
+            tool_calls = [asked if c is call else c for c in message.tool_calls]
+            update["messages"] = [replace_tool_calls(message, tool_calls)]
+        return update
+
+    @staticmethod
+    def _answer(state: AgentGraphState, call: ToolCall) -> ToolConfirmation | None:
+        answer = getattr(state.inner_state, "tool_confirmation", None)
+        return answer if answer and answer.tool_call_id == call["id"] else None
+
+    def _confirmation(
+        self, state: AgentGraphState, call: ToolCall
+    ) -> ConfirmationResult | None:
+        """What the user answered about the call, asking now if nobody did."""
+        answer = self._answer(state, call)
+        if answer is None:
+            return request_conversational_tool_confirmation(call, self.tool)
+        if not answer.approved:
+            return cancelled_confirmation(call)
+        return ConfirmationResult(
+            cancelled=None, args_modified=answer.edited, approved_args=call["args"]
+        )
 
     def _record_reached(self, state: AgentGraphState, call: ToolCall) -> None:
         message = find_latest_ai_message(state.messages)

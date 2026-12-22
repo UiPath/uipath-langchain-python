@@ -2,10 +2,11 @@
 
 An answer's text is held until the output checks covering it pass. A tool call
 is sent once its input checks passed, when the tool starts or asks to be
-confirmed, and its result once its step ended. A run a guardrail ends is
-reverted when no tool ran and the user's own content was blocked. Otherwise it is
-kept: what the chat got is closed with a note saying what was blocked, which also
-tells the model not to try the same again.
+confirmed. Its result is sent once its step ended or, when the model's input is
+checked, once the model may read it. A run a guardrail ends is reverted when no
+tool ran and the user's own content was blocked. Otherwise it is kept: what the
+chat got is closed with a note saying what was blocked, which also tells the model
+not to try the same again.
 """
 
 import logging
@@ -19,6 +20,8 @@ from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
     ToolMessage,
+    messages_from_dict,
+    messages_to_dict,
 )
 from langchain_core.messages.tool import ToolCall
 from uipath.core.chat import UiPathConversationMessageEvent
@@ -37,8 +40,13 @@ from uipath_langchain.chat.hitl import (
     get_confirmation_schema,
 )
 
-from ._block_note import STOPPED_TOOL_CALL, closing_note, replaces_last_tool_results
-from .chat_guardrails import ChatHoldBack
+from ._block_note import (
+    STOPPED_TOOL_CALL,
+    UNCHECKED_RESULT,
+    closing_note,
+    replaces_last_tool_results,
+)
+from .chat_guardrails import ChatGuardrails, ChatHoldBack
 from .hold_back import HeldMessages, messages_in_update
 from .messages import UiPathChatMessagesMapper
 
@@ -78,13 +86,14 @@ class ChatDelivery:
 
     def __init__(
         self,
-        hold_back: ChatHoldBack,
+        guardrails: ChatGuardrails,
         mapper: UiPathChatMessagesMapper,
         runtime_id: str,
         storage: UiPathRuntimeStorageProtocol | None,
         record: ToolCallRecord,
     ) -> None:
-        self.hold_back = hold_back
+        self.hold_back = guardrails.hold_back
+        self.hold_results = guardrails.hold_results
         self._mapper = mapper
         self._runtime_id = runtime_id
         self._storage = storage
@@ -177,6 +186,20 @@ class ChatDelivery:
             return []
         return self._release_ended_steps()
 
+    def nested_step(self, task: Mapping[str, Any], namespace: Sequence[str]) -> Events:
+        """A step inside another starting or ending.
+
+        The model being called means its input passed, tool results included.
+        """
+        from uipath_langchain.agent.react.types import AgentGraphNode
+
+        called = (
+            "input" in task
+            and task.get("name") == AgentGraphNode.LLM
+            and [name.split(":")[0] for name in namespace] == [AgentGraphNode.AGENT]
+        )
+        return self._release_results() if called else []
+
     def tool_calls(self) -> Events:
         """Send the calls the tool nodes started or asked to have confirmed."""
         events: Events = []
@@ -245,8 +268,8 @@ class ChatDelivery:
         call.sent = True
         tool_call = ToolCall(name=call.name, args=call.args, id=call_id)
         events = self._mapper.map_tool_call_to_events(call.message_id, tool_call)
-        # The trace has the output before the tool's own checks ran.
-        if call.guarded:
+        # The trace has the output before the checks on it ran.
+        if call.guarded or self.hold_results:
             for event in events:
                 if event.tool_call and event.tool_call.start:
                     event.tool_call.start.metadata = {"traceHidden": True}
@@ -333,7 +356,7 @@ class ChatDelivery:
         events: Events = []
         if self.hold_back == ChatHoldBack.TURN:
             events += self._release_text(self._held.release())
-        return events + self._release_results()
+        return events if self.hold_results else events + self._release_results()
 
     def _track(self, events: Events) -> None:
         """Note what the mapper's own events did to their messages."""
@@ -389,7 +412,8 @@ class ChatDelivery:
     def close(self, error: BaseException, state: Mapping[str, Any] | None) -> Events:
         """Close a kept exchange: end its calls and messages, then add the note."""
         block = get_guardrail_block(error)
-        note = closing_note(block, _is_unchecked(error))
+        unchecked = _is_unchecked(error)
+        note = closing_note(block, unchecked)
 
         events: Events = []
         for entry in list(self._record.entries.values()):
@@ -401,24 +425,36 @@ class ChatDelivery:
             if replaces_last_tool_results(block)
             else set()
         )
+        # Held results the model never got to read: nothing checked them.
+        not_checked = set(self._finished) - replaced if self.hold_results else set()
         for call_id in self._finished:
-            if call_id not in replaced:
+            if call_id not in replaced and call_id not in not_checked:
                 events += self._send_result(call_id)
+        if unchecked:
+            not_checked |= replaced
+            not_checked |= {
+                call_id
+                for call_id, call in self._calls.items()
+                if _is_about_output(block, call.name)
+            }
         for call_id, call in self._calls.items():
-            if not call.sent:
+            if not call.sent or (call.done and call_id not in replaced):
                 continue
-            if call_id in replaced:
+            is_error = True
+            if call_id in not_checked:
+                content = UNCHECKED_RESULT
+                result = self._results.get(call_id)
+                is_error = result is not None and result.status == "error"
+            elif call_id in replaced or _is_about(block, call.name):
                 content = note
-            elif not call.done:
-                content = note if _is_about(block, call.name) else STOPPED_TOOL_CALL
             else:
-                continue
+                content = STOPPED_TOOL_CALL
             events.append(
                 self._end_call(
                     call_id,
                     call,
                     content,
-                    True,
+                    is_error,
                     replaces=call.done or call.from_chat,
                     hide_trace=True,
                 )
@@ -468,12 +504,16 @@ class ChatDelivery:
         self._calls = {key: _Call(**value) for key, value in saved["calls"].items()}
         self._streamed = set(saved["streamed"])
         self._ran = saved["ran"]
+        for result in messages_from_dict(saved["results"]):
+            if isinstance(result, ToolMessage):
+                self._results[result.tool_call_id] = result
+                self._finished.append(result.tool_call_id)
 
     async def save(self) -> None:
         """Keep what is left to send for the run's resumption.
 
-        Results aren't kept: finished ones were sent, and the others reach the
-        graph again when their step ends.
+        Only finished results are kept, the ones the model has yet to read: the
+        others reach the graph again when their step ends.
         """
         await self._store(
             {
@@ -482,6 +522,9 @@ class ChatDelivery:
                 "calls": {k: asdict(v) for k, v in self._calls.items()},
                 "streamed": sorted(self._streamed),
                 "ran": self._ran,
+                "results": messages_to_dict(
+                    [self._results[call_id] for call_id in self._finished]
+                ),
             }
         )
 
@@ -504,6 +547,11 @@ def _is_from_chat(result: ToolMessage) -> bool:
 def _is_about(block: GuardrailBlock | None, tool_name: str) -> bool:
     """Whether an unfinished call is what was blocked."""
     return block is not None and (block.policy or block.component == tool_name)
+
+
+def _is_about_output(block: GuardrailBlock | None, tool_name: str) -> bool:
+    """Whether what the tool returned is what was blocked."""
+    return block is not None and block.output and block.component == tool_name
 
 
 def _is_unchecked(error: BaseException) -> bool:

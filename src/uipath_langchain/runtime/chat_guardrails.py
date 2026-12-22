@@ -25,3 +25,5 @@ class ChatGuardrails:
     """
 
     hold_back: ChatHoldBack = ChatHoldBack.NONE
+    hold_results: bool = False
+    """Whether a tool's result waits for the check of the model input it is part of."""

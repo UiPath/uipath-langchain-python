@@ -35,6 +35,14 @@ class InnerAgentGraphState(BaseModel):
     output_file_retries: int = 0
 
 
+class ToolConfirmation(BaseModel):
+    """The user's answer about a tool call, given before the tool's node runs."""
+
+    tool_call_id: str
+    approved: bool
+    edited: bool
+
+
 class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     """Extended inner state for guardrails subgraph."""
 
@@ -49,6 +57,7 @@ class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     agent_result: Optional[dict[str, Any]] = None
     hitl_task_info: Optional[Any] = {}
     escalation_review_data: Optional[dict[str, Any]] = None
+    tool_confirmation: Optional[ToolConfirmation] = None
 
 
 class AgentGraphState(BaseModel):

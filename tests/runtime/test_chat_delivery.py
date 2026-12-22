@@ -68,6 +68,7 @@ from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     REQUIRE_CONVERSATIONAL_CONFIRMATION,
 )
+from uipath_langchain.runtime._block_note import UNCHECKED_RESULT
 from uipath_langchain.runtime.chat_guardrails import ChatGuardrails, ChatHoldBack
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
@@ -302,6 +303,7 @@ def _runtime(
     graph: Any,
     hold_back: ChatHoldBack | None = ChatHoldBack.NONE,
     storage: _Storage | None = None,
+    hold_results: bool = False,
 ) -> UiPathLangGraphRuntime:
     return UiPathLangGraphRuntime(
         graph=graph,
@@ -309,7 +311,7 @@ def _runtime(
         storage=storage or _Storage(),
         chat_guardrails=None
         if hold_back is None
-        else ChatGuardrails(hold_back=hold_back),
+        else ChatGuardrails(hold_back=hold_back, hold_results=hold_results),
     )
 
 
@@ -497,6 +499,8 @@ async def test_a_blocked_input_reverts_the_exchange(
 
     _assert_blocked(run)
     assert run.outcome == "reverted"
+    # The host's only words for what was found, as the chat gets no note.
+    assert getattr(run.error, "exchange_block_detail", None) == "PII (email)"
     assert run.chat == []
 
 
@@ -1029,6 +1033,7 @@ async def test_a_tool_whose_output_check_fails_does_not_run_twice(
     assert sent == ["c"]
     _assert_unchecked(run)
     assert run.outcome == "kept"
+    assert run.of("result") == [("result", "c1", UNCHECKED_RESULT, False)]
     assert run.note() == "Send Email blocked: an output guardrail could not be checked"
     run.assert_closed()
     run.assert_never_sent(SECRET)
@@ -1341,19 +1346,31 @@ async def test_without_chat_guardrails_a_blocked_tool_goes_back_to_the_model(
 
 
 def _confirmed_run(
-    model: _Model, guardrails: list[Any], tools: list[Any] | None = None
+    model: _Model,
+    guardrails: list[Any],
+    tools: list[Any] | None = None,
+    run: Callable[..., Any] | None = None,
+    conversational_guardrails: bool = True,
 ) -> tuple[Any, _Storage]:
     metadata: dict[str, Any] = {REQUIRE_CONVERSATIONAL_CONFIRMATION: True}
-    confirmed = _tool("Send_Email", **metadata)
-    graph = _graph(model, [*(tools or []), confirmed], guardrails)
+    confirmed = _tool("Send_Email", run, **metadata)
+    graph = _graph(
+        model,
+        [*(tools or []), confirmed],
+        guardrails,
+        conversational_guardrails=conversational_guardrails,
+    )
     return graph, _Storage()
 
 
-def _approval(run: _Run, approved: bool = True) -> dict[str, Any]:
+def _approval(
+    run: _Run, approved: bool = True, edited: dict[str, Any] | None = None
+) -> dict[str, Any]:
     assert run.result is not None
     assert run.result.status == UiPathRuntimeStatus.SUSPENDED, run.error
     assert isinstance(run.result.output, dict)
-    return {key: {"approved": approved} for key in run.result.output}
+    answer = {"approved": approved, "input": edited}
+    return {key: answer for key in run.result.output}
 
 
 @pytest.mark.asyncio
@@ -1458,6 +1475,321 @@ async def test_a_block_after_a_rejected_confirmation_closes_its_card(
     assert resumed.outcome == "kept"
     assert resumed.of("result") == [("result", "c1", note, True)]
     assert resumed.note() == note
+
+
+def _sent_emails() -> tuple[list[dict[str, Any]], Callable[..., Any]]:
+    sent: list[dict[str, Any]] = []
+
+    async def send(to: str = "", cc: str | None = None) -> str:
+        sent.append({"to": to, "cc": cc})
+        return "sent"
+
+    return sent, send
+
+
+@pytest.mark.asyncio
+async def test_an_edited_confirmation_is_checked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    sent, send = _sent_emails()
+    model = _Model(replies=[_answer("", ("Send_Email", {"to": "c"}, "c1"))])
+    graph, storage = _confirmed_run(
+        model, [_guardrail("Tool", tools=["Send_Email"])], run=send
+    )
+    paused = await _stream(_runtime(graph, storage=storage))
+    assert paused.of("card") == [("card", "c1", {"to": "c"})]
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage),
+        resume=_approval(paused, edited={"to": SECRET}),
+    )
+
+    _assert_blocked(resumed)
+    note = "Send Email blocked by an input guardrail: PII (email)"
+    assert sent == []
+    assert resumed.outcome == "kept"
+    assert resumed.of("executing") == []
+    assert resumed.of("result") == [("result", "c1", note, True)]
+    assert resumed.note() == note
+    resumed.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited", [None, {"to": "d"}], ids=["as-is", "edited"])
+async def test_a_confirmed_call_that_passes_runs_once_with_what_was_confirmed(
+    monkeypatch: pytest.MonkeyPatch, edited: dict[str, Any] | None
+) -> None:
+    service = _serve(monkeypatch)
+    sent, send = _sent_emails()
+    model = _Model(
+        replies=[
+            _answer("Sending.", ("Send_Email", {"to": "c"}, "c1"), message_id="m1"),
+            _answer("Sent.", message_id="m2"),
+        ]
+    )
+    graph, storage = _confirmed_run(
+        model, [_guardrail("Tool", tools=["Send_Email"])], run=send
+    )
+    paused = await _stream(_runtime(graph, ChatHoldBack.EXCHANGE, storage))
+    assert len(service.calls) == 1
+
+    resumed = await _stream(
+        _runtime(graph, ChatHoldBack.EXCHANGE, storage),
+        resume=_approval(paused, edited=edited),
+    )
+
+    assert resumed.error is None
+    assert sent == [{"to": (edited or {"to": "c"})["to"], "cc": None}]
+    # The input is checked again only if it was edited; then comes the output.
+    inputs = [text for _, text in service.calls[1:-1]]
+    assert [json.loads(text) for text in inputs] == ([edited] if edited else [])
+    result = resumed.of("result")[0][2]
+    if edited:
+        assert result["meta"]["executed_args"] == edited
+    else:
+        assert result == "sent"
+    assert resumed.texts() == {"m1": "Sending.", "m2": "Sent."}
+
+
+@pytest.mark.asyncio
+async def test_an_edited_confirmation_is_filtered_again() -> None:
+    sent, send = _sent_emails()
+    model = _Model(
+        replies=[_answer("", ("Send_Email", {"to": "c"}, "c1")), _answer("Sent.")]
+    )
+    guardrail, _ = _filter_email("Send_Email")
+    guardrail.rules = [UniversalRule(rule_type="always", apply_to=ApplyTo.INPUT)]
+    cc = FieldReference(path="cc", source=FieldSource.INPUT)
+    graph, storage = _confirmed_run(
+        model, [(guardrail, FilterAction(fields=[cc]))], run=send
+    )
+    paused = await _stream(_runtime(graph, storage=storage))
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage),
+        resume=_approval(paused, edited={"to": "d", "cc": SECRET}),
+    )
+
+    assert resumed.error is None
+    assert sent == [{"to": "d", "cc": None}]
+    assert resumed.of("result")[0][2]["meta"]["executed_args"] == {"to": "d"}
+    resumed.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_each_confirmed_call_of_a_tool_is_asked_about(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    sent, send = _sent_emails()
+    model = _Model(
+        replies=[
+            _answer(
+                "",
+                ("Send_Email", {"to": "a"}, "c1"),
+                ("Send_Email", {"to": "b"}, "c2"),
+            ),
+            _answer("Sent."),
+        ]
+    )
+    graph, storage = _confirmed_run(
+        model, [_guardrail("Tool", tools=["Send_Email"])], run=send
+    )
+    first = await _stream(_runtime(graph, storage=storage))
+    second = await _stream(
+        _runtime(graph, storage=storage), resume=_approval(first, edited={"to": "d"})
+    )
+    assert second.of("card") == [("card", "c2", {"to": "b"})]
+
+    last = await _stream(
+        _runtime(graph, storage=storage), resume=_approval(second, approved=False)
+    )
+
+    assert last.error is None
+    assert [email["to"] for email in sent] == ["d"]
+
+
+@pytest.mark.asyncio
+async def test_without_chat_guardrails_an_edited_confirmation_is_not_checked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _serve(monkeypatch)
+    sent, send = _sent_emails()
+    model = _Model(
+        replies=[_answer("", ("Send_Email", {"to": "c"}, "c1")), _answer("Sent.")]
+    )
+    graph, storage = _confirmed_run(
+        model,
+        [_guardrail("Tool", tools=["Send_Email"])],
+        run=send,
+        conversational_guardrails=False,
+    )
+    paused = await _stream(_runtime(graph, None, storage))
+
+    resumed = await _stream(
+        _runtime(graph, None, storage), resume=_approval(paused, edited={"to": "d"})
+    )
+
+    assert resumed.error is None
+    assert [email["to"] for email in sent] == ["d"]
+    assert len(service.calls) == 2
+
+
+# A result the model's input check covers waits for it.
+
+
+def _found_secret(**calls: str) -> tuple[_Model, StructuredTool]:
+    """A model making the calls in one answer, and a look-up that finds the secret."""
+
+    async def look_up(to: str = "") -> str:
+        return f"Found {SECRET}"
+
+    made = [(name, {"to": "c"}, call_id) for name, call_id in calls.items()]
+    model = _Model(
+        replies=[_answer("", *made, message_id="m1"), _answer("Done", message_id="m2")]
+    )
+    return model, _tool("Look_Up", look_up)
+
+
+@pytest.mark.asyncio
+async def test_a_result_the_model_must_not_read_never_reaches_the_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    model, look_up = _found_secret(Look_Up="c1")
+    graph = _graph(model, [look_up], [_guardrail("Llm")])
+
+    run = await _stream(_runtime(graph, ChatHoldBack.TURN, hold_results=True))
+
+    _assert_blocked(run)
+    note = "LLM call blocked by an input guardrail: PII (email)"
+    assert run.outcome == "kept"
+    assert run.of("result") == [("result", "c1", note, True)]
+    assert run.replaced() == [("c1", False)]
+    assert run.trace_hidden() == [("start", "c1", True), ("end", "c1", True)]
+    assert run.note() == note
+    run.assert_closed()
+    run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_a_result_is_sent_once_the_model_may_read_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order: list[str] = []
+
+    def checked(name: str, text: str) -> bool:
+        order.append("check")
+        return False
+
+    _serve(monkeypatch, checked)
+    model, look_up = _found_secret(Look_Up="c1")
+    model.streams = True
+    graph = _graph(model, [look_up], [_guardrail("Llm", validator="prompt_injection")])
+
+    run = await _stream(
+        _runtime(graph, hold_results=True), on_part=lambda part: order.append(part[0])
+    )
+
+    assert run.error is None
+    assert run.of("result") == [("result", "c1", f"Found {SECRET}", False)]
+    assert order.index("card") < order.index("result") < order.index("text")
+    assert order[order.index("card") : order.index("result")].count("check") == 1
+    assert run.trace_hidden() == [("start", "c1", True), ("end", "c1", False)]
+    run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_result_waits_across_a_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    model, look_up = _found_secret(Look_Up="c1", Send_Email="c2")
+    guardrails = [_guardrail("Llm", validator="prompt_injection")]
+    graph, storage = _confirmed_run(model, guardrails, [look_up])
+
+    paused = await _stream(_runtime(graph, storage=storage, hold_results=True))
+
+    assert [part[1] for part in paused.of("card")] == ["c1", "c2"]
+    paused.assert_never_sent(SECRET)
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage, hold_results=True), resume=_approval(paused)
+    )
+
+    assert resumed.error is None
+    assert resumed.of("result") == [
+        ("result", "c1", f"Found {SECRET}", False),
+        ("result", "c2", "Send_Email done", False),
+    ]
+    assert resumed.trace_hidden() == [("end", "c1", False), ("end", "c2", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_result_still_unchecked_when_another_call_is_blocked_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: name == "Tool")
+    model, look_up = _found_secret(Look_Up="c1", Send_Email="c2")
+    graph = _graph(
+        model,
+        [look_up, _tool("Send_Email")],
+        [
+            _guardrail("Llm", validator="prompt_injection"),
+            _guardrail("Tool", tools=["Send_Email"]),
+        ],
+    )
+
+    run = await _stream(_runtime(graph, hold_results=True))
+
+    _assert_blocked(run)
+    assert run.of("result") == [("result", "c1", UNCHECKED_RESULT, False)]
+    run.assert_never_sent(SECRET)
+    run.assert_closed()
+
+
+# The agent has to know that the tool ran, or it runs it again.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_results", [True, False])
+async def test_a_result_the_model_check_could_not_read_says_the_tool_ran(
+    monkeypatch: pytest.MonkeyPatch, hold_results: bool
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text, _service_error())
+    model, look_up = _found_secret(Look_Up="c1")
+    graph = _graph(model, [look_up], [_guardrail("Llm", validator="prompt_injection")])
+
+    run = await _stream(_runtime(graph, hold_results=hold_results))
+
+    _assert_unchecked(run)
+    assert run.outcome == "kept"
+    assert run.of("result")[-1] == ("result", "c1", UNCHECKED_RESULT, False)
+    assert run.note() == "LLM call blocked: an input guardrail could not be checked"
+    if hold_results:
+        run.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_whose_result_was_not_checked_stays_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fails(to: str = "") -> str:
+        raise ValueError(SECRET)
+
+    _serve(monkeypatch, lambda name, text: SECRET in text, _service_error())
+    model, _ = _found_secret(Look_Up="c1")
+    graph = _graph(
+        model,
+        [_tool("Look_Up", fails)],
+        [_guardrail("Llm", validator="prompt_injection")],
+    )
+
+    run = await _stream(_runtime(graph, hold_results=True))
+
+    assert run.of("result") == [("result", "c1", UNCHECKED_RESULT, True)]
+    run.assert_never_sent(SECRET)
 
 
 # A sibling running when another call is blocked.

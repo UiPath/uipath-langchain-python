@@ -6,7 +6,11 @@ import pytest
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 
-from uipath_langchain.agent.guardrails.stages import checks_output, runs_at_stage
+from uipath_langchain.agent.guardrails.stages import (
+    checks_input,
+    checks_output,
+    runs_at_stage,
+)
 from uipath_langchain.agent.guardrails.types import ExecutionStage
 
 _PRE, _POST = ExecutionStage.PRE_EXECUTION, ExecutionStage.POST_EXECUTION
@@ -92,3 +96,20 @@ def test_checks_output_finds_the_output_checks_of_a_scope(
 ) -> None:
     assert checks_output(guardrails, GuardrailScope.AGENT) is agent
     assert checks_output(guardrails, GuardrailScope.LLM) is llm
+
+
+@pytest.mark.parametrize(
+    ("guardrails", "agent", "llm"),
+    [
+        ([_validator("prompt_injection", "Llm")], False, True),
+        ([_validator("pii_detection", "Agent")], True, False),
+        ([_validator("intellectual_property", "Agent", "Llm")], False, False),
+        ([_validator("pii_detection", "Tool"), _custom("Tool")], False, False),
+    ],
+    ids=["llm-input", "agent-input", "output-only", "tool-only"],
+)
+def test_checks_input_finds_the_input_checks_of_a_scope(
+    guardrails: list[Any], agent: bool, llm: bool
+) -> None:
+    assert checks_input(guardrails, GuardrailScope.AGENT) is agent
+    assert checks_input(guardrails, GuardrailScope.LLM) is llm

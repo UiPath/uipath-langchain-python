@@ -45,6 +45,7 @@ from uipath_langchain.agent.exceptions import (
     is_guardrail_error,
     unchecked_guardrail_error,
 )
+from uipath_langchain.agent.exceptions.guardrail_block import get_guardrail_block
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
@@ -270,7 +271,7 @@ class UiPathLangGraphRuntime:
         if self.chat_guardrails is not None:
             record, recording_token = start_recording()
             delivery = ChatDelivery(
-                self.chat_guardrails.hold_back,
+                self.chat_guardrails,
                 self.chat,
                 self.runtime_id,
                 self._storage,
@@ -359,8 +360,12 @@ class UiPathLangGraphRuntime:
                 elif chunk_type == "tasks":
                     if isinstance(data, dict):
                         task_name = data.get("name", "")
-                        if delivery is not None and not namespace:
-                            for chat_event in delivery.step(data):
+                        if delivery is not None:
+                            for chat_event in (
+                                delivery.nested_step(data, namespace)
+                                if namespace
+                                else delivery.step(data)
+                            ):
                                 yield UiPathRuntimeMessageEvent(payload=chat_event)
 
                         if "input" in data:
@@ -462,6 +467,8 @@ class UiPathLangGraphRuntime:
             )
             outcome = delivery.outcome(cause, state)
             error.exchange_outcome = outcome  # type: ignore[attr-defined]
+            block = get_guardrail_block(cause)
+            error.exchange_block_detail = block.detail if block else None  # type: ignore[attr-defined]
             if outcome == "kept":
                 try:
                     events = delivery.close(cause, state)
