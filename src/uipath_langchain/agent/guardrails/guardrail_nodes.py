@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import re
+from functools import wraps
 from typing import Any, Callable
 
 from langgraph.types import Command
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -27,6 +29,7 @@ from uipath_langchain.agent.attachments.job_attachments import (
     files_sent_key,
     unsent_attachments,
 )
+from uipath_langchain.agent.guardrails.agent_scope import AgentScopeIO
 from uipath_langchain.agent.guardrails.attachment_refs import (
     resolve_guardrail_attachments,
     resolve_referenced_attachments,
@@ -52,6 +55,11 @@ from ..exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
     centralized_guardrail_error,
+)
+from ..exceptions.guardrail_block import (
+    GuardrailBlock,
+    get_guardrail_block,
+    set_guardrail_block,
 )
 
 logger = logging.getLogger(__name__)
@@ -128,19 +136,27 @@ async def _evaluate_builtin_guardrail(
         if enforcement_context
         else {}
     )
+
+    async def evaluate(
+        files: list[GuardrailAttachment] | None,
+    ) -> GuardrailValidationResult:
+        try:
+            return await asyncio.to_thread(
+                uipath.guardrails.evaluate_guardrail,
+                text,
+                guardrail,
+                attachments=files,
+                termination_mode=termination_mode,
+                **enforcement_kwargs,
+            )
+        except EnrichedException as exc:
+            if (blocked := centralized_guardrail_error(exc)) is not None:
+                raise blocked from exc
+            raise
+
     try:
-        result = await asyncio.to_thread(
-            uipath.guardrails.evaluate_guardrail,
-            text,
-            guardrail,
-            attachments=attachments,
-            termination_mode=termination_mode,
-            **enforcement_kwargs,
-        )
-        return result, attachments
+        return await evaluate(attachments), attachments
     except EnrichedException as exc:
-        if (blocked := centralized_guardrail_error(exc)) is not None:
-            raise blocked from exc
         # Any other 400 with attachments means the references were rejected; a file
         # must never fail the run, so evaluate the text alone.
         if not attachments or exc.status_code != 400:
@@ -158,15 +174,7 @@ async def _evaluate_builtin_guardrail(
             "re-evaluating without attachments.",
             guardrail.name,
         )
-        result = await asyncio.to_thread(
-            uipath.guardrails.evaluate_guardrail,
-            text,
-            guardrail,
-            attachments=None,
-            termination_mode=termination_mode,
-            **enforcement_kwargs,
-        )
-        return result, None
+        return await evaluate(None), None
 
 
 def _flagged_file_names(
@@ -291,6 +299,37 @@ def _create_validation_command(
         or f"Guardrail validation returned unexpected result: {guardrail_result.result.value}",
         category=UiPathErrorCategory.DEPLOYMENT,
     )
+
+
+def route_failed_check_to_action(
+    node: Callable[[AgentGuardrailsGraphState], Any],
+    success_node: str,
+    action_node: str,
+) -> Callable[[AgentGuardrailsGraphState], Any]:
+    """Send a check that raises to the action, like one the service couldn't do.
+
+    An AI Trust Layer policy that blocks the check's own call still ends the run.
+    """
+
+    @wraps(node)
+    async def guarded(state: AgentGuardrailsGraphState) -> Any:
+        try:
+            return await node(state)
+        except Exception as exc:
+            block = get_guardrail_block(exc)
+            if block is None or not block.unchecked:
+                raise
+            return _create_validation_command(
+                GuardrailValidationResult(
+                    result=GuardrailValidationResultType.VALIDATION_FAILED,
+                    reason=str(exc) or type(exc).__name__,
+                    error_type=GuardrailValidationErrorType.INTERNAL_ERROR,
+                ),
+                success_node,
+                action_node,
+            )
+
+    return guarded
 
 
 AttachmentSource = Callable[[AgentGuardrailsGraphState], Any]
@@ -461,6 +500,15 @@ def _create_guardrail_node(
             )
 
         except Exception as exc:
+            set_guardrail_block(
+                exc,
+                GuardrailBlock(
+                    scope=scope,
+                    output=execution_stage == ExecutionStage.POST_EXECUTION,
+                    component=tool_name,
+                    unchecked=True,
+                ),
+            )
             logger.error(
                 "Failed to evaluate guardrail '%s': %s",
                 guardrail.name,
@@ -516,7 +564,10 @@ def create_agent_init_guardrail_node(
     *,
     termination_mode: GuardrailTerminationMode | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    io: AgentScopeIO | None = None,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
+    """An agent input check: on the last message, or on what ``io`` reads."""
+
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
         if not state.messages:
             return ""
@@ -526,10 +577,11 @@ def create_agent_init_guardrail_node(
         guardrail,
         GuardrailScope.AGENT,
         execution_stage,
-        _payload_generator,
+        _payload_generator if io is None else io.input_text,
         success_node,
         failure_node,
         termination_mode=termination_mode,
+        attachment_source=None if io is None else io.input_files,
         enforcement_context=enforcement_context,
     )
 
@@ -542,7 +594,10 @@ def create_agent_terminate_guardrail_node(
     *,
     termination_mode: GuardrailTerminationMode | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    io: AgentScopeIO | None = None,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
+    """An agent output check: on the agent's result, or on what ``io`` reads."""
+
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
         return str(state.inner_state.agent_result)
 
@@ -553,11 +608,11 @@ def create_agent_terminate_guardrail_node(
         guardrail,
         GuardrailScope.AGENT,
         execution_stage,
-        _payload_generator,
+        _payload_generator if io is None else io.output_text,
         success_node,
         failure_node,
         termination_mode=termination_mode,
-        attachment_source=_agent_result,
+        attachment_source=_agent_result if io is None else io.output_files,
         enforcement_context=enforcement_context,
     )
 
