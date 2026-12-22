@@ -23,12 +23,16 @@ TOOL_CALLS_CHANGED = "uipath_tool_calls_changed"
 
 @dataclass
 class ToolCallEntry:
-    """A call whose input checks passed; ``executing`` once the tool is invoked."""
+    """A call whose input checks passed; ``executing`` once the tool is invoked.
+
+    ``guarded`` when the tool has guardrails of its own.
+    """
 
     call_id: str
     args: dict[str, Any]
     message: AIMessage
     tool: BaseTool
+    guarded: bool = False
     executing: bool = False
 
 
@@ -56,14 +60,16 @@ def stop_recording(token: contextvars.Token[Any]) -> None:
         _record.reset(token)
 
 
-def record_reached(call: ToolCall, message: AIMessage, tool: BaseTool) -> None:
+def record_reached(
+    call: ToolCall, message: AIMessage, tool: BaseTool, guarded: bool = False
+) -> None:
     """Record a call before the tool asks for confirmation or runs."""
     record = _record.get()
     # A graph a tool runs has tool calls of its own, which aren't the run's.
     if record is None or _inside_tool.get() or call["id"] is None:
         return
     record.entries[call["id"]] = ToolCallEntry(
-        call["id"], deepcopy(call["args"]), message, tool
+        call["id"], deepcopy(call["args"]), message, tool, guarded
     )
     _changed()
 

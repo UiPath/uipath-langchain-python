@@ -208,6 +208,7 @@ def create_agent(
     processed_tool_nodes: dict[str, RunnableCallable] = dict(tool_nodes_with_guardrails)
     if chat_guardrails:
         for name, guarded_node in tool_nodes_with_guardrails.items():
+            tool_nodes[name].guarded = guarded_node is not tool_nodes[name]
             processed_tool_nodes.update(
                 wrap_tools_with_error_handling(
                     {name: guarded_node},

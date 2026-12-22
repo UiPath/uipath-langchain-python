@@ -86,6 +86,7 @@ class UiPathToolNode(RunnableCallable):
         self.tool = tool
         self.wrapper = wrapper
         self.awrapper = awrapper
+        self.guarded = False
 
     def _func(self, state: AgentGraphState) -> OutputType:
         call = self._extract_tool_call(state)
@@ -150,7 +151,7 @@ class UiPathToolNode(RunnableCallable):
     def _record_reached(self, state: AgentGraphState, call: ToolCall) -> None:
         message = find_latest_ai_message(state.messages)
         if message is not None:
-            record_reached(call, message, self.tool)
+            record_reached(call, message, self.tool, self.guarded)
 
     def _extract_tool_call(self, state: AgentGraphState) -> ToolCall | None:
         """Extract the tool call from the state messages."""

@@ -91,6 +91,8 @@ class ChatDelivery:
         self._calls: dict[str, _Call] = {}
         self._streamed: set[str] = set()
         self._results: dict[str, ToolMessage] = {}
+        # What the tools returned, before their checks.
+        self._returned: dict[str, Any] = {}
         self._finished: list[str] = []
         self._ran = False
         # A conversation's state still has the count of its last exchange until
@@ -106,6 +108,7 @@ class ChatDelivery:
         """A message the graph streams."""
         if isinstance(message, ToolMessage):
             self._results[message.tool_call_id] = message
+            self._returned[message.tool_call_id] = message.content
             return []
         if not isinstance(message, AIMessage) or message.id is None:
             return []
@@ -238,9 +241,35 @@ class ChatDelivery:
     def _send_call(self, call_id: str, call: _Call) -> Events:
         call.sent = True
         tool_call = ToolCall(name=call.name, args=call.args, id=call_id)
-        return self._open(call.message_id) + self._mapper.map_tool_call_to_events(
-            call.message_id, tool_call
+        events = self._mapper.map_tool_call_to_events(call.message_id, tool_call)
+        entry = self._record.entries.get(call_id)
+        # The trace has the output before the tool's own checks ran.
+        if entry is None or entry.guarded:
+            for event in events:
+                if event.tool_call and event.tool_call.start:
+                    event.tool_call.start.metadata = {"traceHidden": True}
+        return self._open(call.message_id) + events
+
+    def _end_call(
+        self,
+        call_id: str,
+        call: _Call,
+        content: Any,
+        is_error: bool,
+        *,
+        replaces: bool,
+        hide_trace: bool,
+    ) -> UiPathConversationMessageEvent:
+        call.done = True
+        event = self._mapper.map_tool_result_to_event(
+            call.message_id, call_id, content, is_error
         )
+        # A second end only rewrites the stored result: it isn't for the chat,
+        # which may not accept an end with no start.
+        marks = {"resultReplaced": replaces, "traceHidden": hide_trace}
+        if any(marks.values()) and event.tool_call and event.tool_call.end:
+            event.tool_call.end.metadata = {k: True for k, on in marks.items() if on}
+        return event
 
     def _send_result(self, call_id: str) -> Events:
         result = self._results.pop(call_id, None)
@@ -257,14 +286,18 @@ class ChatDelivery:
                 return self._end_if_complete(call.message_id)
             events += self._send_call(call_id, call)
         call.done = True
-        # A client-side tool's chat produced the result itself.
-        if not result.response_metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL):
+        from_chat = _is_from_chat(result)
+        # A guardrail changed it; the trace still has what the tool returned.
+        changed = self._returned.get(call_id, result.content) != result.content
+        if changed or not from_chat:
             events.append(
-                self._mapper.map_tool_result_to_event(
-                    call.message_id,
+                self._end_call(
                     call_id,
+                    call,
                     result.content,
                     result.status == "error",
+                    replaces=from_chat,
+                    hide_trace=changed,
                 )
             )
         return events + self._end_if_complete(call.message_id)
@@ -376,15 +409,13 @@ class ChatDelivery:
                 content = note if _is_about(block, call.name) else STOPPED_TOOL_CALL
             else:
                 continue
-            event = self._mapper.map_tool_result_to_event(
-                call.message_id, call_id, content, True
+            result = self._results.get(call_id)
+            stored = call.done or (result is not None and _is_from_chat(result))
+            events.append(
+                self._end_call(
+                    call_id, call, content, True, replaces=stored, hide_trace=True
+                )
             )
-            # A second end only rewrites the stored result: it isn't for the chat,
-            # which may not accept an end with no start.
-            if call.done and event.tool_call and event.tool_call.end:
-                event.tool_call.end.metadata = {"resultReplaced": True}
-            call.done = True
-            events.append(event)
 
         for message_id, message in self._messages.items():
             if not message.opened or message.ended:
@@ -456,6 +487,11 @@ class ChatDelivery:
             await self._storage.set_value(
                 self._runtime_id, _STORAGE_NAMESPACE, _STORAGE_KEY, value
             )
+
+
+def _is_from_chat(result: ToolMessage) -> bool:
+    """Whether the chat produced the result, and so ended the call itself."""
+    return bool(result.response_metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL))
 
 
 def _is_about(block: GuardrailBlock | None, tool_name: str) -> bool:

@@ -30,8 +30,15 @@ from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 from uipath.core.guardrails import (
+    ApplyTo,
+    DeterministicGuardrail,
+    FieldReference,
+    FieldSource,
+    GuardrailScope,
+    GuardrailSelector,
     GuardrailValidationResult,
     GuardrailValidationResultType,
+    UniversalRule,
 )
 from uipath.llm_client import UiPathAPIError
 from uipath.platform.guardrails import BuiltInValidatorGuardrail
@@ -46,7 +53,11 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
-from uipath_langchain.agent.guardrails.actions import BlockAction, GuardrailAction
+from uipath_langchain.agent.guardrails.actions import (
+    BlockAction,
+    FilterAction,
+    GuardrailAction,
+)
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.types import AgentGraphConfig, AgentGraphState
 from uipath_langchain.agent.tools.tool_node import UiPathToolNode
@@ -216,6 +227,22 @@ def _guardrail(
     )
 
 
+def _filter_email(tool_name: str) -> tuple[DeterministicGuardrail, FilterAction]:
+    guardrail = DeterministicGuardrail(
+        id="filter",
+        name="filter",
+        description="No emails",
+        enabled_for_evals=True,
+        selector=GuardrailSelector(
+            scopes=[GuardrailScope.TOOL], match_names=[tool_name]
+        ),
+        guardrail_type="custom",
+        rules=[UniversalRule(rule_type="always", apply_to=ApplyTo.OUTPUT)],
+    )
+    email = FieldReference(path="email", source=FieldSource.OUTPUT)
+    return guardrail, FilterAction(fields=[email])
+
+
 def _tool(
     name: str,
     run: Callable[..., Any] | None = None,
@@ -352,10 +379,23 @@ class _Run:
         for payload in self.payloads:
             tool_call = payload.model_dump(by_alias=True)["toolCall"]
             if tool_call and tool_call["endToolCall"]:
-                metadata = tool_call["endToolCall"]["metaData"]
-                assert metadata in (None, {"resultReplaced": True})
-                ends.append((tool_call["toolCallId"], metadata is not None))
+                metadata = tool_call["endToolCall"]["metaData"] or {}
+                ends.append(
+                    (tool_call["toolCallId"], metadata.get("resultReplaced", False))
+                )
         return ends
+
+    def trace_hidden(self) -> list[tuple[str, str, bool]]:
+        """Each tool start and end as serialized, and whether it keeps the call's
+        trace from the chat."""
+        parts = []
+        for payload in self.payloads:
+            tool_call = payload.model_dump(by_alias=True)["toolCall"] or {}
+            for kind in ("startToolCall", "endToolCall"):
+                if event := tool_call.get(kind):
+                    hidden = (event["metaData"] or {}).get("traceHidden", False)
+                    parts.append((kind[:-8], tool_call["toolCallId"], hidden))
+        return parts
 
     def assert_never_sent(self, value: str) -> None:
         sent = "".join(payload.model_dump_json() for payload in self.payloads)
@@ -597,6 +637,7 @@ async def test_a_blocked_tool_output_is_replaced_by_the_note(
     assert run.outcome == "kept"
     assert run.of("result") == [("result", "c1", note, True)]
     assert run.replaced() == [("c1", False)]
+    assert run.trace_hidden() == [("start", "c1", True), ("end", "c1", True)]
     assert run.note() == note
     assert [p[0] for p in run.chat[:8]] == [
         "start",
@@ -610,6 +651,113 @@ async def test_a_blocked_tool_output_is_replaced_by_the_note(
     ]
     run.assert_closed()
     run.assert_never_sent(SECRET)
+
+
+def _client_side_tool(name: str, content: str) -> StructuredTool:
+    async def answered_by_chat(to: str = "") -> ToolMessage:
+        return ToolMessage(
+            content,
+            tool_call_id="c1",
+            response_metadata={IS_CONVERSATIONAL_CLIENT_SIDE_TOOL: True},
+        )
+
+    return _tool(name, answered_by_chat, **{IS_CONVERSATIONAL_CLIENT_SIDE_TOOL: True})
+
+
+# The chat ended a client-side call itself, so its stored result only changes when
+# the new one is marked as a replacement.
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_client_side_result_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    graph = _graph(
+        _Model(replies=[_answer("", ("Pick", {"to": "c"}, "c1"))]),
+        [_client_side_tool("Pick", f"They picked {SECRET}")],
+        [_guardrail("Tool", tools=["Pick"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    _assert_blocked(run)
+    assert run.of("result") == [("result", "c1", run.note(), True)]
+    assert run.replaced() == [("c1", True)]
+
+
+@pytest.mark.asyncio
+async def test_a_filtered_client_side_result_is_replaced() -> None:
+    graph = _graph(
+        _Model(replies=[_answer("", ("Pick", {"to": "c"}, "c1")), _answer("Done")]),
+        [_client_side_tool("Pick", json.dumps({"name": "Jane", "email": SECRET}))],
+        [_filter_email("Pick")],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.error is None
+    assert "Jane" in str(run.of("result"))
+    run.assert_never_sent(SECRET)
+    assert run.replaced() == [("c1", True)]
+
+
+@pytest.mark.asyncio
+async def test_a_client_side_result_that_passed_is_not_sent_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    graph = _graph(
+        _Model(replies=[_answer("", ("Pick", {"to": "c"}, "c1")), _answer("Done")]),
+        [_client_side_tool("Pick", "They picked blue")],
+        [_guardrail("Tool", tools=["Pick"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.error is None
+    assert run.of("result") == []
+
+
+@pytest.mark.asyncio
+async def test_a_checked_call_shows_its_trace_once_its_output_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    graph = _graph(
+        _lookup_then_send(_answer("Done")),
+        [_tool("Look_Up"), _tool("Send_Email")],
+        [_guardrail("Tool", tools=["Send_Email"])],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.error is None
+    assert run.trace_hidden() == [
+        ("start", "c1", False),
+        ("end", "c1", False),
+        ("start", "c2", True),
+        ("end", "c2", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_filtered_output_keeps_its_trace_hidden() -> None:
+    async def look_up(to: str = "") -> dict[str, str]:
+        return {"name": "Jane", "email": SECRET}
+
+    graph = _graph(
+        _Model(replies=[_answer("", ("Look_Up", {"to": "c"}, "c1")), _answer("Done")]),
+        [_tool("Look_Up", look_up)],
+        [_filter_email("Look_Up")],
+    )
+
+    run = await _stream(_runtime(graph))
+
+    assert run.error is None
+    assert "Jane" in str(run.of("result"))
+    run.assert_never_sent(SECRET)
+    assert run.trace_hidden() == [("start", "c1", True), ("end", "c1", True)]
 
 
 @pytest.mark.asyncio
@@ -640,6 +788,8 @@ async def test_an_llm_input_block_replaces_every_result_of_the_last_step(
     stored = {part[1]: part[2:] for part in run.of("result")}
     assert stored == {"c1": (note, True), "c2": (note, True)}
     assert run.replaced() == [("c1", False), ("c2", False), ("c1", True), ("c2", True)]
+    # The tool has no checks of its own, so its trace shows until the block.
+    assert [hidden for _, _, hidden in run.trace_hidden()] == [False] * 4 + [True] * 2
     assert run.note() == note
     run.assert_closed()
 
@@ -1289,6 +1439,7 @@ async def test_a_sibling_still_running_is_closed_as_stopped() -> None:
     assert run.outcome == "kept"
     assert run.of("result") == [("result", "c1", "Stopped before it finished.", True)]
     assert run.replaced() == [("c1", False)]
+    assert run.trace_hidden()[-1] == ("end", "c1", True)
     assert run.note() == "Request blocked by a guardrail"
     run.assert_closed()
 
