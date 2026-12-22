@@ -2140,6 +2140,22 @@ async def test_unanswered_messages_that_pass_reach_the_model(
 
 
 @pytest.mark.asyncio
+async def test_a_blank_unanswered_message_is_not_sent_to_the_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The service rejects a blank input, which would count as a failed check.
+    service = _serve(monkeypatch, lambda name, text: not text.strip(), _service_error())
+    model = _Model(replies=[_answer("Hello")])
+    graph = _graph(model, guardrails=[_guardrail("Agent")])
+
+    run = await _stream(_runtime(graph), history=[HumanMessage(" ", id="u1")])
+
+    assert run.error is None
+    assert _user_texts(model) == [" ", "Hi"]
+    assert all(text.strip() for _, text in service.calls)
+
+
+@pytest.mark.asyncio
 async def test_a_file_of_a_message_left_out_is_not_the_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

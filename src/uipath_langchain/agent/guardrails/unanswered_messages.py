@@ -67,7 +67,7 @@ async def _passes(message: HumanMessage, check: _Check) -> bool:
     """Whether the guardrail lets the message through; not if it can't be checked."""
     guardrail, action, scope = check
     try:
-        text = user_text(message)
+        text = user_text(message).strip()
         attachments = await resolve_guardrail_attachments(
             parse_attachments_from_conversation_messages([message]), guardrail
         )
