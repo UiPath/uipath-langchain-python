@@ -65,9 +65,9 @@ async def test_client_uses_strict_v1_jsonrpc_interface_at_proxy_url(
         remote_a2a=SimpleNamespace(
             retrieve_async=lambda **_: _async_value(SimpleNamespace(a2a_url=PROXY_URL))
         ),
-        _config=SimpleNamespace(secret="token"),
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "token")
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     _serve_card(monkeypatch, {"1.0": {"supportedInterfaces": [_V1_JSONRPC]}})
 
@@ -105,9 +105,9 @@ async def test_client_uses_v03_compat_for_legacy_only_agent(
         remote_a2a=SimpleNamespace(
             retrieve_async=lambda **_: _async_value(SimpleNamespace(a2a_url=PROXY_URL))
         ),
-        _config=SimpleNamespace(secret="token"),
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "token")
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     captured: dict[str, Any] = {}
     legacy_card = {
@@ -195,9 +195,9 @@ async def test_client_prefers_v1_when_agent_advertises_both_versions(
         remote_a2a=SimpleNamespace(
             retrieve_async=lambda **_: _async_value(SimpleNamespace(a2a_url=PROXY_URL))
         ),
-        _config=SimpleNamespace(secret="token"),
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "token")
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     blended_card = {
         "url": PROXY_URL,
@@ -250,9 +250,9 @@ async def test_client_rejects_card_without_compatible_endpoint(
         remote_a2a=SimpleNamespace(
             retrieve_async=lambda **_: _async_value(SimpleNamespace(a2a_url=PROXY_URL))
         ),
-        _config=SimpleNamespace(secret="token"),
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "token")
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     unsupported_card = {
         "name": "Unsupported Agent",

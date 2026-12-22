@@ -6,9 +6,10 @@ interface for the requested ``A2A-Version``.
 """
 
 import json
+from concurrent.futures import Future
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import Any, Callable, TypedDict
+from typing import Any, Callable, Iterator, TypedDict
 
 import httpx
 import pytest
@@ -22,6 +23,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from uipath.agent.models.agent import AgentA2aResourceConfig
+from uipath.platform.common._job_access_token import install_job_access_token
 
 import uipath_langchain.agent.tools.a2a.a2a_tool as a2a_tool
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
@@ -209,11 +211,10 @@ def _wire(
 
     sdk = SimpleNamespace(
         remote_a2a=SimpleNamespace(retrieve_async=_retrieve),
-        _config=SimpleNamespace(
-            secret=token, base_url="https://alpha.uipath.com/org/tenant"
-        ),
+        _config=SimpleNamespace(base_url="https://alpha.uipath.com/org/tenant"),
     )
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", token)
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     transport = _Transport(handler)
     monkeypatch.setattr(
@@ -420,6 +421,39 @@ async def test_probe_reads_the_served_card_with_the_bearer_token(
     assert interface.tenant == "team"
     assert captured["bindings"] == ["JSONRPC"]
     await client.dispose()
+
+
+@pytest.fixture
+def job_host() -> Iterator[None]:
+    def request(scopes: str | None) -> Future[Any]:
+        answer: Future[Any] = Future()
+        answer.set_result("current-token")
+        return answer
+
+    uninstall = install_job_access_token(request)
+    yield
+    uninstall()
+
+
+@pytest.mark.parametrize(
+    "endpoint", [None, V1_HTTP_JSON], ids=["discovered", "restored"]
+)
+async def test_client_connects_with_the_current_token_of_the_job(
+    monkeypatch: pytest.MonkeyPatch, job_host: None, endpoint: dict[str, Any] | None
+) -> None:
+    card = {"supportedInterfaces": [V1_JSONRPC]}
+    _wire(
+        monkeypatch,
+        _served_card({"1.0": httpx.Response(200, json=card)}),
+        token="starting-token",
+    )
+    client = A2aClient(AgentCard(name="Agent"), resource_name="agent")
+    try:
+        await client.get(endpoint)
+        assert client._http_client is not None
+        assert client._http_client.headers["Authorization"] == "Bearer current-token"
+    finally:
+        await client.dispose()
 
 
 async def test_probe_asks_for_0_3_when_agenthub_has_no_1_0_interface(

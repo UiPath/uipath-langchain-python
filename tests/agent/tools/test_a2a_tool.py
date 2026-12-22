@@ -160,7 +160,6 @@ class _FakeRemoteA2aService:
 class _FakeSdk:
     def __init__(self, a2a_url: str | None) -> None:
         self.remote_a2a = _FakeRemoteA2aService(a2a_url)
-        self._config = SimpleNamespace(secret="token")
 
 
 def _patch_runtime(monkeypatch: pytest.MonkeyPatch, sdk: Any) -> dict[str, Any]:
@@ -169,6 +168,7 @@ def _patch_runtime(monkeypatch: pytest.MonkeyPatch, sdk: Any) -> dict[str, Any]:
     from a2a.client import ClientFactory
 
     monkeypatch.setattr(uipath_platform, "UiPath", lambda: sdk)
+    monkeypatch.setenv("UIPATH_ACCESS_TOKEN", "token")
     monkeypatch.setattr(a2a_tool, "get_execution_folder_path", lambda: "Shared")
     # AgentHub's served card for the agent: JSON-RPC 1.0 at the proxy.
     served_card = {
