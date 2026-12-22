@@ -1,10 +1,9 @@
 """Earlier messages of a chat that never got an answer.
 
-A user can stop a run, or a run can fail, before the user's message was checked,
-and the message stays in the conversation. An agent-scope check would then let it
-reach the model unread, as it reads the newest message only, and an LLM input check
-would block every later message for it. So each run checks these messages first and
-leaves out the ones a Block guardrail stops.
+They were never checked if their run stopped or failed first. An agent-scope check
+would let them through, as it reads only the newest message, and an LLM input check
+would block every later message for them. So each run leaves out the ones a Block
+guardrail stops.
 """
 
 import asyncio

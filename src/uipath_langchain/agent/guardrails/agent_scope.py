@@ -1,10 +1,5 @@
-"""What an agent-scope guardrail reads in a chat.
-
-An autonomous agent's checks read its input message and its result. A
-conversational agent's read the exchange instead (see
-``messages.chat_exchange``): the graph builder hands ``CHAT_AGENT_SCOPE`` to
-the checks it builds, so they never ask which kind of agent they guard.
-"""
+"""What an agent-scope guardrail reads in a chat: the exchange, instead of the
+agent's input message and result."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,11 +23,7 @@ StateReader = Callable[[AgentGuardrailsGraphState], Any]
 
 @dataclass(frozen=True)
 class AgentScopeIO:
-    """How agent-scope checks read the run's input and output.
-
-    The readers return the text a check evaluates and the payload whose file
-    mentions it inspects.
-    """
+    """The text a check evaluates, and the payload whose files it inspects."""
 
     input_text: Callable[[AgentGuardrailsGraphState], str]
     input_files: StateReader
@@ -80,5 +71,3 @@ CHAT_AGENT_SCOPE = AgentScopeIO(
     output_text=_output_text,
     output_files=_output_files,
 )
-"""A conversational agent's exchange: the user's message in, the reply out, with
-the output fields the agent declares."""

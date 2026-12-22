@@ -1,7 +1,6 @@
 """When each guardrail checks: before or after the component it guards.
 
-Both agent harnesses build their checks from this, and a host reads it to know
-whether a run's output is checked before anyone may see it.
+A host also reads it, to know what to hold back from a chat.
 """
 
 from collections.abc import Iterable

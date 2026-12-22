@@ -1,9 +1,7 @@
 """The tool calls a run reached and started, for a host that needs to know.
 
-A host opens a record around a graph run; the tool nodes write it. The run's
-tasks and threads copy the context, so they all write the same record. Each
-change also writes ``TOOL_CALLS_CHANGED`` to the graph's custom stream, so the
-host learns of it while the tool is still running.
+The tool nodes write the record the host opened around the run. Each change also
+goes to the graph's custom stream, so the host learns of it while the tool runs.
 """
 
 import contextvars

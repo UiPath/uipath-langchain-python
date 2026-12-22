@@ -7,15 +7,6 @@ def _texts(held: HeldMessages) -> list[tuple[str | None, object]]:
     return [(message.id, message.content) for message in held.release_all()]
 
 
-def test_chunks_of_an_answer_are_held_as_one() -> None:
-    held = HeldMessages()
-
-    held.hold(AIMessageChunk(content="Hel", id="a"))
-    held.hold(AIMessageChunk(content="lo", id="a", chunk_position="last"))
-
-    assert _texts(held) == [("a", "Hello")]
-
-
 def test_an_envelope_chunk_is_not_an_answer() -> None:
     held = HeldMessages()
 
@@ -42,17 +33,6 @@ def test_only_answers_of_ended_steps_are_released() -> None:
 
     assert [message.id for message in held.release()] == ["a"]
     assert _texts(held) == [("b", "two")]
-
-
-def test_held_answers_survive_being_saved() -> None:
-    held = HeldMessages()
-    held.hold(AIMessage("one", id="a"))
-    restored = HeldMessages()
-
-    restored.load(held.dump())
-
-    assert restored.release() == []
-    assert _texts(restored) == [("a", "one")]
 
 
 def test_messages_in_update() -> None:

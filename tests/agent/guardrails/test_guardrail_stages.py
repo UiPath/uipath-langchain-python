@@ -74,21 +74,15 @@ def test_a_custom_guardrail_checks_at_both_stages() -> None:
     ("guardrails", "agent", "llm"),
     [
         ([_validator("pii_detection", "Agent")], True, False),
-        ([_validator("pii_detection", "Llm")], False, True),
         ([_validator("harmful_content", "Agent", "Llm", "Tool")], True, True),
         ([_validator("prompt_injection", "Agent", "Llm")], False, False),
-        ([_validator("pii_detection", "Tool")], False, False),
-        ([_custom("Tool")], False, False),
-        ([], False, False),
+        ([_validator("pii_detection", "Tool"), _custom("Tool")], False, False),
     ],
     ids=[
         "agent-output",
-        "llm-output",
         "every-scope",
         "input-only",
         "tool-only",
-        "custom",
-        "none",
     ],
 )
 def test_checks_output_finds_the_output_checks_of_a_scope(

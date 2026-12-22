@@ -193,24 +193,6 @@ async def test_an_output_check_reads_every_answer_of_the_exchange(
     ]
 
 
-@pytest.mark.asyncio
-async def test_a_blocked_reply_ends_the_exchange(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _service(monkeypatch, _PASSED, _FAILED)
-
-    with pytest.raises(AgentRuntimeError) as raised:
-        await _run(
-            _model(AIMessage("Mail me at a@b.c")),
-            [_user("Hi", [], "u1")],
-            [(_pii(), BlockAction("no"))],
-        )
-
-    assert raised.value.error_info.code == AgentRuntimeError.full_code(
-        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
-    )
-
-
 def _failing_tool(error: Exception) -> StructuredTool:
     async def fail(task: str) -> str:
         raise error

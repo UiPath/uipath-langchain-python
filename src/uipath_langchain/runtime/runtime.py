@@ -145,9 +145,7 @@ class UiPathLangGraphRuntime:
             callbacks: Callbacks for the graph run, inherited by every run in it
             storage: Storage for chat message mapping
             metadata: Metadata for the graph run, inherited by every run in it
-            chat_guardrails: How a chat guarded by guardrails gets ``stream``'s
-                messages; see ``ChatGuardrails``. What is still to send is kept
-                in ``storage`` while the run is suspended.
+            chat_guardrails: How a guarded chat gets ``stream``'s messages
         """
         self.graph: CompiledStateGraph[Any, Any, Any, Any] = graph
         self.runtime_id: str = runtime_id or "default"

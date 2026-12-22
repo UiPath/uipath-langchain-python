@@ -1,8 +1,6 @@
 """What a chat may be told about why a guardrail blocked.
 
-A validator's reason quotes what it found, so none of it is ever repeated: a
-chat gets fixed words and, for PII, the names of the configured entities that
-the reason lists.
+A validator's reason quotes what it found, so it is never repeated.
 """
 
 import re

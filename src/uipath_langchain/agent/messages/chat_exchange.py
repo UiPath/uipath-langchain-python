@@ -1,9 +1,4 @@
-"""What an agent-scope guardrail checks in a chat: one exchange.
-
-A conversational agent's run answers the user's latest message. Its input is
-that message, as the user typed it, and its output is the reply the user sees:
-the text of every answer the model gave in the run.
-"""
+"""One exchange of a chat: the user's latest message and every answer to it."""
 
 from collections.abc import Sequence
 from typing import Any
@@ -40,9 +35,8 @@ def user_message(
 
 
 def _typed_parts(message: HumanMessage) -> list[_Part]:
-    """The text the user typed: the runtime's block of attachment references is
-    for the model, and the files themselves are checked as files. The block is
-    told by its exact text, as a user can type its tags."""
+    """The text without the attachment references the runtime added. Those are told
+    by their exact text, as a user can type the same tags."""
     files = user_files(message)
     references = render_attachments_block(files) if files else None
     return [
@@ -51,12 +45,10 @@ def _typed_parts(message: HumanMessage) -> list[_Part]:
 
 
 def user_text(message: HumanMessage) -> str:
-    """The text of the user's message."""
     return _joined(_typed_parts(message))
 
 
 def user_files(message: HumanMessage) -> list[dict[str, Any]]:
-    """The files the user attached to the message."""
     attachments = message.additional_kwargs.get("attachments")
     return list(attachments) if isinstance(attachments, list) else []
 
@@ -67,5 +59,4 @@ def reply(messages: Sequence[BaseMessage], start: int) -> list[AIMessage]:
 
 
 def reply_text(messages: Sequence[BaseMessage], start: int) -> str:
-    """The text of the exchange's reply: every answer's text, in order."""
     return _joined(_read(reply(messages, start)))

@@ -66,7 +66,6 @@ class HeldMessages:
         return released
 
     def release_all(self) -> list[BaseMessage]:
-        """Every held answer, no longer held."""
         self.step_ended()
         return self.release()
 

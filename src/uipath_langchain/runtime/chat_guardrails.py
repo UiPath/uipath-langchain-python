@@ -17,12 +17,8 @@ class ChatHoldBack(StrEnum):
 
 @dataclass(frozen=True)
 class ChatGuardrails:
-    """Delivery of a guarded chat run.
-
-    Tool calls are shown once their input checks passed and their results once
-    their step ended. A run a guardrail ends reports on its error whether the
-    exchange is to be reverted or is kept.
-    """
+    """Delivery of a guarded chat run. When a guardrail ends it, the error says
+    whether the exchange is to be reverted or is kept."""
 
     hold_back: ChatHoldBack = ChatHoldBack.NONE
     hold_results: bool = False

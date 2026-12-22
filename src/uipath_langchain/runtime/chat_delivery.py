@@ -1,12 +1,8 @@
 """What a guarded run sends its chat, and when.
 
-An answer's text is held until the output checks covering it pass. A tool call
-is sent once its input checks passed, when the tool starts or asks to be
-confirmed. Its result is sent once its step ended or, when the model's input is
-checked, once the model may read it. A run a guardrail ends is reverted when no
-tool ran and the user's own content was blocked. Otherwise it is kept: what the
-chat got is closed with a note saying what was blocked, which also tells the model
-not to try the same again.
+Text, tool calls and results are sent once the checks covering them passed. A run a
+guardrail ends is reverted when no tool ran and the user's own content was blocked.
+Otherwise it is kept, and closed with a note saying what was blocked.
 """
 
 import logging
@@ -170,9 +166,8 @@ class ChatDelivery:
     def step(self, task: Mapping[str, Any]) -> Events:
         """A step of the graph itself starting or ending.
 
-        A step that ends without an error or an interrupt passed the checks
-        inside it. The next step that isn't a guardrail's releases what such
-        steps produced: by then the checks after them have run too.
+        What a step produced is released by the next one that isn't a guardrail's:
+        by then the checks inside it and after it have passed.
         """
         from uipath_langchain.guardrails.middlewares._grouping import (
             is_guardrail_node,
@@ -372,7 +367,6 @@ class ChatDelivery:
         return self.tool_calls() + self._release_ended_steps()
 
     def succeeded(self) -> Events:
-        """Everything left, now that every check passed."""
         events = self.tool_calls()
         for call_id in list(self._results):
             events += self._send_result(call_id)
@@ -512,8 +506,7 @@ class ChatDelivery:
     async def save(self) -> None:
         """Keep what is left to send for the run's resumption.
 
-        Only finished results are kept, the ones the model has yet to read: the
-        others reach the graph again when their step ends.
+        Results of unfinished steps aren't: they arrive again when the step ends.
         """
         await self._store(
             {
@@ -529,7 +522,6 @@ class ChatDelivery:
         )
 
     async def clear(self) -> None:
-        """The run is over: nothing is left to send."""
         await self._store(None)
 
     async def _store(self, value: dict[str, Any] | None) -> None:
