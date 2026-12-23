@@ -1,0 +1,2216 @@
+{
+ "graph": {
+  "objects": [
+   {
+    "name": "Address",
+    "label": "Address",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Places",
+    "objectType": "place",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A postal street address.",
+    "synonyms": [],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 7,
+    "constraintCount": 0
+   },
+   {
+    "name": "Catastrophe",
+    "label": "Catastrophe",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "event",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A single event, such as a fire, hurricane, tornado or flood, that causes many insured losses at once and that the industry tracks as one catastrophe.",
+    "synonyms": [
+     "disaster",
+     "cat event"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 5,
+    "constraintCount": 0
+   },
+   {
+    "name": "Claim",
+    "label": "Claim",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "case",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A request by or for the policy holder for payment under a policy's coverage, for a loss. A claim is known by its claim number. It is opened when the loss is reported and closed when it is settled; the time to settle a claim runs from its open date to its close date. A claim's total loss, also called its incurred loss, is everything the claim has cost or is expected to cost: its loss payments, loss reserves, expense payments and expense reserves together.",
+    "synonyms": [
+     "loss claim",
+     "insurance claim"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 13,
+    "constraintCount": 0
+   },
+   {
+    "name": "ClaimAmount",
+    "label": "Claim amount",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A sum of money recorded on a claim. Every claim amount is exactly one of four kinds: a loss payment, a loss reserve, an expense payment or an expense reserve. Together, the four kinds make up the claim's total loss.",
+    "synonyms": [
+     "claim money"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 5,
+    "constraintCount": 0
+   },
+   {
+    "name": "ClaimCoverage",
+    "label": "Claim coverage",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "label",
+    "source": "datafabric",
+    "key": "claimId",
+    "keys": [
+     "claimId",
+     "coverageId",
+     "effectiveDate"
+    ],
+    "description": "The coverage period a claim is made under. It is what makes a claim a claim on a particular policy.",
+    "synonyms": [],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 3,
+    "constraintCount": 0
+   },
+   {
+    "name": "Coverage",
+    "label": "Coverage period",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Policies",
+    "objectType": "document",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "One period of a policy's protection, usually a year: the insured object it protects, the dates it runs between, and the premium charged for it. A policy renewed every year has one coverage period per year. A claim belongs to the coverage period in which its loss occurred, and through it to the policy.",
+    "synonyms": [
+     "policy term",
+     "policy period",
+     "coverage"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 8,
+    "constraintCount": 0
+   },
+   {
+    "name": "ExpensePayment",
+    "label": "Expense payment",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "ClaimAmount",
+    "description": "Loss adjustment expense paid: money paid to investigate, defend and settle a claim, such as adjusters' and legal fees, as distinct from the loss itself.",
+    "synonyms": [
+     "LAE paid",
+     "loss adjustment expense paid",
+     "expense paid"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 1,
+    "constraintCount": 0
+   },
+   {
+    "name": "ExpenseReserve",
+    "label": "Expense reserve",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "ClaimAmount",
+    "description": "Loss adjustment expense reserve: money the insurer sets aside for the expenses of handling a claim that it still expects to pay.",
+    "synonyms": [
+     "LAE reserve",
+     "loss adjustment expense reserve"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 1,
+    "constraintCount": 0
+   },
+   {
+    "name": "InsuredObject",
+    "label": "Insured object",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Policies",
+    "objectType": "item",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "The property or risk a policy protects, such as a building, at a location.",
+    "synonyms": [
+     "insured property",
+     "insurable object",
+     "risk"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 3,
+    "constraintCount": 0
+   },
+   {
+    "name": "Location",
+    "label": "Location",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Places",
+    "objectType": "place",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A place where insured property is or where a loss happened.",
+    "synonyms": [],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 4,
+    "constraintCount": 0
+   },
+   {
+    "name": "LossPayment",
+    "label": "Loss payment",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "ClaimAmount",
+    "description": "Indemnity paid: money paid to or on behalf of the policy holder to make good the covered loss itself.",
+    "synonyms": [
+     "indemnity paid",
+     "paid loss",
+     "loss paid"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 1,
+    "constraintCount": 0
+   },
+   {
+    "name": "LossReserve",
+    "label": "Loss reserve",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "ClaimAmount",
+    "description": "Case reserve: money the insurer sets aside for the part of a claim's covered loss it still expects to pay.",
+    "synonyms": [
+     "outstanding loss",
+     "case reserve"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 1,
+    "constraintCount": 0
+   },
+   {
+    "name": "Occurrence",
+    "label": "Occurrence",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Claims",
+    "objectType": "event",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "The event that caused a loss, on a day and at a place.",
+    "synonyms": [
+     "incident",
+     "loss event"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 6,
+    "constraintCount": 0
+   },
+   {
+    "name": "Organization",
+    "label": "Organisation",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Parties",
+    "objectType": "organisation",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "Party",
+    "description": "A party that is a company or other organisation, including the insurer itself.",
+    "synonyms": [
+     "insurer",
+     "company"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 3,
+    "constraintCount": 0
+   },
+   {
+    "name": "Party",
+    "label": "Party",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Parties",
+    "objectType": "person",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "Any person or organisation the insurer does business with. The same party may hold one policy and sell another; what a party is to a particular policy is its policy role. A policy holder id and an agent id are both party identifiers.",
+    "synonyms": [
+     "customer",
+     "business partner"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 3,
+    "constraintCount": 0
+   },
+   {
+    "name": "Person",
+    "label": "Person",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Parties",
+    "objectType": "person",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "Party",
+    "description": "A party who is an individual, with the names that identify them.",
+    "synonyms": [],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 7,
+    "constraintCount": 0
+   },
+   {
+    "name": "Policy",
+    "label": "Policy",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Policies",
+    "objectType": "document",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A contract of insurance: in return for premium, the insurer promises to pay for covered losses that occur while the policy is in force. A policy is known by its policy number. It has a policy holder, who owns it and pays its premium, and an agent, who sold it. It runs for one or more coverage periods, each with its own premium. A policy's total loss is the total loss of all the claims made under it. A policy's loss ratio is the share of premium consumed by losses: the total loss of its claims set against the premium of the coverage period those claims fall in; a loss ratio of 0.60 means 60 cents of loss for every dollar of premium. A policy's average loss is its total loss spread evenly over its claims.",
+    "synonyms": [
+     "insurance contract",
+     "insurance policy"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 5,
+    "constraintCount": 0
+   },
+   {
+    "name": "PolicyAmount",
+    "label": "Policy amount",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Policies",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "description": "A sum of money stated on a policy for one coverage period. It is either the premium charged for that period or the limit of coverage, the most the insurer will pay for a loss in that period.",
+    "synonyms": [
+     "policy amount"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 8,
+    "constraintCount": 0
+   },
+   {
+    "name": "PolicyRole",
+    "label": "Policy role",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Policies",
+    "objectType": "label",
+    "source": "datafabric",
+    "key": "partyId",
+    "keys": [
+     "policyId",
+     "partyId",
+     "roleCode"
+    ],
+    "description": "The part a party plays on one policy. Every policy has a policy holder, the party who owns the policy and pays its premium, and an agent, the party who sold it. A policy's policy holder is the party in its policy holder role (PH) and its agent is the party in its agent role (AG): neither is recorded on the policy itself, and each is identified by its party identifier.",
+    "synonyms": [
+     "agent",
+     "policy holder",
+     "producer",
+     "insured"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 5,
+    "constraintCount": 0
+   },
+   {
+    "name": "Premium",
+    "label": "Premium",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Policies",
+    "objectType": "currency",
+    "source": "datafabric",
+    "key": "id",
+    "keys": [
+     "id"
+    ],
+    "containedBy": "PolicyAmount",
+    "description": "The price of insurance: the amount the policy holder pays for one coverage period of a policy. Reported for a policy, the premium paid is the premiums of all its coverage periods. Reported beside a claim, the premium paid is the premium of the one coverage period the claim falls in, never the policy's premiums over all its periods. The average policy size is the premium a policy brings in, averaged over all policies.",
+    "synonyms": [
+     "premium paid",
+     "premium amount",
+     "written premium"
+    ],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 1,
+    "constraintCount": 0
+   },
+   {
+    "name": "RoleType",
+    "label": "Role type",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "domain": "Parties",
+    "objectType": "category",
+    "source": "datafabric",
+    "key": "code",
+    "keys": [
+     "code"
+    ],
+    "description": "A part a party can play on a policy. Policy holder (PH): the owner of the policy, who pays its premium and is entitled to its benefits. Agent (AG): the producer who sold the policy on the insurer's behalf. Underwriter (UW): the person who assessed the risk and accepted it for the insurer.",
+    "synonyms": [],
+    "sourceSystems": [
+     "uipath-uipath-dataservice"
+    ],
+    "propertyCount": 3,
+    "constraintCount": 0
+   }
+  ],
+  "relationships": [
+   {
+    "name": "arisingFrom",
+    "reverseName": "arisingFrom",
+    "label": "arising from",
+    "description": "The event the loss came from.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Claim",
+    "to": "Occurrence",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "occurrenceId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "causedBy",
+    "reverseName": "causedBy",
+    "label": "caused by",
+    "description": "The catastrophe that caused the loss.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Claim",
+    "to": "Catastrophe",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "catastropheId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "forInsuredObject",
+    "reverseName": "forInsuredObject",
+    "label": "for insured object",
+    "description": "The insured property or risk that suffered the loss.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Claim",
+    "to": "InsuredObject",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "insuredObjectId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "amountOf",
+    "reverseName": "amountOf",
+    "label": "amount of",
+    "description": "The claim the money is recorded on.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "ClaimAmount",
+    "to": "Claim",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "claimId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "coversClaim",
+    "reverseName": "coversClaim",
+    "label": "covers claim",
+    "description": "The claim.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "ClaimCoverage",
+    "to": "Claim",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "claimId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "underCoverage",
+    "reverseName": "underCoverage",
+    "label": "under coverage",
+    "description": "The coverage period the claim is made under.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "ClaimCoverage",
+    "to": "Coverage",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "coverageId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "coversPolicy",
+    "reverseName": "coversPolicy",
+    "label": "covers policy",
+    "description": "The policy the coverage period belongs to.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Coverage",
+    "to": "Policy",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "policyId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "insures",
+    "reverseName": "insures",
+    "label": "insures",
+    "description": "The property or risk the coverage period protects.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Coverage",
+    "to": "InsuredObject",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "insuredObjectId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isClaimAmount",
+    "reverseName": "expensePaymentIsClaimAmount",
+    "label": "is claim amount",
+    "description": "The claim amount that is this expense payment.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "ExpensePayment",
+    "to": "ClaimAmount",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isClaimAmount",
+    "reverseName": "expenseReserveIsClaimAmount",
+    "label": "is claim amount",
+    "description": "The claim amount that is this expense reserve.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "ExpenseReserve",
+    "to": "ClaimAmount",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "locatedAt",
+    "reverseName": "locatedAt",
+    "label": "located at",
+    "description": "Where the insured object is.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "InsuredObject",
+    "to": "Location",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "locationId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "hasAddress",
+    "reverseName": "hasAddress",
+    "label": "has address",
+    "description": "The location's street address.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Location",
+    "to": "Address",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "addressId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isClaimAmount",
+    "reverseName": "lossPaymentIsClaimAmount",
+    "label": "is claim amount",
+    "description": "The claim amount that is this loss payment.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "LossPayment",
+    "to": "ClaimAmount",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isClaimAmount",
+    "reverseName": "lossReserveIsClaimAmount",
+    "label": "is claim amount",
+    "description": "The claim amount that is this loss reserve.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "LossReserve",
+    "to": "ClaimAmount",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "occurredAt",
+    "reverseName": "occurredAt",
+    "label": "occurred at",
+    "description": "Where the event happened.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Occurrence",
+    "to": "Location",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "locationId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isParty",
+    "reverseName": "organizationIsParty",
+    "label": "is party",
+    "description": "The party the organisation is.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Organization",
+    "to": "Party",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isParty",
+    "reverseName": "personIsParty",
+    "label": "is party",
+    "description": "The party the person is.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Person",
+    "to": "Party",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "forCoverage",
+    "reverseName": "forCoverage",
+    "label": "for coverage",
+    "description": "The coverage period the amount applies to.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "PolicyAmount",
+    "to": "Coverage",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "coverageId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "statedOn",
+    "reverseName": "statedOn",
+    "label": "stated on",
+    "description": "The policy the amount is stated on.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "PolicyAmount",
+    "to": "Policy",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "policyId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "ofType",
+    "reverseName": "ofType",
+    "label": "of type",
+    "description": "Which role it is.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "PolicyRole",
+    "to": "RoleType",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "roleCode",
+     "toProperty": "code",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "onPolicy",
+    "reverseName": "onPolicy",
+    "label": "on policy",
+    "description": "The policy the role is played on.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "PolicyRole",
+    "to": "Policy",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "policyId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "playedBy",
+    "reverseName": "playedBy",
+    "label": "played by",
+    "description": "The party who plays the role: the policy holder or the agent.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "PolicyRole",
+    "to": "Party",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "partyId",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   },
+   {
+    "name": "isPolicyAmount",
+    "reverseName": "isPolicyAmount",
+    "label": "is policy amount",
+    "description": "The policy amount that is this premium.",
+    "namespace": "https://ontology.uipath.com/acme-insurance#",
+    "from": "Premium",
+    "to": "PolicyAmount",
+    "cardinality": "ZERO_OR_ONE",
+    "characteristics": [],
+    "subPropertyOf": [],
+    "inferred": false,
+    "join": {
+     "fromProperty": "id",
+     "toProperty": "id",
+     "foreignKeyBacked": true
+    }
+   }
+  ]
+ },
+ "objects": {
+  "Address": {
+   "name": "Address",
+   "label": "Address",
+   "description": "A postal street address.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Places",
+   "synonyms": [],
+   "properties": [
+    {
+     "name": "city",
+     "label": "City",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The city, such as Austin.",
+     "synonyms": [
+      "city"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "countryCode",
+     "label": "Country",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The country, such as USA.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Address id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the address.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "line1",
+     "label": "Street",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The street line, such as 5315 Martin Ave.",
+     "synonyms": [],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "line2",
+     "label": "Street line 2",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The second street line, such as a suite.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "postalCode",
+     "label": "Postal code",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The postal code.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "stateCode",
+     "label": "State",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The US state, such as TX.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Catastrophe": {
+   "name": "Catastrophe",
+   "label": "Catastrophe",
+   "description": "A single event, such as a fire, hurricane, tornado or flood, that causes many insured losses at once and that the industry tracks as one catastrophe.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "disaster",
+    "cat event"
+   ],
+   "properties": [
+    {
+     "name": "companyCode",
+     "label": "Company code",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The insurer's own code for the event.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Catastrophe id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the catastrophe.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "industryCode",
+     "label": "Industry code",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The code the industry's catastrophe service assigned to the event.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "name",
+     "label": "Catastrophe",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The catastrophe's name, such as Fire, Hurricane, Tornado or Flood.",
+     "synonyms": [
+      "catastrophe",
+      "catastrophe name"
+     ],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "typeCode",
+     "label": "Catastrophe type",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The kind of peril, such as wind, water or fire.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Claim": {
+   "name": "Claim",
+   "label": "Claim",
+   "description": "A request by or for the policy holder for payment under a policy's coverage, for a loss. A claim is known by its claim number. It is opened when the loss is reported and closed when it is settled; the time to settle a claim runs from its open date to its close date. A claim's total loss, also called its incurred loss, is everything the claim has cost or is expected to cost: its loss payments, loss reserves, expense payments and expense reserves together.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "loss claim",
+    "insurance claim"
+   ],
+   "properties": [
+    {
+     "name": "catastropheId",
+     "label": "Catastrophe",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The catastrophe that caused the loss, when one did.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "claimNumber",
+     "label": "Claim number",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The number by which the insurer and the policy holder refer to the claim.",
+     "synonyms": [
+      "claim",
+      "claim no"
+     ],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "closeDate",
+     "label": "Close date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the claim was closed, that is settled; empty while the claim is open.",
+     "synonyms": [
+      "settled",
+      "settlement date",
+      "closed"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "description",
+     "label": "Description",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "What happened.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Claim id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The insurer's internal identifier of the claim; people refer to a claim by its claim number.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "insuredObjectId",
+     "label": "Insured object",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The insured property or risk that suffered the loss.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "madeDate",
+     "label": "Claim made date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the claim was first made against the policy.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "occurrenceId",
+     "label": "Occurrence",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The event the loss came from.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "openDate",
+     "label": "Open date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the claim was opened.",
+     "synonyms": [
+      "opened"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "reopenDate",
+     "label": "Reopen date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date a closed claim was reopened.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "reportedDate",
+     "label": "Reported date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the loss was reported to the insurer.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "statusCode",
+     "label": "Status",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The claim's standing, such as open, closed or reopened.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "subclaimNumber",
+     "label": "Subclaim number",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The number of a part of the claim, when a claim is split into parts.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "ClaimAmount": {
+   "name": "ClaimAmount",
+   "label": "Claim amount",
+   "description": "A sum of money recorded on a claim. Every claim amount is exactly one of four kinds: a loss payment, a loss reserve, an expense payment or an expense reserve. Together, the four kinds make up the claim's total loss.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "claim money"
+   ],
+   "properties": [
+    {
+     "name": "amount",
+     "label": "Amount",
+     "range": "xsd:decimal",
+     "kind": "number",
+     "required": false,
+     "description": "The sum in US dollars.",
+     "synonyms": [
+      "amount"
+     ],
+     "aggregations": [
+      "sum",
+      "avg",
+      "min",
+      "max"
+     ]
+    },
+    {
+     "name": "amountType",
+     "label": "Amount type",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "A further classification of the amount.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "claimId",
+     "label": "Claim",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The claim the amount is recorded on.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "eventDate",
+     "label": "Event date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the amount was paid or set aside.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Claim amount id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the amount.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "ClaimCoverage": {
+   "name": "ClaimCoverage",
+   "label": "Claim coverage",
+   "description": "The coverage period a claim is made under. It is what makes a claim a claim on a particular policy.",
+   "key": "claimId",
+   "keys": [
+    "claimId",
+    "coverageId",
+    "effectiveDate"
+   ],
+   "domain": "Claims",
+   "synonyms": [],
+   "properties": [
+    {
+     "name": "claimId",
+     "label": "Claim",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The claim.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "coverageId",
+     "label": "Coverage period",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The coverage period the claim is made under.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "effectiveDate",
+     "label": "Coverage effective date",
+     "range": "xsd:string",
+     "kind": "key",
+     "required": false,
+     "description": "The date that coverage period begins.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Coverage": {
+   "name": "Coverage",
+   "label": "Coverage period",
+   "description": "One period of a policy's protection, usually a year: the insured object it protects, the dates it runs between, and the premium charged for it. A policy renewed every year has one coverage period per year. A claim belongs to the coverage period in which its loss occurred, and through it to the policy.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Policies",
+   "synonyms": [
+    "policy term",
+    "policy period",
+    "coverage"
+   ],
+   "properties": [
+    {
+     "name": "coveragePartCode",
+     "label": "Coverage part",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The part of the policy, such as property or liability, the coverage belongs to.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "description",
+     "label": "Coverage description",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "What the coverage protects against.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "effectiveDate",
+     "label": "Coverage effective date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the coverage period begins.",
+     "synonyms": [
+      "coverage start",
+      "coverage effective date"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "expirationDate",
+     "label": "Coverage expiration date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the coverage period ends.",
+     "synonyms": [
+      "coverage expiration date",
+      "coverage end"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Coverage id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the coverage period.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "inclusionExclusionCode",
+     "label": "Included or excluded",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "Whether the coverage is included in or excluded from the policy.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "insuredObjectId",
+     "label": "Insured object",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The property or risk the coverage period protects.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "policyId",
+     "label": "Policy",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The policy the coverage period belongs to.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "ExpensePayment": {
+   "name": "ExpensePayment",
+   "label": "Expense payment",
+   "description": "Loss adjustment expense paid: money paid to investigate, defend and settle a claim, such as adjusters' and legal fees, as distinct from the loss itself.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "LAE paid",
+    "loss adjustment expense paid",
+    "expense paid"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Expense payment id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The claim amount that is this expense payment.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "ExpenseReserve": {
+   "name": "ExpenseReserve",
+   "label": "Expense reserve",
+   "description": "Loss adjustment expense reserve: money the insurer sets aside for the expenses of handling a claim that it still expects to pay.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "LAE reserve",
+    "loss adjustment expense reserve"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Expense reserve id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The claim amount that is this expense reserve.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "InsuredObject": {
+   "name": "InsuredObject",
+   "label": "Insured object",
+   "description": "The property or risk a policy protects, such as a building, at a location.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Policies",
+   "synonyms": [
+    "insured property",
+    "insurable object",
+    "risk"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Insured object id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the insured object.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "locationId",
+     "label": "Location",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "Where the insured object is.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "typeCode",
+     "label": "Object type",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "What kind of property or risk it is.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Location": {
+   "name": "Location",
+   "label": "Location",
+   "description": "A place where insured property is or where a loss happened.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Places",
+   "synonyms": [],
+   "properties": [
+    {
+     "name": "addressId",
+     "label": "Address",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The location's street address.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Location id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the location.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "name",
+     "label": "Location name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The name of the place.",
+     "synonyms": [],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "stateCode",
+     "label": "State",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The US state the location is in, such as TX.",
+     "synonyms": [
+      "state"
+     ],
+     "aggregations": []
+    }
+   ]
+  },
+  "LossPayment": {
+   "name": "LossPayment",
+   "label": "Loss payment",
+   "description": "Indemnity paid: money paid to or on behalf of the policy holder to make good the covered loss itself.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "indemnity paid",
+    "paid loss",
+    "loss paid"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Loss payment id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The claim amount that is this loss payment.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "LossReserve": {
+   "name": "LossReserve",
+   "label": "Loss reserve",
+   "description": "Case reserve: money the insurer sets aside for the part of a claim's covered loss it still expects to pay.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "outstanding loss",
+    "case reserve"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Loss reserve id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The claim amount that is this loss reserve.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Occurrence": {
+   "name": "Occurrence",
+   "label": "Occurrence",
+   "description": "The event that caused a loss, on a day and at a place.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Claims",
+   "synonyms": [
+    "incident",
+    "loss event"
+   ],
+   "properties": [
+    {
+     "name": "beginDate",
+     "label": "Began",
+     "range": "xsd:string",
+     "kind": "date",
+     "required": false,
+     "description": "The day the event began.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "catastrophicEventIndicator",
+     "label": "Catastrophic event",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "Whether the event was part of a catastrophe.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "endDate",
+     "label": "Ended",
+     "range": "xsd:string",
+     "kind": "date",
+     "required": false,
+     "description": "The day the event ended.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Occurrence id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the occurrence.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "locationId",
+     "label": "Location",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "Where the event happened.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "name",
+     "label": "Occurrence",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The name of the event.",
+     "synonyms": [],
+     "aggregations": [],
+     "role": "title"
+    }
+   ]
+  },
+  "Organization": {
+   "name": "Organization",
+   "label": "Organisation",
+   "description": "A party that is a company or other organisation, including the insurer itself.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Parties",
+   "synonyms": [
+    "insurer",
+    "company"
+   ],
+   "properties": [
+    {
+     "name": "alternateName",
+     "label": "Alternate name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "Another name the organisation trades under, such as an acronym.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Organisation id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The organisation's party identifier.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "name",
+     "label": "Organisation name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The organisation's registered name.",
+     "synonyms": [],
+     "aggregations": [],
+     "role": "title"
+    }
+   ]
+  },
+  "Party": {
+   "name": "Party",
+   "label": "Party",
+   "description": "Any person or organisation the insurer does business with. The same party may hold one policy and sell another; what a party is to a particular policy is its policy role. A policy holder id and an agent id are both party identifiers.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Parties",
+   "synonyms": [
+    "customer",
+    "business partner"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Party id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the party. A policy holder id and an agent id are both party identifiers.",
+     "synonyms": [
+      "party id",
+      "policy holder id",
+      "agent id"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "name",
+     "label": "Party name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The name the party is known by.",
+     "synonyms": [],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "typeCode",
+     "label": "Party type",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "Whether the party is a person or an organisation.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Person": {
+   "name": "Person",
+   "label": "Person",
+   "description": "A party who is an individual, with the names that identify them.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Parties",
+   "synonyms": [],
+   "properties": [
+    {
+     "name": "birthDate",
+     "label": "Birth date",
+     "range": "xsd:string",
+     "kind": "date",
+     "required": false,
+     "description": "The person's date of birth.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "firstName",
+     "label": "First name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The person's given name.",
+     "synonyms": [
+      "given name"
+     ],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "fullLegalName",
+     "label": "Full legal name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The person's complete name as it appears on legal documents.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "genderCode",
+     "label": "Gender",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The person's gender.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Person id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The person's party identifier.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "lastName",
+     "label": "Last name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The person's family name.",
+     "synonyms": [
+      "surname",
+      "family name"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "middleName",
+     "label": "Middle name",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The person's middle name.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "Policy": {
+   "name": "Policy",
+   "label": "Policy",
+   "description": "A contract of insurance: in return for premium, the insurer promises to pay for covered losses that occur while the policy is in force. A policy is known by its policy number. It has a policy holder, who owns it and pays its premium, and an agent, who sold it. It runs for one or more coverage periods, each with its own premium. A policy's total loss is the total loss of all the claims made under it. A policy's loss ratio is the share of premium consumed by losses: the total loss of its claims set against the premium of the coverage period those claims fall in; a loss ratio of 0.60 means 60 cents of loss for every dollar of premium. A policy's average loss is its total loss spread evenly over its claims.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Policies",
+   "synonyms": [
+    "insurance contract",
+    "insurance policy"
+   ],
+   "properties": [
+    {
+     "name": "effectiveDate",
+     "label": "Effective date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the policy's protection begins, also called the inception date.",
+     "synonyms": [
+      "start date",
+      "inception date"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "expirationDate",
+     "label": "Expiration date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the policy's protection ends unless it is renewed.",
+     "synonyms": [
+      "end date",
+      "expiry date"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Policy id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The insurer's internal identifier of the policy; people refer to a policy by its policy number.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "policyNumber",
+     "label": "Policy number",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "The number by which the insurer, the policy holder and the agent refer to the policy.",
+     "synonyms": [
+      "policy",
+      "policy no"
+     ],
+     "aggregations": [],
+     "role": "title"
+    },
+    {
+     "name": "statusCode",
+     "label": "Status",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The policy's standing, such as in force, cancelled or expired.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "PolicyAmount": {
+   "name": "PolicyAmount",
+   "label": "Policy amount",
+   "description": "A sum of money stated on a policy for one coverage period. It is either the premium charged for that period or the limit of coverage, the most the insurer will pay for a loss in that period.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Policies",
+   "synonyms": [
+    "policy amount"
+   ],
+   "properties": [
+    {
+     "name": "amount",
+     "label": "Amount",
+     "range": "xsd:decimal",
+     "kind": "number",
+     "required": false,
+     "description": "The sum in US dollars.",
+     "synonyms": [
+      "amount"
+     ],
+     "aggregations": [
+      "sum",
+      "avg",
+      "min",
+      "max"
+     ]
+    },
+    {
+     "name": "amountType",
+     "label": "Amount type",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "Year for an annual premium; no type for a limit of coverage.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "coverageId",
+     "label": "Coverage period",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The coverage period the amount applies to.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "earningBeginDate",
+     "label": "Earning begins",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the premium starts to be earned.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "earningEndDate",
+     "label": "Earning ends",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the premium is fully earned.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "effectiveDate",
+     "label": "Effective date",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The start of the coverage period the amount applies to.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "id",
+     "label": "Policy amount id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The identifier of the amount.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "policyId",
+     "label": "Policy",
+     "range": "xsd:integer",
+     "kind": "text",
+     "required": false,
+     "description": "The policy the amount is stated on.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "PolicyRole": {
+   "name": "PolicyRole",
+   "label": "Policy role",
+   "description": "The part a party plays on one policy. Every policy has a policy holder, the party who owns the policy and pays its premium, and an agent, the party who sold it. A policy's policy holder is the party in its policy holder role (PH) and its agent is the party in its agent role (AG): neither is recorded on the policy itself, and each is identified by its party identifier.",
+   "key": "partyId",
+   "keys": [
+    "policyId",
+    "partyId",
+    "roleCode"
+   ],
+   "domain": "Policies",
+   "synonyms": [
+    "agent",
+    "policy holder",
+    "producer",
+    "insured"
+   ],
+   "properties": [
+    {
+     "name": "effectiveDate",
+     "label": "Role start",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the party took up the role.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "expirationDate",
+     "label": "Role end",
+     "range": "xsd:string",
+     "kind": "datetime",
+     "required": false,
+     "description": "The date the party gave up the role.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "partyId",
+     "label": "Party id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The party playing the role: the policy holder id for the policy holder role, the agent id for the agent role.",
+     "synonyms": [
+      "agent id",
+      "policy holder id"
+     ],
+     "aggregations": []
+    },
+    {
+     "name": "policyId",
+     "label": "Policy",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The policy the role is played on.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "roleCode",
+     "label": "Role",
+     "range": "xsd:string",
+     "kind": "key",
+     "required": false,
+     "description": "The role played: PH policy holder, AG agent, UW underwriter.",
+     "synonyms": [
+      "role"
+     ],
+     "aggregations": []
+    }
+   ]
+  },
+  "Premium": {
+   "name": "Premium",
+   "label": "Premium",
+   "description": "The price of insurance: the amount the policy holder pays for one coverage period of a policy. Reported for a policy, the premium paid is the premiums of all its coverage periods. Reported beside a claim, the premium paid is the premium of the one coverage period the claim falls in, never the policy's premiums over all its periods. The average policy size is the premium a policy brings in, averaged over all policies.",
+   "key": "id",
+   "keys": [
+    "id"
+   ],
+   "domain": "Policies",
+   "synonyms": [
+    "premium paid",
+    "premium amount",
+    "written premium"
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "label": "Premium id",
+     "range": "xsd:integer",
+     "kind": "key",
+     "required": false,
+     "description": "The policy amount that is this premium.",
+     "synonyms": [],
+     "aggregations": []
+    }
+   ]
+  },
+  "RoleType": {
+   "name": "RoleType",
+   "label": "Role type",
+   "description": "A part a party can play on a policy. Policy holder (PH): the owner of the policy, who pays its premium and is entitled to its benefits. Agent (AG): the producer who sold the policy on the insurer's behalf. Underwriter (UW): the person who assessed the risk and accepted it for the insurer.",
+   "key": "code",
+   "keys": [
+    "code"
+   ],
+   "domain": "Parties",
+   "synonyms": [],
+   "properties": [
+    {
+     "name": "code",
+     "label": "Role code",
+     "range": "xsd:string",
+     "kind": "key",
+     "required": false,
+     "description": "The role's code: PH policy holder, AG agent, UW underwriter.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "description",
+     "label": "Role description",
+     "range": "xsd:string",
+     "kind": "text",
+     "required": false,
+     "description": "What the role means.",
+     "synonyms": [],
+     "aggregations": []
+    },
+    {
+     "name": "name",
+     "label": "Role name",
+     "range": "xsd:string",
+     "kind": "category",
+     "required": false,
+     "description": "The role's name.",
+     "synonyms": [],
+     "aggregations": [],
+     "role": "title"
+    }
+   ]
+  }
+ }
+}

@@ -192,6 +192,19 @@ def create_context_tool(
         if llm is None:
             raise ValueError("Data Fabric ontology tools require an LLM instance")
 
+        from .ontology.outer_tool import (
+            ONTOLOGY_GRAPH_TOOLS_FF,
+            create_ontology_graph_context_tool,
+        )
+
+        if FeatureFlags.is_flag_enabled(ONTOLOGY_GRAPH_TOOLS_FF, default=False):
+            return create_ontology_graph_context_tool(
+                resource,
+                llm,
+                tool_name=tool_name,
+                agent_config={BASE_SYSTEM_PROMPT: _extract_system_prompt(agent)},
+            )
+
         from .datafabric_tool.ontology import create_datafabric_ontology_tool
 
         return create_datafabric_ontology_tool(
