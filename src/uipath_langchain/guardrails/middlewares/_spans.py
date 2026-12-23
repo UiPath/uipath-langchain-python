@@ -12,16 +12,45 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import Tracer
 from opentelemetry.sdk.trace.id_generator import IdGenerator
 from opentelemetry.trace import Span, StatusCode
-from uipath.core.guardrails import GuardrailValidationResult
+from uipath.core.guardrails import (
+    GuardrailValidationResult,
+    GuardrailValidationResultType,
+)
 from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.guardrails.decorators import (
     LoggingSeverityLevel,
 )
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
+from uipath.tracing import VerbosityLevel
 
 from .._configured_reason import ConfiguredReason
 from ._enforcement import EnforcementContext, action_type
 from ._span_name import SpanType
+
+VERBOSITY_LEVEL = "verbosityLevel"
+
+_VERBOSITY_RANK: dict[str, int] = {
+    VerbosityLevel.TRACE: 1,
+    VerbosityLevel.WARNING: 2,
+    VerbosityLevel.ERROR: 3,
+}
+
+
+def check_verbosity(result: GuardrailValidationResult) -> VerbosityLevel:
+    """The level a check with ``result`` is listed at: a pass only at Trace."""
+    if result.result == GuardrailValidationResultType.PASSED:
+        return VerbosityLevel.TRACE
+    failed = result.result == GuardrailValidationResultType.VALIDATION_FAILED
+    if failed and not result.error_type:
+        return VerbosityLevel.WARNING
+    return VerbosityLevel.ERROR
+
+
+def raise_verbosity(span: Span, level: VerbosityLevel) -> None:
+    """List ``span`` at ``level``, unless it is already listed at a higher one."""
+    current = (getattr(span, "attributes", None) or {}).get(VERBOSITY_LEVEL)
+    if _VERBOSITY_RANK.get(str(current), 0) < _VERBOSITY_RANK[level]:
+        span.set_attribute(VERBOSITY_LEVEL, level.value)
 
 
 def new_span(
@@ -155,6 +184,7 @@ def _action_span(
                 if isinstance(severity, LoggingSeverityLevel)
                 else None
             ),
+            VERBOSITY_LEVEL: check_verbosity(result).value,
             **enforcement_attributes,
         },
         context=context,
@@ -221,9 +251,16 @@ def guardrail_evaluation_span(
         guardrailName=guardrail_name,
         guardrailDescription=description,
         guardrailType="custom",
+        verbosityLevel=VerbosityLevel.TRACE.value,
     )
     with _active(span):
-        yield span
+        try:
+            yield span
+        except GraphBubbleUp:
+            raise
+        except Exception:
+            raise_verbosity(span, VerbosityLevel.ERROR)
+            raise
 
 
 def set_validation_result(
@@ -233,6 +270,7 @@ def set_validation_result(
 ) -> None:
     """Record ``result``'s outcome, and the check's decision, on its evaluation span."""
     span.set_attribute("validationResult", result.result.name)
+    raise_verbosity(span, check_verbosity(result))
     if result.reason:
         span.set_attribute("details", [result.reason])
     if enforcement is not None:

@@ -111,6 +111,7 @@ from ._grouping import (
     checked_container_context,
     guardrail_stage,
     guardrails_in_use,
+    raise_container_verbosity,
     register_guardrail_node,
 )
 from ._held_results import (
@@ -982,6 +983,7 @@ class BuiltInGuardrailMiddlewareMixin:
         is saved for the action's node instead, with its files; the action's
         node publishes the files saved with the verdict.
         """
+        raise_container_verbosity(result)
         _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
             return None
@@ -2215,6 +2217,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
                 )
+                raise_container_verbosity(result)
                 failed = _with_container(
                     {
                         "result": result.model_dump(mode="json"),

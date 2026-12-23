@@ -19,10 +19,11 @@ from opentelemetry.trace import NonRecordingSpan, Span, StatusCode
 from uipath.core.triggers import UiPathResumeTrigger, UiPathResumeTriggerType
 from uipath.platform import UiPath
 from uipath.platform.common import UiPathConfig
+from uipath.tracing import VerbosityLevel
 
 from .._reviews import GuardrailReview, GuardrailReviewOutcome
 from ._grouping import held_until_end
-from ._spans import _start_span, error_text
+from ._spans import VERBOSITY_LEVEL, _start_span, error_text
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ def _review_span(review: GuardrailReview, attributes: dict[str, Any]) -> Span:
             "guardrailSpanId": review.evaluation_span_id,
             **review.attributes,
             "assignedTo": review.assigned_to,
+            VERBOSITY_LEVEL: VerbosityLevel.WARNING.value,
             **attributes,
         },
         context=parent,

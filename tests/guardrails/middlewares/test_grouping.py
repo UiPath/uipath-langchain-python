@@ -38,6 +38,7 @@ from opentelemetry.trace import (
 )
 from uipath.core.guardrails import (
     GuardrailScope,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -165,6 +166,10 @@ def _children(spans: list[ReadableSpan], parent: ReadableSpan) -> list[str]:
         for s in spans
         if s.parent is not None and s.parent.span_id == parent.context.span_id
     ]
+
+
+def _level(span: ReadableSpan) -> Any:
+    return (span.attributes or {}).get("verbosityLevel")
 
 
 def _pii(**kwargs: Any) -> UiPathPIIDetectionMiddleware:
@@ -611,6 +616,125 @@ class TestModel:
         assert container.parent is not None
         assert container.parent.span_id == graph.span.get_span_context().span_id
         assert container.end_time == tools_start
+
+
+class TestVerbosity:
+    """A container is listed at the level of the worst check in it."""
+
+    _UNEVALUATED = _FAILED.model_copy(
+        update={"error_type": GuardrailValidationErrorType.PROVIDER_ERROR}
+    )
+    _NO_ENTITLEMENT = GuardrailValidationResult(
+        result=GuardrailValidationResultType.ENTITLEMENTS_MISSING, reason="no"
+    )
+
+    @staticmethod
+    async def _agent_checks(
+        graph: _Graph, *results: Any, action: Any = None
+    ) -> list[ReadableSpan]:
+        for index, result in enumerate(results):
+            pii = _agent_pii(name=f"PII {index}", action=action or LogAction())
+            hook = _hook(pii, "_before_agent")
+            outcome = (
+                {"side_effect": result}
+                if isinstance(result, BaseException)
+                else {"return_value": result}
+            )
+            with (
+                patch.object(pii, "_evaluate_guardrail", **outcome),
+                graph.node(f"{hook.name}.before_agent"),
+            ):
+                await hook.abefore_agent(_STATE, MagicMock())
+        return graph.finish()
+
+    async def test_passed_checks_keep_the_container_at_trace(
+        self, graph: _Graph
+    ) -> None:
+        spans = await self._agent_checks(graph, _PASSED, _PASSED)
+
+        [container] = _named(spans, "Agent input guardrail check")
+        assert _level(container) == "Trace"
+
+    async def test_a_violation_lists_the_container_and_its_action_at_warning(
+        self, graph: _Graph
+    ) -> None:
+        spans = await self._agent_checks(graph, _FAILED, _PASSED)
+
+        [container] = _named(spans, "Agent input guardrail check")
+        [log] = _named(spans, "Log")
+        assert _level(container) == "Warning"
+        assert _level(log) == "Warning"
+
+    async def test_a_check_that_could_not_evaluate_lists_them_at_error(
+        self, graph: _Graph
+    ) -> None:
+        spans = await self._agent_checks(graph, self._UNEVALUATED, _FAILED)
+
+        [container] = _named(spans, "Agent input guardrail check")
+        first, second = _named(spans, "Log")
+        assert _level(container) == "Error"
+        assert [_level(first), _level(second)] == ["Error", "Warning"]
+
+    async def test_a_block_lists_the_container_at_warning(self, graph: _Graph) -> None:
+        with pytest.raises(AgentRuntimeError):
+            await self._agent_checks(graph, _FAILED, action=BlockAction())
+        spans = graph.finish()
+
+        [container] = _named(spans, "Agent input guardrail check")
+        [block] = _named(spans, "Block")
+        assert container.status.status_code == StatusCode.ERROR
+        assert _level(container) == "Warning"
+        assert _level(block) == "Warning"
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [RuntimeError("down"), _NO_ENTITLEMENT],
+        ids=["raises", "no-verdict"],
+    )
+    async def test_a_check_that_stops_the_run_lists_the_container_at_error(
+        self, graph: _Graph, outcome: Any
+    ) -> None:
+        with pytest.raises(Exception):  # noqa: B017
+            await self._agent_checks(graph, outcome)
+        spans = graph.finish()
+
+        [container] = _named(spans, "Agent input guardrail check")
+        assert _level(container) == "Error"
+
+    async def test_llm_checks_list_their_containers_at_warning(
+        self, graph: _Graph
+    ) -> None:
+        pii = _pii()
+
+        with (
+            patch.object(pii, "_evaluate_guardrail", return_value=_FAILED),
+            graph.node("model") as model,
+        ):
+            await model_hook(pii).awrap_model_call(
+                model_request(), TestModel._model_run(graph, model)
+            )
+        spans = graph.finish()
+
+        [before] = _named(spans, "LLM input guardrail check")
+        [after] = _named(spans, "LLM output guardrail check")
+        assert [_level(before), _level(after)] == ["Warning", "Warning"]
+
+    async def test_a_rule_lists_its_evaluation_and_container_by_its_result(
+        self, graph: _Graph
+    ) -> None:
+        rule = _rule(GuardrailExecutionStage.PRE)
+        [wrapper] = list(rule)
+
+        async def run(request: ToolCallRequest) -> ToolMessage:
+            return ToolMessage(content="sunny", tool_call_id="tc1")
+
+        with graph.node("tools"):
+            await wrapper.awrap_tool_call(_tool_request(), run)
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool input guardrail check")
+        [evaluation] = _named(spans, "Rule")
+        assert [_level(container), _level(evaluation)] == ["Warning", "Warning"]
 
 
 class TestTools:
@@ -1329,6 +1453,8 @@ class TestRealAgent:
         checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
         assert escalation.parent is not None
         assert escalation.parent.span_id == checked_in.context.span_id
+        assert _level(escalation) == "Warning"
+        assert _level(checked_in) == "Warning"
         assert not [s for s in spans if "checkpointed" in s.name]
 
     @pytest.mark.parametrize(
