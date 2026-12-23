@@ -1,6 +1,9 @@
-from typing import Any, Optional
+from collections.abc import Iterator
+from typing import Annotated, Any, Optional
 
-from pydantic import BaseModel, RootModel
+import pytest
+from pydantic import BaseModel, Field, RootModel
+from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent.attachments.job_attachments import get_job_attachments
 from uipath_langchain.agent.attachments.pydantic_json import (
@@ -8,7 +11,10 @@ from uipath_langchain.agent.attachments.pydantic_json import (
     extract_values_by_paths,
     get_json_paths_by_type,
 )
-from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
+from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
+    DATAMODEL_CODE_GENERATOR_CONVERTER_FF,
+    create_model,
+)
 
 
 class Target(BaseModel):
@@ -124,6 +130,11 @@ class TestGetJsonPathsByTypeRootModel:
 
     def test_root_model_optional_list(self):
         Model = RootModel[Optional[list[Nested]]]
+        paths = get_json_paths_by_type(Model, "Target")
+        assert paths == ["$[*].target"]
+
+    def test_root_model_optional_list_with_item_limits(self) -> None:
+        Model = RootModel[Optional[Annotated[list[Nested], Field(min_length=1)]]]
         paths = get_json_paths_by_type(Model, "Target")
         assert paths == ["$[*].target"]
 
@@ -532,3 +543,256 @@ class TestBuildOrderIndependence:
 
         attachments = get_job_attachments(first, self._data())
         assert [str(att.id) for att in attachments] == [self._ATTACHMENT_ID]
+
+
+# -- wrapped annotations: arrays with item limits ------------------------------
+
+
+_JOB_ATTACHMENT_DEFINITION: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ID": {"type": "string"},
+        "FullName": {"type": "string"},
+        "MimeType": {"type": "string"},
+    },
+}
+
+_FILE_ARRAY: dict[str, Any] = {
+    "type": "array",
+    "items": {"$ref": "#/definitions/job-attachment"},
+}
+
+_FILE_IDS = [
+    "123e4567-e89b-12d3-a456-426614174000",
+    "223e4567-e89b-12d3-a456-426614174001",
+]
+
+
+def _file(file_id: str) -> dict[str, str]:
+    return {"ID": file_id, "FullName": "file.pdf", "MimeType": "application/pdf"}
+
+
+def _attachment_schema(
+    properties: dict[str, Any], required: list[str] | None = None
+) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required or [],
+        "definitions": {"job-attachment": _JOB_ATTACHMENT_DEFINITION},
+    }
+
+
+@pytest.fixture(params=[False, True], ids=["legacy", "code-generator"])
+def converter_backend(request: pytest.FixtureRequest) -> Iterator[None]:
+    FeatureFlags.reset_flags()
+    FeatureFlags.configure_flags({DATAMODEL_CODE_GENERATOR_CONVERTER_FF: request.param})
+    yield
+    FeatureFlags.reset_flags()
+
+
+@pytest.mark.usefixtures("converter_backend")
+class TestArraysWithItemLimits:
+    @pytest.mark.parametrize("required", [[], ["files"]], ids=["optional", "required"])
+    @pytest.mark.parametrize(
+        "limits",
+        [
+            {},
+            {"minItems": 0},
+            {"minItems": 1},
+            {"maxItems": 5},
+            {"minItems": 1, "maxItems": 5},
+        ],
+        ids=["none", "min0", "min1", "max5", "min1-max5"],
+    )
+    def test_file_array(self, required: list[str], limits: dict[str, int]) -> None:
+        model = create_model(
+            _attachment_schema({"files": {**_FILE_ARRAY, **limits}}, required)
+        )
+        data = {"files": [_file(file_id) for file_id in _FILE_IDS]}
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == ["$.files[*]"]
+        attachments = get_job_attachments(model, data)
+        assert [str(att.id) for att in attachments] == _FILE_IDS
+
+    def test_optional_array_in_nested_object(self) -> None:
+        payload = {
+            "type": "object",
+            "properties": {"files": {**_FILE_ARRAY, "maxItems": 5}},
+        }
+        model = create_model(_attachment_schema({"payload": payload}))
+        data = {"payload": {"files": [_file(file_id) for file_id in _FILE_IDS]}}
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == [
+            "$.payload.files[*]"
+        ]
+        attachments = get_job_attachments(model, data)
+        assert [str(att.id) for att in attachments] == _FILE_IDS
+
+    @pytest.mark.parametrize(
+        "items",
+        [
+            {"$ref": "#/definitions/Entry"},
+            {"anyOf": [{"$ref": "#/definitions/Entry"}, {"type": "null"}]},
+        ],
+        ids=["model", "nullable-model"],
+    )
+    def test_str_field_of_array_item_stays_a_string(
+        self, items: dict[str, Any]
+    ) -> None:
+        model = create_model(
+            {
+                "type": "object",
+                "properties": {
+                    "entries": {"type": "array", "minItems": 1, "items": items}
+                },
+                "definitions": {
+                    "Entry": {
+                        "type": "object",
+                        "properties": {"note": {"type": "string"}},
+                        "required": ["note"],
+                    }
+                },
+            }
+        )
+        data = {"entries": [{"note": '{"a": 1}'}]}
+
+        assert coerce_json_strings(data, model) == data
+
+
+@pytest.mark.usefixtures("converter_backend")
+class TestNestedArraysWithItemLimits:
+    @pytest.mark.parametrize("required", [[], ["groups"]], ids=["optional", "required"])
+    def test_inner_array_with_limits(self, required: list[str]) -> None:
+        groups = {"type": "array", "items": {**_FILE_ARRAY, "minItems": 1}}
+        model = create_model(_attachment_schema({"groups": groups}, required))
+        data = {"groups": [[_file(file_id)] for file_id in _FILE_IDS]}
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == ["$.groups[*][*]"]
+        attachments = get_job_attachments(model, data)
+        assert [str(att.id) for att in attachments] == _FILE_IDS
+
+
+@pytest.mark.usefixtures("converter_backend")
+class TestOptionalAndUnionFieldsWithLimits:
+    @pytest.mark.parametrize(
+        "limits", [{"minItems": 1}, {"maxItems": 5}], ids=["min1", "max5"]
+    )
+    def test_nullable_file_array(self, limits: dict[str, int]) -> None:
+        files = {"anyOf": [{**_FILE_ARRAY, **limits}, {"type": "null"}]}
+        model = create_model(_attachment_schema({"files": files}))
+        data = {"files": [_file(file_id) for file_id in _FILE_IDS]}
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == ["$.files[*]"]
+        attachments = get_job_attachments(model, data)
+        assert [str(att.id) for att in attachments] == _FILE_IDS
+
+    def test_file_array_or_string_accepts_a_string(self) -> None:
+        files = {"anyOf": [{**_FILE_ARRAY, "maxItems": 5}, {"type": "string"}]}
+        model = create_model(_attachment_schema({"files": files}))
+
+        assert get_job_attachments(model, {"files": "hello"}) == []
+
+    def test_array_of_nullable_union_definition_accepts_a_string(self) -> None:
+        schema = _attachment_schema(
+            {"files": {"type": "array", "items": {"$ref": "#/definitions/T"}}}
+        )
+        schema["definitions"]["T"] = {
+            "anyOf": [
+                {"$ref": "#/definitions/job-attachment"},
+                {"type": "string"},
+                {"type": "null"},
+            ]
+        }
+
+        assert get_job_attachments(create_model(schema), {"files": ["hello"]}) == []
+
+    def test_optional_limited_string_stays_a_string(self) -> None:
+        note = {"type": "string", "maxLength": 50}
+        model = create_model(_attachment_schema({"note": note}))
+        data = {"note": '{"a": 1}'}
+
+        assert coerce_json_strings(data, model) == data
+
+    @pytest.mark.parametrize(
+        "converter_backend", [True], indirect=True, ids=["code-generator"]
+    )
+    def test_self_referencing_array(self) -> None:
+        array = {"type": "array", "items": {"$ref": "#/definitions/T"}, "minItems": 1}
+        schema = _attachment_schema({"t": {"$ref": "#/definitions/T"}})
+        schema["definitions"]["T"] = {"anyOf": [array, {"type": "null"}]}
+
+        model = create_model(schema)
+
+        assert get_job_attachments(model, {"t": [[]]}) == []
+
+
+class TestRecursiveModels:
+    def test_file_in_recursive_model(self) -> None:
+        node = {
+            "type": "object",
+            "properties": {
+                "file": {"$ref": "#/definitions/job-attachment"},
+                "children": {
+                    "type": "array",
+                    "items": {"$ref": "#/definitions/Node"},
+                    "maxItems": 10,
+                },
+            },
+        }
+        schema = _attachment_schema({"root": {"$ref": "#/definitions/Node"}})
+        schema["definitions"]["Node"] = node
+
+        model = create_model(schema)
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == ["$.root.file"]
+
+    def test_same_model_in_sibling_fields(self) -> None:
+        holder = {
+            "type": "object",
+            "properties": {"file": {"$ref": "#/definitions/job-attachment"}},
+        }
+        ref = {"$ref": "#/definitions/Holder"}
+        schema = _attachment_schema({"first": ref, "second": ref})
+        schema["definitions"]["Holder"] = holder
+
+        model = create_model(schema)
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == [
+            "$.first.file",
+            "$.second.file",
+        ]
+
+
+class TestArraysOfUnions:
+    def test_union_with_string_is_not_a_file_array(self) -> None:
+        items = {
+            "anyOf": [{"$ref": "#/definitions/job-attachment"}, {"type": "string"}]
+        }
+        model = create_model(_attachment_schema({"x": {**_FILE_ARRAY, "items": items}}))
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == []
+        assert get_job_attachments(model, {"x": ["hello"]}) == []
+
+    def test_nullable_file_items(self) -> None:
+        items = {"anyOf": [{"$ref": "#/definitions/job-attachment"}, {"type": "null"}]}
+        model = create_model(_attachment_schema({"x": {**_FILE_ARRAY, "items": items}}))
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == ["$.x[*]"]
+
+    def test_union_of_models_coerces_stringified_values(self) -> None:
+        items = {"anyOf": [{"$ref": "#/definitions/A"}, {"$ref": "#/definitions/B"}]}
+        model = create_model(
+            {
+                "type": "object",
+                "properties": {"x": {"type": "array", "items": items}},
+                "definitions": {
+                    "A": {"type": "object", "properties": {"v": {"type": "string"}}},
+                    "B": {"type": "object", "properties": {"v": {"type": "object"}}},
+                },
+            }
+        )
+
+        coerced = coerce_json_strings({"x": [{"v": '{"z":1}'}]}, model)
+
+        assert coerced == {"x": [{"v": {"z": 1}}]}
