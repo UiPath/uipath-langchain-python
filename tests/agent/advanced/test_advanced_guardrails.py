@@ -642,6 +642,22 @@ def test_prompt_injection_checks_the_user_message_once(
     assert [t for _, t in evaluated].count(json.dumps({"User prompt": "hello"})) == 1
 
 
+def test_fail_and_retry_is_refused() -> None:
+    guardrail = _guardrail(
+        "No PII",
+        ["Tool"],
+        {"$actionType": "failAndRetry", "maxFailedAttempts": 3},
+        match_names=["lookup"],
+    )
+
+    with pytest.raises(AgentStartupError) as raised:
+        build_advanced_agent_guardrails([guardrail])
+
+    assert raised.value.error_info.detail == (
+        "Guardrail 'No PII' uses Fail & retry, which advanced agents don't support yet."
+    )
+
+
 def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
     unknown_action = _guardrail("odd", ["Llm"], _LOG).model_copy(
         update={"action": object()}

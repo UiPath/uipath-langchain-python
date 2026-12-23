@@ -40,13 +40,18 @@ class GuardrailAction(ABC):
     @property
     @abstractmethod
     def action_type(self) -> str:
-        """Return the action type identifier (e.g., 'Block', 'Log', 'Filter', 'Escalate')."""
+        """Return the action type identifier (e.g., 'Block', 'Log', 'Filter', 'Escalate', 'FailAndRetry')."""
         ...
 
     @property
     def termination_mode(self) -> GuardrailTerminationMode:
         """When the guardrail service may stop scanning; everything unless the action says so."""
         return GuardrailTerminationMode.EVALUATE_ALL
+
+    @property
+    def returns_failed_calls(self) -> bool:
+        """Whether a blocked tool input goes back to the model as the tool's error."""
+        return False
 
     @abstractmethod
     def action_node(
