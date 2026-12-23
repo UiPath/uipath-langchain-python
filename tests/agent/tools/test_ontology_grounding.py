@@ -1,6 +1,6 @@
 """Tests for the Ontology-service grounding sources and the source flag.
 
-Covers ``datafabric_tool/ontology/ontology_grounding.py`` and the client seam in
+Covers ``ontology/ontology_grounding.py`` and the client seam in
 ``ontology_service_client.py``: the flag's values and default, the files source
 (checksum-verified download, size cap, no-schema failure), the graph rendering,
 and the deployed-state guard.
@@ -15,7 +15,7 @@ import pytest
 from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_grounding import (
+from uipath_langchain.agent.tools.ontology.ontology_grounding import (
     ONTOLOGY_SOURCE_FF,
     FilesGroundingSource,
     GraphGroundingSource,
@@ -24,7 +24,7 @@ from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_grounding im
     render_graph,
     select_grounding_source,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_service_client import (
+from uipath_langchain.agent.tools.ontology.ontology_service_client import (
     ensure_deployed,
     resolve_ontology_client,
     validate_ontology_id,

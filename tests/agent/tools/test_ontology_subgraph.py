@@ -15,7 +15,7 @@ from langgraph.constants import END
 from uipath_langchain.agent.tools.datafabric_tool.models import (
     DataFabricExecuteSqlInput,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_subgraph import (
+from uipath_langchain.agent.tools.ontology.ontology_subgraph import (
     OntologyGraph,
     OntologySubgraphState,
 )

@@ -3,7 +3,7 @@
 Each tool maintains conversation context (task_id/context_id) across calls
 using deterministic persistence via LangGraph graph state (tools_storage).
 
-Authentication uses the UiPath SDK Bearer token, resolved lazily on first call.
+Authentication uses the job's current access token, resolved lazily on first call.
 Client lifecycle is managed by the caller via ``A2aClient.dispose()`` or the
 ``open_a2a_tools`` async context manager.
 """
@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.agent.models.agent import AgentA2aResourceConfig
 from uipath.core.tracing.span_utils import UiPathSpanUtils
+from uipath.platform.common import get_access_token_async
 
 from uipath_langchain._utils import get_execution_folder_path
 from uipath_langchain._utils.durable_interrupt import SUSPENDS_RUN
@@ -127,8 +128,16 @@ class A2aClient:
         from uipath.platform import UiPath
 
         sdk = UiPath()
+        try:
+            token = await get_access_token_async()
+        except Exception:
+            # As the SDK's own requests do: the token we have may still be valid.
+            logger.warning(
+                "Could not get the job's current access token", exc_info=True
+            )
+            token = sdk._config.secret
         client_kwargs = get_httpx_client_kwargs(
-            headers={"Authorization": f"Bearer {sdk._config.secret}"},
+            headers={"Authorization": f"Bearer {token}"},
         )
         client_kwargs["timeout"] = httpx.Timeout(300.0, connect=10.0)
         http_client = httpx.AsyncClient(**client_kwargs)
