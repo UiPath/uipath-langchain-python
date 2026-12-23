@@ -144,9 +144,9 @@ def _review_span(review: GuardrailReview, attributes: dict[str, Any]) -> Span:
         {
             "guardrailName": review.guardrail_name,
             "guardrailSpanId": review.evaluation_span_id,
+            VERBOSITY_LEVEL: VerbosityLevel.WARNING.value,
             **review.attributes,
             "assignedTo": review.assigned_to,
-            VERBOSITY_LEVEL: VerbosityLevel.WARNING.value,
             **attributes,
         },
         context=parent,

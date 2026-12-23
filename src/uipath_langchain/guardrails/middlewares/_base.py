@@ -153,6 +153,8 @@ from ._review_notes import (
 )
 from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
+    VERBOSITY_LEVEL,
+    check_verbosity,
     current_span_context,
     guardrail_action_span,
     guardrail_evaluation_span,
@@ -1103,7 +1105,10 @@ class BuiltInGuardrailMiddlewareMixin:
             stage=stage,
             evaluation_span_id=result.span_id,
             parent=parent if parent.is_valid else None,
-            attributes=self._enforcement(scope, stage).attributes(result),
+            attributes={
+                **self._enforcement(scope, stage).attributes(result),
+                VERBOSITY_LEVEL: check_verbosity(result).value,
+            },
             assigned_to=action_assignee(self.action),
             checked_at=verdict.get("checked_at"),
         )

@@ -702,6 +702,25 @@ class TestVerbosity:
         [container] = _named(spans, "Agent input guardrail check")
         assert _level(container) == "Error"
 
+    @pytest.mark.parametrize(
+        ("result", "level"),
+        [(_FAILED, "Warning"), (_UNEVALUATED, "Error")],
+        ids=["violation", "could-not-evaluate"],
+    )
+    def test_a_review_is_listed_at_the_level_of_its_check(
+        self, graph: _Graph, result: GuardrailValidationResult, level: str
+    ) -> None:
+        pii = _agent_pii()
+        scope, stage = GuardrailScope.AGENT, GuardrailExecutionStage.PRE
+
+        with graph.node("pii_before_agent_action"):
+            review = pii._review_of(result, scope, stage, current_span_context(), {})
+            review_task_spans.decided(review, GuardrailReviewOutcome(approved=True))
+        spans = graph.finish()
+
+        [task] = _named(spans, REVIEW_TASK)
+        assert _level(task) == level
+
     def test_an_output_check_without_a_verdict_fails_its_container(
         self, graph: _Graph
     ) -> None:
