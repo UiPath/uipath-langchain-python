@@ -309,10 +309,10 @@ class TestProcessToolLocalExecution:
     @patch.dict(os.environ, {"UIPATH_FOLDER_PATH": "Shared/Agents"})
     @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
     @patch("uipath_langchain.agent.tools.process_tool.UiPath")
-    async def test_an_unlisted_tool_gets_no_note(
+    async def test_an_unlisted_tool_runs_a_plain_server_job(
         self, mock_uipath_class, mock_interrupt, save_note_resource
     ):
-        """Not in the exchange's local robot list: plain server job, content untouched."""
+        """Not in the exchange's local robot list: a plain server job with the job's output."""
         mock_job = MagicMock(spec=Job)
         mock_job.key = "job-key"
         mock_job.folder_key = "folder-key"
@@ -625,7 +625,7 @@ class TestRuntimeLocalRobotScoping:
 
             # Should return the input unmodified — no local robot processes stored
             assert isinstance(result, dict)
-            runtime.chat.storage is None  # noqa: B015
+            assert runtime.chat.storage is None
             assert exchange_local_robot_processes.get() is None
 
     @pytest.mark.asyncio
