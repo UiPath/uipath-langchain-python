@@ -135,6 +135,23 @@ async def test_a_changed_operation_stops_the_agent(
     assert message in str(raised.value)
 
 
+async def test_an_unknown_kind_is_never_a_tool(
+    client: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    client.list_operations_async.return_value = _operations(
+        listOpenCases="READ", purgeCases="ACTION"
+    )
+
+    tools = await create_ontology_operation_tools(_resource())
+
+    assert [t.name for t in tools] == ["listOpenCases"]
+    assert "purgeCases (ACTION)" in caplog.text
+
+    # The only agreed operation is left out: no tools, not every tool.
+    agreed = [{"name": "purgeCases", "kind": "ACTION"}]
+    assert await create_ontology_operation_tools(_resource(agreed)) == []
+
+
 @pytest.mark.parametrize(
     ("name", "read_only"), [("listOpenCases", True), ("holdCase", False)]
 )

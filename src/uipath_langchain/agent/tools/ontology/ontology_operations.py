@@ -4,7 +4,8 @@ The operations are read when the agent starts, so the model always sees their cu
 inputs. The agent file can hold the operations its builder agreed to, each with its
 kind. The agent does not start when one of them is gone or changed kind: a READ that
 became a WRITE would change data nobody agreed to change, and a WRITE that became a
-READ would report a change that never happened.
+READ would report a change that never happened. An operation of any other kind never
+becomes a tool, because nobody knows what it would do.
 """
 
 import logging
@@ -35,6 +36,8 @@ from .ontology_service_client import validate_ontology_id
 
 logger = logging.getLogger(__name__)
 
+_KINDS = ("READ", "WRITE")
+
 
 async def create_ontology_operation_tools(
     resource: AgentContextResourceConfig,
@@ -43,7 +46,7 @@ async def create_ontology_operation_tools(
 
     Args:
         resource: The ontology context. When its ontology has an ``operations`` list,
-            only those become tools; without a list, every operation does.
+            only those become tools; without a list, every READ and WRITE does.
 
     Returns:
         The tools, in the order the service lists the operations.
@@ -73,6 +76,8 @@ async def create_ontology_operation_tools(
 
     if item is not None and item.operations is not None:
         operations = _agreed_operations(item.operations, operations, label)
+    else:
+        operations = _known_operations(operations, label)
 
     logger.info(
         "Ontology '%s' operations as tools: %s",
@@ -80,6 +85,20 @@ async def create_ontology_operation_tools(
         [f"{operation.name} ({operation.kind})" for operation in operations],
     )
     return [_operation_tool(client, ontology_id, o) for o in operations]
+
+
+def _known_operations(
+    current: Sequence[OntologyOperation], label: str
+) -> list[OntologyOperation]:
+    """The READ and WRITE operations; the builder chose none, so others are left out."""
+    skipped = [f"{o.name} ({o.kind})" for o in current if o.kind not in _KINDS]
+    if skipped:
+        logger.warning(
+            "Ontology '%s' operations left out, neither READ nor WRITE: %s",
+            label,
+            skipped,
+        )
+    return [operation for operation in current if operation.kind in _KINDS]
 
 
 def _agreed_operations(
@@ -113,7 +132,7 @@ def _agreed_operations(
 def _operation_tool(
     client: OntologyService, ontology_id: str, operation: OntologyOperation
 ) -> BaseTool:
-    # Only a declared READ may be sent twice; any other kind counts as a write.
+    # Only a READ may be sent twice.
     read_only = operation.kind == "READ"
     description = operation.description or operation.label or operation.name
     if not read_only:
