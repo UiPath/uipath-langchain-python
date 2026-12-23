@@ -2218,6 +2218,7 @@ class BuiltInGuardrailMiddlewareMixin:
                     payload_text(payload), attachments, scope, stage
                 )
                 raise_container_verbosity(result)
+                _require_verdict(result)
                 failed = _with_container(
                     {
                         "result": result.model_dump(mode="json"),
@@ -2227,7 +2228,6 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
                 if sent:
                     failed["attachments"] = [a.model_dump(mode="json") for a in sent]
-            _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
                 return failed
         return None

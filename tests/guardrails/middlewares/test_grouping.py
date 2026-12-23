@@ -66,6 +66,7 @@ from uipath_langchain.guardrails.middlewares._grouping import (
     guardrail_stage,
     in_checked_container,
     is_exported,
+    raise_container_verbosity,
     register_guardrail_parent_resolver,
 )
 from uipath_langchain.guardrails.middlewares._review_spans import (
@@ -700,6 +701,38 @@ class TestVerbosity:
 
         [container] = _named(spans, "Agent input guardrail check")
         assert _level(container) == "Error"
+
+    def test_an_output_check_without_a_verdict_fails_its_container(
+        self, graph: _Graph
+    ) -> None:
+        pii = _pii()
+
+        with (
+            patch.object(pii, "_evaluate_guardrail", return_value=self._NO_ENTITLEMENT),
+            pytest.raises(AgentRuntimeError),
+            graph.node("model"),
+        ):
+            pii._failed_output_check(AIMessage("mail a@b.com"), None)
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM output guardrail check")
+        assert container.status.status_code == StatusCode.ERROR
+        assert _level(container) == "Error"
+
+    def test_a_container_that_ended_during_its_check_keeps_its_level(
+        self, graph: _Graph, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _pii()
+        with caplog.at_level("WARNING"), graph.node("tools") as tools:
+            with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.PRE):
+                with graph.node("get_weather", parent=tools):
+                    pass
+                raise_container_verbosity(_FAILED)
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool input guardrail check")
+        assert _level(container) == "Trace"
+        assert not [r for r in caplog.records if "ended span" in r.getMessage()]
 
     async def test_llm_checks_list_their_containers_at_warning(
         self, graph: _Graph

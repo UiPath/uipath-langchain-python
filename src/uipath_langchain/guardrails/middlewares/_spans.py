@@ -48,6 +48,8 @@ def check_verbosity(result: GuardrailValidationResult) -> VerbosityLevel:
 
 def raise_verbosity(span: Span, level: VerbosityLevel) -> None:
     """List ``span`` at ``level``, unless it is already listed at a higher one."""
+    if not span.is_recording():
+        return
     current = (getattr(span, "attributes", None) or {}).get(VERBOSITY_LEVEL)
     if _VERBOSITY_RANK.get(str(current), 0) < _VERBOSITY_RANK[level]:
         span.set_attribute(VERBOSITY_LEVEL, level.value)
