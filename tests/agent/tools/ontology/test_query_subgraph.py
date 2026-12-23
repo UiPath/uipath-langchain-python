@@ -230,9 +230,12 @@ async def test_builds_the_prompt_from_the_overview_and_each_toolsets_guidance() 
     query, _, _ = _query([AIMessage("ok"), AIMessage("ok")])
     await query.answer("anything")
     prompt = query.system_prompt
-    # The ontology's own text is a data message, never part of the rules.
-    assert "- Policy (key id): A contract of insurance" not in prompt
+    # The ontology's own text is fenced as data after the rules, never among them.
     assert "- Policy (key id): A contract of insurance" in query.ontology_message
+    assert prompt.endswith(query.ontology_message)
+    assert prompt.index("## How to find the answer") < prompt.index(
+        "<ontology_definition"
+    )
     for toolset in default_toolsets():
         assert toolset.guidance() in prompt
     assert prompt.index("describe_object") < prompt.index("execute_sql")
@@ -409,12 +412,15 @@ async def test_parallel_requests_each_keep_their_own_results() -> None:
     assert first["r1"].rows == ({"v": "a"},) and second["r1"].rows == ({"v": "b"},)
 
 
-async def test_an_ontology_description_cannot_reach_the_rules() -> None:
+async def test_the_ontology_definition_closes_the_prompt_fenced_as_data() -> None:
     query, model, _ = _query([AIMessage("ok"), AIMessage("ok")])
     await query.answer("anything")
-    first = model.seen[0][1]
-    assert isinstance(first, HumanMessage)
-    assert first.content == query.ontology_message
+    assert query.system_prompt.endswith(query.ontology_message)
+    # The model's only message is the fenced request.
+    assert [type(m).__name__ for m in model.seen[0]] == [
+        "SystemMessage",
+        "HumanMessage",
+    ]
     boundary = query.ontology_message.split("boundary=", 1)[1].split(">", 1)[0]
     assert query.ontology_message.count(f"boundary={boundary}") == 2
 

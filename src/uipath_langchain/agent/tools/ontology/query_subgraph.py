@@ -83,7 +83,6 @@ class OntologyQuerySubgraph:
         state = await graph.ainvoke(
             {
                 "messages": [
-                    HumanMessage(self.ontology_message),
                     HumanMessage(fenced_request(user_question, agent_request)),
                 ]
             },
@@ -130,13 +129,17 @@ class OntologyQuerySubgraph:
             base_system_prompt=self._base_system_prompt,
             tool_guidance=[ts.guidance() for ts in self._toolsets],
         )
+        # The definition goes last, fenced as data: it then caches with the
+        # rules, which a message of its own would not (the cache breakpoints are
+        # the system message and the last message).
+        self.system_prompt += "\n\n" + self.ontology_message
         logger.info(
             "Ontology %s loaded: %d objects, %d links, %d tools; prompt ~%d tokens%s",
             connection.ontology_id,
             len(graph.objects),
             len(graph.links),
             len(tools),
-            (len(self.system_prompt) + len(self.ontology_message)) // 4,
+            len(self.system_prompt) // 4,
             " (focused)" if overview.is_focused else "",
         )
         return SubGraph.create(
