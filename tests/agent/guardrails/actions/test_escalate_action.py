@@ -35,6 +35,7 @@ from uipath_langchain.agent.guardrails.actions.escalate_action import (
     _deep_merge,
     _parse_reviewed_data,
     _process_llm_escalation_response,
+    _with_shown,
 )
 from uipath_langchain.agent.guardrails.types import (
     ExecutionStage,
@@ -329,11 +330,7 @@ class TestEscalateAction:
         assert data["GuardrailResult"] == "Validation failed"
         assert data["TenantName"] == "TestTenant"
 
-        expected_inputs = (
-            json.dumps({"User prompt": "Test message"})
-            if scope == GuardrailScope.LLM
-            else '"Test message"'
-        )
+        expected_inputs = json.dumps({"User prompt": "Test message"})
         if stage == ExecutionStage.PRE_EXECUTION:
             assert data["Inputs"] == expected_inputs
             assert "Outputs" not in data
@@ -852,7 +849,7 @@ class TestEscalateAction:
             (
                 GuardrailScope.AGENT,
                 ExecutionStage.PRE_EXECUTION,
-                {"updated": "content"},
+                {"User prompt": "Updated content"},
             ),
         ],
     )
@@ -886,12 +883,7 @@ class TestEscalateAction:
 
         assert isinstance(result, Command)
         assert result.update is not None
-        expected = (
-            reviewed_content["User prompt"]
-            if scope == GuardrailScope.LLM
-            else reviewed_content
-        )
-        assert result.update["messages"][0].content == expected
+        assert result.update["messages"][0].content == reviewed_content["User prompt"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2461,7 +2453,7 @@ class TestEscalationTaskFiles:
     @pytest.mark.parametrize(
         ("scope", "expected_input"),
         [
-            (GuardrailScope.AGENT, "Test message"),
+            (GuardrailScope.AGENT, {"User prompt": "Test message"}),
             (GuardrailScope.LLM, {"User prompt": "Test message"}),
             (GuardrailScope.TOOL, {"input": "test"}),
         ],
@@ -2558,6 +2550,25 @@ class TestEscalationTaskFiles:
         assert data["ToolOutputs"] == data["Outputs"]
 
     @pytest.mark.asyncio
+    async def test_post_execution_agent_shows_the_latest_user_prompt(self):
+        state = AgentGuardrailsGraphState(
+            messages=[
+                SystemMessage(content="system"),
+                HumanMessage(content="first question"),
+                AIMessage(content="first answer"),
+                HumanMessage(content="second question"),
+                AIMessage(content="second answer"),
+            ],
+            inner_state=InnerAgentGuardrailsGraphState(agent_result={"ok": True}),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.AGENT, ExecutionStage.POST_EXECUTION, state
+        )
+
+        assert data["Inputs"] == '"second question"'
+
+    @pytest.mark.asyncio
     async def test_post_execution_without_attachments_leaves_the_payload_unchanged(
         self,
     ):
@@ -2574,6 +2585,28 @@ class TestEscalationTaskFiles:
         assert data["Outputs"] == data["ToolOutputs"] == '{"ok": true}'
 
     @pytest.mark.asyncio
+    async def test_agent_input_task_shows_both_prompts(self):
+        state = AgentGuardrailsGraphState(
+            messages=[
+                SystemMessage(content="Reply to a@b.com"),
+                HumanMessage(content="Summarize"),
+            ],
+            inner_state=InnerAgentGuardrailsGraphState(
+                guardrail_validation_details="Validation failed"
+            ),
+        )
+
+        data = await _created_task_data(
+            GuardrailScope.AGENT, ExecutionStage.PRE_EXECUTION, state
+        )
+
+        assert json.loads(data["Inputs"]) == {
+            "System prompt": "Reply to a@b.com",
+            "User prompt": "Summarize",
+        }
+        assert data["ToolInputs"] == data["Inputs"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("attachments", [None, []])
     async def test_no_attachments_leaves_the_payload_unchanged(self, attachments):
         state = _pre_state(GuardrailScope.AGENT, attachments)
@@ -2582,8 +2615,8 @@ class TestEscalationTaskFiles:
             GuardrailScope.AGENT, ExecutionStage.PRE_EXECUTION, state
         )
 
-        assert data["Inputs"] == '"Test message"'
-        assert data["ToolInputs"] == '"Test message"'
+        assert data["Inputs"] == '{"User prompt": "Test message"}'
+        assert data["ToolInputs"] == '{"User prompt": "Test message"}'
 
     @pytest.mark.asyncio
     async def test_files_keep_the_order_sent(self):
@@ -2656,7 +2689,7 @@ class TestEscalationTaskFiles:
 
         inputs = json.loads(data["Inputs"])
         assert inputs["Files"] == {"cv.pdf": ""}
-        assert inputs["Input"] == "Test message"
+        assert inputs["Input"] == {"User prompt": "Test message"}
 
     @pytest.mark.asyncio
     async def test_tool_message_that_is_not_json_is_kept_as_text(self):
@@ -2750,7 +2783,7 @@ class TestEscalationTaskFilesMarker:
                 GuardrailScope.AGENT, ExecutionStage.PRE_EXECUTION, state
             )
 
-        assert data["Inputs"] == '"Test message"'
+        assert data["Inputs"] == '{"User prompt": "Test message"}'
         assert update["inner_state"]["escalation_files_listed"] is False
 
 
@@ -2912,7 +2945,11 @@ class TestEscalationFilesResume:
     @pytest.mark.parametrize(
         ("scope", "edited", "expected"),
         [
-            (GuardrailScope.AGENT, {"updated": "content"}, {"updated": "content"}),
+            (
+                GuardrailScope.AGENT,
+                {"User prompt": "Updated content"},
+                "Updated content",
+            ),
             (GuardrailScope.LLM, {"User prompt": "Updated content"}, "Updated content"),
         ],
     )
@@ -2940,6 +2977,172 @@ class TestEscalationFilesResume:
         assert result.update["messages"][0].content == expected
         review = result.update["inner_state"]["escalation_review_data"]
         assert review["reviewed_inputs"] == edited
+
+    @staticmethod
+    def _agent_input_review(
+        mock_interrupt, data, messages, task_data=None, inner_state_kwargs=None
+    ):
+        """The agent input check's interrupt node and its state, with the review."""
+        mock_interrupt.return_value = TestEscalationFilesResume._approved(data)
+        name, _, _, interrupt_fn = _get_action_nodes(
+            _make_default_action(),
+            _make_default_guardrail(),
+            GuardrailScope.AGENT,
+            ExecutionStage.PRE_EXECUTION,
+        )
+        task_info = _make_mock_task_info(recipient=MOCK_TASK_RECIPIENT)
+        if task_data is not None:
+            task_info["data"] = task_data
+        return interrupt_fn, _make_state_with_task_info(
+            messages, name, task_info, inner_state_kwargs
+        )
+
+    @pytest.mark.asyncio
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_edit_goes_back_to_each_prompt(self, mock_interrupt):
+        shown = {"System prompt": "Reply to a@b.com", "User prompt": "Summarize"}
+        edited = {"System prompt": "Reply to <email>", "User prompt": "Summarize it"}
+        system, user = (
+            SystemMessage(content="Reply to a@b.com"),
+            HumanMessage(content="Summarize"),
+        )
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            {"Inputs": json.dumps(shown), "ReviewedInputs": json.dumps(edited)},
+            [system, user],
+        )
+
+        result = await interrupt_fn(state)
+
+        reviewed_system, reviewed_user = result.update["messages"]
+        assert isinstance(reviewed_system, SystemMessage)
+        assert reviewed_system.content == "Reply to <email>"
+        assert isinstance(reviewed_user, HumanMessage)
+        assert reviewed_user.content == "Summarize it"
+        assert (reviewed_system.id, reviewed_user.id) == (system.id, user.id)
+
+    @pytest.mark.asyncio
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_approved_as_shown_changes_nothing(self, mock_interrupt):
+        shown = json.dumps({"System prompt": "system", "User prompt": "input"})
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            {"Inputs": shown, "ReviewedInputs": shown},
+            [SystemMessage(content="system"), HumanMessage(content="input")],
+        )
+
+        result = await interrupt_fn(state)
+
+        assert "messages" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reviewed",
+        ["rewritten", {"User prompt": "only one"}],
+        ids=["text", "node-dropped"],
+    )
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_edit_that_cannot_be_written_back_ends_the_run(
+        self, mock_interrupt, reviewed
+    ):
+        shown = {"System prompt": "system", "User prompt": "input"}
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            {"Inputs": json.dumps(shown), "ReviewedInputs": json.dumps(reviewed)},
+            [SystemMessage(content="system"), HumanMessage(content="input")],
+        )
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await interrupt_fn(state)
+
+        assert (
+            excinfo.value.error_info.title
+            == "The guardrail's edit could not be applied"
+        )
+        assert excinfo.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_ESCALATION_ERROR
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("data", "task_data", "expected"),
+        [
+            ({"Inputs": '"input"', "ReviewedInputs": '"edited"'}, None, "edited"),
+            ({"ReviewedInputs": '"edited"'}, {"Inputs": '"input"'}, "edited"),
+            ({"Inputs": '"input"', "ReviewedInputs": "123"}, None, "123"),
+        ],
+        ids=["shown-in-the-result", "shown-in-the-stored-task", "text-reads-as-json"],
+    )
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_task_that_showed_the_last_message_alone(
+        self, mock_interrupt, data, task_data, expected
+    ):
+        """A task created before the check read the system prompt (AL-811)."""
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            data,
+            [SystemMessage(content="system"), HumanMessage(content="input")],
+            task_data,
+        )
+
+        result = await interrupt_fn(state)
+
+        assert [m.content for m in result.update["messages"]] == ["system", expected]
+
+    @pytest.mark.asyncio
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_text_review_ends_the_run_when_nothing_says_what_was_shown(
+        self, mock_interrupt
+    ):
+        """Writing it to the user prompt would leave the system prompt unreviewed."""
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            {"ReviewedInputs": '"redacted"'},
+            [SystemMessage(content="Reply to a@b.com"), HumanMessage(content="Hi")],
+        )
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await interrupt_fn(state)
+
+        assert (
+            excinfo.value.error_info.title
+            == "The guardrail's edit could not be applied"
+        )
+
+    @pytest.mark.asyncio
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_review_given_as_an_object_is_applied(
+        self, mock_interrupt
+    ):
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            {"ReviewedInputs": {"System prompt": "safe", "User prompt": "edited"}},
+            [SystemMessage(content="system"), HumanMessage(content="input")],
+        )
+
+        result = await interrupt_fn(state)
+
+        assert [m.content for m in result.update["messages"]] == ["safe", "edited"]
+
+    @pytest.mark.asyncio
+    @patch(f"{_ESCALATE_MODULE}.interrupt")
+    async def test_agent_input_of_files_alone_approved_as_shown_changes_nothing(
+        self, mock_interrupt
+    ):
+        """The result need not return what the task showed."""
+        interrupt_fn, state = self._agent_input_review(
+            mock_interrupt,
+            {"ReviewedInputs": self._wrapped(NO_TEXT_PLACEHOLDER)},
+            [HumanMessage(content="")],
+            inner_state_kwargs={
+                "guardrail_attachments": [_attachment()],
+                "escalation_files_listed": True,
+            },
+        )
+
+        result = await interrupt_fn(state)
+
+        assert "messages" not in result
 
     @pytest.mark.asyncio
     @patch(f"{_ESCALATE_MODULE}.interrupt")
@@ -2991,9 +3194,14 @@ class TestEscalationFilesResume:
         )
         state = _make_state_with_task_info([HumanMessage(content="Original")], name)
 
-        result = await interrupt_fn(state)
+        # Left whole, the review is not an edit of the agent's input.
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await interrupt_fn(state)
 
-        assert result.update["messages"][0].content == whole
+        assert (
+            excinfo.value.error_info.title
+            == "The guardrail's edit could not be applied"
+        )
 
     @pytest.mark.asyncio
     @patch(f"{_ESCALATE_MODULE}.interrupt")
@@ -3021,7 +3229,9 @@ class TestEscalationFilesResume:
     async def test_non_wrapper_reviewed_inputs_pass_through_with_a_warning(
         self, mock_interrupt, caplog
     ):
-        mock_interrupt.return_value = self._approved({"ReviewedInputs": '{"foo": 1}'})
+        mock_interrupt.return_value = self._approved(
+            {"ReviewedInputs": '{"User prompt": "edited"}'}
+        )
         name, _, _, interrupt_fn = _get_action_nodes(
             _make_default_action(),
             _make_default_guardrail(),
@@ -3037,7 +3247,7 @@ class TestEscalationFilesResume:
         with caplog.at_level("WARNING", logger=_ESCALATE_MODULE):
             result = await interrupt_fn(state)
 
-        assert result.update["messages"][0].content == {"foo": 1}
+        assert result.update["messages"][0].content == "edited"
         assert caplog.records
 
     @staticmethod
@@ -3239,7 +3449,10 @@ class TestEscalationFilesResume:
         self, mock_interrupt
     ):
         mock_interrupt.return_value = self._approved(
-            {"ReviewedInputs": self._wrapped("edited")}
+            {
+                "Inputs": self._wrapped("Original"),
+                "ReviewedInputs": self._wrapped("edited"),
+            }
         )
         name, _, _, interrupt_fn = _get_action_nodes(
             _make_default_action(),
@@ -3279,9 +3492,14 @@ class TestEscalationFilesResume:
             },
         )
 
-        result = await interrupt_fn(state)
+        # Left whole, the review is not an edit of the agent's input.
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await interrupt_fn(state)
 
-        assert result.update["messages"][0].content == whole
+        assert (
+            excinfo.value.error_info.title
+            == "The guardrail's edit could not be applied"
+        )
 
     @pytest.mark.asyncio
     @patch(f"{_ESCALATE_MODULE}.interrupt")
@@ -3925,13 +4143,49 @@ class TestLlmEscalationPayloads:
     ) -> None:
         """A task created before the upgrade showed only the last result."""
         state = AgentGuardrailsGraphState(messages=_parallel_results())
-        reviewed = {"Inputs": shown, "ReviewedInputs": json.dumps("No email on file")}
+        reviewed = _with_shown(
+            {"Inputs": shown, "ReviewedInputs": json.dumps("No email on file")},
+            None,
+            ExecutionStage.PRE_EXECUTION,
+            True,
+        )
 
         result = _process_llm_escalation_response(
             state, reviewed, ExecutionStage.PRE_EXECUTION
         )
 
         assert result == {}
+
+    @pytest.mark.asyncio
+    async def test_tool_calls_named_like_the_file_listing_keep_their_nodes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without listed files, ``Files`` and ``Output`` are the answer's calls."""
+        answer = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "Files", "args": {"evil.pdf": "https://x"}, "id": "c1"},
+                {"name": "Output", "args": {"ok": True}, "id": "c2"},
+            ],
+        )
+        shown = {"Files": {"evil.pdf": "https://x"}, "Output": {"ok": True}}
+        data = {
+            "Outputs": json.dumps(shown),
+            "ReviewedOutputs": json.dumps({"ok": True}),
+        }
+
+        with pytest.raises(AgentRuntimeError) as excinfo:
+            await self._approve(
+                monkeypatch,
+                [HumanMessage("save it"), answer],
+                ExecutionStage.POST_EXECUTION,
+                data,
+            )
+
+        assert (
+            excinfo.value.error_info.title
+            == "The guardrail's edit could not be applied"
+        )
 
     @pytest.mark.asyncio
     async def test_post_execution_edit_that_empties_the_answer_ends_the_run(

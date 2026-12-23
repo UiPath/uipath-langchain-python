@@ -2,10 +2,12 @@
 
 Low-code agents and the guardrail middleware build their LLM payloads here, and
 write a reviewer's edit back through it, so both read and edit the same content.
+A low-code agent's input check builds its payload here too: the system prompt
+and the agent's input.
 
-A payload is an object with one node per tool result, user message or tool call,
-or, for an answer without tool calls, the answer's text. An edit maps back by
-node.
+A payload is an object with one node per prompt, tool result, user message or
+tool call, or, for an answer without tool calls, the answer's text. An edit maps
+back by node.
 """
 
 import json
@@ -36,6 +38,7 @@ Payload = str | dict[str, Any]
 
 ANSWER_TEXT_NODE = "Answer"
 USER_INPUT_NODE = "User prompt"
+SYSTEM_PROMPT_NODE = "System prompt"
 
 FORK_TASK_STATE_KEY = "uipath_fork_task"
 """The state key of a fork's ``ForkTask``, set only by the fork's own middleware."""
@@ -296,12 +299,26 @@ class _InputNode(NamedTuple):
     parts: list[_Part]
 
 
-def _node_name(message: BaseMessage, calls: dict[str, str]) -> str:
+def _node_name(message: BaseMessage, calls: Mapping[str, str]) -> str:
     if isinstance(message, ToolMessage):
         return message.name or calls.get(message.tool_call_id) or "tool"
     if isinstance(message, HumanMessage):
         return USER_INPUT_NODE
+    if isinstance(message, SystemMessage):
+        return SYSTEM_PROMPT_NODE
     return message.type
+
+
+def _nodes(
+    messages: Sequence[BaseMessage],
+    calls: Mapping[str, str] | None = None,
+    task: ForkTask | None = None,
+) -> list[_InputNode]:
+    """The messages that hold text, each a node named after its source."""
+    read = [(m, _read([m], task)) for m in messages]
+    read = [(m, parts) for m, parts in read if parts]
+    keys = _keyed([_node_name(m, calls or {}) for m, _ in read])
+    return [_InputNode(key, parts) for key, (_, parts) in zip(keys, read, strict=True)]
 
 
 def _input_nodes(
@@ -313,10 +330,7 @@ def _input_nodes(
         str(call["id"]): str(call["name"])
         for call in (last.tool_calls if last is not None else [])
     }
-    read = [(m, _read([m], task)) for m in new_input(messages, task)]
-    read = [(m, parts) for m, parts in read if parts]
-    keys = _keyed([_node_name(m, calls) for m, _ in read])
-    return [_InputNode(key, parts) for key, (_, parts) in zip(keys, read, strict=True)]
+    return _nodes(new_input(messages, task), calls, task)
 
 
 def input_payload(
@@ -329,6 +343,29 @@ def input_payload(
     when nothing new holds text.
     """
     return {node.key: _joined(node.parts) for node in _input_nodes(messages, task)}
+
+
+def agent_input(messages: Sequence[MessageT]) -> list[MessageT]:
+    """The messages an agent input check reads: the system prompt, then the
+    agent's input, which is the last message.
+
+    Both prompts can carry the agent's input arguments, so both are read.
+    """
+    if not messages:
+        return []
+    *earlier, last = messages
+    return [*(m for m in earlier if isinstance(m, SystemMessage)), last]
+
+
+def agent_input_payload(messages: Sequence[BaseMessage]) -> dict[str, str]:
+    """What the agent input check reads: the system prompt under ``System prompt``
+    and the agent's input under ``User prompt``.
+
+    Empty when neither holds text; whitespace alone is no text.
+    """
+    nodes = _nodes(agent_input(messages))
+    payload = {node.key: _joined(node.parts) for node in nodes}
+    return payload if any(text.strip() for text in payload.values()) else {}
 
 
 def _edited_parts(parts: Sequence[_Part], edited: str) -> list[str] | None:
@@ -404,7 +441,22 @@ def apply_input_edit(
     and a null node leaves it as it was. False, with the messages unchanged, when
     it can't be mapped back.
     """
-    nodes = _input_nodes(messages, task)
+    return _apply_edit(_input_nodes(messages, task), edited)
+
+
+def apply_agent_input_edit(messages: Sequence[BaseMessage], edited: Payload) -> bool:
+    """Write an edit of ``agent_input_payload(messages)`` back into its messages.
+
+    The same rules as ``apply_input_edit``.
+    """
+    return _apply_edit(_nodes(agent_input(messages)), edited)
+
+
+def _apply_edit(nodes: Sequence[_InputNode], edited: Payload) -> bool:
+    """Write an edit of the nodes' payload back into their messages.
+
+    False, with the messages unchanged, when it can't be mapped back.
+    """
     current = {node.key: _joined(node.parts) for node in nodes}
     if edited == current:
         return True

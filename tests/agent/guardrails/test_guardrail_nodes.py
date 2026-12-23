@@ -379,7 +379,69 @@ class TestAgentInitGuardrailNodes:
                 "guardrail_attachments": None,
             }
         }
-        assert fake.guardrails.last_text == "payload"
+        assert fake.guardrails.last_text == '{"User prompt": "payload"}'
+
+    @pytest.mark.asyncio
+    async def test_agent_init_checks_the_system_prompt_and_the_user_prompt(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """An input argument can be written into either prompt (AL-811)."""
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "Example"
+        fake = _patch_uipath(monkeypatch)
+
+        _, node = create_agent_init_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        await node(
+            AgentGuardrailsGraphState(
+                messages=[
+                    SystemMessage("Reply to system@example.com"),
+                    HumanMessage("Summarize for user@example.com"),
+                ]
+            )
+        )
+
+        assert json.loads(fake.guardrails.last_text) == {
+            "System prompt": "Reply to system@example.com",
+            "User prompt": "Summarize for user@example.com",
+        }
+
+    @pytest.mark.asyncio
+    async def test_agent_init_checks_the_latest_message_of_a_conversation(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """Earlier exchanges were the agent's input of earlier runs."""
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "Example"
+        fake = _patch_uipath(monkeypatch)
+
+        _, node = create_agent_init_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        await node(
+            AgentGuardrailsGraphState(
+                messages=[
+                    SystemMessage("system"),
+                    HumanMessage("first question"),
+                    AIMessage("first answer"),
+                    HumanMessage("second question"),
+                ]
+            )
+        )
+
+        assert json.loads(fake.guardrails.last_text) == {
+            "System prompt": "system",
+            "User prompt": "second question",
+        }
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2601,13 +2663,13 @@ class TestGuardrailNodeAttachments:
         _patch_uipath(monkeypatch)
         self._patch_resolver(monkeypatch, [])
 
-        def counting_get_message_content(msg):
+        def counting_agent_input_payload(messages):
             calls.append(1)
-            return "payload"
+            return {"User prompt": "payload"}
 
         monkeypatch.setattr(
-            "uipath_langchain.agent.guardrails.guardrail_nodes.get_message_content",
-            counting_get_message_content,
+            "uipath_langchain.agent.guardrails.guardrail_nodes.agent_input_payload",
+            counting_agent_input_payload,
         )
 
         _, node = create_agent_init_guardrail_node(

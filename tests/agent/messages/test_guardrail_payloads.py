@@ -1,4 +1,7 @@
-"""What an LLM-scope guardrail reads: the model's new input and its answer."""
+"""What an LLM-scope guardrail reads: the model's new input and its answer.
+
+Also what a low-code agent's input check reads: both prompts.
+"""
 
 import json
 from typing import Any, cast
@@ -15,7 +18,9 @@ from langchain_core.messages import (
 
 from uipath_langchain.agent.messages.guardrail_payloads import (
     ForkTask,
+    agent_input_payload,
     answer_payload,
+    apply_agent_input_edit,
     apply_answer_edit,
     apply_input_edit,
     apply_text_edit,
@@ -382,6 +387,116 @@ class TestApplyInputEdit:
         messages = _turn("Jane", "John")
 
         assert apply_input_edit(messages, {"lookup": "Jane", "lookup (2)": "John"})
+
+
+class TestAgentInputPayload:
+    def test_both_prompts_are_read(self) -> None:
+        messages = [SystemMessage("Reply to a@b.com"), HumanMessage("Summarize")]
+
+        assert agent_input_payload(messages) == {
+            "System prompt": "Reply to a@b.com",
+            "User prompt": "Summarize",
+        }
+
+    def test_a_conversation_gives_its_system_prompt_and_latest_message(self) -> None:
+        messages = [
+            SystemMessage("system"),
+            HumanMessage("first question"),
+            AIMessage("first answer"),
+            HumanMessage("second question"),
+        ]
+
+        assert agent_input_payload(messages) == {
+            "System prompt": "system",
+            "User prompt": "second question",
+        }
+
+    def test_a_single_message_is_read_once(self) -> None:
+        assert agent_input_payload([SystemMessage("system")]) == {
+            "System prompt": "system"
+        }
+        assert agent_input_payload([HumanMessage("input")]) == {"User prompt": "input"}
+
+    def test_a_prompt_without_text_has_no_node(self) -> None:
+        messages = [SystemMessage("system"), HumanMessage("")]
+
+        assert agent_input_payload(messages) == {"System prompt": "system"}
+
+    @pytest.mark.parametrize(
+        "messages",
+        [[], [HumanMessage("")], [SystemMessage(" "), HumanMessage("  \n\t")]],
+        ids=["no-messages", "empty", "blank"],
+    )
+    def test_no_text_gives_an_empty_payload(self, messages: list[BaseMessage]) -> None:
+        assert agent_input_payload(messages) == {}
+
+    def test_media_is_not_read(self) -> None:
+        user = HumanMessage(
+            [
+                {"type": "text", "text": "Summarize"},
+                {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
+            ]
+        )
+
+        assert agent_input_payload([SystemMessage("system"), user]) == {
+            "System prompt": "system",
+            "User prompt": "Summarize",
+        }
+
+
+class TestApplyAgentInputEdit:
+    def test_each_node_goes_back_to_its_prompt(self) -> None:
+        messages = [SystemMessage("Reply to a@b.com"), HumanMessage("Summarize")]
+
+        applied = apply_agent_input_edit(
+            messages, {"System prompt": "Reply to <email>", "User prompt": "Summarize"}
+        )
+
+        assert applied
+        assert messages[0].content == "Reply to <email>"
+        assert messages[1].content == "Summarize"
+
+    def test_a_conversations_earlier_messages_are_kept(self) -> None:
+        messages = [
+            SystemMessage("system"),
+            HumanMessage("first question"),
+            AIMessage("first answer"),
+            HumanMessage("second question"),
+        ]
+
+        applied = apply_agent_input_edit(
+            messages, {"System prompt": "system", "User prompt": "edited"}
+        )
+
+        assert applied
+        assert [m.content for m in messages] == [
+            "system",
+            "first question",
+            "first answer",
+            "edited",
+        ]
+
+    def test_a_null_node_keeps_its_prompt(self) -> None:
+        messages = [SystemMessage("system"), HumanMessage("input")]
+
+        applied = apply_agent_input_edit(
+            messages, {"System prompt": None, "User prompt": "edited"}
+        )
+
+        assert applied
+        assert messages[0].content == "system"
+        assert messages[1].content == "edited"
+
+    @pytest.mark.parametrize(
+        "edited",
+        ["edited", {"User prompt": "edited"}, {"System prompt": "s", "Other": "o"}],
+        ids=["text", "node-dropped", "node-renamed"],
+    )
+    def test_an_edit_that_changes_the_nodes_is_not_applied(self, edited: Any) -> None:
+        messages = [SystemMessage("system"), HumanMessage("input")]
+
+        assert not apply_agent_input_edit(messages, edited)
+        assert [m.content for m in messages] == ["system", "input"]
 
 
 class TestApplyAnswerEdit:
