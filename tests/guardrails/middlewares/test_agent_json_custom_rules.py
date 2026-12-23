@@ -22,6 +22,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
+from opentelemetry.trace import StatusCode
 from pydantic import TypeAdapter
 from uipath.agent.models.agent import AgentCustomGuardrail, AgentGuardrail
 from uipath.core.guardrails import (
@@ -321,3 +322,24 @@ def test_a_rule_engine_error_ends_the_run(
     assert "engine broke" not in "".join(traceback.format_exception(exc.value))
     assert "engine broke" not in caplog.text
     assert calls == ran
+
+
+def test_a_rule_engine_error_lists_its_evaluation_at_error(
+    monkeypatch: pytest.MonkeyPatch, recorded_spans: InMemorySpanExporter
+) -> None:
+    def broken(self: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("engine broke")
+
+    monkeypatch.setattr(
+        DeterministicGuardrailsService, "evaluate_pre_deterministic_guardrail", broken
+    )
+    with pytest.raises(AgentRuntimeError):
+        _run([_word_rule("input", "query", _FLAG)], [_lookups("a")], [])
+
+    [evaluation] = [
+        span
+        for span in recorded_spans.get_finished_spans()
+        if (span.attributes or {}).get("span_type") == "guardrailEvaluation"
+    ]
+    assert evaluation.status.status_code == StatusCode.ERROR
+    assert (evaluation.attributes or {})["verbosityLevel"] == "Error"

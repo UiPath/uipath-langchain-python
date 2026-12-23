@@ -111,6 +111,7 @@ from ._grouping import (
     checked_container_context,
     guardrail_stage,
     guardrails_in_use,
+    raise_container_verbosity,
     register_guardrail_node,
 )
 from ._held_results import (
@@ -152,6 +153,8 @@ from ._review_notes import (
 )
 from ._review_spans import action_span_id, review_task_spans
 from ._spans import (
+    VERBOSITY_LEVEL,
+    check_verbosity,
     current_span_context,
     guardrail_action_span,
     guardrail_evaluation_span,
@@ -982,6 +985,7 @@ class BuiltInGuardrailMiddlewareMixin:
         is saved for the action's node instead, with its files; the action's
         node publishes the files saved with the verdict.
         """
+        raise_container_verbosity(result)
         _require_verdict(result)
         if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
             return None
@@ -1101,7 +1105,10 @@ class BuiltInGuardrailMiddlewareMixin:
             stage=stage,
             evaluation_span_id=result.span_id,
             parent=parent if parent.is_valid else None,
-            attributes=self._enforcement(scope, stage).attributes(result),
+            attributes={
+                **self._enforcement(scope, stage).attributes(result),
+                VERBOSITY_LEVEL: check_verbosity(result).value,
+            },
             assigned_to=action_assignee(self.action),
             checked_at=verdict.get("checked_at"),
         )
@@ -2215,6 +2222,8 @@ class BuiltInGuardrailMiddlewareMixin:
                 result, sent = self._evaluated_with_files(
                     payload_text(payload), attachments, scope, stage
                 )
+                raise_container_verbosity(result)
+                _require_verdict(result)
                 failed = _with_container(
                     {
                         "result": result.model_dump(mode="json"),
@@ -2224,7 +2233,6 @@ class BuiltInGuardrailMiddlewareMixin:
                 )
                 if sent:
                     failed["attachments"] = [a.model_dump(mode="json") for a in sent]
-            _require_verdict(result)
             if result.result == GuardrailValidationResultType.VALIDATION_FAILED:
                 return failed
         return None

@@ -20,8 +20,8 @@ from typing import Any
 
 from langchain_core.tools import BaseTool
 
-from ...datafabric_query_tool import DataFabricQueryTool
-from ..models import DataFabricExecuteSqlInput
+from ..datafabric_query_tool import DataFabricQueryTool
+from ..datafabric_tool.models import DataFabricExecuteSqlInput
 from .ontology_service_client import OntologyServiceClient
 
 # The service's default page: what a statement with no LIMIT returns. A result of
