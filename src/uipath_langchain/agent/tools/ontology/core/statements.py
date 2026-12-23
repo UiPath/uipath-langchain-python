@@ -118,15 +118,27 @@ def _key_filter(
 
 
 def _link_of(graph: OntologyGraph, obj: BusinessObject, name: str) -> Link:
+    """The link ``name`` of ``obj``: its own, or one that points at it.
+
+    ``Source.link`` names the declaring object too, for when two objects point
+    at ``obj`` by links of the same name; a bare name that matches more than one
+    is refused with the qualified names, never resolved by guessing.
+    """
     links = graph.links_of(obj.name)
     wanted = name.strip().lower()
-    found = [link for link in links if link.name.lower() == wanted]
+    found = [
+        link
+        for link in links
+        if wanted in (link.name.lower(), f"{link.source}.{link.name}".lower())
+    ]
     if not found:
         raise UnknownLinkError(obj.name, name, sorted({k.name for k in links}))
     if len(found) > 1:
-        # A self link (an employee's manager) names both ends the same object;
-        # read from the object's own side, as the link is declared.
-        found = [link for link in found if link.source == obj.name] or found
+        choices = ", ".join(sorted(f"{k.source}.{k.name}" for k in found))
+        raise OntologyToolError(
+            f"{obj.name} has more than one link called '{name}': {choices}. "
+            "Name the one meant as Source.link."
+        )
     return found[0]
 
 

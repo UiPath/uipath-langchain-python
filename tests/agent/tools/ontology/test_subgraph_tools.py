@@ -10,7 +10,11 @@ import pytest
 from langchain_core.tools import BaseTool
 
 from uipath_langchain.agent.tools.ontology.core import (
+    BusinessObject,
+    Link,
     OntologyGraph,
+    OntologyToolError,
+    Property,
     load_ontology_graph,
 )
 from uipath_langchain.agent.tools.ontology.core.statements import (
@@ -221,3 +225,18 @@ def test_offers_the_tools_in_the_order_a_model_should_reach_for_them(
         "walk_link",
         "execute_sql",
     ]
+
+
+def test_refuses_a_link_name_two_objects_point_with_and_takes_it_qualified() -> None:
+    graph = OntologyGraph(
+        "two",
+        [
+            BusinessObject("Hub", key=("id",), properties=(Property("id", "int"),)),
+            BusinessObject("A", key=("id",), properties=(Property("id", "int"),)),
+            BusinessObject("B", key=("id",), properties=(Property("id", "int"),)),
+        ],
+        [Link("partOf", "A", "Hub"), Link("partOf", "B", "Hub")],
+    )
+    with pytest.raises(OntologyToolError, match="A.partOf, B.partOf"):
+        link_statement(graph, "Hub", 1, "partOf")
+    assert "FROM Hub s JOIN B f" in link_statement(graph, "Hub", 1, "B.partOf").text

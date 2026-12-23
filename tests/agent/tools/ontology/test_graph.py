@@ -125,6 +125,16 @@ async def test_joins_three_objects_with_each_hop_from_one_already_joined(
     assert steps == acme.join_tree(["claim", "Policy", "Coverage", "Claim"])
 
 
+def test_keeps_two_same_named_links_that_run_opposite_ways() -> None:
+    graph = OntologyGraph(
+        "pair",
+        [BusinessObject("A"), BusinessObject("B")],
+        [Link("relatedTo", "A", "B"), Link("relatedTo", "B", "A")],
+    )
+    paths = graph.paths("A", "B", limit=5)
+    assert sorted(p[0].link.source for p in paths) == ["A", "B"]
+
+
 async def test_a_join_tree_of_one_object_has_no_hops(acme: OntologyGraph) -> None:
     assert acme.join_tree(["Policy"]) == ()
 

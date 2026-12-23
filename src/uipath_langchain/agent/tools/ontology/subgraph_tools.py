@@ -93,7 +93,10 @@ class WalkLinkInput(BaseModel):
     object_name: str = Field(description="The object the record belongs to.")
     key: KeyValue = Field(description=_KEY_DESCRIPTION)
     link: str = Field(
-        description="The link to follow, as the ontology names it (from either end)."
+        description=(
+            "The link to follow, as the ontology names it (from either end); "
+            "Source.link when two objects point here by links of one name."
+        )
     )
     limit: int = Field(
         default=DEFAULT_ROWS,

@@ -28,11 +28,12 @@ from .answer import (
     answer_from,
     start_statement_log,
     submit_answer_tool,
+    with_result_ids,
 )
 from .connection import Connect
 from .core import load_ontology_graph, ontology_context
 from .handover import WITHHELD_ANSWER, fenced_request, marker_for
-from .prompt import build_inner_prompt
+from .prompt import build_inner_prompt, ontology_message
 from .subgraph_tools import default_toolsets
 from .toolset import OntologyToolset, ToolContext
 
@@ -67,6 +68,7 @@ class OntologyQuerySubgraph:
         self._compiled: CompiledStateGraph[Any] | None = None
         self._lock = asyncio.Lock()
         self.system_prompt = ""
+        self.ontology_message = ""
 
     async def answer(self, agent_request: str, user_question: str | None = None) -> str:
         """Answer the outer agent's request, held to the user's own question."""
@@ -79,10 +81,17 @@ class OntologyQuerySubgraph:
         graph = await self._ensure_graph()
         log = start_statement_log()
         state = await graph.ainvoke(
-            {"messages": [HumanMessage(fenced_request(user_question, agent_request))]}
+            {
+                "messages": [
+                    HumanMessage(self.ontology_message),
+                    HumanMessage(fenced_request(user_question, agent_request)),
+                ]
+            },
+            # A model step and a tool step per call, the reminder, and the end.
+            {"recursion_limit": 2 * self._max_tool_calls + 6},
         )
         answer = answer_from(state.get("messages") or [], log, NO_ANSWER)
-        if self._marker in answer.answer:
+        if self._marker in answer.render() or self._marker in str(answer.structured()):
             logger.warning("Ontology tool answer repeated its system prompt; withheld.")
             return OntologyAnswer("cannot_answer", WITHHELD_ANSWER)
         return answer
@@ -108,14 +117,15 @@ class OntologyQuerySubgraph:
             connection.ontology_id,
             connection.label,
         )
-        tools = [tool for ts in self._toolsets for tool in ts.tools(context)]
+        tools = [
+            with_result_ids(tool) for ts in self._toolsets for tool in ts.tools(context)
+        ]
         tools.append(submit_answer_tool())
         overview = ontology_context(graph)
+        self.ontology_message = ontology_message(overview.text, connection.description)
         self.system_prompt = build_inner_prompt(
-            overview=overview.text,
             label=connection.label,
             marker=self._marker,
-            description=connection.description,
             resource_description=self._resource_description,
             base_system_prompt=self._base_system_prompt,
             tool_guidance=[ts.guidance() for ts in self._toolsets],
@@ -126,7 +136,7 @@ class OntologyQuerySubgraph:
             len(graph.objects),
             len(graph.links),
             len(tools),
-            len(self.system_prompt) // 4,
+            (len(self.system_prompt) + len(self.ontology_message)) // 4,
             " (focused)" if overview.is_focused else "",
         )
         return SubGraph.create(

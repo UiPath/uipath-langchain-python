@@ -31,9 +31,13 @@ class OntologyGraph:
         self._graph = nx.MultiDiGraph()
         self._graph.add_nodes_from(self._objects)
         for link in self._links:
-            self._graph.add_edge(link.source, link.target, key=link.name, link=link)
+            # Keyed by the declaring side too: two links of one name running
+            # opposite ways between two objects stay two edges when undirected.
+            self._graph.add_edge(
+                link.source, link.target, key=f"{link.source}.{link.name}", link=link
+            )
         # A statement walks a link either way, so paths are found undirected.
-        self._undirected = nx.MultiGraph(self._graph)
+        self._undirected = self._graph.to_undirected()
 
     @classmethod
     def from_service(

@@ -7,9 +7,11 @@ statement whose rows are the answer. Ending on a tool call works the same on
 every model that calls tools.
 
 The rows are not copied by the model. Every statement the sub-graph runs is
-recorded as the service answered it (:class:`RecordingClient`, one log per
-request), and the answer's table is rendered from the rows of the statement the
-model named. So the values the outer agent receives are the service's own.
+recorded as the service answered it, under a result id (``r1``, ``r2``…) the
+tool's own answer shows the model (:class:`RecordingClient`, one log per
+request). ``submit_answer`` names result ids, never SQL text, so the same
+statement run with other parameters can never lend its rows to the answer, and
+the answer's table is rendered from the rows recorded under the ids named.
 
 The answer goes back in the two parts the tool standard has: text the model
 reads (:meth:`OntologyAnswer.render`, a LangChain ``ToolMessage.content``, an MCP
@@ -18,12 +20,11 @@ a ``ToolMessage.artifact``, an MCP ``structuredContent``), which no model sees
 and so none can rewrite.
 """
 
-import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Sequence
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
@@ -63,20 +64,20 @@ class SubmitAnswerInput(BaseModel):
             "table beside it."
         )
     )
-    statement: str = Field(
+    result_id: str = Field(
         default="",
         description=(
-            "The statement whose rows are the answer, exactly as you ran it. "
-            "Empty when no statement answers."
+            "The result_id of the statement whose rows are the answer, as its "
+            "tool's answer gave it. Empty only for cannot_answer."
         ),
     )
-    more_statements: list[str] = Field(
+    more_result_ids: list[str] = Field(
         default_factory=list,
         description=(
             "Only when one statement cannot answer (two periods or two groups "
-            "side by side, what a UNION would give): the other statements whose "
-            "rows complete the answer, in order, exactly as you ran them. Their "
-            "rows are shown after the first statement's, as one table."
+            "side by side, what a UNION would give): the result_ids of the other "
+            "statements whose rows complete the answer, in order. Their rows are "
+            "shown after the first one's, as one table."
         ),
     )
 
@@ -84,9 +85,24 @@ class SubmitAnswerInput(BaseModel):
 async def _submit(
     status: Status,
     answer: str,
-    statement: str = "",
-    more_statements: list[str] | None = None,
+    result_id: str = "",
+    more_result_ids: list[str] | None = None,
 ) -> str:
+    """Accept the answer only when every result id it names was recorded in this request."""
+    named = [result_id, *(more_result_ids or [])]
+    ids = [i for i in named if i and i.strip()]
+    if status != "cannot_answer" and not ids:
+        raise ValueError(
+            "Name the result_id of the statement whose rows answer the question."
+        )
+    log = _RESULTS.get() or {}
+    unknown = [i for i in ids if i not in log]
+    if unknown:
+        ran = ", ".join(log) or "none yet"
+        raise ValueError(
+            f"No statement ran with result_id {', '.join(unknown)}. "
+            f"The results of this request are: {ran}."
+        )
     return "Submitted."
 
 
@@ -106,27 +122,55 @@ def submit_answer_tool() -> BaseTool:
 
 @dataclass(frozen=True)
 class RecordedRows:
-    """One statement's rows, as the service answered them."""
+    """One statement's run: its text, its parameters, and its rows as the service answered."""
 
     columns: tuple[str, ...]
     rows: tuple[Mapping[str, Any], ...]
     row_count: int
+    statement: str = ""
+    parameters: Mapping[str, Any] | None = None
 
 
-_STATEMENTS: ContextVar[dict[str, RecordedRows] | None] = ContextVar(
-    "ontology_statements", default=None
+#: The runs of the current request, by result id.
+_RESULTS: ContextVar[dict[str, RecordedRows] | None] = ContextVar(
+    "ontology_results", default=None
+)
+
+#: The result ids of the statements the current tool call ran, set per call.
+_CALL_RESULTS: ContextVar[list[str] | None] = ContextVar(
+    "ontology_call_results", default=None
 )
 
 
 def start_statement_log() -> dict[str, RecordedRows]:
     """A fresh log for one request; the statements it runs are recorded in it."""
     log: dict[str, RecordedRows] = {}
-    _STATEMENTS.set(log)
+    _RESULTS.set(log)
     return log
 
 
-def _normalized(statement: str) -> str:
-    return re.sub(r"\s+", " ", statement).strip().rstrip(";").strip().lower()
+def with_result_ids(tool: BaseTool) -> BaseTool:
+    """``tool`` with the result id of each statement it ran added to its answer.
+
+    The model reads the id beside the rows and names it in ``submit_answer``.
+    A tool that runs no statement answers as before.
+    """
+
+    async def run(**arguments: Any) -> Any:
+        ran: list[str] = []
+        _CALL_RESULTS.set(ran)
+        result = await tool.ainvoke(arguments)
+        if ran and isinstance(result, dict):
+            result = {"result_id": ran[-1], **result}
+        return result
+
+    return StructuredTool(
+        name=tool.name,
+        description=tool.description,
+        args_schema=tool.args_schema,
+        coroutine=run,
+        metadata=tool.metadata,
+    )
 
 
 class RecordingClient:
@@ -145,14 +189,22 @@ class RecordingClient:
         params: dict[str, Any] | None = None,
     ) -> SqlResultLike:
         result = await self._client.execute_sql_async(ontology_id, statement, params)
-        log = _STATEMENTS.get()
+        log = _RESULTS.get()
         if log is not None:
             columns = tuple(column.name for column in result.columns) or tuple(
                 result.rows[0].keys() if result.rows else ()
             )
-            log[_normalized(statement)] = RecordedRows(
-                columns, tuple(result.rows), result.row_count
+            result_id = f"r{len(log) + 1}"
+            log[result_id] = RecordedRows(
+                columns,
+                tuple(result.rows),
+                result.row_count,
+                statement,
+                dict(params) if params else None,
             )
+            ran = _CALL_RESULTS.get()
+            if ran is not None:
+                ran.append(result_id)
         return result
 
 
@@ -204,19 +256,32 @@ class OntologyAnswer:
 def answer_from(
     messages: Sequence[Any], log: Mapping[str, RecordedRows], fallback: str
 ) -> OntologyAnswer:
-    """The answer the sub-graph submitted, with its statement's recorded rows.
+    """The answer the sub-graph submitted, with the recorded rows it named.
 
-    A model that ends in text instead of ``submit_answer`` is answered with that
-    text, and one that ran out of tool calls with ``fallback``.
+    Only a ``submit_answer`` call the tool accepted counts: one refused for a
+    missing or unknown result id was sent back to the model. A model that ends
+    in text instead is not answering with rows, so its text comes back as
+    ``cannot_answer``; one that ran out of tool calls gets ``fallback``.
     """
+    accepted = {
+        m.tool_call_id
+        for m in messages
+        if isinstance(m, ToolMessage)
+        and m.name == SUBMIT_ANSWER
+        and str(m.content) == "Submitted."
+    }
     for message in reversed(messages):
         if not isinstance(message, AIMessage):
             continue
         for call in message.tool_calls:
-            if call.get("name") == SUBMIT_ANSWER:
+            if call.get("name") == SUBMIT_ANSWER and call.get("id") in accepted:
                 return _submitted(call.get("args") or {}, log)
         if not message.tool_calls and message.text:
-            return OntologyAnswer("answered", message.text)
+            return OntologyAnswer(
+                "cannot_answer",
+                message.text,
+                notes=["(The answer was not submitted with the rows behind it.)"],
+            )
     return OntologyAnswer("cannot_answer", fallback)
 
 
@@ -225,19 +290,13 @@ def _submitted(
 ) -> OntologyAnswer:
     status = str(args.get("status") or "answered")
     answer = str(args.get("answer") or "")
-    named = [str(args.get("statement") or ""), *(args.get("more_statements") or [])]
-    statements = tuple(dict.fromkeys(str(s) for s in named if s and str(s).strip()))
-    found = [log.get(_normalized(s)) for s in statements]
-    ran = [rows for rows in found if rows is not None]
-    notes: list[str] = []
-    if len(ran) < len(statements):
-        notes.append(
-            "(A statement named for this answer was not one that ran; its rows "
-            "are not shown.)"
-        )
-    rows = _stacked(ran) if ran else None
+    named = [str(args.get("result_id") or ""), *(args.get("more_result_ids") or [])]
+    ids = [i for i in dict.fromkeys(str(n) for n in named) if i in log]
+    runs = [log[i] for i in ids]
+    rows = _stacked(runs) if runs else None
+    statements = tuple(run.statement for run in runs)
     first = statements[0] if statements else ""
-    return OntologyAnswer(status, answer, rows, first, notes, statements)
+    return OntologyAnswer(status, answer, rows, first, [], statements)
 
 
 def _stacked(parts: Sequence[RecordedRows]) -> RecordedRows:
@@ -254,7 +313,12 @@ def _stacked(parts: Sequence[RecordedRows]) -> RecordedRows:
         for part in parts
         for row in part.rows
     )
-    return RecordedRows(columns, rows, sum(part.row_count for part in parts))
+    return RecordedRows(
+        columns,
+        rows,
+        sum(part.row_count for part in parts),
+        "\n".join(part.statement for part in parts),
+    )
 
 
 def _table(rows: RecordedRows, limit: int) -> str:

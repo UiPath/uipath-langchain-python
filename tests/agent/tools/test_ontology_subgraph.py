@@ -66,7 +66,7 @@ def test_binds_the_injected_tool(execute_sql_tool):
 
 async def test_execute_tool_call_sql_with_rows_is_terminal(make_graph):
     graph = make_graph()
-    msg, ok = await graph._execute_tool_call(
+    msg, ok, _ = await graph._execute_tool_call(
         _tc("execute_sql", {"sql_query": "SELECT 1"})
     )
     assert ok is True
@@ -77,7 +77,7 @@ async def test_execute_tool_call_sql_with_rows_is_terminal(make_graph):
 async def test_execute_tool_call_sql_no_rows_not_terminal(make_graph, executor):
     executor.return_value = {"records": [], "total_count": 0, "sql_query": "SELECT 1"}
     graph = make_graph()
-    _, ok = await graph._execute_tool_call(
+    _, ok, _ = await graph._execute_tool_call(
         _tc("execute_sql", {"sql_query": "SELECT 1"})
     )
     assert ok is False
@@ -91,7 +91,7 @@ async def test_execute_tool_call_error_dict_is_not_terminal(make_graph, executor
         "sql_query": "SELECT 1",
     }
     graph = make_graph()
-    msg, ok = await graph._execute_tool_call(
+    msg, ok, _ = await graph._execute_tool_call(
         _tc("execute_sql", {"sql_query": "SELECT 1"})
     )
     assert ok is False
@@ -102,8 +102,10 @@ async def test_execute_tool_call_value_error_becomes_error_dict(make_graph):
     graph = make_graph()
     graph._execute_sql_tool = MagicMock()
     graph._execute_sql_tool.ainvoke = AsyncMock(side_effect=ValueError("bad sql"))
-    msg, ok = await graph._execute_tool_call(_tc("execute_sql", {"sql_query": "x"}))
-    assert ok is False
+    msg, ok, refused = await graph._execute_tool_call(
+        _tc("execute_sql", {"sql_query": "x"})
+    )
+    assert ok is False and refused is True
     assert "bad sql" in msg.content
 
 
