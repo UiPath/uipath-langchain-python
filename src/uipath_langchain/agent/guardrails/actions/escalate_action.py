@@ -10,6 +10,7 @@ from langchain_core.messages import (
     AIMessage,
     AnyMessage,
     BaseMessage,
+    HumanMessage,
     ToolMessage,
 )
 from langgraph.types import Command, interrupt
@@ -42,7 +43,10 @@ from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from ...messages.guardrail_payloads import (
     NO_TEXT_PLACEHOLDER,
     Payload,
+    agent_input,
+    agent_input_payload,
     answer_payload,
+    apply_agent_input_edit,
     apply_answer_edit,
     apply_input_edit,
     input_payload,
@@ -293,11 +297,14 @@ class EscalateAction(GuardrailAction):
                 files_listed = execution_stage == ExecutionStage.PRE_EXECUTION and bool(
                     state.inner_state.guardrail_attachments
                 )
-            escalation_data = (
+            escalation_data = _with_shown(
                 _unwrap_reviewed(
                     escalation_result.data, scope, execution_stage, files_listed
                 )
-                or {}
+                or {},
+                task_info.get("data"),
+                execution_stage,
+                files_listed,
             )
 
             # Build review data for observability (passed via state, not metadata,
@@ -481,7 +488,8 @@ def _process_agent_escalation_response(
     """Process escalation response for AGENT scope guardrails.
 
     For AGENT scope:
-    - PRE_EXECUTION: updates the last message content using `ReviewedInputs`
+    - PRE_EXECUTION: writes `ReviewedInputs` back onto what the check read, the
+      system prompt and the agent's input, each node onto its message
     - POST_EXECUTION: updates `agent_result` using `ReviewedOutputs`
 
     Args:
@@ -493,7 +501,8 @@ def _process_agent_escalation_response(
         Command to update state, or empty dict if no updates are needed.
 
     Raises:
-        AgentRuntimeError: If escalation response processing fails.
+        AgentRuntimeError: If the edit of the input can't be written back, or the
+            response can't be processed.
     """
     try:
         reviewed_field = get_reviewed_field_name(execution_stage)
@@ -504,20 +513,36 @@ def _process_agent_escalation_response(
         if not reviewed_value:
             return {}
 
-        try:
-            parsed = json.loads(reviewed_value)
-        except json.JSONDecodeError:
-            parsed = reviewed_value
+        parsed = _parse_reviewed_data(reviewed_value)
 
         if execution_stage == ExecutionStage.PRE_EXECUTION:
             msgs = state.messages.copy()
             if not msgs:
                 return {}
-            msgs[-1].content = parsed
+            shown = _shown(escalation_result, execution_stage)
+            if shown is _UNREADABLE:
+                # Neither the result nor the stored task says what the task
+                # showed: take what the check reads now.
+                shown = _as_checked(agent_input_payload(msgs), state)
+            if parsed == shown:
+                return {}  # approved as the task showed it
+            if isinstance(shown, str) and shown != NO_TEXT_PLACEHOLDER:
+                # A task from before the check read the system prompt showed
+                # the last message's text alone. Text that reads as JSON is
+                # still the reviewer's text.
+                text = parsed if isinstance(parsed, str) else reviewed_value
+                if not isinstance(text, str):
+                    raise _unapplied_edit("agent's input")
+                msgs[-1] = msgs[-1].model_copy(update={"content": text})
+                return Command(update={"messages": msgs})
+            if not _apply_reviewed_agent_input(msgs, parsed):
+                raise _unapplied_edit("agent's input")
             return Command(update={"messages": msgs})
 
         # POST_EXECUTION: update agent_result
         return Command(update={"inner_state": {"agent_result": parsed}})
+    except AgentRuntimeError:
+        raise
     except Exception as e:
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.TERMINATION_ESCALATION_REJECTED,
@@ -615,24 +640,62 @@ def _approved_as_shown(
     execution_stage: ExecutionStage,
 ) -> bool:
     """Compare a review with the input or answer shown in the task."""
-    shown_field = (
-        "Inputs" if execution_stage == ExecutionStage.PRE_EXECUTION else "Outputs"
-    )
-    payload_key = (
-        INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else OUTPUT_KEY
-    )
-    try:
-        shown = json.loads(escalation_result[shown_field])
-    except (KeyError, TypeError, json.JSONDecodeError):
+    shown = _shown(escalation_result, execution_stage)
+    if shown is _UNREADABLE:
         return False
-    if files_wrapped(shown, payload_key):
-        shown = shown[payload_key]
     answer = (
         find_latest_ai_message(messages)
         if execution_stage == ExecutionStage.POST_EXECUTION
         else None
     )
     return review_values_equal(answer, reviewed, shown)
+
+
+_UNREADABLE = object()
+
+
+def _shown(escalation_result: Dict[str, Any], execution_stage: ExecutionStage) -> Any:
+    """The input or answer the task showed, as ``_with_shown`` left it.
+
+    ``_UNREADABLE`` when the result doesn't carry it.
+    """
+    try:
+        return json.loads(
+            escalation_result[_execution_stage_to_escalation_field(execution_stage)]
+        )
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return _UNREADABLE
+
+
+def _with_shown(
+    data: Dict[str, Any],
+    task_data: Any,
+    execution_stage: ExecutionStage,
+    wrapped: bool,
+) -> Dict[str, Any]:
+    """The result with the input or answer the task showed, without its files.
+
+    A result that doesn't return what was shown gets it from the stored task.
+    The files are removed only from a task that listed them (``wrapped``): an
+    answer whose tool calls are named like the listing keeps its nodes.
+    """
+    field = _execution_stage_to_escalation_field(execution_stage)
+    payload_key = (
+        INPUT_KEY if execution_stage == ExecutionStage.PRE_EXECUTION else OUTPUT_KEY
+    )
+    shown = data.get(field)
+    if shown is None and isinstance(task_data, dict):
+        shown = task_data.get(field)
+    if shown is None:
+        return data
+    if wrapped:
+        try:
+            parsed = json.loads(shown)
+        except (TypeError, json.JSONDecodeError):
+            parsed = None
+        if files_wrapped(parsed, payload_key):
+            shown = json.dumps(parsed[payload_key])
+    return {**data, field: shown}
 
 
 def _unapplied_edit(what: str) -> AgentRuntimeError:
@@ -669,6 +732,19 @@ def _apply_reviewed_input(messages: list[AnyMessage], reviewed: Any) -> bool:
     start = 0 if position is None else position + 1
     messages[start:] = [message.model_copy(deep=True) for message in messages[start:]]
     return apply_input_edit(messages, reviewed)
+
+
+def _apply_reviewed_agent_input(messages: list[AnyMessage], reviewed: Any) -> bool:
+    """Write an edit of the checked agent input back into copies of its messages.
+
+    False when it can't be mapped back (see ``apply_agent_input_edit``).
+    """
+    checked = {id(message) for message in agent_input(messages)}
+    messages[:] = [
+        message.model_copy(deep=True) if id(message) in checked else message
+        for message in messages
+    ]
+    return apply_agent_input_edit(messages, reviewed)
 
 
 def _process_tool_escalation_response(
@@ -788,7 +864,10 @@ def _extract_escalation_inputs(
     At TOOL scope this is the call the guardrail evaluated, which is not always
     in the last messages: one AI message can carry several tool calls. At LLM scope
     it is the text the input check read: everything new since the model's last
-    answer, which with an output review is the input before that answer.
+    answer, which with an output review is the input before that answer. At AGENT
+    scope it is what the input check read, the system prompt and the agent's
+    input; with an output review it is the latest user prompt, which in a
+    conversation is the one the result answers.
     """
     if scope == GuardrailScope.TOOL:
         args = current_tool_call_args(
@@ -804,11 +883,14 @@ def _extract_escalation_inputs(
         return json.dumps(input_payload(state.messages[:position]))
 
     if execution_stage == ExecutionStage.PRE_EXECUTION:
-        input_message = state.messages[-1]
-    else:
-        input_message = state.messages[1]
+        checked = agent_input_payload(state.messages)
+        return json.dumps(_as_checked(checked, state))
+    user_prompt = next(
+        (m for m in reversed(state.messages) if isinstance(m, HumanMessage)),
+        state.messages[1],
+    )
     return _extract_escalation_content(
-        input_message,
+        user_prompt,
         state,
         scope,
         ExecutionStage.PRE_EXECUTION,

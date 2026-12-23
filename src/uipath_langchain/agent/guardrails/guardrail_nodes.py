@@ -44,6 +44,7 @@ from uipath_langchain.agent.guardrails.utils import (
 )
 from uipath_langchain.agent.messages.guardrail_payloads import (
     NO_TEXT_PLACEHOLDER,
+    agent_input_payload,
     payload_text,
 )
 from uipath_langchain.agent.react.types import AgentGuardrailsGraphState
@@ -517,10 +518,15 @@ def create_agent_init_guardrail_node(
     termination_mode: GuardrailTerminationMode | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
 ) -> tuple[str, Callable[[AgentGuardrailsGraphState], Any]]:
+    """Create a guardrail node for the agent's input.
+
+    The check reads the system prompt and the agent's input, the last message:
+    the agent's input arguments can be written into either prompt.
+    """
+
     def _payload_generator(state: AgentGuardrailsGraphState) -> str:
-        if not state.messages:
-            return ""
-        return get_message_content(state.messages[-1])
+        payload = agent_input_payload(state.messages)
+        return payload_text(payload) if payload else ""
 
     return _create_guardrail_node(
         guardrail,
