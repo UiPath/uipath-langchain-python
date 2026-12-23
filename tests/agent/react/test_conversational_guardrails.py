@@ -8,6 +8,7 @@ block, or a check it could not do, ends the run from inside a tool.
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -19,6 +20,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
+from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import BuiltInValidatorGuardrail
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -29,7 +31,11 @@ from uipath_langchain.agent.exceptions import (
     AgentStartupError,
     AgentStartupErrorCode,
 )
-from uipath_langchain.agent.guardrails.actions import BlockAction
+from uipath_langchain.agent.guardrails.actions import (
+    BlockAction,
+    GuardrailAction,
+    LogAction,
+)
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.agent.react.types import AgentGraphConfig
 
@@ -191,6 +197,53 @@ async def test_an_output_check_reads_every_answer_of_the_exchange(
         "And the new ones?",
         "Let me look.\nThey are about dogs.",
     ]
+
+
+def _rejection(**response: Any) -> EnrichedException:
+    request = httpx.Request("POST", "https://guardrails/validate")
+    error = httpx.HTTPStatusError(
+        "400",
+        request=request,
+        response=httpx.Response(400, request=request, **response),
+    )
+    rejection = EnrichedException(error)
+    rejection.__cause__ = error
+    return rejection
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [BlockAction("no"), LogAction("logged")])
+@pytest.mark.parametrize("conversational_guardrails", [True, False])
+async def test_a_policy_block_of_the_retry_without_files_ends_only_a_guarded_chat_as_a_block(
+    monkeypatch: pytest.MonkeyPatch,
+    conversational_guardrails: bool,
+    action: GuardrailAction,
+) -> None:
+    policy_block = _rejection(headers={"X-UiPath-LlmGateway-ErrorCode": "3040"})
+    service = _service(monkeypatch)
+
+    def reject(text: str, guardrail: Any, *, attachments: Any = None, **_: Any) -> Any:
+        service.calls.append((text, attachments))
+        raise _rejection(text="bad files") if attachments else policy_block
+
+    monkeypatch.setattr(service, "evaluate_guardrail", reject)
+
+    with pytest.raises(Exception) as raised:
+        await _run(
+            _model(),
+            [_user("Hi", [_NEW_FILE], "u1")],
+            [(_pii(), action)],
+            conversational_guardrails=conversational_guardrails,
+        )
+
+    assert [bool(files) for _, files in service.calls] == [True, False]
+    if conversational_guardrails:
+        assert isinstance(raised.value, AgentRuntimeError)
+        assert raised.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+        )
+    else:
+        assert raised.value is policy_block
 
 
 def _failing_tool(error: Exception) -> StructuredTool:

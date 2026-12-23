@@ -24,6 +24,7 @@ from uipath_langchain.agent.guardrails.guardrail_nodes import (
     create_agent_terminate_guardrail_node,
     create_llm_guardrail_node,
     create_tool_guardrail_node,
+    end_run_on_policy_block,
     route_failed_check_to_action,
 )
 from uipath_langchain.agent.guardrails.stages import (
@@ -230,6 +231,8 @@ def _build_guardrail_node_chain(
             action_type=action.action_type,
         ),
     )
+    if action.guards_chat:
+        guardrail_node = end_run_on_policy_block(guardrail_node)
     if action.handles_failed_check:
         guardrail_node = route_failed_check_to_action(
             guardrail_node, next_node, first_fail_node_name

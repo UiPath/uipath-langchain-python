@@ -1,6 +1,5 @@
 import logging
 import re
-from copy import copy
 from typing import Any, Optional
 
 from uipath.platform.guardrails import (
@@ -32,7 +31,7 @@ class LogAction(GuardrailAction):
 
     def for_chat(self) -> GuardrailAction:
         """A guardrail that only logs never ends a chat, even when its check fails."""
-        action = copy(self)
+        action = super().for_chat()
         action.handles_failed_check = True
         return action
 

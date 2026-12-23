@@ -136,27 +136,19 @@ async def _evaluate_builtin_guardrail(
         if enforcement_context
         else {}
     )
-
-    async def evaluate(
-        files: list[GuardrailAttachment] | None,
-    ) -> GuardrailValidationResult:
-        try:
-            return await asyncio.to_thread(
-                uipath.guardrails.evaluate_guardrail,
-                text,
-                guardrail,
-                attachments=files,
-                termination_mode=termination_mode,
-                **enforcement_kwargs,
-            )
-        except EnrichedException as exc:
-            if (blocked := centralized_guardrail_error(exc)) is not None:
-                raise blocked from exc
-            raise
-
     try:
-        return await evaluate(attachments), attachments
+        result = await asyncio.to_thread(
+            uipath.guardrails.evaluate_guardrail,
+            text,
+            guardrail,
+            attachments=attachments,
+            termination_mode=termination_mode,
+            **enforcement_kwargs,
+        )
+        return result, attachments
     except EnrichedException as exc:
+        if (blocked := centralized_guardrail_error(exc)) is not None:
+            raise blocked from exc
         # Any other 400 with attachments means the references were rejected; a file
         # must never fail the run, so evaluate the text alone.
         if not attachments or exc.status_code != 400:
@@ -174,7 +166,15 @@ async def _evaluate_builtin_guardrail(
             "re-evaluating without attachments.",
             guardrail.name,
         )
-        return await evaluate(None), None
+        result = await asyncio.to_thread(
+            uipath.guardrails.evaluate_guardrail,
+            text,
+            guardrail,
+            attachments=None,
+            termination_mode=termination_mode,
+            **enforcement_kwargs,
+        )
+        return result, None
 
 
 def _flagged_file_names(
@@ -299,6 +299,24 @@ def _create_validation_command(
         or f"Guardrail validation returned unexpected result: {guardrail_result.result.value}",
         category=UiPathErrorCategory.DEPLOYMENT,
     )
+
+
+def end_run_on_policy_block(
+    node: Callable[[AgentGuardrailsGraphState], Any],
+) -> Callable[[AgentGuardrailsGraphState], Any]:
+    """End the run as blocked when an AI Trust Layer policy blocks a check's retry
+    without files, as when it blocks the first call."""
+
+    @wraps(node)
+    async def guarded(state: AgentGuardrailsGraphState) -> Any:
+        try:
+            return await node(state)
+        except EnrichedException as exc:
+            if (blocked := centralized_guardrail_error(exc)) is not None:
+                raise blocked from exc
+            raise
+
+    return guarded
 
 
 def route_failed_check_to_action(
