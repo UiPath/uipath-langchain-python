@@ -51,6 +51,7 @@ from uipath_langchain.agent.tools.tool_factory import (
     _build_tool_for_resource,
     create_tools_from_resources,
 )
+from uipath_langchain.chat.hitl import LOCAL_ROBOT_CAPABLE
 
 # Common test data
 EMPTY_SCHEMA = {"type": "object", "properties": {}}
@@ -457,6 +458,19 @@ class TestCreateToolsFromResources:
             flow_resource, run_as_me=False, is_conversational=False
         )
         assert tool is not None
+
+    @pytest.mark.parametrize("is_conversational", [True, False])
+    async def test_process_tool_is_local_robot_capable_only_for_conversational_agents(
+        self, process_resource, mock_uipath_sdk, is_conversational
+    ):
+        """The factory is how authored agents get their tools, so it must pass the agent's type on."""
+        agent = Mock(is_conversational=is_conversational)
+        mock_llm = AsyncMock(spec=BaseChatModel)
+
+        tool = await _build_tool_for_resource(process_resource, mock_llm, agent=agent)
+
+        assert isinstance(tool, BaseUiPathStructuredTool)
+        assert bool((tool.metadata or {}).get(LOCAL_ROBOT_CAPABLE)) is is_conversational
 
     async def test_quick_form_resource_routes_through_escalation_tool_path(
         self, quick_form_resource, mock_uipath_sdk

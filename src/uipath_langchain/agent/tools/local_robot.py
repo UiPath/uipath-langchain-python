@@ -15,10 +15,8 @@ Each tool call the client and CAS see is one run:
   ``localExecutionUnavailable: true`` (sent when it couldn't start the process locally, with
   output ``{ code, reason }`` and ``isError`` for display only). A cancelled end is always final.
 - Call B, the server run, only after that report: the runtime starts it with id ``<A>_server``
-  and the tool's server result ends it. The graph still sees one tool call, so the tool's in-tool
-  fallback is unchanged. The tool message the LLM sees gets a short note saying the process ran
-  on an unattended robot and why, so the reply can mention it; call B's end carries the clean
-  job output.
+  and the tool's server result ends it. The graph still sees one tool call, and the LLM gets the
+  server job's result like any server run.
 """
 
 import json
