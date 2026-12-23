@@ -1,4 +1,4 @@
-"""Tests for the ontology tool (datafabric_tool/ontology/ontology_tool.py).
+"""Tests for the ontology tool (ontology/ontology_tool.py).
 
 Covers the factory (reads ``ontology_set[0].id`` → handler), the lazy build
 (flag gate, deployed check, grounding by source, service prompt, ``execute_sql``
@@ -19,14 +19,14 @@ from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent import tools as agent_tools
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.tools.datafabric_tool.ontology import (
+from uipath_langchain.agent.tools.ontology import (
     ontology_subgraph as _sg,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_service_sql import (
+from uipath_langchain.agent.tools.ontology.ontology_service_sql import (
     OntologyServiceQueryExecutor,
     create_service_execute_sql_tool,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_tool import (
+from uipath_langchain.agent.tools.ontology.ontology_tool import (
     DataFabricOntologyQueryHandler,
     create_datafabric_ontology_tool,
     create_ontology_tool,

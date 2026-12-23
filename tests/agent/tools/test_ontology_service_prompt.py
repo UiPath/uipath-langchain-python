@@ -2,10 +2,10 @@
 
 from types import SimpleNamespace
 
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_grounding import (
+from uipath_langchain.agent.tools.ontology.ontology_grounding import (
     Grounding,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_service_prompt import (
+from uipath_langchain.agent.tools.ontology.ontology_service_prompt import (
     ANSWERING_RULES,
     ONTOLOGY_RUNTIME_SQL_RULES,
     build_service_prompt,
