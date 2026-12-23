@@ -30,12 +30,9 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 
-from ...base_uipath_structured_tool import BaseUiPathStructuredTool
-
-# ``..datafabric_tool`` is the sibling *module* datafabric_tool.py (which defines
-# BASE_SYSTEM_PROMPT), not the datafabric_tool package __init__.
-from ..datafabric_tool import BASE_SYSTEM_PROMPT
-from ..models import DataFabricQueryInput
+from ..base_uipath_structured_tool import BaseUiPathStructuredTool
+from ..datafabric_tool.datafabric_tool import BASE_SYSTEM_PROMPT
+from ..datafabric_tool.models import DataFabricQueryInput
 from .ontology_grounding import read_ontology_source, select_grounding_source
 from .ontology_service_client import (
     ensure_deployed,
