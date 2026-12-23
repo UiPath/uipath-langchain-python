@@ -1,8 +1,8 @@
 from collections.abc import Iterator
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 import pytest
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, Field, RootModel
 from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent.attachments.job_attachments import get_job_attachments
@@ -130,6 +130,11 @@ class TestGetJsonPathsByTypeRootModel:
 
     def test_root_model_optional_list(self):
         Model = RootModel[Optional[list[Nested]]]
+        paths = get_json_paths_by_type(Model, "Target")
+        assert paths == ["$[*].target"]
+
+    def test_root_model_optional_list_with_item_limits(self) -> None:
+        Model = RootModel[Optional[Annotated[list[Nested], Field(min_length=1)]]]
         paths = get_json_paths_by_type(Model, "Target")
         assert paths == ["$[*].target"]
 
