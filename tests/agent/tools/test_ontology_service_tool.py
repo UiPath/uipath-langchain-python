@@ -487,3 +487,13 @@ def test_format_terminal_all_empty_returns_fallback():
         [ToolMessage(content="", tool_call_id="1")]
     )
     assert out == "Unable to generate an answer from the available data."
+
+
+def test_tool_inputs_speak_of_the_ontology_not_of_data_fabric() -> None:
+    client = _FakeOntologyClient()
+    inner = create_service_execute_sql_tool(client, "onto-1", "Orders")
+
+    for tool in (_coded_tool(), inner):
+        text = str(tool.args).lower()
+        assert "ontology" in text
+        assert "data fabric" not in text
