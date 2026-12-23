@@ -37,6 +37,7 @@ from datamodel_code_generator import (
 )
 from datamodel_code_generator.parser.jsonschema import json_schema_data_formats
 from pydantic import BaseModel, model_validator
+from typing_extensions import TypeAliasType
 
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 
@@ -271,6 +272,8 @@ def _models_in(annotation: Any) -> list[type[BaseModel]]:
         current = stack.pop()
         if isinstance(current, type) and issubclass(current, BaseModel):
             found.append(current)
+        elif isinstance(current, TypeAliasType):
+            stack.append(current.__value__)
         else:
             stack.extend(get_args(current))
     return found
