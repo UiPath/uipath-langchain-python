@@ -5165,16 +5165,16 @@ wheels = [
 
 [[package]]
 name = "uipath-core"
-version = "0.6.1"
+version = "0.6.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
     { name = "opentelemetry-sdk" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/14/ff/d30ec5ef4c075436b69f73447806e6197e98f1a9d6df9d5142b804b0d2b7/uipath_core-0.6.1.tar.gz", hash = "sha256:1b7eff14ce4d979a57678b3fa9a4c18f9a57ac5541c168aa37a927b18e326a03", size = 131970, upload-time = "2026-12-11T15:09:14.134Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/75/0cc83a52e9cce87a0daf9a3e9dbf3b5dc3e8a0d64445648323a182476cdd/uipath_core-0.6.2.tar.gz", hash = "sha256:d11c5e9fb4fb2af80be4a5518a7548eb4d347a2ebdf89991bb444469700ede58", size = 132836, upload-time = "2026-12-22T23:57:11.62Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/c1/28267a4788efd25ff7fc992fa50f13e023f0c15048e9ac63696c6b7fec70/uipath_core-0.6.1-py3-none-any.whl", hash = "sha256:67cda3aff5d1716f86d60f50a53b7beec05e51bf52c5785f5d26bdae8191d6fa", size = 55580, upload-time = "2026-12-11T15:09:12.528Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/92/22e8980d403de814e937f2ed2b63374c6535b1493247886268384b3212f9/uipath_core-0.6.2-py3-none-any.whl", hash = "sha256:519652d15fe11d8a6499b515fc0a6511a378ae2a2dece85261ca9ddd2fc12e43", size = 55897, upload-time = "2026-12-22T23:57:10.376Z" },
 ]
 
 [[package]]
@@ -5188,7 +5188,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.52"
+version = "0.22.53"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5289,7 +5289,7 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.2,<2.0.0" },
     { name = "rdflib", specifier = ">=7.0.0,<8.0.0" },
     { name = "uipath", specifier = ">=2.16.9,<2.17.0" },
-    { name = "uipath-core", specifier = ">=0.6.1,<0.7.0" },
+    { name = "uipath-core", specifier = ">=0.6.2,<0.7.0" },
     { name = "uipath-langchain", extras = ["code-interpreter"], marker = "extra == 'all'" },
     { name = "uipath-langchain", extras = ["video"], marker = "extra == 'all'" },
     { name = "uipath-langchain-client", extras = ["all"], marker = "extra == 'all'", specifier = ">=1.24.3,<1.25.0" },
