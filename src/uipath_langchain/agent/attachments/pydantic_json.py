@@ -8,6 +8,7 @@ from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
 from pydantic import BaseModel, RootModel
+from typing_extensions import TypeAliasType
 
 
 def get_json_paths_by_type(model: type[BaseModel], type_name: str) -> list[str]:
@@ -66,7 +67,7 @@ def get_json_paths_by_type(model: type[BaseModel], type_name: str) -> list[str]:
             else:
                 field_path = f"$.{json_key}"
 
-            annotation = _strip_wrappers(_unwrap_optional(annotation))
+            annotation = _unwrap_optional(_strip_wrappers(annotation))
             origin = get_origin(annotation)
 
             if matches_type(annotation):
@@ -202,15 +203,18 @@ def _unwrap_optional(annotation: Any) -> Any:
 
 
 def _strip_wrappers(annotation: Any) -> Any:
-    """Strip Annotated and single-type Optional layers, keeping real unions."""
+    """Strip Annotated, type alias and single-type Optional layers, keeping real unions."""
     while True:
         origin = get_origin(annotation)
         if origin is Annotated:
             annotation = get_args(annotation)[0]
             continue
+        if isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
+            continue
         if origin is Union or origin is types.UnionType:
             non_none_args = [a for a in get_args(annotation) if a is not type(None)]
-            if len(non_none_args) == 1:
+            if len(non_none_args) == 1 and not _is_root_model(non_none_args[0]):
                 annotation = non_none_args[0]
                 continue
         return annotation
@@ -242,6 +246,10 @@ def _is_pydantic_model(annotation: Any) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, BaseModel)
 
 
+def _is_root_model(annotation: Any) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, RootModel)
+
+
 def _coerce_field(key: str, value: Any, schema: type[BaseModel] | None) -> Any:
     """Coerce a single field value, skipping str-typed fields when schema is available."""
     if schema is None:
@@ -251,7 +259,7 @@ def _coerce_field(key: str, value: Any, schema: type[BaseModel] | None) -> Any:
     if field_info is None:
         return coerce_json_strings(value)
 
-    annotation = _strip_wrappers(_unwrap_optional(field_info.annotation))
+    annotation = _unwrap_optional(_strip_wrappers(field_info.annotation))
 
     if annotation is str:
         return value

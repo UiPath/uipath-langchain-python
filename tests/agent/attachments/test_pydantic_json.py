@@ -655,6 +655,7 @@ class TestArraysWithItemLimits:
         assert coerce_json_strings(data, model) == data
 
 
+@pytest.mark.usefixtures("converter_backend")
 class TestNestedArraysWithItemLimits:
     @pytest.mark.parametrize("required", [[], ["groups"]], ids=["optional", "required"])
     def test_inner_array_with_limits(self, required: list[str]) -> None:
@@ -665,6 +666,60 @@ class TestNestedArraysWithItemLimits:
         assert get_json_paths_by_type(model, "__Job_attachment") == ["$.groups[*][*]"]
         attachments = get_job_attachments(model, data)
         assert [str(att.id) for att in attachments] == _FILE_IDS
+
+
+@pytest.mark.usefixtures("converter_backend")
+class TestOptionalAndUnionFieldsWithLimits:
+    @pytest.mark.parametrize(
+        "limits", [{"minItems": 1}, {"maxItems": 5}], ids=["min1", "max5"]
+    )
+    def test_nullable_file_array(self, limits: dict[str, int]) -> None:
+        files = {"anyOf": [{**_FILE_ARRAY, **limits}, {"type": "null"}]}
+        model = create_model(_attachment_schema({"files": files}))
+        data = {"files": [_file(file_id) for file_id in _FILE_IDS]}
+
+        assert get_json_paths_by_type(model, "__Job_attachment") == ["$.files[*]"]
+        attachments = get_job_attachments(model, data)
+        assert [str(att.id) for att in attachments] == _FILE_IDS
+
+    def test_file_array_or_string_accepts_a_string(self) -> None:
+        files = {"anyOf": [{**_FILE_ARRAY, "maxItems": 5}, {"type": "string"}]}
+        model = create_model(_attachment_schema({"files": files}))
+
+        assert get_job_attachments(model, {"files": "hello"}) == []
+
+    def test_array_of_nullable_union_definition_accepts_a_string(self) -> None:
+        schema = _attachment_schema(
+            {"files": {"type": "array", "items": {"$ref": "#/definitions/T"}}}
+        )
+        schema["definitions"]["T"] = {
+            "anyOf": [
+                {"$ref": "#/definitions/job-attachment"},
+                {"type": "string"},
+                {"type": "null"},
+            ]
+        }
+
+        assert get_job_attachments(create_model(schema), {"files": ["hello"]}) == []
+
+    def test_optional_limited_string_stays_a_string(self) -> None:
+        note = {"type": "string", "maxLength": 50}
+        model = create_model(_attachment_schema({"note": note}))
+        data = {"note": '{"a": 1}'}
+
+        assert coerce_json_strings(data, model) == data
+
+    @pytest.mark.parametrize(
+        "converter_backend", [True], indirect=True, ids=["code-generator"]
+    )
+    def test_self_referencing_array(self) -> None:
+        array = {"type": "array", "items": {"$ref": "#/definitions/T"}, "minItems": 1}
+        schema = _attachment_schema({"t": {"$ref": "#/definitions/T"}})
+        schema["definitions"]["T"] = {"anyOf": [array, {"type": "null"}]}
+
+        model = create_model(schema)
+
+        assert get_job_attachments(model, {"t": [[]]}) == []
 
 
 class TestRecursiveModels:
