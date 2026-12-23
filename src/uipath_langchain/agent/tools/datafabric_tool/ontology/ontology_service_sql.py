@@ -42,11 +42,16 @@ class OntologyServiceQueryExecutor:
         self._ontology_id = ontology_id
         self._label = label
 
-    async def __call__(self, sql_query: str) -> dict[str, Any]:
+    async def __call__(
+        self, sql_query: str, parameters: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Run ``sql_query``; ``parameters`` bind its ``:name`` placeholders."""
         logger.debug("Ontology %s execute_sql: %s", self._ontology_id, sql_query)
         started = time.perf_counter()
         try:
-            result = await self._client.execute_sql_async(self._ontology_id, sql_query)
+            result = await self._client.execute_sql_async(
+                self._ontology_id, sql_query, parameters
+            )
         except Exception as e:  # the runtime's refusal is the model's retry hint
             logger.warning(
                 "Ontology %s SQL rejected after %d ms: %s",

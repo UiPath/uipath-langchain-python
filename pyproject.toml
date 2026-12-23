@@ -1,6 +1,6 @@
 [project]
 name = "uipath-langchain"
-version = "0.22.49"
+version = "0.22.50"
 description = "Python SDK that enables developers to build and deploy LangGraph agents to the UiPath Cloud Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -31,6 +31,8 @@ dependencies = [
     "rdflib>=7.0.0, <8.0.0",
     "a2a-sdk>=1.1.2,<2.0.0",
     "uipath-langchain-client[openai]>=1.24.3, <1.25.0",
+    "networkx>=3.2",
+    "sqlparse>=0.6.1,<0.7.0",
 ]
 
 classifiers = [
