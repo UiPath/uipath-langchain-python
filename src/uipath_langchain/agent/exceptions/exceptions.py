@@ -60,6 +60,8 @@ class AgentRuntimeErrorCode(str, Enum):
 
     LLM_INVALID_RESPONSE = "LLM_INVALID_RESPONSE"
     TOOL_INVALID_WRAPPER_STATE = "TOOL_INVALID_WRAPPER_STATE"
+    # Goes back to the model as the tool's error; never ends a run.
+    TOOL_CALL_BLOCKED = "TOOL_CALL_BLOCKED"
 
     # Resources
     CONTEXT_GROUNDING_INDEX_NOT_FOUND = "CONTEXT_GROUNDING_INDEX_NOT_FOUND"
@@ -151,6 +153,15 @@ class AgentRuntimeError(UiPathBaseRuntimeError):
             include_traceback=include_traceback,
             prefix="AGENT_RUNTIME",
         )
+
+
+def is_blocked_tool_call(error: BaseException) -> bool:
+    """Whether a guardrail failed a tool call that the model may try again."""
+    return isinstance(
+        error, AgentRuntimeError
+    ) and error.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TOOL_CALL_BLOCKED
+    )
 
 
 class AgentStartupError(UiPathBaseRuntimeError):

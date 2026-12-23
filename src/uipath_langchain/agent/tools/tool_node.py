@@ -19,8 +19,12 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
     AgentStartupErrorCode,
+    is_blocked_tool_call,
 )
-from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.react.types import (
+    GUARDRAIL_FAILED_ATTEMPT,
+    AgentGraphState,
+)
 from uipath_langchain.agent.react.utils import (
     extract_current_tool_call_index,
     find_latest_ai_message,
@@ -250,6 +254,9 @@ def _get_tool_error_result(
                 name=call["name"],
                 tool_call_id=call["id"],
                 status="error",
+                response_metadata=(
+                    {GUARDRAIL_FAILED_ATTEMPT: True} if is_blocked_tool_call(e) else {}
+                ),
             )
         ]
     }
