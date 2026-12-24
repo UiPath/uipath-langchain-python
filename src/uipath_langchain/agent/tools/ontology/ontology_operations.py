@@ -11,7 +11,7 @@ what it would do.
 
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import AgentContextResourceConfig
@@ -19,6 +19,7 @@ from uipath.eval.mocks import mockable
 from uipath.platform.errors import EnrichedException
 from uipath.platform.ontology import (
     OntologyOperation,
+    OntologyOperationKind,
     OntologyOperationOutcomeUnknownError,
     OntologyService,
 )
@@ -175,8 +176,8 @@ def _operation_tool(
     resource_name: str,
     operation: OntologyOperation,
 ) -> BaseTool:
-    # A WRITE is sent again only when the service says that nothing ran.
-    read_only = operation.kind == "READ"
+    # Only operations of a known kind become tools, and the SDK checks it again.
+    kind = cast(OntologyOperationKind, operation.kind)
     description = _description(operation)
     input_schema = _model_schema(operation.input_schema)
 
@@ -190,7 +191,7 @@ def _operation_tool(
     async def invoke(**kwargs: Any) -> dict[str, Any]:
         try:
             return await client.invoke_operation_async(
-                ontology_id, operation.name, kwargs, read_only=read_only
+                ontology_id, operation.name, kwargs, kind=kind
             )
         except OntologyOperationOutcomeUnknownError as e:
             cause = e.__cause__

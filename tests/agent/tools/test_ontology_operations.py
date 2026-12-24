@@ -233,17 +233,17 @@ async def test_an_unknown_kind_is_never_a_tool(
 
 
 @pytest.mark.parametrize(
-    ("name", "read_only"), [("listOpenCases", True), ("holdCase", False)]
+    ("name", "kind"), [("listOpenCases", "READ"), ("holdCase", "WRITE")]
 )
-async def test_only_a_read_may_be_retried(
-    client: MagicMock, name: str, read_only: bool
+async def test_the_call_says_the_operations_kind(
+    client: MagicMock, name: str, kind: str
 ) -> None:
     tools = {t.name: t for t in await create_ontology_operation_tools(_resource())}
 
     await tools[operation_tool_name("Cases", name)].ainvoke({"case_id": "42"})
 
     client.invoke_operation_async.assert_awaited_once_with(
-        ONTOLOGY_ID, name, {"case_id": "42"}, read_only=read_only
+        ONTOLOGY_ID, name, {"case_id": "42"}, kind=kind
     )
 
 
@@ -368,7 +368,7 @@ async def test_two_ontologies_can_have_the_same_operation(client: MagicMock) -> 
     await graph.ainvoke({})
 
     client.invoke_operation_async.assert_awaited_once_with(
-        other_id, "holdCase", {"case_id": "42"}, read_only=False
+        other_id, "holdCase", {"case_id": "42"}, kind="WRITE"
     )
 
 
