@@ -1,8 +1,14 @@
-"""When each guardrail checks: before or after the component it guards."""
+"""When each guardrail checks: before or after the component it guards.
+
+A host also reads it, to know what to hold back from a chat.
+"""
+
+from collections.abc import Iterable
 
 from uipath.platform.guardrails import (
     BaseGuardrail,
     BuiltInValidatorGuardrail,
+    GuardrailScope,
 )
 
 from .types import ExecutionStage
@@ -30,3 +36,26 @@ def runs_at_stage(guardrail: BaseGuardrail, stage: ExecutionStage) -> bool:
     ):
         return stage in VALIDATOR_ALLOWED_STAGES[guardrail.validator_type]
     return True
+
+
+def checks_input(guardrails: Iterable[object], scope: GuardrailScope) -> bool:
+    """Whether any of the guardrails checks the agent's or the model's input."""
+    return _checks(guardrails, scope, ExecutionStage.PRE_EXECUTION)
+
+
+def checks_output(guardrails: Iterable[object], scope: GuardrailScope) -> bool:
+    """Whether any of the guardrails checks the agent's or the model's output."""
+    return _checks(guardrails, scope, ExecutionStage.POST_EXECUTION)
+
+
+def _checks(
+    guardrails: Iterable[object], scope: GuardrailScope, stage: ExecutionStage
+) -> bool:
+    """For Agent or LLM ``scope``, where only built-in validators check."""
+    return any(
+        isinstance(guardrail, BuiltInValidatorGuardrail)
+        and guardrail.selector is not None
+        and scope in guardrail.selector.scopes
+        and runs_at_stage(guardrail, stage)
+        for guardrail in guardrails
+    )

@@ -13,6 +13,7 @@ from langgraph.errors import EmptyInputError, GraphRecursionError, InvalidUpdate
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.pregel import Pregel
 from langgraph.types import Command, Interrupt, StateSnapshot
+from uipath.core.chat import UiPathConversationMessageEvent
 from uipath.runtime import (
     UiPathBreakpointResult,
     UiPathExecuteOptions,
@@ -34,12 +35,24 @@ from uipath.runtime.events import (
 )
 from uipath.runtime.schema import UiPathRuntimeSchema
 
+from uipath_langchain._utils._tool_call_record import (
+    TOOL_CALLS_CHANGED,
+    start_recording,
+    stop_recording,
+)
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
+from uipath_langchain.agent.exceptions import (
+    is_guardrail_error,
+    unchecked_guardrail_error,
+)
+from uipath_langchain.agent.exceptions.guardrail_block import get_guardrail_block
 from uipath_langchain.agent.tools.local_robot import exchange_local_robot_processes
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
 )
+from uipath_langchain.runtime.chat_delivery import ChatDelivery
+from uipath_langchain.runtime.chat_guardrails import ChatGuardrails
 from uipath_langchain.runtime.conversational import ConversationalLocalRobot
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
@@ -122,6 +135,7 @@ class UiPathLangGraphRuntime:
         callbacks: list[BaseCallbackHandler] | None = None,
         storage: UiPathRuntimeStorageProtocol | None = None,
         metadata: dict[str, Any] | None = None,
+        chat_guardrails: ChatGuardrails | None = None,
     ):
         """
         Initialize the runtime.
@@ -133,13 +147,17 @@ class UiPathLangGraphRuntime:
             callbacks: Callbacks for the graph run, inherited by every run in it
             storage: Storage for chat message mapping
             metadata: Metadata for the graph run, inherited by every run in it
+            chat_guardrails: How a guarded chat gets ``stream``'s messages
         """
         self.graph: CompiledStateGraph[Any, Any, Any, Any] = graph
         self.runtime_id: str = runtime_id or "default"
         self.entrypoint: str | None = entrypoint
         self.callbacks: list[BaseCallbackHandler] = callbacks or []
         self.metadata: dict[str, Any] = metadata or {}
+        self.chat_guardrails = chat_guardrails
+        self._storage = storage
         self.chat = UiPathChatMessagesMapper(self.runtime_id, storage)
+        self.chat.defers_tool_calls = chat_guardrails is not None
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
         self._local_robot = ConversationalLocalRobot.create(
@@ -254,10 +272,23 @@ class UiPathLangGraphRuntime:
             LangGraphRuntimeError: If execution fails
         """
         ref_ctx_token = self._push_reference_context()
+        delivery = recording_token = None
+        if self.chat_guardrails is not None:
+            record, recording_token = start_recording()
+            delivery = ChatDelivery(
+                self.chat_guardrails,
+                self.chat,
+                self.runtime_id,
+                self._storage,
+                record,
+            )
+        graph_config: RunnableConfig | None = None
         local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
+            if delivery is not None and options is not None and options.resume:
+                await delivery.load()
 
             # Start the server call for each local call the client couldn't run, before the
             # resumed tool emits anything, so the client sees startToolCall before its result.
@@ -265,17 +296,22 @@ class UiPathLangGraphRuntime:
                 async for event in self._local_robot.server_fallback_start_events(
                     graph_input.resume, lambda: self._get_graph_state(graph_config)
                 ):
+                    if delivery is not None:
+                        delivery.server_call(event.payload)
                     yield event
 
             # Track final chunk for result creation
             final_chunk: dict[Any, Any] | None = None
 
+            events: list[UiPathConversationMessageEvent] | None
             # Stream events from graph
             async for stream_chunk in self.graph.astream(
                 graph_input,
                 graph_config,
                 interrupt_before=options.breakpoints if options else None,
-                stream_mode=["messages", "updates", "tasks"],
+                stream_mode=["messages", "updates", "tasks"]
+                if delivery is None
+                else ["messages", "updates", "tasks", "custom"],
                 subgraphs=True,
             ):
                 namespace, chunk_type, data = stream_chunk
@@ -286,11 +322,16 @@ class UiPathLangGraphRuntime:
                         namespace
                     ):
                         message, metadata = data
-                        try:
-                            events = await self.chat.map_event(message, metadata)
-                        except Exception as e:
-                            logger.warning(f"Error mapping message event: {e}")
-                            events = None
+                        if delivery is not None:
+                            events = await delivery.message(
+                                message, metadata, namespace
+                            )
+                        else:
+                            try:
+                                events = await self.chat.map_event(message, metadata)
+                            except Exception as e:
+                                logger.warning(f"Error mapping message event: {e}")
+                                events = None
                         if events:
                             for mapped_event in events:
                                 event = UiPathRuntimeMessageEvent(
@@ -301,6 +342,8 @@ class UiPathLangGraphRuntime:
                 # Emit UiPathRuntimeStateEvent for state updates
                 elif chunk_type == "updates":
                     if isinstance(data, dict):
+                        if delivery is not None:
+                            delivery.update(data, top_level=not namespace)
                         filtered_data = {
                             node_name: agent_data
                             for node_name, agent_data in data.items()
@@ -326,9 +369,20 @@ class UiPathLangGraphRuntime:
                                 ),
                             )
                             yield state_event
+                elif chunk_type == "custom":
+                    if delivery is not None and data == TOOL_CALLS_CHANGED:
+                        for chat_event in delivery.tool_calls():
+                            yield UiPathRuntimeMessageEvent(payload=chat_event)
                 elif chunk_type == "tasks":
                     if isinstance(data, dict):
                         task_name = data.get("name", "")
+                        if delivery is not None:
+                            for chat_event in (
+                                delivery.nested_step(data, namespace)
+                                if namespace
+                                else delivery.step(data)
+                            ):
+                                yield UiPathRuntimeMessageEvent(payload=chat_event)
 
                         if "input" in data:
                             phase = UiPathRuntimeStatePhase.STARTED
@@ -377,6 +431,20 @@ class UiPathLangGraphRuntime:
             # Get final state and create result
             result = await self._create_runtime_result(graph_config, graph_output)
 
+            if delivery is not None:
+                suspended = (
+                    isinstance(result, UiPathBreakpointResult)
+                    or result.status == UiPathRuntimeStatus.SUSPENDED
+                )
+                for chat_event in (
+                    delivery.paused() if suspended else delivery.succeeded()
+                ):
+                    yield UiPathRuntimeMessageEvent(payload=chat_event)
+                if suspended:
+                    await delivery.save()
+                else:
+                    await delivery.clear()
+
             # When the graph suspends for a local robot interrupt, emit executingToolCall so the client
             # knows to run Robot.js. This fires after guardrails (the interrupt is inside the tool execution),
             # unlike the mapper's executingToolCall which fires before guardrails for non-confirmed tools.
@@ -388,13 +456,69 @@ class UiPathLangGraphRuntime:
             yield result
 
         except Exception as e:
-            error = self.create_runtime_error(e)
+            cause = e if delivery is None else unchecked_guardrail_error(e)
+            error = self.create_runtime_error(cause)
+            if delivery is not None:
+                async for event in self._end_failed_chat(
+                    delivery, cause, error, graph_config
+                ):
+                    yield event
             if error is e:
                 raise
             raise error from e
         finally:
+            if recording_token is not None:
+                stop_recording(recording_token)
             exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
+
+    async def _end_failed_chat(
+        self,
+        delivery: ChatDelivery,
+        cause: Exception,
+        error: Exception,
+        graph_config: RunnableConfig | None,
+    ) -> AsyncGenerator[UiPathRuntimeMessageEvent, None]:
+        """Say on the error of a run a guardrail ended whether the exchange is
+        reverted or kept, and close a kept one. What is held is never sent.
+        """
+        events = []
+        if is_guardrail_error(cause):
+            state = (
+                None
+                if graph_config is None
+                else await self._readable_values(graph_config)
+            )
+            outcome = delivery.outcome(cause, state)
+            error.exchange_outcome = outcome  # type: ignore[attr-defined]
+            block = get_guardrail_block(cause)
+            error.exchange_block_detail = block.detail if block else None  # type: ignore[attr-defined]
+            if outcome == "kept":
+                try:
+                    events = delivery.close(cause, state)
+                except Exception as e:
+                    logger.warning(
+                        "Could not close the chat exchange: %s", type(e).__name__
+                    )
+        try:
+            await delivery.clear()
+        except Exception as e:
+            logger.warning(
+                "Could not clear the chat delivery state: %s", type(e).__name__
+            )
+        for chat_event in events:
+            yield UiPathRuntimeMessageEvent(payload=chat_event)
+
+    async def _readable_values(
+        self, graph_config: RunnableConfig
+    ) -> dict[str, Any] | None:
+        """The graph's state values, or ``None`` when they can't be read."""
+        try:
+            snapshot = await self.graph.aget_state(graph_config)
+            return dict(snapshot.values)
+        except Exception as e:
+            logger.warning("Could not read the graph's state: %s", type(e).__name__)
+            return None
 
     async def get_schema(self) -> UiPathRuntimeSchema:
         """Get schema for this LangGraph runtime."""

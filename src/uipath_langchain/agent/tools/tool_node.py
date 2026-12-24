@@ -13,6 +13,11 @@ from pydantic import BaseModel
 from uipath.platform.resume_triggers import is_no_content_marker
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain._utils._tool_call_record import (
+    executing_tool_call,
+    record_reached,
+    record_returned,
+)
 from uipath_langchain._utils.durable_interrupt import tool_node_scope
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
@@ -86,20 +91,27 @@ class UiPathToolNode(RunnableCallable):
         self.tool = tool
         self.wrapper = wrapper
         self.awrapper = awrapper
+        self.guarded = False
 
     def _func(self, state: AgentGraphState) -> OutputType:
         call = self._extract_tool_call(state)
         if call is None:
             return None
 
+        self._record_reached(state, call)
+
         # prompt user for approval if tool requires confirmation
         conversational_confirmation = self._confirmation(state, call)
         if conversational_confirmation:
             if conversational_confirmation.cancelled:
                 # tool confirmation rejected
-                return self._process_result(call, conversational_confirmation.cancelled)
+                output = self._process_result(
+                    call, conversational_confirmation.cancelled
+                )
+                self._record_returned(call, output)
+                return output
 
-        with tool_node_scope(self.tool):
+        with executing_tool_call(call), tool_node_scope(self.tool):
             if self.wrapper:
                 inputs = self._prepare_wrapper_inputs(
                     self.wrapper, self.tool, call, state
@@ -111,6 +123,7 @@ class UiPathToolNode(RunnableCallable):
         if conversational_confirmation:
             # HITL approved - apply confirmation metadata to tool result message
             conversational_confirmation.annotate_result(output)
+        self._record_returned(call, output)
         return output
 
     async def _afunc(self, state: AgentGraphState) -> OutputType:
@@ -118,14 +131,20 @@ class UiPathToolNode(RunnableCallable):
         if call is None:
             return None
 
+        self._record_reached(state, call)
+
         # prompt user for approval if tool requires confirmation
         conversational_confirmation = self._confirmation(state, call)
         if conversational_confirmation:
             if conversational_confirmation.cancelled:
                 # tool confirmation rejected
-                return self._process_result(call, conversational_confirmation.cancelled)
+                output = self._process_result(
+                    call, conversational_confirmation.cancelled
+                )
+                self._record_returned(call, output)
+                return output
 
-        with tool_node_scope(self.tool):
+        with executing_tool_call(call), tool_node_scope(self.tool):
             if self.awrapper:
                 inputs = self._prepare_wrapper_inputs(
                     self.awrapper, self.tool, call, state
@@ -137,6 +156,7 @@ class UiPathToolNode(RunnableCallable):
         if conversational_confirmation:
             # HITL approved - apply confirmation metadata to tool result message
             conversational_confirmation.annotate_result(output)
+        self._record_returned(call, output)
         return output
 
     @property
@@ -154,6 +174,7 @@ class UiPathToolNode(RunnableCallable):
         if call is None or message is None or self._answer(state, call) is not None:
             return None
 
+        self._record_reached(state, call)
         asked = call.copy()
         confirmation = request_conversational_tool_confirmation(asked, self.tool)
         if confirmation is None:
@@ -187,6 +208,17 @@ class UiPathToolNode(RunnableCallable):
         return ConfirmationResult(
             cancelled=None, args_modified=answer.edited, approved_args=call["args"]
         )
+
+    def _record_reached(self, state: AgentGraphState, call: ToolCall) -> None:
+        message = find_latest_ai_message(state.messages)
+        if message is not None:
+            record_reached(call, message, self.tool, self.guarded)
+
+    @staticmethod
+    def _record_returned(call: ToolCall, output: OutputType) -> None:
+        update = output.update if isinstance(output, Command) else output
+        if isinstance(update, dict):
+            record_returned(call, update.get("messages") or [])
 
     def _extract_tool_call(self, state: AgentGraphState) -> ToolCall | None:
         """Extract the tool call from the state messages."""

@@ -316,6 +316,10 @@ class _Run:
         self.result: UiPathRuntimeResult | None = None
         self.error: Exception | None = None
 
+    @property
+    def outcome(self) -> str | None:
+        return getattr(self.error, "exchange_outcome", None)
+
     def of(self, kind: str) -> list[tuple[Any, ...]]:
         return [part for part in self.chat if part[0] == kind]
 
@@ -324,6 +328,47 @@ class _Run:
         for _, message_id, data in self.of("text"):
             texts[message_id] = texts.get(message_id, "") + data
         return texts
+
+    def note(self) -> str:
+        """The text of the closing note: its own message, the last of the run."""
+        message_id = self.chat[-1][1]
+        assert [part[0] for part in self.chat if part[1] == message_id] == [
+            "start",
+            "text",
+            "text_end",
+            "end",
+        ]
+        return self.texts()[message_id]
+
+    def assert_closed(self) -> None:
+        """Every message and card the chat got was ended."""
+        assert {p[1] for p in self.of("start")} == {p[1] for p in self.of("end")}
+        assert {p[1] for p in self.of("card")} == {p[1] for p in self.of("result")}
+
+    def replaced(self) -> list[tuple[str, bool]]:
+        """Each tool end as serialized: its call, and whether it is marked as
+        replacing a result already sent."""
+        ends = []
+        for payload in self.payloads:
+            tool_call = payload.model_dump(by_alias=True)["toolCall"]
+            if tool_call and tool_call["endToolCall"]:
+                metadata = tool_call["endToolCall"]["metaData"] or {}
+                ends.append(
+                    (tool_call["toolCallId"], metadata.get("resultReplaced", False))
+                )
+        return ends
+
+    def trace_hidden(self) -> list[tuple[str, str, bool]]:
+        """Each tool start and end as serialized, and whether it keeps the call's
+        trace from the chat."""
+        parts = []
+        for payload in self.payloads:
+            tool_call = payload.model_dump(by_alias=True)["toolCall"] or {}
+            for kind in ("startToolCall", "endToolCall"):
+                if event := tool_call.get(kind):
+                    hidden = (event["metaData"] or {}).get("traceHidden", False)
+                    parts.append((kind[:-8], tool_call["toolCallId"], hidden))
+        return parts
 
     def assert_never_sent(self, value: str) -> None:
         sent = "".join(payload.model_dump_json() for payload in self.payloads)
@@ -337,12 +382,16 @@ async def _stream(
     on_part: Callable[[tuple[Any, ...]], None] | None = None,
     history: Sequence[BaseMessage] = (),
     delay: float = 0,
+    inputs: dict[str, Any] | None = None,
 ) -> _Run:
     run = _Run()
     graph_input = (
         resume
         if resume is not None
-        else {"messages": [*history, HumanMessage(text, id=f"user-{uuid4()}")]}
+        else {
+            "messages": [*history, HumanMessage(text, id=f"user-{uuid4()}")],
+            **(inputs or {}),
+        }
     )
     options = UiPathStreamOptions(resume=True) if resume is not None else None
     try:
