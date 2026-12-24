@@ -80,6 +80,7 @@ class UiPathChatMessagesMapper:
         self.storage = storage
         self.current_message: AIMessageChunk | AIMessage
         self.tools_requiring_confirmation: dict[str, Any] = {}
+
         self.client_side_tools: dict[str, ClientSideToolInfo] = {}
         self.registered_tool_names: frozenset[str] = frozenset()
         # Set by a runtime that sends each tool call itself, when the tool starts.
@@ -537,12 +538,26 @@ class UiPathChatMessagesMapper:
         return events
 
     def map_tool_call_to_events(
-        self, message_id: str, tool_call: ToolCall
+        self,
+        message_id: str,
+        tool_call: ToolCall,
+        confirmation_schema: dict[str, Any] | None = None,
     ) -> list[UiPathConversationMessageEvent]:
-        """The events announcing a tool call."""
+        """The events announcing a tool call.
+
+        ``confirmation_schema`` is the tool's input schema when this call needs to be
+        confirmed, though its tool may not.
+        """
         tool_name = tool_call["name"]
-        require_confirmation = tool_name in self.tools_requiring_confirmation
-        input_schema = self.tools_requiring_confirmation.get(tool_name)
+        require_confirmation = (
+            confirmation_schema is not None
+            or tool_name in self.tools_requiring_confirmation
+        )
+        input_schema = (
+            confirmation_schema
+            if confirmation_schema is not None
+            else self.tools_requiring_confirmation.get(tool_name)
+        )
         local_process = self.local_robot_processes.get(tool_name)
         is_client_side = (
             tool_name in self.client_side_tools or local_process is not None

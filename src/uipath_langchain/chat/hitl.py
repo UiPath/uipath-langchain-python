@@ -40,10 +40,17 @@ def _wrap_with_args_modified_meta(result: Any, approved_args: dict[str, Any]) ->
     )
 
 
-def get_confirmation_schema(tool: Any) -> dict[str, Any] | None:
-    """Return the JSON input schema if this tool requires confirmation, else None."""
+def get_confirmation_schema(
+    tool: Any, requested: bool = False
+) -> dict[str, Any] | None:
+    """Return the JSON input schema if this tool requires confirmation, else None.
+
+    Args:
+        tool: The tool that may ask for confirmation.
+        requested: Whether this call needs it whatever the tool's own setting.
+    """
     metadata = getattr(tool, "metadata", None) or {}
-    if not metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION):
+    if not (requested or metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION)):
         return None
     tool_call_schema = getattr(tool, "tool_call_schema", None)
     return tool_call_schema.model_json_schema() if tool_call_schema is not None else {}
@@ -164,10 +171,13 @@ def cancelled_confirmation(call: ToolCall) -> ConfirmationResult:
 
 # for conversational low code agents
 def request_conversational_tool_confirmation(
-    call: ToolCall, tool: BaseTool
+    call: ToolCall, tool: BaseTool, requested: bool = False
 ) -> ConfirmationResult | None:
-    """Check whether a tool requires user confirmation and request approval"""
-    if not (tool.metadata and tool.metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION)):
+    """Check whether a tool requires user confirmation and request approval.
+
+    With ``requested``, this call needs it whatever the tool's own setting.
+    """
+    if get_confirmation_schema(tool, requested) is None:
         return None
 
     original_args = call["args"]

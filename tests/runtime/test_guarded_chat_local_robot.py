@@ -15,6 +15,10 @@ from tests.agent.tools.test_local_robot_server_fallback import (
     mock_uipath_client,
     save_note_resource,
 )
+from uipath_langchain.agent.guardrails.actions import (
+    GuardrailAction,
+    UserConfirmationAction,
+)
 from uipath_langchain.agent.tools.process_tool import create_process_tool
 from uipath_langchain.runtime.chat_guardrails import ChatGuardrails, ChatHoldBack
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
@@ -48,7 +52,13 @@ def orchestrator(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 class _Chat:
     """One exchange with a note to save, each run on a new runtime as after a restart."""
 
-    def __init__(self, text: str = "hi", hold_results: bool = False) -> None:
+    def __init__(
+        self,
+        text: str = "hi",
+        hold_results: bool = False,
+        action: GuardrailAction | None = None,
+    ) -> None:
+        guardrail, block = _guardrail("Tool", tools=["Save_note"])
         self.graph = _graph(
             _Model(
                 replies=[
@@ -59,7 +69,7 @@ class _Chat:
                 ]
             ),
             [create_process_tool(save_note_resource(), is_conversational=True)],
-            [_guardrail("Tool", tools=["Save_note"])],
+            [(guardrail, action or block)],
         )
         self.storage = _Storage()
         self.guardrails = ChatGuardrails(
@@ -112,6 +122,20 @@ async def test_the_robot_is_told_to_run_the_call_once_it_was_checked(
     assert resumed.of("result") == []
     assert ("end", "m1") in resumed.chat
     orchestrator.processes.invoke_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_user_is_not_asked_about_a_call_their_robot_would_run(
+    monkeypatch: pytest.MonkeyPatch, orchestrator: MagicMock
+) -> None:
+    """Confirming it starts the robot, before an edited input is checked again."""
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+
+    run = await _Chat(text=SECRET, action=UserConfirmationAction()).run()
+
+    _assert_blocked(run)
+    assert run.of("card") == run.of("executing") == []
+    run.assert_never_sent(SECRET)
 
 
 @pytest.mark.asyncio
