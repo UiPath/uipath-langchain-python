@@ -26,7 +26,16 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
+from uipath_langchain.chat.hitl import LOCAL_ROBOT_CAPABLE
 
+from .local_robot import (
+    local_robot_fell_back,
+    local_robot_request,
+    log_local_robot_request,
+    log_server_fallback_start,
+    read_local_robot_result,
+    with_local_robot_execution,
+)
 from .utils import sanitize_tool_name
 
 _START_JOBS_404_TEMPLATES: dict[str, str] = {
@@ -63,8 +72,13 @@ def _start_jobs_errors(
 def create_process_tool(
     resource: AgentProcessToolResourceConfig,
     run_as_me: bool = False,
+    is_conversational: bool = False,
 ) -> StructuredTool:
-    """Uses interrupt() to suspend graph execution until process completes (handled by runtime)."""
+    """Uses interrupt() to suspend graph execution until process completes (handled by runtime).
+
+    For a conversational agent's RPA process tool, the call can run on the user's local robot
+    through the client instead (see local_robot.py). Other tools and agents are unchanged.
+    """
     # Import here to avoid circular dependency
     from uipath_langchain.agent.wrappers import get_job_attachment_wrapper
 
@@ -72,6 +86,14 @@ def create_process_tool(
     process_name = resource.properties.process_name
     folder_path = get_execution_folder_path()
     entry_point_path = resource.properties.entry_point_path
+    # A tool set to a chosen entry point runs on the server: Robot.js starts a process only with
+    # its release's default entry point (start() takes input arguments only), so a local run
+    # would start a different workflow than the one the tool is set up for.
+    local_robot_capable = (
+        is_conversational
+        and resource.type == AgentToolType.PROCESS
+        and not entry_point_path
+    )
 
     input_model: Any = create_model(resource.input_schema)
     output_model: Any = create_output_model(resource.output_schema, resource.name)
@@ -94,8 +116,33 @@ def create_process_tool(
             parent_span_id = _span_context.pop("parent_span_id", None)
             parent_operation_id = _bts_context.pop("parent_operation_id", None)
 
+            # Conversational agents only: run on the user's local robot through the client when
+            # this exchange lists the tool; on a fallback, carry on to the server job below. The
+            # runtime only lists entries that match the tool's configured process and folder.
+            local_request = (
+                local_robot_request(tool_name, input_arguments)
+                if local_robot_capable
+                else None
+            )
+            fell_back_to_server = False
+            if local_request is not None:
+                request = local_request
+
+                # Pauses with the request; on resume, returns the client's reply (unchecked, so object).
+                @durable_interrupt
+                async def wait_for_local_robot() -> object:
+                    log_local_robot_request(tool_name, request)
+                    return request
+
+                reply = await wait_for_local_robot()
+                if not local_robot_fell_back(tool_name, reply):
+                    return read_local_robot_result(tool_name, reply)
+                fell_back_to_server = True
+
             @durable_interrupt
             async def start_job():
+                if fell_back_to_server:
+                    log_server_fallback_start(tool_name)
                 client = UiPath()
                 try:
                     job = await client.processes.invoke_async(
@@ -162,9 +209,14 @@ def create_process_tool(
             "output_schema": output_model,
             "_span_context": _span_context,
             "_bts_context": _bts_context,
+            **({LOCAL_ROBOT_CAPABLE: True} if local_robot_capable else {}),
         },
         argument_properties=resource.argument_properties,
     )
-    tool.set_tool_wrappers(awrapper=job_attachment_wrapper)
+    tool.set_tool_wrappers(
+        awrapper=with_local_robot_execution(job_attachment_wrapper)
+        if local_robot_capable
+        else job_attachment_wrapper
+    )
 
     return tool
