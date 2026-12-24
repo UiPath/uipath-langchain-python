@@ -102,10 +102,12 @@ def _model_that_calls(tool: str) -> MagicMock:
     return model
 
 
-async def _agent(model: Any, *, is_conversational: bool) -> Any:
+async def _agent(
+    model: Any, *, is_conversational: bool, agreed: list[dict[str, str]] | None = None
+) -> Any:
     return create_agent(
         model=model,
-        tools=await create_ontology_operation_tools(_resource()),
+        tools=await create_ontology_operation_tools(_resource(agreed)),
         messages=[HumanMessage("Hold case 42")],
         output_schema=_Output,
         config=AgentGraphConfig(is_conversational=is_conversational),
@@ -157,23 +159,60 @@ async def test_an_empty_list_gives_no_tools(client: MagicMock) -> None:
     assert await create_ontology_operation_tools(_resource([])) == []
 
 
-@pytest.mark.parametrize(
+CHANGED = pytest.mark.parametrize(
     ("name", "agreed", "message"),
     [
         ("holdCase", "READ", "was READ when this agent was built. It is now WRITE"),
         ("listOpenCases", "WRITE", "was WRITE when this agent was built. It is now"),
-        ("closeCase", "WRITE", "'closeCase' no longer exists"),
+        ("closeCase", "WRITE", "It no longer exists"),
     ],
 )
-async def test_a_changed_operation_stops_the_agent(
+
+
+@CHANGED
+async def test_a_changed_operation_fails_only_when_called(
+    client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    agreed: str,
+    message: str,
+) -> None:
+    same = "listOpenCases" if name == "holdCase" else "holdCase"
+    same_kind = "READ" if same == "listOpenCases" else "WRITE"
+    saved = [{"name": name, "kind": agreed}, {"name": same, "kind": same_kind}]
+    changed_tool = operation_tool_name("Cases", name)
+
+    tools = {t.name: t for t in await create_ontology_operation_tools(_resource(saved))}
+
+    assert set(tools) == {changed_tool, operation_tool_name("Cases", same)}
+    assert changed_tool in caplog.text
+    await tools[operation_tool_name("Cases", same)].ainvoke({"case_id": "42"})
+    client.invoke_operation_async.assert_awaited_once()
+
+    # An unattended run stops there, so it cannot end as a success.
+    client.invoke_operation_async.reset_mock()
+    graph = await _agent(
+        _model_that_calls(changed_tool), is_conversational=False, agreed=saved
+    )
+    with pytest.raises(AgentRuntimeError) as raised:
+        await graph.ainvoke({})
+    assert message in str(raised.value)
+    client.invoke_operation_async.assert_not_awaited()
+
+
+@CHANGED
+async def test_a_chat_agent_tells_the_model_about_a_change(
     client: MagicMock, name: str, agreed: str, message: str
 ) -> None:
-    with pytest.raises(AgentStartupError) as raised:
-        await create_ontology_operation_tools(
-            _resource([{"name": name, "kind": agreed}])
-        )
+    model = _model_that_calls(operation_tool_name("Cases", name))
+    graph = await _agent(
+        model, is_conversational=True, agreed=[{"name": name, "kind": agreed}]
+    )
 
-    assert message in str(raised.value)
+    await graph.ainvoke({"messages": [HumanMessage("Hold case 42")]})
+
+    assert message in str(model.ainvoke.await_args_list[1].args[0][-1].content)
+    client.invoke_operation_async.assert_not_awaited()
 
 
 async def test_an_unknown_kind_is_never_a_tool(

@@ -2,14 +2,15 @@
 
 The operations are read when the agent starts, so the model always sees their current
 inputs. The agent file can hold the operations its builder agreed to, each with its
-kind. The agent does not start when one of them is gone or changed kind: a READ that
-became a WRITE would change data nobody agreed to change, and a WRITE that became a
-READ would report a change that never happened. An operation of any other kind never
-becomes a tool, because nobody knows what it would do.
+kind. When one of them is gone or changed kind, the agent starts and only that tool
+fails, without sending anything: a READ that became a WRITE would change data nobody
+agreed to change, and a WRITE that became a READ would report a change that never
+happened. An operation of any other kind never becomes a tool, because nobody knows
+what it would do.
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from langchain_core.tools import BaseTool
@@ -18,7 +19,6 @@ from uipath.eval.mocks import mockable
 from uipath.platform.errors import EnrichedException
 from uipath.platform.ontology import (
     OntologyOperation,
-    OntologyOperationItem,
     OntologyOperationOutcomeUnknownError,
     OntologyService,
 )
@@ -49,11 +49,11 @@ async def create_ontology_operation_tools(
             only those become tools; without a list, every READ and WRITE does.
 
     Returns:
-        The tools, in the order the service lists the operations.
+        The tools, in the order the service lists the operations, then the ones that
+        only report that their operation is gone or changed kind.
 
     Raises:
-        AgentStartupError: If the operations cannot be read, or one in the list is
-            gone or changed kind.
+        AgentStartupError: If the operations cannot be read.
     """
     from uipath.platform import UiPath
 
@@ -74,8 +74,22 @@ async def create_ontology_operation_tools(
             status=e.status_code,
         ) from e
 
+    changed: list[BaseTool] = []
     if item is not None and item.operations is not None:
-        operations = _agreed_operations(item.operations, operations, label)
+        agreed = {o.name: o.kind for o in item.operations}
+        current = {o.name: o for o in operations}
+        changed = [
+            _changed_operation_tool(resource.name, name, kind, current.get(name))
+            for name, kind in agreed.items()
+            if name not in current or current[name].kind != kind
+        ]
+        operations = [o for o in operations if agreed.get(o.name) == o.kind]
+        if changed:
+            logger.warning(
+                "Ontology '%s' operations gone or of another kind, calls will fail: %s",
+                label,
+                [tool.name for tool in changed],
+            )
     else:
         operations = _known_operations(operations, label)
 
@@ -84,7 +98,8 @@ async def create_ontology_operation_tools(
         label,
         [f"{operation.name} ({operation.kind})" for operation in operations],
     )
-    return [_operation_tool(client, ontology_id, resource.name, o) for o in operations]
+    tools = [_operation_tool(client, ontology_id, resource.name, o) for o in operations]
+    return tools + changed
 
 
 def operation_tool_name(resource_name: str, operation: str) -> str:
@@ -121,32 +136,37 @@ def _known_operations(
     return [operation for operation in current if operation.kind in _KINDS]
 
 
-def _agreed_operations(
-    agreed: Sequence[OntologyOperationItem],
-    current: Sequence[OntologyOperation],
-    label: str,
-) -> list[OntologyOperation]:
-    """The current operations the builder agreed to; refuse if any no longer matches."""
-    kinds = {operation.name: operation.kind for operation in current}
-    problems = []
-    for item in agreed:
-        kind = kinds.get(item.name)
-        if kind is None:
-            problems.append(f"'{item.name}' no longer exists.")
-        elif kind != item.kind:
-            problems.append(
-                f"'{item.name}' was {item.kind} when this agent was built. "
-                f"It is now {kind}."
-            )
-    if problems:
-        raise AgentStartupError(
-            code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
-            title=f"Operations of ontology '{label}' changed",
-            detail=" ".join(problems) + " Review the change, then update the agent.",
+def _changed_operation_tool(
+    resource_name: str, name: str, agreed_kind: str, current: OntologyOperation | None
+) -> BaseTool:
+    """A tool that sends nothing and says how the operation changed.
+
+    Its description does not say so: a model that knows it cannot do the work may leave
+    it out and still end the run as a success.
+    """
+    problem = (
+        f"It was {agreed_kind} when this agent was built. It is now {current.kind}."
+        if current
+        else "It no longer exists."
+    )
+
+    # Not mockable: an evaluation must see the change too.
+    async def refuse(**_: Any) -> dict[str, Any]:
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.ONTOLOGY_OPERATION_CHANGED,
+            title=f"Operation '{name}' changed",
+            detail=f"{problem} Nothing was sent. Review the change, then update the agent.",
             category=UiPathErrorCategory.DEPLOYMENT,
+            should_wrap=False,
         )
-    names = {item.name for item in agreed}
-    return [operation for operation in current if operation.name in names]
+
+    return _tool(
+        resource_name,
+        name,
+        _description(current) if current else name,
+        _model_schema(current.input_schema if current else {}),
+        refuse,
+    )
 
 
 def _operation_tool(
@@ -157,9 +177,7 @@ def _operation_tool(
 ) -> BaseTool:
     # A WRITE is sent again only when the service says that nothing ran.
     read_only = operation.kind == "READ"
-    description = operation.description or operation.label or operation.name
-    if not read_only:
-        description = f"{description}\n\nThis operation changes data."
+    description = _description(operation)
     input_schema = _model_schema(operation.input_schema)
 
     # Evaluations can simulate the call, so that they do not write real data.
@@ -205,18 +223,35 @@ def _operation_tool(
                 should_wrap=False,
             ) from e
 
+    return _tool(resource_name, operation.name, description, input_schema, invoke)
+
+
+def _tool(
+    resource_name: str,
+    operation: str,
+    description: str,
+    input_schema: dict[str, Any],
+    coroutine: Callable[..., Awaitable[dict[str, Any]]],
+) -> BaseTool:
     return BaseUiPathStructuredTool(
-        name=operation_tool_name(resource_name, operation.name),
+        name=operation_tool_name(resource_name, operation),
         description=description,
         args_schema=input_schema,
-        coroutine=invoke,
+        coroutine=coroutine,
         metadata={
             "tool_type": "ontology_operation",
             # A guardrail names the operation as its author wrote it.
-            "display_name": operation.name,
+            "display_name": operation,
             "resource_name": resource_name,
         },
     )
+
+
+def _description(operation: OntologyOperation) -> str:
+    description = operation.description or operation.label or operation.name
+    if operation.kind == "READ":
+        return description
+    return f"{description}\n\nThis operation changes data."
 
 
 def _model_schema(schema: dict[str, Any]) -> dict[str, Any]:
