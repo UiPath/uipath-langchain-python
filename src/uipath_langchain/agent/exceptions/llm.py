@@ -24,6 +24,10 @@ from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
+from uipath_langchain.agent.exceptions.guardrail_block import (
+    GuardrailBlock,
+    set_guardrail_block,
+)
 
 _LICENSE_ERROR_CODE = 10000
 _LICENSE_TITLE = "license not available"
@@ -189,6 +193,7 @@ def centralized_guardrail_error(error: BaseException) -> AgentRuntimeError | Non
         status=api_error.status_code,
     )
     blocked.__cause__ = error
+    set_guardrail_block(blocked, GuardrailBlock(policy=True))
     return blocked
 
 

@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from copy import copy
 from typing import TYPE_CHECKING, Any, Sequence, Union
 
 from uipath.platform.guardrails import (
@@ -36,6 +37,18 @@ def files_let_through(state: "AgentGuardrailsGraphState") -> dict[str, Any]:
 
 class GuardrailAction(ABC):
     """Extensible action interface producing a node to enforce the action on guardrail validation failure."""
+
+    guards_chat: bool = False
+    """Whether the action is one ``for_chat`` returned."""
+
+    handles_failed_check: bool = False
+    """Whether the action also runs when the check raises, instead of ending the run."""
+
+    def for_chat(self) -> "GuardrailAction":
+        """The action as a guarded chat applies it."""
+        action = copy(self)
+        action.guards_chat = True
+        return action
 
     @property
     @abstractmethod

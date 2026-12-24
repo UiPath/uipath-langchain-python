@@ -29,6 +29,12 @@ class LogAction(GuardrailAction):
         self.message = message
         self.level = level
 
+    def for_chat(self) -> GuardrailAction:
+        """A guardrail that only logs never ends a chat, even when its check fails."""
+        action = super().for_chat()
+        action.handles_failed_check = True
+        return action
+
     @property
     def action_type(self) -> str:
         return "Log"

@@ -3,6 +3,7 @@ from .exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
     AgentStartupErrorCode,
+    is_guardrail_error,
     llm_raised_error,
     max_iterations_error,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "AgentStartupErrorCode",
     "AgentRuntimeErrorCode",
     "raise_for_enriched",
+    "is_guardrail_error",
     "max_iterations_error",
     "llm_raised_error",
     "centralized_guardrail_error",

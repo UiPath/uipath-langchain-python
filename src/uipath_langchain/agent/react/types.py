@@ -35,6 +35,14 @@ class InnerAgentGraphState(BaseModel):
     output_file_retries: int = 0
 
 
+class ToolConfirmation(BaseModel):
+    """The user's answer about a tool call, given before the tool's node runs."""
+
+    tool_call_id: str
+    approved: bool
+    edited: bool
+
+
 class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     """Extended inner state for guardrails subgraph."""
 
@@ -49,6 +57,7 @@ class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     agent_result: Optional[dict[str, Any]] = None
     hitl_task_info: Optional[Any] = {}
     escalation_review_data: Optional[dict[str, Any]] = None
+    tool_confirmation: Optional[ToolConfirmation] = None
 
 
 class AgentGraphState(BaseModel):
@@ -143,6 +152,15 @@ class AgentGraphConfig(BaseModel):
     )
     is_conversational: bool = Field(
         default=False, description="If set, creates a graph for conversational agents"
+    )
+    conversational_guardrails: bool = Field(
+        default=False,
+        description=(
+            "With is_conversational, guardrails guard a chat: agent-scope checks "
+            "read the user's message and the reply, and a tool error meant to end "
+            "the run ends the exchange instead of going back to the model. The "
+            "Escalate action isn't supported: its review can't read or edit a reply."
+        ),
     )
     tool_choice: Literal["auto", "any"] = Field(
         default="auto",

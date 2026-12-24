@@ -203,6 +203,16 @@ class AgentStartupError(UiPathBaseRuntimeError):
         )
 
 
+def is_guardrail_error(error: BaseException) -> bool:
+    """Whether a guardrail ends the run: it blocked, or could not check."""
+    return isinstance(error, AgentRuntimeError) and error.error_info.code in (
+        AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+        ),
+        AgentRuntimeError.full_code(AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR),
+    )
+
+
 def max_iterations_error(max_iterations: int) -> AgentRuntimeError:
     """The termination error raised when an agent loop exhausts its iteration budget."""
     return AgentRuntimeError(
