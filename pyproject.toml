@@ -1,12 +1,12 @@
 [project]
 name = "uipath-langchain"
-version = "0.22.51"
+version = "0.22.56"
 description = "Python SDK that enables developers to build and deploy LangGraph agents to the UiPath Cloud Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 dependencies = [
     "uipath>=2.16.9,<2.17.0",
-    "uipath-core>=0.6.1, <0.7.0",
+    "uipath-core>=0.6.2, <0.7.0",
     "uipath-platform>=0.3.48, <0.4.0",
     "uipath-runtime>=0.13.11, <0.14.0",
     "uipath-llm-client>=1.24.3, <1.25.0",
@@ -25,6 +25,9 @@ dependencies = [
     "jsonschema>=4.23.0",
     "jsonpath-ng>=1.7.0",
     "mcp==2.3.0",
+    # Not imported here: comes through mcp, whose python-multipart>=0.0.9 lets an upgrade keep
+    # an installed vulnerable release. >=0.0.36 fixes CVE-2026-149228, -154999 and -154331.
+    "python-multipart>=0.0.36",
     "pillow>=13.0.0, <14.0.0",
     # Unused here since the ontology tool moved to the Ontology service. Kept because some
     # agents import rdflib without declaring it and get it through this package.
