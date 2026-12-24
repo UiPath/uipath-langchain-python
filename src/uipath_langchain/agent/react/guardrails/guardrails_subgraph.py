@@ -41,6 +41,7 @@ from uipath_langchain.agent.react.types import (
 )
 from uipath_langchain.agent.react.utils import create_guardrails_state_with_input
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
 
 class GuardrailNodeFactory(Protocol):
@@ -361,24 +362,22 @@ def create_tools_guardrails_subgraph(
     for tool_name, tool_node in tool_nodes.items():
         metadata = _tool_metadata(tool_node)
         display_name = metadata.get("display_name") if metadata else None
+        checks = _tool_guardrails(guardrails, tool_name, display_name)
+        if metadata and metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL):
+            checks = [(check, action.without_asking()) for check, action in checks]
         confirm = None
         if (
             recheck_edited_input
             and isinstance(tool_node, UiPathToolNode)
             and (
                 tool_node.requires_confirmation
-                or any(
-                    action.asks_user
-                    for _, action in _tool_guardrails(
-                        guardrails, tool_name, display_name
-                    )
-                )
+                or any(action.asks_user for _, action in checks)
             )
         ):
             confirm = tool_node.confirm
         subgraph = create_tool_guardrails_subgraph(
             (tool_name, tool_node),
-            guardrails,
+            checks,
             input_schema=input_schema,
             tool_type=metadata.get("tool_type") if metadata else None,
             display_name=display_name,

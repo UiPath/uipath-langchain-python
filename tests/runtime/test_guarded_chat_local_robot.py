@@ -125,28 +125,17 @@ async def test_the_robot_is_told_to_run_the_call_once_it_was_checked(
 
 
 @pytest.mark.asyncio
-async def test_the_robot_is_not_told_twice_to_run_a_call_the_user_confirmed(
+async def test_the_user_is_not_asked_about_a_call_their_robot_would_run(
     monkeypatch: pytest.MonkeyPatch, orchestrator: MagicMock
 ) -> None:
+    """Confirming it starts the robot, before an edited input is checked again."""
     _serve(monkeypatch, lambda name, text: SECRET in text)
-    chat = _Chat(text=SECRET, action=UserConfirmationAction())
 
-    asked = await chat.run()
+    run = await _Chat(text=SECRET, action=UserConfirmationAction()).run()
 
-    start = asked.payloads[-1].tool_call.start
-    assert start.require_confirmation is True
-    assert start.is_client_side_tool is True
-
-    confirmed = await chat.run({"approved": True, "input": None}, asked)
-
-    # The answer already told the chat to run it.
-    assert confirmed.of("card") == confirmed.of("executing") == []
-
-    resumed = await chat.run(LOCAL_RESULT, confirmed)
-
-    assert resumed.error is None
-    assert ("end", "m1") in resumed.chat
-    orchestrator.processes.invoke_async.assert_not_called()
+    _assert_blocked(run)
+    assert run.of("card") == run.of("executing") == []
+    run.assert_never_sent(SECRET)
 
 
 @pytest.mark.asyncio

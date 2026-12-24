@@ -53,6 +53,16 @@ class GuardrailAction(ABC):
         action.guards_chat = True
         return action
 
+    def without_asking(self) -> "GuardrailAction":
+        """The action for a tool the chat runs itself.
+
+        The chat runs such a call as soon as the user confirms it, before an input
+        they edited is checked again.
+        """
+        action = copy(self)
+        action.asks_user = False
+        return action
+
     @property
     @abstractmethod
     def action_type(self) -> str:

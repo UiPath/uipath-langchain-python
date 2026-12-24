@@ -54,28 +54,30 @@ class UserConfirmationAction(GuardrailAction):
         )
         node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
         is_input = execution_stage == ExecutionStage.PRE_EXECUTION
-        if not is_input:
-            reason = f"the output of {guarded_component_name} was blocked"
-        elif self.guards_chat:
-            reason = (
-                f"the input the user edited for {guarded_component_name} was blocked"
-            )
-        else:
-            reason = f"the user can't be asked about {guarded_component_name} here"
-        _, block = BlockAction(reason).action_node(
-            guardrail=guardrail,
-            scope=scope,
-            execution_stage=execution_stage,
-            guarded_component_name=guarded_component_name,
-        )
+        can_ask = self.guards_chat and self.asks_user
 
         async def _node(state: AgentGuardrailsGraphState) -> dict[str, Any]:
             call_id = _current_call_id(state, guarded_component_name)
             answer = state.inner_state.tool_confirmation
-            answered = answer is not None and answer.tool_call_id == call_id
-            if not (is_input and self.guards_chat) or call_id is None or answered:
-                return await block(state)
-            return {"inner_state": {"confirmation_requested": call_id}}
+            if not is_input:
+                reason = f"the output of {guarded_component_name} was blocked"
+            elif (
+                not can_ask
+                or call_id is None
+                or _runs_on_local_robot(guarded_component_name)
+            ):
+                reason = f"the user can't be asked about {guarded_component_name} here"
+            elif answer is not None and answer.tool_call_id == call_id:
+                reason = f"the input the user edited for {guarded_component_name} was blocked"
+            else:
+                return {"inner_state": {"confirmation_requested": call_id}}
+            _, block = BlockAction(reason).action_node(
+                guardrail=guardrail,
+                scope=scope,
+                execution_stage=execution_stage,
+                guarded_component_name=guarded_component_name,
+            )
+            return await block(state)
 
         _node.__metadata__ = {  # type: ignore[attr-defined]
             "guardrail": guardrail,
@@ -84,6 +86,13 @@ class UserConfirmationAction(GuardrailAction):
         }
 
         return node_name, _node
+
+
+def _runs_on_local_robot(tool_name: str) -> bool:
+    """Whether the chat runs the tool's calls, as in ``GuardrailAction.without_asking``."""
+    from uipath_langchain.agent.tools.local_robot import exchange_local_robot_processes
+
+    return tool_name in (exchange_local_robot_processes.get() or {})
 
 
 def _current_call_id(state: AgentGuardrailsGraphState, tool_name: str) -> str | None:

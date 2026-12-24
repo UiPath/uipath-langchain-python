@@ -184,10 +184,15 @@ class UiPathToolNode(RunnableCallable):
         if confirmation is None:
             return None
 
+        # Confirming sends the whole form back. Taken for an edit, the input that
+        # tripped would be checked again, and added to the result.
+        unchanged = requested and (
+            _without_empty(asked["args"]) == _without_empty(call["args"])
+        )
         answer = ToolConfirmation(
             tool_call_id=str(call["id"]),
             approved=confirmation.cancelled is None,
-            edited=confirmation.args_modified,
+            edited=confirmation.args_modified and not unchanged,
         )
         update: dict[str, Any] = {"inner_state": {"tool_confirmation": answer}}
         if answer.edited:
@@ -420,6 +425,16 @@ def _wrap_tool_error_handling(
         )
 
     return RunnableCallable(func=_func, afunc=_afunc, name=tool_name)
+
+
+def _without_empty(value: Any) -> Any:
+    """The value without the empty fields a confirmation form may add or drop."""
+    if isinstance(value, list):
+        return [_without_empty(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    fields = {key: _without_empty(item) for key, item in value.items()}
+    return {key: item for key, item in fields.items() if item not in (None, "", [], {})}
 
 
 def _resolve_tool_from_subgraph(

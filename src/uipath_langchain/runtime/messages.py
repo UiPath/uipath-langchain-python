@@ -80,8 +80,7 @@ class UiPathChatMessagesMapper:
         self.storage = storage
         self.current_message: AIMessageChunk | AIMessage
         self.tools_requiring_confirmation: dict[str, Any] = {}
-        # Calls the user is asked about though their tool may not ask.
-        self.calls_requiring_confirmation: set[str] = set()
+
         self.client_side_tools: dict[str, ClientSideToolInfo] = {}
         self.registered_tool_names: frozenset[str] = frozenset()
         # Set by a runtime that sends each tool call itself, when the tool starts.

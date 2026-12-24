@@ -14,7 +14,10 @@ from uipath.runtime import UiPathRuntimeStatus
 from uipath_langchain.agent.exceptions import AgentStartupError
 from uipath_langchain.agent.guardrails.actions import UserConfirmationAction
 from uipath_langchain.agent.react.agent import create_agent
-from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
+from uipath_langchain.chat.hitl import (
+    IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
+    REQUIRE_CONVERSATIONAL_CONFIRMATION,
+)
 from uipath_langchain.runtime.chat_guardrails import ChatGuardrails
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
@@ -60,6 +63,7 @@ class _Chat:
         *recipients: str,
         guardrails: list[Any] | None = None,
         always_confirms: bool = False,
+        client_side: bool = False,
         conversational_guardrails: bool = True,
         result: str = "sent",
         restarts: bool = True,
@@ -72,9 +76,10 @@ class _Chat:
 
         calls = [("Send_Email", {"to": to}, f"c{n}") for n, to in enumerate(recipients)]
         self.model = _Model(replies=[_answer("", *calls), _answer("Done.")])
-        metadata = (
-            {REQUIRE_CONVERSATIONAL_CONFIRMATION: True} if always_confirms else {}
-        )
+        metadata = {
+            REQUIRE_CONVERSATIONAL_CONFIRMATION: always_confirms,
+            IS_CONVERSATIONAL_CLIENT_SIDE_TOOL: client_side,
+        }
         self._tool = _tool("Send_Email", send_email, **metadata)
         self._guardrails = guardrails or [_asks()]
         self._conversational_guardrails = conversational_guardrails
@@ -186,6 +191,37 @@ async def test_only_the_call_that_trips_is_asked_about(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("always_confirms", [False, True])
+@pytest.mark.parametrize("cc", [None, "", [], {}])
+async def test_empty_fields_the_form_adds_are_not_an_edit(
+    monkeypatch: pytest.MonkeyPatch, always_confirms: bool, cc: Any
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    chat = _Chat(SECRET, always_confirms=always_confirms)
+    paused = await chat.turn()
+
+    resumed = await chat.turn(_approval(paused, edited={"to": SECRET, "cc": cc}))
+
+    assert resumed.error is None
+    assert chat.recipients == [SECRET]
+    assert resumed.of("result") == [("result", "c0", "sent", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_call_the_chat_runs_itself_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    chat = _Chat(SECRET, client_side=True)
+
+    run = await chat.turn()
+
+    _assert_blocked(run)
+    assert _asked(run) == {}
+    assert chat.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("always_confirms", [False, True])
 async def test_an_edited_input_is_checked_again(
     monkeypatch: pytest.MonkeyPatch, always_confirms: bool
 ) -> None:
@@ -249,7 +285,7 @@ async def test_the_user_is_asked_once_whoever_asks(
 @pytest.mark.asyncio
 async def test_a_blocked_output_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve(monkeypatch, lambda name, text: "Found" in text)
-    chat = _Chat("c", result=f"Found {SECRET}")
+    chat = _Chat("c", "d", result=f"Found {SECRET}")
 
     run = await chat.turn()
 
