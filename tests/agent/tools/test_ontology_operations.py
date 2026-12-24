@@ -1,5 +1,6 @@
 """Tests for an ontology's operations as agent tools."""
 
+import re
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,7 @@ from pydantic import BaseModel
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.core.feature_flags import FeatureFlags
 from uipath.platform.errors import EnrichedException
+from uipath.platform.guardrails import GuardrailScope
 from uipath.platform.ontology import (
     OntologyOperation,
     OntologyOperationOutcomeUnknownError,
@@ -19,15 +21,24 @@ from uipath.platform.ontology import (
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentStartupError
 from uipath_langchain.agent.react import AgentGraphConfig, create_agent
+from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
+    create_tools_guardrails_subgraph,
+)
 from uipath_langchain.agent.tools.ontology.ontology_operations import (
     create_ontology_operation_tools,
+    operation_tool_name,
 )
 from uipath_langchain.agent.tools.tool_factory import (
     ONTOLOGY_OPERATION_TOOLS_FF,
     _build_tool_for_resource,
 )
+from uipath_langchain.agent.tools.tool_node import create_tool_node
 
 ONTOLOGY_ID = "c0d9f850-ba58-443e-8c54-0bc4bd68f202"
+
+
+READ_TOOL = "Cases-listOpenCases"
+WRITE_TOOL = "Cases-holdCase"
 
 
 def _operations(**kinds: str) -> list[OntologyOperation]:
@@ -48,14 +59,19 @@ def _operations(**kinds: str) -> list[OntologyOperation]:
     ]
 
 
-def _resource(agreed: list[dict[str, str]] | None = None) -> AgentContextResourceConfig:
-    item: dict[str, Any] = {"id": ONTOLOGY_ID, "name": "cases", "folderId": "f1"}
+def _resource(
+    agreed: list[dict[str, str]] | None = None,
+    *,
+    name: str = "Cases",
+    ontology_id: str = ONTOLOGY_ID,
+) -> AgentContextResourceConfig:
+    item: dict[str, Any] = {"id": ontology_id, "name": "cases", "folderId": "f1"}
     if agreed is not None:
         item["operations"] = agreed
     return AgentContextResourceConfig.model_validate(
         {
             "$resourceType": "context",
-            "name": "Cases",
+            "name": name,
             "description": "",
             "contextType": "datafabricontology",
             "ontologySet": [item],
@@ -119,7 +135,7 @@ def _reset_flags():
 async def test_without_a_list_every_operation_is_a_tool(client: MagicMock) -> None:
     read, write = await create_ontology_operation_tools(_resource())
 
-    assert (read.name, write.name) == ("listOpenCases", "holdCase")
+    assert (read.name, write.name) == (READ_TOOL, WRITE_TOOL)
     assert "changes data" not in read.description
     assert "changes data" in write.description
     assert write.args_schema == {
@@ -134,7 +150,7 @@ async def test_with_a_list_only_those_are_tools(client: MagicMock) -> None:
         _resource([{"name": "listOpenCases", "kind": "READ"}])
     )
 
-    assert [tool.name for tool in tools] == ["listOpenCases"]
+    assert [tool.name for tool in tools] == [READ_TOOL]
 
 
 async def test_an_empty_list_gives_no_tools(client: MagicMock) -> None:
@@ -169,7 +185,7 @@ async def test_an_unknown_kind_is_never_a_tool(
 
     tools = await create_ontology_operation_tools(_resource())
 
-    assert [t.name for t in tools] == ["listOpenCases"]
+    assert [t.name for t in tools] == [READ_TOOL]
     assert "purgeCases (ACTION)" in caplog.text
 
     # The only agreed operation is left out: no tools, not every tool.
@@ -185,7 +201,7 @@ async def test_only_a_read_may_be_retried(
 ) -> None:
     tools = {t.name: t for t in await create_ontology_operation_tools(_resource())}
 
-    await tools[name].ainvoke({"case_id": "42"})
+    await tools[operation_tool_name("Cases", name)].ainvoke({"case_id": "42"})
 
     client.invoke_operation_async.assert_awaited_once_with(
         ONTOLOGY_ID, name, {"case_id": "42"}, read_only=read_only
@@ -218,7 +234,7 @@ async def test_unknown_outcome_stops_the_agent(
     relayed: str,
 ) -> None:
     client.invoke_operation_async.side_effect = _unknown_outcome(cause, reason)
-    model = _model_that_calls("holdCase")
+    model = _model_that_calls(WRITE_TOOL)
     graph = await _agent(model, is_conversational=is_conversational)
 
     with pytest.raises(AgentRuntimeError) as raised:
@@ -237,7 +253,7 @@ async def test_a_chat_agent_tells_the_model_about_a_refusal(client: MagicMock) -
     client.invoke_operation_async.side_effect = _http_error(
         422, {"title": "x", "status": 422, "detail": "Case 42 is already on hold"}
     )
-    model = _model_that_calls("holdCase")
+    model = _model_that_calls(WRITE_TOOL)
     graph = await _agent(model, is_conversational=True)
 
     await graph.ainvoke({})
@@ -290,4 +306,67 @@ async def test_both_flags_give_the_query_tool_and_the_operations(
     tools = await _build_tool_for_resource(_resource(), MagicMock())
 
     assert isinstance(tools, list)
-    assert [tool.name for tool in tools] == ["Cases", "listOpenCases", "holdCase"]
+    assert [tool.name for tool in tools] == ["Cases", READ_TOOL, WRITE_TOOL]
+
+
+async def test_two_ontologies_can_have_the_same_operation(client: MagicMock) -> None:
+    other_id = "d1e9f850-ba58-443e-8c54-0bc4bd68f203"
+    tools = [
+        *await create_ontology_operation_tools(_resource()),
+        *await create_ontology_operation_tools(
+            _resource(name="Old Cases", ontology_id=other_id)
+        ),
+    ]
+    model = _model_that_calls("Old_Cases-holdCase")
+    graph: Any = create_agent(
+        model=model,
+        tools=tools,
+        messages=[HumanMessage("Hold the old case 42")],
+        output_schema=_Output,
+        config=AgentGraphConfig(is_conversational=True),
+    ).compile()
+
+    await graph.ainvoke({})
+
+    client.invoke_operation_async.assert_awaited_once_with(
+        other_id, "holdCase", {"case_id": "42"}, read_only=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("resource", "expected"),
+    [
+        ("tasks", "tasks-createTask"),
+        ("2026 tasks", "ontology-2026_tasks-createTask"),
+        ("タスク", "ontology-createTask"),
+    ],
+)
+def test_the_ontology_comes_first_in_the_name(resource: str, expected: str) -> None:
+    assert operation_tool_name(resource, "createTask") == expected
+
+
+def test_long_names_stay_valid_and_distinct() -> None:
+    resource = "Accounts payable and invoice exceptions for all regions"
+    names = [
+        operation_tool_name(resource + region, "recordTheDecisionOfTheReviewer" + end)
+        for region in ("", " EMEA")
+        for end in ("ForOneInvoice", "ForOneSupplier")
+    ]
+
+    assert len(set(names)) == 4
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) for name in names)
+
+
+async def test_a_guardrail_finds_an_operation_by_its_own_name(
+    client: MagicMock,
+) -> None:
+    nodes = create_tool_node(await create_ontology_operation_tools(_resource()))
+    guardrail = MagicMock()
+    guardrail.selector = SimpleNamespace(
+        scopes=[GuardrailScope.TOOL], match_names=["holdCase"]
+    )
+
+    guarded = create_tools_guardrails_subgraph(nodes, [(guardrail, MagicMock())])
+
+    assert guarded[WRITE_TOOL] is not nodes[WRITE_TOOL]
+    assert guarded[READ_TOOL] is nodes[READ_TOOL]

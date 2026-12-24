@@ -1,5 +1,6 @@
 """Tool-related utility functions."""
 
+import hashlib
 import re
 from collections.abc import Collection, Iterable
 from typing import Any, cast
@@ -14,6 +15,15 @@ from uipath.agent.utils.text_tokens import build_string_from_tokens
 # Folder values the designer stores for solution-local resources
 SOLUTION_LOCAL_FOLDER_PLACEHOLDERS = frozenset({"solution_folder", ".", ""})
 
+
+# Providers cap a tool name at 64 characters; the digest that keeps a shortened
+# name unique costs 8 hex characters plus its separator.
+MAX_TOOL_NAME_LENGTH = 64
+_DIGEST_LENGTH = 8
+# A separator no name can contain, so distinct pairs cannot hash alike.
+_IDENTITY_SEPARATOR = "\x00"
+# What a shortened resource keeps, enough to tell two of them apart by eye.
+_MIN_RESOURCE_LENGTH = 8
 
 RESOURCE_ID_METADATA_KEY = "resource_id"
 
@@ -36,8 +46,39 @@ def sanitize_tool_name(name: str) -> str:
     """Sanitize tool name for LLM compatibility (alphanumeric, underscore, hyphen only, max 64 chars)."""
     trim_whitespaces = "_".join(name.split())
     sanitized_tool_name = re.sub(r"[^a-zA-Z0-9_-]", "", trim_whitespaces)
-    sanitized_tool_name = sanitized_tool_name[:64]
+    sanitized_tool_name = sanitized_tool_name[:MAX_TOOL_NAME_LENGTH]
     return sanitized_tool_name
+
+
+def qualified_tool_name(
+    prefix: str, resource: str, separator: str, tool: str, *, identity: tuple[str, str]
+) -> str:
+    """Name a tool ``<prefix><resource><separator><tool>``, within the 64-character cap.
+
+    A name past the cap spends the cap on the tool first, since that is the part the
+    model reads when choosing between tools, and shortens the resource down to a stub.
+    A digest of ``identity`` keeps two shortened names apart.
+
+    Args:
+        prefix: What comes before the resource, such as ``mcp-``, or nothing.
+        resource: The sanitized name of the resource that owns the tool.
+        separator: What comes between the two names, such as ``-tool-``.
+        tool: The sanitized name of the tool.
+        identity: The resource and tool names before they were sanitized.
+    """
+    qualified = f"{prefix}{resource}{separator}{tool}"
+    if len(qualified) <= MAX_TOOL_NAME_LENGTH:
+        return qualified
+
+    scaffolding = len(prefix) + len(separator)
+    # Shared by the two names.
+    budget = MAX_TOOL_NAME_LENGTH - scaffolding - _DIGEST_LENGTH - 1
+    tool = tool[: budget - min(len(resource), _MIN_RESOURCE_LENGTH)]
+    resource = resource[: budget - len(tool)]
+    digest = hashlib.blake2s(
+        _IDENTITY_SEPARATOR.join(identity).encode(), digest_size=_DIGEST_LENGTH // 2
+    ).hexdigest()
+    return f"{prefix}{resource}{separator}{tool}-{digest}"
 
 
 UNKNOWN_TOOL_FALLBACK_NAME = "unknown_tool"

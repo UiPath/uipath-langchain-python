@@ -31,7 +31,7 @@ from ...exceptions import (
     AgentStartupErrorCode,
 )
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
-from ..utils import sanitize_tool_name
+from ..utils import qualified_tool_name, sanitize_tool_name
 from .ontology_service_client import validate_ontology_id
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,27 @@ async def create_ontology_operation_tools(
         label,
         [f"{operation.name} ({operation.kind})" for operation in operations],
     )
-    return [_operation_tool(client, ontology_id, o) for o in operations]
+    return [_operation_tool(client, ontology_id, resource.name, o) for o in operations]
+
+
+def operation_tool_name(resource_name: str, operation: str) -> str:
+    """The model's name for an operation, such as ``tasks-createTask``.
+
+    Two ontologies can both have a ``createTask``, and the model gets one flat list of
+    tools, so the context that holds the operation comes first. An operation name has no
+    hyphen, so the last hyphen always parts the two.
+    """
+    resource = sanitize_tool_name(resource_name)
+    if not resource[:1].isalpha():
+        # Not every provider accepts a name that starts with something else.
+        resource = f"ontology-{resource}".rstrip("-")
+    return qualified_tool_name(
+        "",
+        resource,
+        "-",
+        sanitize_tool_name(operation),
+        identity=(resource_name, operation),
+    )
 
 
 def _known_operations(
@@ -130,7 +150,10 @@ def _agreed_operations(
 
 
 def _operation_tool(
-    client: OntologyService, ontology_id: str, operation: OntologyOperation
+    client: OntologyService,
+    ontology_id: str,
+    resource_name: str,
+    operation: OntologyOperation,
 ) -> BaseTool:
     # A WRITE is sent again only when the service says that nothing ran.
     read_only = operation.kind == "READ"
@@ -183,11 +206,16 @@ def _operation_tool(
             ) from e
 
     return BaseUiPathStructuredTool(
-        name=sanitize_tool_name(operation.name),
+        name=operation_tool_name(resource_name, operation.name),
         description=description,
         args_schema=input_schema,
         coroutine=invoke,
-        metadata={"tool_type": "ontology_operation", "display_name": operation.name},
+        metadata={
+            "tool_type": "ontology_operation",
+            # A guardrail names the operation as its author wrote it.
+            "display_name": operation.name,
+            "resource_name": resource_name,
+        },
     )
 
 

@@ -26,7 +26,6 @@ from uipath_langchain.agent.exceptions import (
 )
 from uipath_langchain.agent.tools.mcp import McpClient
 from uipath_langchain.agent.tools.mcp.mcp_tool import (
-    _MAX_TOOL_NAME_LENGTH,
     _schema_change_message,
     build_mcp_tool,
     create_mcp_tools,
@@ -41,6 +40,7 @@ from uipath_langchain.agent.tools.mcp.protocol_strategy import (
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
+from uipath_langchain.agent.tools.utils import MAX_TOOL_NAME_LENGTH
 
 
 def display_name(tool: BaseTool) -> str:
@@ -1348,7 +1348,7 @@ class TestMcpToolIdentity:
     def test_long_pair_is_shortened_within_the_provider_cap(self):
         name = mcp_tool_identity("A" * 60, "B" * 60)
 
-        assert len(name) == _MAX_TOOL_NAME_LENGTH
+        assert len(name) == MAX_TOOL_NAME_LENGTH
 
     def test_shortening_spends_the_cap_on_the_tool_name(self):
         """The tool name is what the model reads, so the resource gives way."""
@@ -1365,7 +1365,7 @@ class TestMcpToolIdentity:
         monthly = mcp_tool_identity(resource, "aggregate_table_data_monthly")
         yearly = mcp_tool_identity(resource, "aggregate_table_data_yearly")
 
-        assert len(monthly) == len(yearly) == _MAX_TOOL_NAME_LENGTH
+        assert len(monthly) == len(yearly) == MAX_TOOL_NAME_LENGTH
         assert "aggregate_table_data_monthly" in monthly
         assert "aggregate_table_data_yearly" in yearly
 

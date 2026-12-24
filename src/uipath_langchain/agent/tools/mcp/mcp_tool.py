@@ -1,4 +1,3 @@
-import hashlib
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, AsyncGenerator
@@ -27,7 +26,7 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
     StructuredToolWithArgumentProperties,
 )
 
-from ..utils import sanitize_tool_name, stamp_resource_id
+from ..utils import qualified_tool_name, sanitize_tool_name, stamp_resource_id
 from .mcp_client import McpClient, SessionInfoFactory
 from .mcp_task_suspension import (
     PollWindowElapsed,
@@ -47,17 +46,6 @@ from .protocol_strategy import ProtocolMode
 
 logger: logging.Logger = logging.getLogger(__name__)
 
-# Providers cap a tool name at 64 characters; the digest that keeps a shortened
-# name unique costs 8 hex characters plus its separator.
-_MAX_TOOL_NAME_LENGTH = 64
-_DIGEST_LENGTH = 8
-# A separator no name can contain, so distinct pairs cannot hash alike.
-_IDENTITY_SEPARATOR = "\x00"
-# "mcp-" + "-tool-", the scaffolding the resource and tool names sit in.
-_SCAFFOLDING_LENGTH = 10
-# What a shortened resource keeps, enough to tell two servers apart by eye.
-_MIN_RESOURCE_LENGTH = 8
-
 
 def mcp_tool_identity(resource_name: str, tool_name: str) -> str:
     """The LLM-facing name for an MCP tool, qualified by the resource that owns it.
@@ -72,27 +60,15 @@ def mcp_tool_identity(resource_name: str, tool_name: str) -> str:
     The format matches the Temporal runtime's, so a trace or an eval assertion reads
     the same on either runtime.
 
-    A pair past the 64-character cap spends the cap on the tool name first, since
-    that is the part the model reads when choosing between tools, and shortens the
-    resource down to a stub. A digest of the full pair keeps two shortened names
-    apart.
+    ``qualified_tool_name`` shortens a pair past the 64-character cap.
     """
-    resource = sanitize_tool_name(resource_name).lower()
-    tool = sanitize_tool_name(tool_name).lower()
-    qualified = f"mcp-{resource}-tool-{tool}"
-    if len(qualified) <= _MAX_TOOL_NAME_LENGTH:
-        return qualified
-
-    budget = (
-        _MAX_TOOL_NAME_LENGTH - _SCAFFOLDING_LENGTH - _DIGEST_LENGTH - 1
-    )  # shared by the two names
-    tool = tool[: budget - min(len(resource), _MIN_RESOURCE_LENGTH)]
-    resource = resource[: budget - len(tool)]
-    digest = hashlib.blake2s(
-        _IDENTITY_SEPARATOR.join((resource_name, tool_name)).encode(),
-        digest_size=_DIGEST_LENGTH // 2,
-    ).hexdigest()
-    return f"mcp-{resource}-tool-{tool}-{digest}"
+    return qualified_tool_name(
+        "mcp-",
+        sanitize_tool_name(resource_name).lower(),
+        "-tool-",
+        sanitize_tool_name(tool_name).lower(),
+        identity=(resource_name, tool_name),
+    )
 
 
 def _breaking_schema_change(cached: dict[str, Any], live: dict[str, Any]) -> bool:
