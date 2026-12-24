@@ -20,17 +20,12 @@ class UserConfirmationAction(GuardrailAction):
     """Action that has the chat's user confirm a tool call whose input was blocked.
 
     The node only requests it: the user is asked once the other input checks ran, so
-    a block among them wins. It acts like Block outside a guarded chat, where nobody
-    can be asked, on an output, and on an input the user was already asked about.
+    a block among them wins. It acts like Block when the check could not be done,
+    outside a guarded chat, where nobody can be asked, on an output, and on an input
+    the user was already asked about.
     """
 
     asks_user = True
-
-    def for_chat(self) -> GuardrailAction:
-        """In a chat, a check that fails asks the user too."""
-        action = super().for_chat()
-        action.handles_failed_check = True
-        return action
 
     @property
     def action_type(self) -> str:
@@ -59,7 +54,9 @@ class UserConfirmationAction(GuardrailAction):
         async def _node(state: AgentGuardrailsGraphState) -> dict[str, Any]:
             call_id = _current_call_id(state, guarded_component_name)
             answer = state.inner_state.tool_confirmation
-            if not is_input:
+            if state.inner_state.guardrail_validation_error_type is not None:
+                reason = f"{guarded_component_name} could not be checked"
+            elif not is_input:
                 reason = f"the output of {guarded_component_name} was blocked"
             elif (
                 not can_ask

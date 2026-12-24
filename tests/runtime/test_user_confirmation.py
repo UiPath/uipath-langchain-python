@@ -297,20 +297,23 @@ async def test_a_blocked_output_ends_the_run(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verdict", [_service_error(), UNCHECKED])
-async def test_a_check_that_could_not_be_done_asks_too(
+async def test_a_check_that_could_not_be_done_blocks_without_asking(
     monkeypatch: pytest.MonkeyPatch, verdict: GuardrailValidationResult | Exception
 ) -> None:
-    _serve(monkeypatch, lambda name, text: '"to"' in text, verdict)
-    confirmed, edited = _Chat("c"), _Chat("c")
+    _serve(monkeypatch, lambda name, text: '"c"' in text, verdict)
+    chat, edited = _Chat("c"), _Chat("d", always_confirms=True)
 
-    paused = await confirmed.turn()
-    assert _asked(paused) == {"c0": True}
-    await confirmed.turn(_approval(paused))
-    run = await edited.turn(_approval(await edited.turn(), edited={"to": "d"}))
+    run = await chat.turn()
+    rerun = await edited.turn(_approval(await edited.turn(), edited={"to": "c"}))
 
-    assert confirmed.recipients == ["c"]
-    assert edited.sent == []
-    assert run.note() == "Send Email blocked: an input guardrail could not be checked"
+    assert _asked(run) == {}
+    assert chat.sent == edited.sent == []
+    for blocked in (run, rerun):
+        assert blocked.error is not None
+        assert (
+            blocked.note()
+            == "Send Email blocked: an input guardrail could not be checked"
+        )
 
 
 def test_an_autonomous_agent_is_refused() -> None:
