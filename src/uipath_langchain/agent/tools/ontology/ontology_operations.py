@@ -132,7 +132,7 @@ def _agreed_operations(
 def _operation_tool(
     client: OntologyService, ontology_id: str, operation: OntologyOperation
 ) -> BaseTool:
-    # Only a READ may be sent twice.
+    # A WRITE is sent again only when the service says that nothing ran.
     read_only = operation.kind == "READ"
     description = operation.description or operation.label or operation.name
     if not read_only:
@@ -152,13 +152,18 @@ def _operation_tool(
                 ontology_id, operation.name, kwargs, read_only=read_only
             )
         except OntologyOperationOutcomeUnknownError as e:
+            cause = e.__cause__
+            answer = (
+                f"The Ontology service answered: {_server_message(cause)}"
+                if isinstance(cause, EnrichedException)
+                else f"No usable answer came back ({e.reason})."
+            )
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.ONTOLOGY_OPERATION_OUTCOME_UNKNOWN,
                 title=f"The outcome of operation '{operation.name}' is unknown",
                 detail=(
-                    f"The operation was sent, but its answer was lost ({e.reason}). "
-                    "Its change may already be saved. Check the data before you run "
-                    "the agent again."
+                    "It is not safe to retry: the change may already be saved. "
+                    f"Check the data first. {answer}"
                 ),
                 category=UiPathErrorCategory.SYSTEM,
                 should_wrap=False,

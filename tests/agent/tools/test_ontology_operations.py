@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 import uipath.platform as _uipath_platform
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from pydantic import BaseModel
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.core.feature_flags import FeatureFlags
 from uipath.platform.errors import EnrichedException
@@ -17,7 +18,7 @@ from uipath.platform.ontology import (
 )
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentStartupError
-from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.react import AgentGraphConfig, create_agent
 from uipath_langchain.agent.tools.ontology.ontology_operations import (
     create_ontology_operation_tools,
 )
@@ -25,7 +26,6 @@ from uipath_langchain.agent.tools.tool_factory import (
     ONTOLOGY_OPERATION_TOOLS_FF,
     _build_tool_for_resource,
 )
-from uipath_langchain.agent.tools.tool_node import create_tool_node
 
 ONTOLOGY_ID = "c0d9f850-ba58-443e-8c54-0bc4bd68f202"
 
@@ -69,6 +69,31 @@ def _http_error(status: int, body: dict[str, Any]) -> EnrichedException:
     return EnrichedException(
         httpx.HTTPStatusError("failed", request=request, response=response)
     )
+
+
+class _Output(BaseModel):
+    pass
+
+
+def _model_that_calls(tool: str) -> MagicMock:
+    """A model that calls the tool once, then ends."""
+    model = MagicMock()
+    model.bind_tools.return_value = model
+    call = {"name": tool, "args": {"case_id": "42"}, "id": "c1"}
+    model.ainvoke = AsyncMock(
+        side_effect=[AIMessage(content="", tool_calls=[call]), AIMessage(content="ok")]
+    )
+    return model
+
+
+async def _agent(model: Any, *, is_conversational: bool) -> Any:
+    return create_agent(
+        model=model,
+        tools=await create_ontology_operation_tools(_resource()),
+        messages=[HumanMessage("Hold case 42")],
+        output_schema=_Output,
+        config=AgentGraphConfig(is_conversational=is_conversational),
+    ).compile()
 
 
 @pytest.fixture
@@ -167,22 +192,59 @@ async def test_only_a_read_may_be_retried(
     )
 
 
-async def test_unknown_outcome_stops_an_autonomous_agent(client: MagicMock) -> None:
-    client.invoke_operation_async.side_effect = OntologyOperationOutcomeUnknownError(
-        "holdCase", "ReadTimeout"
-    )
-    tools = await create_ontology_operation_tools(_resource())
-    node = create_tool_node(tools)["holdCase"]
-    call = {"name": "holdCase", "args": {"case_id": "42"}, "id": "c1"}
+def _unknown_outcome(cause: Exception, reason: str) -> Exception:
+    error = OntologyOperationOutcomeUnknownError("holdCase", reason)
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason", "relayed"),
+    [
+        (httpx.ReadTimeout("slow"), "ReadTimeout", "ReadTimeout"),
+        (
+            _http_error(500, {"title": "x", "status": 500, "detail": "Commit failed"}),
+            "HTTP 500",
+            "Commit failed",
+        ),
+    ],
+)
+@pytest.mark.parametrize("is_conversational", [False, True])
+async def test_unknown_outcome_stops_the_agent(
+    client: MagicMock,
+    is_conversational: bool,
+    cause: Exception,
+    reason: str,
+    relayed: str,
+) -> None:
+    client.invoke_operation_async.side_effect = _unknown_outcome(cause, reason)
+    model = _model_that_calls("holdCase")
+    graph = await _agent(model, is_conversational=is_conversational)
 
     with pytest.raises(AgentRuntimeError) as raised:
-        await node.ainvoke(
-            AgentGraphState(messages=[AIMessage(content="", tool_calls=[call])])
-        )
+        await graph.ainvoke({})
 
-    assert "ONTOLOGY_OPERATION_OUTCOME_UNKNOWN" in str(raised.value.error_info.code)
-    assert "Check the data" in str(raised.value)
+    info = raised.value.error_info
+    assert "ONTOLOGY_OPERATION_OUTCOME_UNKNOWN" in str(info.code)
+    assert "not safe to retry" in info.detail
+    assert relayed in info.detail
+    # The model never gets a turn in which it could send the write again.
     assert client.invoke_operation_async.await_count == 1
+    assert model.ainvoke.await_count == 1
+
+
+async def test_a_chat_agent_tells_the_model_about_a_refusal(client: MagicMock) -> None:
+    client.invoke_operation_async.side_effect = _http_error(
+        422, {"title": "x", "status": 422, "detail": "Case 42 is already on hold"}
+    )
+    model = _model_that_calls("holdCase")
+    graph = await _agent(model, is_conversational=True)
+
+    await graph.ainvoke({})
+
+    answer = model.ainvoke.await_args_list[1].args[0][-1]
+    assert answer.status == "error"
+    assert "Case 42 is already on hold" in answer.content
 
 
 async def test_a_refusal_carries_the_services_reason(client: MagicMock) -> None:

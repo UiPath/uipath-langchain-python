@@ -84,6 +84,17 @@ def _user_file_error_message(error: Exception) -> str | None:
     return None
 
 
+def _chat_error_message(error: Exception) -> str | None:
+    """Tell the model about an error, unless a retry by the model could write twice."""
+    if isinstance(
+        error, AgentRuntimeError
+    ) and error.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.ONTOLOGY_OPERATION_OUTCOME_UNKNOWN
+    ):
+        return None
+    return str(error)
+
+
 def create_agent(
     model: BaseChatModel,
     tools: Sequence[BaseTool],
@@ -180,7 +191,7 @@ def create_agent(
     processed_tool_nodes = dict(tool_nodes_with_guardrails)
     if config.is_conversational:
         processed_tool_nodes = wrap_tools_with_error_handling(
-            tool_nodes_with_guardrails
+            tool_nodes_with_guardrails, _chat_error_message
         )
     else:
         file_error_nodes = {
