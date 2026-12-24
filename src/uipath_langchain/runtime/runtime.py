@@ -46,12 +46,14 @@ from uipath_langchain.agent.exceptions import (
     unchecked_guardrail_error,
 )
 from uipath_langchain.agent.exceptions.guardrail_block import get_guardrail_block
+from uipath_langchain.agent.tools.local_robot import exchange_local_robot_processes
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
 )
 from uipath_langchain.runtime.chat_delivery import ChatDelivery
 from uipath_langchain.runtime.chat_guardrails import ChatGuardrails
+from uipath_langchain.runtime.conversational import ConversationalLocalRobot
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
 from uipath_langchain.runtime.schema import get_entrypoints_schema, get_graph_schema
@@ -158,6 +160,9 @@ class UiPathLangGraphRuntime:
         self.chat.defers_tool_calls = chat_guardrails is not None
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
+        self._local_robot = ConversationalLocalRobot.create(
+            self._iter_graph_tools(), self.chat
+        )
         self.chat.registered_tool_names = frozenset(
             tool.name for tool in self._iter_graph_tools(include_subgraphs=True)
         )
@@ -207,6 +212,7 @@ class UiPathLangGraphRuntime:
     ) -> UiPathRuntimeResult:
         """Execute the graph with the provided input and configuration."""
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -229,6 +235,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def stream(
@@ -276,11 +283,22 @@ class UiPathLangGraphRuntime:
                 record,
             )
         graph_config: RunnableConfig | None = None
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
             if delivery is not None and options is not None and options.resume:
                 await delivery.load()
+
+            # Start the server call for each local call the client couldn't run, before the
+            # resumed tool emits anything, so the client sees startToolCall before its result.
+            if self._local_robot and isinstance(graph_input, Command):
+                async for event in self._local_robot.server_fallback_start_events(
+                    graph_input.resume, lambda: self._get_graph_state(graph_config)
+                ):
+                    if delivery is not None:
+                        delivery.server_call(event.payload)
+                    yield event
 
             # Track final chunk for result creation
             final_chunk: dict[Any, Any] | None = None
@@ -427,6 +445,13 @@ class UiPathLangGraphRuntime:
                 else:
                     await delivery.clear()
 
+            # When the graph suspends for a local robot interrupt, emit executingToolCall so the client
+            # knows to run Robot.js. This fires after guardrails (the interrupt is inside the tool execution),
+            # unlike the mapper's executingToolCall which fires before guardrails for non-confirmed tools.
+            if self._local_robot and result.status == UiPathRuntimeStatus.SUSPENDED:
+                for event in await self._local_robot.executing_events(result):
+                    yield event
+
             # Yield the final result as last event
             yield result
 
@@ -444,6 +469,7 @@ class UiPathLangGraphRuntime:
         finally:
             if recording_token is not None:
                 stop_recording(recording_token)
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def _end_failed_chat(
@@ -581,7 +607,11 @@ class UiPathLangGraphRuntime:
             if messages and isinstance(messages, list):
                 graph_input["messages"] = self.chat.map_messages(messages)
         if options and options.resume:
+            if self._local_robot:
+                await self._local_robot.prepare(graph_input, resuming=True)
             return Command(resume=graph_input)
+        if self._local_robot:
+            await self._local_robot.prepare(graph_input, resuming=False)
         return graph_input
 
     async def _get_graph_state(

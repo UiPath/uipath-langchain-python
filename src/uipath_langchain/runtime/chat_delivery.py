@@ -31,6 +31,7 @@ from uipath_langchain.agent.exceptions.guardrail_block import (
     get_guardrail_block,
 )
 from uipath_langchain.agent.messages.chat_exchange import exchange_start
+from uipath_langchain.agent.tools.local_robot import server_fallback_tool_call_id
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
@@ -97,6 +98,8 @@ class ChatDelivery:
         self._held = HeldMessages()
         self._messages: dict[str, _Message] = {}
         self._calls: dict[str, _Call] = {}
+        # The server call the chat has instead of one its local robot couldn't run.
+        self._server_calls: dict[str, str] = {}
         self._streamed: set[str] = set()
         self._results: dict[str, ToolMessage] = {}
         self._finished: list[str] = []
@@ -263,12 +266,26 @@ class ChatDelivery:
         call.sent = True
         tool_call = ToolCall(name=call.name, args=call.args, id=call_id)
         events = self._mapper.map_tool_call_to_events(call.message_id, tool_call)
-        # The trace has the output before the checks on it ran.
-        if call.guarded or self.hold_results:
-            for event in events:
-                if event.tool_call and event.tool_call.start:
-                    event.tool_call.start.metadata = {"traceHidden": True}
+        for event in events:
+            self._hide_unchecked_trace(call, event)
         return self._open(call.message_id) + events
+
+    def _hide_unchecked_trace(
+        self, call: _Call, event: UiPathConversationMessageEvent
+    ) -> None:
+        """The trace has the output before the checks on it ran."""
+        if (call.guarded or self.hold_results) and (
+            event.tool_call and event.tool_call.start
+        ):
+            event.tool_call.start.metadata = {"traceHidden": True}
+
+    def server_call(self, event: UiPathConversationMessageEvent) -> None:
+        """The server call that starts after the local robot couldn't run one."""
+        for call_id, call in self._calls.items():
+            server_call_id = server_fallback_tool_call_id(call_id)
+            if event.tool_call and event.tool_call.tool_call_id == server_call_id:
+                self._server_calls[call_id] = server_call_id
+                self._hide_unchecked_trace(call, event)
 
     def _end_call(
         self,
@@ -282,7 +299,10 @@ class ChatDelivery:
     ) -> UiPathConversationMessageEvent:
         call.done = True
         event = self._mapper.map_tool_result_to_event(
-            call.message_id, call_id, content, is_error
+            call.message_id,
+            self._server_calls.get(call_id, call_id),
+            content,
+            is_error,
         )
         # A second end only rewrites the stored result: it isn't for the chat,
         # which may not accept an end with no start.
@@ -496,6 +516,9 @@ class ChatDelivery:
             key: _Message(**value) for key, value in saved["messages"].items()
         }
         self._calls = {key: _Call(**value) for key, value in saved["calls"].items()}
+        for call_id in self._calls if self._mapper.local_robot_processes else ():
+            if server_call_id := await self._mapper.get_server_fallback_call(call_id):
+                self._server_calls[call_id] = server_call_id
         self._streamed = set(saved["streamed"])
         self._ran = saved["ran"]
         for result in messages_from_dict(saved["results"]):
@@ -520,6 +543,14 @@ class ChatDelivery:
                 ),
             }
         )
+        if self._mapper.local_robot_processes:
+            await self._mapper.set_message_ids_for_tool_calls(
+                {
+                    call_id: call.message_id
+                    for call_id, call in self._calls.items()
+                    if call.sent and not call.done
+                }
+            )
 
     async def clear(self) -> None:
         await self._store(None)

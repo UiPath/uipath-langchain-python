@@ -382,12 +382,16 @@ async def _stream(
     on_part: Callable[[tuple[Any, ...]], None] | None = None,
     history: Sequence[BaseMessage] = (),
     delay: float = 0,
+    inputs: dict[str, Any] | None = None,
 ) -> _Run:
     run = _Run()
     graph_input = (
         resume
         if resume is not None
-        else {"messages": [*history, HumanMessage(text, id=f"user-{uuid4()}")]}
+        else {
+            "messages": [*history, HumanMessage(text, id=f"user-{uuid4()}")],
+            **(inputs or {}),
+        }
     )
     options = UiPathStreamOptions(resume=True) if resume is not None else None
     try:
