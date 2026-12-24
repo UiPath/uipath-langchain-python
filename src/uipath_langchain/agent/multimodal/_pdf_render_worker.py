@@ -15,8 +15,10 @@ _MAX_PAGE_SIDE = 12000
 _MAX_PAGE_PIXELS = 80_000_000
 _MAX_IMAGE_PIXELS = 36_000_000
 _MAX_MEMORY_BYTES = 3 * 1024**3
-# Not 2: the interpreter exits with 2 when it cannot open the script.
+# Not 1 or 2: the interpreter exits with 1 on an uncaught exception and with 2 when it
+# cannot open the script.
 _LIMIT_EXIT_STATUS = 3
+_BAD_PDF_EXIT_STATUS = 4
 
 
 class _RenderLimitError(ValueError):
@@ -124,8 +126,8 @@ def _limit_memory() -> None:
     """Cap the worker's address space where the platform supports it.
 
     A crafted PDF can make PDFium allocate far beyond the rendered image limits; with
-    the cap that fails here (exit status 1) instead of exhausting the host's memory.
-    An inherited limit that is already lower is kept.
+    the cap that fails here (_BAD_PDF_EXIT_STATUS) instead of exhausting the host's
+    memory. An inherited limit that is already lower is kept.
     """
     try:
         import resource
@@ -155,8 +157,10 @@ def main() -> int:
     except _RenderLimitError as exc:
         print(exc)
         return _LIMIT_EXIT_STATUS
-    except (PdfiumError, ValueError, OSError, OverflowError, MemoryError):
-        return 1
+    except (PdfiumError, ValueError, OSError, OverflowError, MemoryError) as exc:
+        # For the parent's log: these messages never quote the PDF's content.
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return _BAD_PDF_EXIT_STATUS
     json.dump(result, sys.stdout)
     return 0
 

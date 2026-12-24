@@ -5,9 +5,12 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import subprocess
 import sys
 import uuid
+from contextlib import asynccontextmanager
+from functools import partial
 from threading import BoundedSemaphore
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -2980,10 +2983,11 @@ async def test_pdf_strip_limit_applies_across_attachments():
     assert "Select native PDF or split the PDFs." in error.value.error_info.detail
 
 
-async def test_bad_pdf_reports_file_error():
+async def test_bad_pdf_reports_file_error(caplog):
     file = FileInfo("https://blob/bad.pdf", "bad.pdf", "application/pdf")
     with (
         patch(STREAM_DOWNLOAD, streamed_download(b"invalid PDF")),
+        caplog.at_level(logging.WARNING, logger="uipath"),
         pytest.raises(AgentRuntimeError) as error,
     ):
         await add_files_to_message(
@@ -2992,6 +2996,11 @@ async def test_bad_pdf_reports_file_error():
 
     assert error.value.error_info.title == "PDF could not be rendered"
     assert "bad.pdf" in error.value.error_info.detail
+    assert error.value.error_info.category == UiPathErrorCategory.USER
+    status = _pdf_render_worker._BAD_PDF_EXIT_STATUS
+    assert f"exited with status {status}: PdfiumError: " in caplog.text
+    assert "bad.pdf" not in caplog.text
+    assert "invalid PDF" not in caplog.text
 
 
 def _blank_pdf(width: float, height: float, page_count: int = 1) -> str:
@@ -3067,21 +3076,20 @@ async def test_pdf_worker_terminated_after_cancellation_or_timeout(
         process_started.set()
         return process
 
-    async def render():
+    async def render(seconds: float = 30):
         return await pdf_images.render_pdf_images(
             _blank_pdf(72, 72),
             "drawing.pdf",
             "pages",
-            pdf_images.PdfRenderBudget(),
+            pdf_images.PdfRenderBudget(seconds=seconds),
             tags={},
             original_detail=False,
         )
 
     with monkeypatch.context() as monkey:
         monkey.setattr(pdf_images, "_RENDER_WORKER", worker)
-        monkey.setattr(pdf_images, "_RENDER_TIMEOUT_SECONDS", 1)
         monkey.setattr(asyncio, "create_subprocess_exec", capture_process)
-        task = asyncio.create_task(render())
+        task = asyncio.create_task(render(seconds=1))
         await asyncio.wait_for(process_started.wait(), timeout=5)
         if cancel:
             task.cancel()
@@ -3142,7 +3150,7 @@ async def test_pdf_worker_limits_its_memory(monkeypatch, tmp_path):
 @pytest.mark.skipif(
     sys.platform != "linux", reason="RLIMIT_AS is enforced only on Linux"
 )
-def test_pdf_worker_exits_1_when_out_of_memory(tmp_path):
+def test_pdf_worker_reports_a_bad_pdf_when_out_of_memory(tmp_path):
     worker = _worker_rendering_with(
         tmp_path, "bytearray(4 * 1024**3)\n    return 0, 0, 0, []"
     )
@@ -3154,10 +3162,10 @@ def test_pdf_worker_exits_1_when_out_of_memory(tmp_path):
         timeout=60,
     )
 
-    assert result.returncode == 1
+    assert result.returncode == _pdf_render_worker._BAD_PDF_EXIT_STATUS
     assert result.stdout == b""
     # main() handled the MemoryError itself: no traceback.
-    assert result.stderr == b""
+    assert result.stderr.strip() == b"MemoryError:"
 
 
 async def test_pdf_render_source_size_limit():
@@ -3174,20 +3182,119 @@ async def test_pdf_render_source_size_limit():
     assert "30 MiB" in failure.value.error_info.detail
 
 
-async def test_pdf_render_busy(monkeypatch):
-    pending = BoundedSemaphore(1)
-    pending.acquire()
-    monkeypatch.setattr(pdf_images, "_PENDING_RENDERS", pending)
-    with pytest.raises(AgentRuntimeError) as failure:
-        await pdf_images.render_pdf_images(
-            _blank_pdf(72, 72),
-            "drawing.pdf",
-            "pages",
-            pdf_images.PdfRenderBudget(),
-            tags={},
-            original_detail=False,
+async def _render_blank_page(
+    budget: pdf_images.PdfRenderBudget | None = None,
+) -> list[Any]:
+    return await pdf_images.render_pdf_images(
+        _blank_pdf(72, 72),
+        "drawing.pdf",
+        "pages",
+        budget or pdf_images.PdfRenderBudget(),
+        tags={},
+        original_detail=False,
+    )
+
+
+def _stub_worker(
+    monkeypatch, *, seconds: float = 0, status: int = 0, stderr: bytes = b""
+) -> None:
+    """Replace the worker process with one that takes ``seconds`` and renders nothing."""
+
+    async def render(*args):
+        await asyncio.sleep(seconds)
+        return status, b"[19, 1, 1, []]", stderr
+
+    monkeypatch.setattr(pdf_images, "_render_in_subprocess", render)
+
+
+def _taken_render_slot(monkeypatch) -> BoundedSemaphore:
+    slot = BoundedSemaphore(1)
+    slot.acquire()
+    monkeypatch.setattr(pdf_images, "_RENDER_SLOT", slot)
+    return slot
+
+
+async def _add_two_pdfs(
+    monkeypatch, *, render_limit: float, second_download: float = 0
+) -> None:
+    monkeypatch.setattr(
+        "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.PdfRenderBudget",
+        partial(pdf_images.PdfRenderBudget, seconds=render_limit),
+    )
+    download = streamed_download_base64(_blank_pdf(72, 72))
+
+    @asynccontextmanager
+    async def delayed_download(url, *args, **kwargs):
+        if url.endswith("/b.pdf"):
+            await asyncio.sleep(second_download)
+        async with download(url, *args, **kwargs) as response:
+            yield response
+
+    with patch(STREAM_DOWNLOAD, delayed_download):
+        await add_files_to_message(
+            HumanMessage(content="Read them"),
+            [
+                FileInfo(f"https://blob/{name}", name, "application/pdf")
+                for name in ("a.pdf", "b.pdf")
+            ],
+            pdf_rendering_mode="pages",
         )
-    assert failure.value.error_info.title == "PDF rendering is busy"
+
+
+async def test_pdf_render_limit_excludes_downloads(monkeypatch):
+    _stub_worker(monkeypatch)
+
+    await _add_two_pdfs(monkeypatch, render_limit=0.5, second_download=0.7)
+
+
+async def test_pdf_render_limit_is_shared_by_the_files(monkeypatch):
+    _stub_worker(monkeypatch, seconds=0.6)
+    with pytest.raises(AgentRuntimeError) as failure:
+        await _add_two_pdfs(monkeypatch, render_limit=1)
+
+    assert "'b.pdf': PDF rendering timed out" in failure.value.error_info.detail
+
+
+async def test_concurrent_pdf_renders_wait_for_their_turn():
+    results = await asyncio.gather(*(_render_blank_page() for _ in range(6)))
+
+    assert [len(blocks) for blocks in results] == [2] * 6
+
+
+async def test_waiting_for_the_pdf_render_slot_is_not_rendering(monkeypatch):
+    slot = _taken_render_slot(monkeypatch)
+    _stub_worker(monkeypatch)
+    budget = pdf_images.PdfRenderBudget(seconds=0.3)
+    asyncio.get_running_loop().call_later(0.5, slot.release)
+
+    await _render_blank_page(budget)
+
+    assert budget.seconds > 0
+    assert budget.wait_seconds < 29.6
+    # Released again by the render that waited for it.
+    assert slot.acquire(blocking=False)
+
+
+async def test_free_pdf_render_slot_is_taken_without_wait_time_left(monkeypatch):
+    _stub_worker(monkeypatch)
+
+    assert await _render_blank_page(pdf_images.PdfRenderBudget(wait_seconds=-1)) == []
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_pdf_render_slot_that_stays_taken(monkeypatch, cancel):
+    slot = _taken_render_slot(monkeypatch)
+    if cancel:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_render_blank_page(), timeout=0.1)
+    else:
+        with pytest.raises(AgentRuntimeError) as failure:
+            await _render_blank_page(pdf_images.PdfRenderBudget(wait_seconds=0.1))
+        assert failure.value.error_info.title == "PDF rendering is busy"
+        assert failure.value.error_info.category == UiPathErrorCategory.SYSTEM
+
+    # The render that holds the slot still holds it.
+    assert not slot.acquire(blocking=False)
 
 
 async def test_pdf_renderer_that_cannot_start(monkeypatch, tmp_path):
@@ -3220,6 +3327,45 @@ async def test_pdf_renderer_with_a_missing_worker_script(monkeypatch, tmp_path):
         )
     assert failure.value.error_info.title == "PDF renderer could not start"
     assert failure.value.error_info.category == UiPathErrorCategory.SYSTEM
+
+
+async def test_pdf_renderer_that_cannot_import_pypdfium2(monkeypatch, tmp_path, caplog):
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import runpy, sys\n"
+        "sys.modules['pypdfium2'] = None\n"
+        f"runpy.run_path({str(pdf_images._RENDER_WORKER)!r}, run_name='__main__')\n"
+    )
+    monkeypatch.setattr(pdf_images, "_RENDER_WORKER", worker)
+    with (
+        caplog.at_level(logging.WARNING, logger="uipath"),
+        pytest.raises(AgentRuntimeError) as failure,
+    ):
+        await _render_blank_page()
+
+    assert failure.value.error_info.title == "PDF renderer could not start"
+    assert failure.value.error_info.category == UiPathErrorCategory.SYSTEM
+    assert "exited with status 1: " in caplog.text
+    assert "import of pypdfium2 halted" in caplog.text
+
+
+async def test_crashed_pdf_worker_logs_the_end_of_stderr(monkeypatch, caplog):
+    _stub_worker(
+        monkeypatch, status=-11, stderr=b"start" + b"\xff" * 5000 + b"the cause\n"
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="uipath"),
+        pytest.raises(AgentRuntimeError) as failure,
+    ):
+        await _render_blank_page()
+
+    assert failure.value.error_info.title == "PDF could not be rendered"
+    assert failure.value.error_info.category == UiPathErrorCategory.USER
+    (message,) = caplog.messages
+    assert message.startswith("PDF render worker exited with status -11: ")
+    assert message.endswith("the cause")
+    assert "start" not in message.removeprefix("PDF render worker")
+    assert len(message) < 2100
 
 
 def _run_worker(monkeypatch, capsys, data: str, *args: object) -> tuple[int, str]:
@@ -3274,7 +3420,7 @@ def test_pdf_worker_render_limits(monkeypatch, capsys, page, args, error):
     assert error in output
 
 
-def test_pdf_worker_out_of_memory_exits_1(monkeypatch, capsys):
+def test_pdf_worker_out_of_memory_is_a_bad_pdf(monkeypatch, capsys):
     def render(*args):
         raise MemoryError
 
@@ -3283,7 +3429,7 @@ def test_pdf_worker_out_of_memory_exits_1(monkeypatch, capsys):
         monkeypatch, capsys, _blank_pdf(72, 72), "pages", 20, 100_000_000, 20 * 1024**2
     )
 
-    assert status == 1
+    assert status == _pdf_render_worker._BAD_PDF_EXIT_STATUS
     assert output == ""
 
 
@@ -3297,7 +3443,7 @@ def test_pdf_worker_rejects_bad_input(monkeypatch, capsys, data):
         monkeypatch, capsys, data, "pages", 20, 100_000_000, 20 * 1024**2
     )
 
-    assert status == 1
+    assert status == _pdf_render_worker._BAD_PDF_EXIT_STATUS
     assert output == ""
 
 

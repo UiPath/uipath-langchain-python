@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,16 +13,18 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 
+logger = logging.getLogger("uipath")
+
 PdfRenderingMode = Literal["pages", "strips"]
 
-_RENDER_TIMEOUT_SECONDS = 30
 _RENDER_WORKER = Path(__file__).with_name("_pdf_render_worker.py")
 # Keep in sync with _LIMIT_EXIT_STATUS in the worker, which is never imported here.
 _LIMIT_EXIT_STATUS = 3
-# The interpreter's status when it cannot open the worker script.
-_PYTHON_USAGE_EXIT_STATUS = 2
+# The interpreter's statuses for an uncaught exception, such as a failed import, and for
+# a worker script it cannot open. Neither says anything about the PDF.
+_PYTHON_EXIT_STATUSES = (1, 2)
+_MAX_LOGGED_STDERR_BYTES = 2000
 _RENDER_SLOT = BoundedSemaphore(1)
-_PENDING_RENDERS = BoundedSemaphore(4)
 
 
 @dataclass
@@ -30,7 +33,9 @@ class PdfRenderBudget:
     pixels: int = 100_000_000
     source_bytes: int = 30 * 1024 * 1024
     jpeg_bytes: int = 20 * 1024 * 1024
-    deadline: float | None = None
+    seconds: float = 30
+    # Waiting for other renders is limited separately: it says nothing about the PDFs.
+    wait_seconds: float = 30
 
 
 async def render_pdf_images(
@@ -46,34 +51,30 @@ async def render_pdf_images(
     source_size = len(data) // 4 * 3 - data.endswith("=") - data.endswith("==")
     if source_size > budget.source_bytes:
         raise _limit_error(name, "The PDF inputs exceed 30 MiB in total.")
-    if not _PENDING_RENDERS.acquire(blocking=False):
-        raise AgentRuntimeError(
-            code=AgentRuntimeErrorCode.FILE_ERROR,
-            title="PDF rendering is busy",
-            detail="Try Analyze Files again in a moment.",
-            category=UiPathErrorCategory.SYSTEM,
-        )
 
-    if budget.deadline is None:
-        budget.deadline = asyncio.get_running_loop().time() + _RENDER_TIMEOUT_SECONDS
+    loop = asyncio.get_running_loop()
+    await _acquire_render_slot(budget)
+    started = loop.time()
     try:
-        async with asyncio.timeout_at(budget.deadline):
-            while not _RENDER_SLOT.acquire(blocking=False):
-                await asyncio.sleep(0.05)
-            try:
-                status, output = await _render_in_subprocess(data, mode, budget)
-            finally:
-                _RENDER_SLOT.release()
+        async with asyncio.timeout(budget.seconds):
+            status, output, stderr = await _render_in_subprocess(data, mode, budget)
     except TimeoutError as exc:
         raise _limit_error(name, "PDF rendering timed out.") from exc
     except OSError as exc:
         raise _start_error(name) from exc
     finally:
-        _PENDING_RENDERS.release()
+        _RENDER_SLOT.release()
+        budget.seconds -= loop.time() - started
 
     if status == _LIMIT_EXIT_STATUS:
         raise _limit_error(name, output.decode().strip())
-    if status == _PYTHON_USAGE_EXIT_STATUS:
+    if status != 0:
+        logger.warning(
+            "PDF render worker exited with status %s: %s",
+            status,
+            stderr[-_MAX_LOGGED_STDERR_BYTES:].decode(errors="replace").strip(),
+        )
+    if status in _PYTHON_EXIT_STATUSES:
         raise _start_error(name)
     if status != 0:
         raise AgentRuntimeError(
@@ -109,6 +110,25 @@ async def render_pdf_images(
     return blocks
 
 
+async def _acquire_render_slot(budget: PdfRenderBudget) -> None:
+    """Wait for the process-wide render slot, which the caller must then release."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        async with asyncio.timeout(budget.wait_seconds):
+            while not _RENDER_SLOT.acquire(blocking=False):
+                await asyncio.sleep(0.05)
+    except TimeoutError as exc:
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.FILE_ERROR,
+            title="PDF rendering is busy",
+            detail="Try Analyze Files again in a moment.",
+            category=UiPathErrorCategory.SYSTEM,
+        ) from exc
+    finally:
+        budget.wait_seconds -= loop.time() - started
+
+
 def _start_error(name: str) -> AgentRuntimeError:
     return AgentRuntimeError(
         code=AgentRuntimeErrorCode.FILE_ERROR,
@@ -129,7 +149,7 @@ def _limit_error(name: str, message: str) -> AgentRuntimeError:
 
 async def _render_in_subprocess(
     data: str, mode: PdfRenderingMode, budget: PdfRenderBudget
-) -> tuple[int, bytes]:
+) -> tuple[int, bytes, bytes]:
     spawn = asyncio.create_task(
         asyncio.create_subprocess_exec(
             sys.executable,
@@ -141,7 +161,7 @@ async def _render_in_subprocess(
             str(budget.jpeg_bytes),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
     )
     try:
@@ -154,13 +174,13 @@ async def _render_in_subprocess(
 
     communication = asyncio.create_task(process.communicate(data.encode("ascii")))
     try:
-        output, _ = await asyncio.shield(communication)
+        output, stderr = await asyncio.shield(communication)
     except asyncio.CancelledError:
         _kill(process)
         await communication
         raise
     assert process.returncode is not None
-    return process.returncode, output
+    return process.returncode, output, stderr
 
 
 def _kill(process: asyncio.subprocess.Process) -> None:
