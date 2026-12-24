@@ -25,6 +25,7 @@ class ToolCallEntry:
 
     ``guarded`` when the tool has guardrails of its own. ``returned`` is what it
     answered before they ran, which may change the message in place.
+    ``confirmation_requested`` when a guardrail wants the user to confirm the call.
     """
 
     call_id: str
@@ -34,6 +35,7 @@ class ToolCallEntry:
     guarded: bool = False
     executing: bool = False
     returned: Any = None
+    confirmation_requested: bool = False
 
 
 class ToolCallRecord:
@@ -61,7 +63,11 @@ def stop_recording(token: contextvars.Token[Any]) -> None:
 
 
 def record_reached(
-    call: ToolCall, message: AIMessage, tool: BaseTool, guarded: bool = False
+    call: ToolCall,
+    message: AIMessage,
+    tool: BaseTool,
+    guarded: bool = False,
+    confirmation_requested: bool = False,
 ) -> None:
     """Record a call before the tool asks for confirmation or runs."""
     record = _record.get()
@@ -69,7 +75,12 @@ def record_reached(
     if record is None or _inside_tool.get() or call["id"] is None:
         return
     record.entries[call["id"]] = ToolCallEntry(
-        call["id"], deepcopy(call["args"]), message, tool, guarded
+        call["id"],
+        deepcopy(call["args"]),
+        message,
+        tool,
+        guarded,
+        confirmation_requested=confirmation_requested,
     )
     _changed()
 

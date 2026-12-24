@@ -90,6 +90,19 @@ def _chat_tool_error_message(tool: BaseTool) -> Callable[[Exception], str | None
     return message
 
 
+def _refuse_user_confirmation(
+    guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
+) -> None:
+    for guardrail, action in guardrails or []:
+        if action.asks_user:
+            raise AgentStartupError(
+                code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+                title="Unsupported guardrail action",
+                detail=f"Guardrail '{guardrail.name}' uses User confirmation, which only works in conversational agents.",
+                category=UiPathErrorCategory.USER,
+            )
+
+
 def _user_file_error_message(error: Exception) -> str | None:
     if (
         isinstance(error, AgentRuntimeError)
@@ -130,6 +143,8 @@ def create_agent(
 
     if config is None:
         config = AgentGraphConfig()
+    if not config.is_conversational:
+        _refuse_user_confirmation(guardrails)
 
     agent_tools = list(tools)
     output_file_fields = (

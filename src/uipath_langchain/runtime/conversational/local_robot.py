@@ -176,7 +176,10 @@ class ConversationalLocalRobot:
             # Confirmed tools already received executingToolCall from the chat runtime
             # when the user approved the confirmation prompt. Emitting another one here
             # would cause the client to launch Robot.js a second time.
-            if tool_name in self._chat.tools_requiring_confirmation:
+            if (
+                tool_name in self._chat.tools_requiring_confirmation
+                or tool_call_id in self._chat.calls_requiring_confirmation
+            ):
                 self._signaled_tool_calls.add(tool_call_id)
                 continue
 

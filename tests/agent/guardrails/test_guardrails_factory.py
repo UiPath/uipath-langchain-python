@@ -20,6 +20,7 @@ from uipath.agent.models.agent import (  # type: ignore[attr-defined]
     AgentGuardrailLogAction,
     AgentGuardrailSeverityLevel,
     AgentGuardrailUnknownAction,
+    AgentGuardrailUserConfirmationAction,
     AgentNumberOperator,
     AgentNumberRule,
     AgentProcessToolProperties,
@@ -52,6 +53,9 @@ from uipath_langchain.agent.guardrails.actions.block_action import BlockAction
 from uipath_langchain.agent.guardrails.actions.escalate_action import EscalateAction
 from uipath_langchain.agent.guardrails.actions.filter_action import FilterAction
 from uipath_langchain.agent.guardrails.actions.log_action import LogAction
+from uipath_langchain.agent.guardrails.actions.user_confirmation_action import (
+    UserConfirmationAction,
+)
 from uipath_langchain.agent.guardrails.guardrails_factory import (
     _build_rule_description,
     _convert_agent_custom_guardrail_to_deterministic,
@@ -62,6 +66,22 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
     build_guardrails_with_actions,
 )
 from uipath_langchain.agent.tools.process_tool import create_process_tool
+
+
+def _user_confirmation_guardrail(scopes: list[str]) -> AgentBuiltInValidatorGuardrail:
+    return AgentBuiltInValidatorGuardrail.model_validate(
+        {
+            "$guardrailType": "builtInValidator",
+            "id": "pii",
+            "name": "No PII",
+            "description": "",
+            "enabledForEvals": True,
+            "selector": {"scopes": scopes, "matchNames": ["mail"]},
+            "validatorType": "pii_detection",
+            "validatorParameters": [],
+            "action": AgentGuardrailUserConfirmationAction(),
+        }
+    )
 
 
 class TestGuardrailsFactory:
@@ -91,6 +111,25 @@ class TestGuardrailsFactory:
         assert gr is guardrail
         assert isinstance(action, BlockAction)
         assert action.reason == "stop now"
+
+    def test_user_confirmation_action_is_mapped(self) -> None:
+        guardrail = _user_confirmation_guardrail(["Tool"])
+
+        [(_, action)] = build_guardrails_with_actions([guardrail], [])
+
+        assert isinstance(action, UserConfirmationAction)
+
+    @pytest.mark.parametrize("scopes", [["Agent"], ["Llm"], ["Tool", "Llm"]])
+    def test_user_confirmation_only_works_on_tools(self, scopes: list[str]) -> None:
+        with pytest.raises(AgentStartupError) as raised:
+            build_guardrails_with_actions([_user_confirmation_guardrail(scopes)], [])
+
+        assert raised.value.error_info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG
+        )
+        assert raised.value.error_info.detail == (
+            "Guardrail 'No PII' uses User confirmation, which only works on tools."
+        )
 
     def test_log_action_is_mapped_with_message_and_severity_level(self) -> None:
         """LOG action is mapped to LogAction with correct message and logging level."""

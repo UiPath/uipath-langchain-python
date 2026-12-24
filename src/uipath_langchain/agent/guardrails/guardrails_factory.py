@@ -6,6 +6,7 @@ from uipath.agent.models.agent import (
     AgentAllFieldsSelector,
     AgentBooleanOperator,
     AgentBooleanRule,
+    AgentBuiltInValidatorGuardrail,
     AgentCustomGuardrail,
     AgentFieldSelector,
     AgentGuardrail,
@@ -14,6 +15,7 @@ from uipath.agent.models.agent import (
     AgentGuardrailFilterAction,
     AgentGuardrailLogAction,
     AgentGuardrailSeverityLevel,
+    AgentGuardrailUserConfirmationAction,
     AgentNumberOperator,
     AgentNumberRule,
     AgentUnknownGuardrail,
@@ -42,6 +44,7 @@ from uipath_langchain.agent.guardrails.actions import (
     FilterAction,
     GuardrailAction,
     LogAction,
+    UserConfirmationAction,
 )
 from uipath_langchain.agent.guardrails.utils import _sanitize_selector_tool_names
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
@@ -535,6 +538,29 @@ def _require_tool_scope(guardrail: DeterministicGuardrail) -> None:
         )
 
 
+def _require_only_tools(
+    guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
+) -> None:
+    """Raise if a User confirmation guardrail has any scope other than TOOL."""
+    scopes = guardrail.selector.scopes if guardrail.selector is not None else []
+    if any(scope != GuardrailScope.TOOL for scope in scopes):
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+            title="Invalid guardrail scope",
+            detail=f"Guardrail '{guardrail.name}' uses User confirmation, which only works on tools.",
+            category=UiPathErrorCategory.USER,
+        )
+
+
+def require_supported_actions(guardrails: Sequence[AgentGuardrail] | None) -> None:
+    """Raise if a guardrail's action can't be used where the guardrail applies."""
+    for guardrail in guardrails or []:
+        if isinstance(guardrail, AgentUnknownGuardrail):
+            continue
+        if isinstance(guardrail.action, AgentGuardrailUserConfirmationAction):
+            _require_only_tools(guardrail)
+
+
 def build_guardrails_with_actions(
     guardrails: Sequence[AgentGuardrail] | None, tools: list[BaseTool]
 ) -> list[tuple[BaseGuardrail, GuardrailAction]]:
@@ -548,6 +574,8 @@ def build_guardrails_with_actions(
     """
     if not guardrails:
         return []
+
+    require_supported_actions(guardrails)
 
     result: list[tuple[BaseGuardrail, GuardrailAction]] = []
     for guardrail in guardrails:
@@ -590,4 +618,6 @@ def build_guardrails_with_actions(
             )
         elif isinstance(action, AgentGuardrailFilterAction):
             result.append((converted_guardrail, FilterAction(fields=action.fields)))
+        elif isinstance(action, AgentGuardrailUserConfirmationAction):
+            result.append((converted_guardrail, UserConfirmationAction()))
     return result

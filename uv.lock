@@ -1,12 +1,12 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
     "python_full_version == '3.14.*'",
     "python_full_version == '3.13.*'",
     "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' or (python_full_version == '3.12.*' and sys_platform != 'emscripten')",
+    "(python_full_version < '3.13' and sys_platform != 'emscripten') or (python_full_version < '3.12' and sys_platform == 'emscripten')",
 ]
 
 [options]
@@ -14,14 +14,14 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P2D"
 
 [options.exclude-newer-package]
-jsonschema-pydantic-converter = false
-uipath = false
-uipath-core = false
-uipath-langchain = false
-uipath-langchain-client = false
-uipath-llm-client = false
-uipath-platform = false
 uipath-runtime = false
+uipath = false
+uipath-platform = false
+uipath-langchain = false
+uipath-llm-client = false
+jsonschema-pydantic-converter = false
+uipath-langchain-client = false
+uipath-core = false
 
 [[package]]
 name = "a2a-sdk"
@@ -5132,8 +5132,8 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.16.9"
-source = { registry = "https://pypi.org/simple" }
+version = "2.16.12.dev1021248959"
+source = { registry = "https://test.pypi.org/simple/" }
 dependencies = [
     { name = "applicationinsights" },
     { name = "click" },
@@ -5158,9 +5158,9 @@ dependencies = [
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/57/50/1cba55e31bf74d8d575cf87808f102d69bc8dc559a441ff3bfd0c613131f/uipath-2.16.9.tar.gz", hash = "sha256:330d24960aea979223a3931fa8582c9c6f230e06df71eddae5081a1e9e06835c", size = 4767723, upload-time = "2026-12-22T10:48:06.975Z" }
+sdist = { url = "https://test-files.pythonhosted.org/packages/af/15/757994dc3b18024018060e7aa8c9d5cd8a8a46fe8db2443fb3a98012ec8a/uipath-2.16.12.dev1021248959.tar.gz", hash = "sha256:bffd11c65377feb37d95dce007b644519811e01a68a671e77e205e818bab7a8e", size = 4769676, upload-time = "2026-12-24T09:00:24.97Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/93/5a/07119670bcf71e309d968091a5cd1bc0953704cb21cbd1784a41ee6ae3a3/uipath-2.16.9-py3-none-any.whl", hash = "sha256:446213edc68925292dabaf52adcf4f0962663a75ee9d1aa1e28eab0946f80304", size = 530225, upload-time = "2026-12-22T10:48:04.548Z" },
+    { url = "https://test-files.pythonhosted.org/packages/4c/46/a8c29a3fe3913bf03b17b7afebfd889a2b98ff50070792bb06b7e28b569b/uipath-2.16.12.dev1021248959-py3-none-any.whl", hash = "sha256:547d6a5980ab4f100c4c670eb02d8e984e171ca0cbf98fbf6999037aea9caf92", size = 526891, upload-time = "2026-12-24T09:00:23.18Z" },
 ]
 
 [[package]]
@@ -5188,7 +5188,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.55"
+version = "0.22.56"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5288,7 +5288,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "python-dotenv", specifier = ">=1.2.2,<2.0.0" },
     { name = "rdflib", specifier = ">=7.0.0,<8.0.0" },
-    { name = "uipath", specifier = ">=2.16.9,<2.17.0" },
+    { name = "uipath", specifier = "==2.16.12.dev1021248959", index = "https://test.pypi.org/simple/" },
     { name = "uipath-core", specifier = ">=0.6.2,<0.7.0" },
     { name = "uipath-langchain", extras = ["code-interpreter"], marker = "extra == 'all'" },
     { name = "uipath-langchain", extras = ["video"], marker = "extra == 'all'" },

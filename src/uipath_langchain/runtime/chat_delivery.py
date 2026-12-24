@@ -74,6 +74,7 @@ class _Call:
     # Whether the tool has checks of its own; not known until it is reached.
     guarded: bool = True
     from_chat: bool = False
+    confirmation_requested: bool = False
     sent: bool = False
     done: bool = False
 
@@ -212,11 +213,12 @@ class ChatDelivery:
             return []
         call.guarded = entry.guarded
         self._ran = self._ran or entry.executing
-        confirmation = get_confirmation_schema(entry.tool)
+        requested = entry.confirmation_requested
+        confirmation = get_confirmation_schema(entry.tool, requested)
         if call.sent or not (entry.executing or confirmation is not None):
             return []
         # A tool inside a guardrail subgraph isn't found when the runtime starts.
-        if confirmation is not None:
+        if confirmation is not None and not requested:
             self._mapper.tools_requiring_confirmation[call.name] = confirmation
         metadata = entry.tool.metadata or {}
         if metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL):
@@ -228,7 +230,10 @@ class ChatDelivery:
                 },
             )
         call.args = entry.args
-        return self._send_call(entry.call_id, call)
+        if requested:
+            call.confirmation_requested = True
+            self._mapper.calls_requiring_confirmation.add(entry.call_id)
+        return self._send_call(entry.call_id, call, confirmation)
 
     def _register(self, message: AIMessage) -> None:
         if message.id is None or not message.tool_calls:
@@ -262,10 +267,14 @@ class ChatDelivery:
         state.ended = True
         return [self._mapper.map_to_message_end_event(message_id)]
 
-    def _send_call(self, call_id: str, call: _Call) -> Events:
+    def _send_call(
+        self, call_id: str, call: _Call, confirmation: dict[str, Any] | None = None
+    ) -> Events:
         call.sent = True
         tool_call = ToolCall(name=call.name, args=call.args, id=call_id)
-        events = self._mapper.map_tool_call_to_events(call.message_id, tool_call)
+        events = self._mapper.map_tool_call_to_events(
+            call.message_id, tool_call, confirmation
+        )
         for event in events:
             self._hide_unchecked_trace(call, event)
         return self._open(call.message_id) + events
@@ -516,6 +525,9 @@ class ChatDelivery:
             key: _Message(**value) for key, value in saved["messages"].items()
         }
         self._calls = {key: _Call(**value) for key, value in saved["calls"].items()}
+        self._mapper.calls_requiring_confirmation = {
+            key for key, call in self._calls.items() if call.confirmation_requested
+        }
         for call_id in self._calls if self._mapper.local_robot_processes else ():
             if server_call_id := await self._mapper.get_server_fallback_call(call_id):
                 self._server_calls[call_id] = server_call_id

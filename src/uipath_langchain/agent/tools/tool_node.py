@@ -174,9 +174,13 @@ class UiPathToolNode(RunnableCallable):
         if call is None or message is None or self._answer(state, call) is not None:
             return None
 
-        self._record_reached(state, call)
+        requested_id = getattr(state.inner_state, "confirmation_requested", None)
+        requested = requested_id is not None and requested_id == call["id"]
+        self._record_reached(state, call, requested)
         asked = call.copy()
-        confirmation = request_conversational_tool_confirmation(asked, self.tool)
+        confirmation = request_conversational_tool_confirmation(
+            asked, self.tool, requested
+        )
         if confirmation is None:
             return None
 
@@ -209,10 +213,17 @@ class UiPathToolNode(RunnableCallable):
             cancelled=None, args_modified=answer.edited, approved_args=call["args"]
         )
 
-    def _record_reached(self, state: AgentGraphState, call: ToolCall) -> None:
+    def _record_reached(
+        self,
+        state: AgentGraphState,
+        call: ToolCall,
+        confirmation_requested: bool = False,
+    ) -> None:
         message = find_latest_ai_message(state.messages)
         if message is not None:
-            record_reached(call, message, self.tool, self.guarded)
+            record_reached(
+                call, message, self.tool, self.guarded, confirmation_requested
+            )
 
     @staticmethod
     def _record_returned(call: ToolCall, output: OutputType) -> None:

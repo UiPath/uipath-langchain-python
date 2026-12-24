@@ -58,6 +58,8 @@ class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     hitl_task_info: Optional[Any] = {}
     escalation_review_data: Optional[dict[str, Any]] = None
     tool_confirmation: Optional[ToolConfirmation] = None
+    confirmation_requested: Optional[str] = None
+    """The tool call a guardrail wants the user to confirm."""
 
 
 class AgentGraphState(BaseModel):
