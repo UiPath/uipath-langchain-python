@@ -3,7 +3,12 @@
 from typing import Any
 
 import pytest
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.types import Overwrite
 from pydantic import BaseModel
 
@@ -111,6 +116,26 @@ class TestCreateInitNodeConversational:
         assert overwrite_value[0] == system_message
         assert overwrite_value[1] == user_message
         assert overwrite_value[2] == existing_human_message
+
+    def test_conversational_answers_tool_calls_a_failed_turn_left_open(self):
+        calls = [
+            {"name": "createTask", "args": {}, "id": "c1"},
+            {"name": "createTask", "args": {}, "id": "c2"},
+        ]
+        history = [
+            HumanMessage(content="Create two tasks"),
+            AIMessage(content="", tool_calls=calls),
+            ToolMessage(content="created", tool_call_id="c1"),
+            HumanMessage(content="Did it work?"),
+        ]
+        init_node = create_init_node([], input_schema=None, is_conversational=True)
+
+        messages = init_node(MockState(messages=history))["messages"].value
+
+        assert [m.type for m in messages] == ["human", "ai", "tool", "tool", "human"]
+        added = next(m for m in messages if getattr(m, "tool_call_id", "") == "c2")
+        assert added.status == "error"
+        assert "may or may not have taken effect" in added.content
 
     def test_conversational_with_callable_messages(self):
         """Conversational mode should work with callable message generators."""
