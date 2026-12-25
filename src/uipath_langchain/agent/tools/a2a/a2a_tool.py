@@ -51,7 +51,7 @@ from uipath_langchain.agent.tools.tool_node import (
 from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 
 from ._agent_card import HTTP_JSON, resolve_interface, restore_interface
-from ._simulation import simulate_reply, simulated_context_id
+from ._simulation import simulate_call
 from .long_running import (
     A2aCallOutcome,
     A2aPollSettings,
@@ -392,14 +392,11 @@ def _create_a2a_tool(
 
         A simulated agent is not called, so it gets no such span.
         """
-        simulated = await simulate_reply(config.name, tool_description, message)
+        simulated = await simulate_call(
+            config.name, tool_description, message, context_id, task_state="completed"
+        )
         if simulated is not None:
-            return (
-                simulated,
-                "completed",
-                None,
-                context_id or simulated_context_id(config.name, message),
-            )
+            return simulated
 
         parent_ctx = UiPathSpanUtils.get_parent_context()
         tracer = otel_trace.get_tracer(__name__)

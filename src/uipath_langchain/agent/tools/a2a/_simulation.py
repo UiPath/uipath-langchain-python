@@ -32,14 +32,8 @@ _REPLY_SCHEMA: dict[str, Any] = {
 _NOT_SIMULATED = object()
 
 
-async def simulate_reply(name: str, description: str, message: str) -> str | None:
-    """Return the simulated reply of an agent, or None when it is not simulated.
-
-    Args:
-        name: The resource name, which simulations match on.
-        description: What the agent does.
-        message: The message the model sends to the agent.
-    """
+async def _simulate_reply(name: str, description: str, message: str) -> str | None:
+    """Return the simulated reply of an agent, or None when it is not simulated."""
 
     @mockable(
         name=name,
@@ -60,10 +54,35 @@ async def simulate_reply(name: str, description: str, message: str) -> str | Non
     return simulated if isinstance(simulated, str) else json.dumps(simulated)
 
 
-def simulated_context_id(name: str, message: str) -> str:
-    """Return a conversation id that is the same on every run of an evaluation.
+async def simulate_call(
+    name: str,
+    description: str,
+    message: str,
+    context_id: str | None,
+    *,
+    task_state: str,
+    earlier_calls: int = 0,
+) -> tuple[str, str, None, str] | None:
+    """Return what a simulated call gives, or None when the agent is not simulated.
 
-    The id ends up in the run history, which is part of the key that simulated
-    responses are cached under.
+    A new conversation gets an id that is the same on every run of an evaluation: it
+    ends up in the run history, which is part of the key that simulated responses are
+    cached under.
+
+    Args:
+        name: The resource name, which simulations match on.
+        description: What the agent does.
+        message: The message the model sends to the agent.
+        context_id: The conversation the message continues, if any.
+        task_state: The task state of the reply.
+        earlier_calls: How many calls the tool made before, so that two
+            conversations with the same first message get different ids.
+
+    Returns:
+        Tuple of (response_text, task_state, new_task_id, new_context_id).
     """
-    return str(uuid5(NAMESPACE_OID, f"{name}\n{message}"))
+    text = await _simulate_reply(name, description, message)
+    if text is None:
+        return None
+    key = f"{name}\n{earlier_calls}\n{message}"
+    return text, task_state, None, context_id or str(uuid5(NAMESPACE_OID, key))

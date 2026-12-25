@@ -12,6 +12,7 @@ from uipath.agent.models.agent import (
     AgentConversationalAgentToolResourceConfig,
 )
 from uipath.eval.mocks import UiPathMockRuntime
+from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
 from uipath.eval.mocks._types import MockingContext, MockitoMockingStrategy
 
 from uipath_langchain.agent.react.types import AgentGraphState
@@ -58,8 +59,15 @@ def _conversational_tool(mode: str = "multiple") -> tuple[BaseTool, Any]:
     return tools[0], clients[0]
 
 
-async def _simulated(call: Any, *, reply: Any, name: str = AGENT_NAME) -> Any:
-    behavior = {"function": name, "then": [{"type": "return", "value": reply}]}
+async def _simulated(
+    call: Any, *, reply: Any = None, error: Any = None, name: str = AGENT_NAME
+) -> Any:
+    answer = (
+        {"type": "raise", "value": error}
+        if error
+        else {"type": "return", "value": reply}
+    )
+    behavior = {"function": name, "then": [answer]}
     context = MockingContext(
         name="row",
         inputs={},
@@ -166,3 +174,33 @@ async def test_agent_that_is_not_simulated_is_called(
 
     connect.assert_called()
     assert "Booked." not in json.dumps(result)
+
+
+async def test_conversation_ids_are_the_same_on_every_run() -> None:
+    tool, _ = _conversational_tool()
+
+    async def two_conversations() -> Any:
+        first, storage = await _call_in_graph(tool)
+        second, storage = await _call_in_graph(tool, storage, new_conversation=True)
+        return [first["conversation_id"], second["conversation_id"]], storage
+
+    ids, storage = await _simulated(two_conversations, reply="Booked.")
+    repeated_ids, _ = await _simulated(two_conversations, reply="Booked.")
+
+    assert ids[0] != ids[1]
+    assert set(storage["conversations"]) == set(ids)
+    assert repeated_ids == ids
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_failed_simulation_fails_the_run_without_calling_the_agent(
+    monkeypatch: pytest.MonkeyPatch, create: Any
+) -> None:
+    tool, client = create()
+    connect = AsyncMock()
+    monkeypatch.setattr(client, "get", connect)
+
+    with pytest.raises(UiPathMockResponseGenerationError):
+        await _simulated(lambda: _call_in_graph(tool), error=ValueError("no reply"))
+
+    connect.assert_not_called()

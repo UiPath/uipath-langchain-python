@@ -71,7 +71,7 @@ from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resourc
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
 from ._agent_card import select_protocol_version
-from ._simulation import simulate_reply, simulated_context_id
+from ._simulation import simulate_call
 from .a2a_tool import (
     _TERMINAL_TASK_STATES,
     A2aStructuredToolWithWrapper,
@@ -280,7 +280,8 @@ class _A2aRequestError(Exception):
 
 
 _ConversationSend = Callable[
-    [str, str | None, str | None], Awaitable[tuple[str, str, str | None, str | None]]
+    [str, str | None, str | None, int],
+    Awaitable[tuple[str, str, str | None, str | None]],
 ]
 
 
@@ -325,6 +326,11 @@ def _conversation_error(error: str, conversation_id: str | None, message: str) -
     )
 
 
+def _last_used(conversation_state: dict[str, Any]) -> int:
+    conversations = conversation_state["conversations"].values()
+    return max((c["last_used"] for c in conversations), default=0)
+
+
 def _record_conversation(
     conversation_state: dict[str, Any],
     conversation_id: str,
@@ -346,7 +352,7 @@ def _record_conversation(
     conversations = {
         key: dict(value) for key, value in conversation_state["conversations"].items()
     }
-    last_used = max((c["last_used"] for c in conversations.values()), default=0) + 1
+    last_used = _last_used(conversation_state) + 1
     conversations[conversation_id] = {
         "task_id": task_id,
         "state": "closed" if closed else "open",
@@ -598,8 +604,9 @@ async def _converse(
         )
     task_id = known_conversation["task_id"] if known_conversation else None
 
+    earlier_calls = _last_used(conversation_state)
     try:
-        reply = await send(args.message, task_id, conversation_id)
+        reply = await send(args.message, task_id, conversation_id, earlier_calls)
     except _A2aRequestError as e:
         reason = _unavailable_reason(e) if conversation_id else None
         if conversation_id and reason:
@@ -660,8 +667,9 @@ async def _converse_single(
         conversation_id, known_conversation, note = None, None, _NOTE_ENDED
     task_id = known_conversation["task_id"] if known_conversation else None
 
+    earlier_calls = _last_used(conversation_state)
     try:
-        reply = await send(message, task_id, conversation_id)
+        reply = await send(message, task_id, conversation_id, earlier_calls)
     except _A2aRequestError as e:
         reason = _unavailable_reason(e) if conversation_id else None
         if conversation_id is None or reason is None:
@@ -682,7 +690,7 @@ async def _converse_single(
         note = _NOTE_NOT_FOUND if reason == "not_found" else _NOTE_ENDED
         conversation_id, task_id = None, None
         try:
-            reply = await send(message, None, None)
+            reply = await send(message, None, None, earlier_calls)
         except _A2aRequestError as retry_error:
             logger.exception("A2A conversation request failed")
             return (
@@ -858,7 +866,7 @@ def _create_conversational_agent_tool(
     }
 
     async def _invoke(
-        message: str, task_id: str | None, context_id: str | None
+        message: str, task_id: str | None, context_id: str | None, earlier_calls: int
     ) -> tuple[str, str, str | None, str | None]:
         """Send one message to the agent inside an A2A trace span.
 
@@ -872,14 +880,16 @@ def _create_conversational_agent_tool(
 
         A simulated agent is not called, so it gets no such span.
         """
-        simulated = await simulate_reply(config.name, description, message)
+        simulated = await simulate_call(
+            config.name,
+            description,
+            message,
+            context_id,
+            task_state="input_required",
+            earlier_calls=earlier_calls,
+        )
         if simulated is not None:
-            return (
-                simulated,
-                "input_required",
-                None,
-                context_id or simulated_context_id(config.name, message),
-            )
+            return simulated
 
         parent_ctx = UiPathSpanUtils.get_parent_context()
         tracer = otel_trace.get_tracer(__name__)
