@@ -51,6 +51,7 @@ from uipath_langchain.agent.tools.tool_node import (
 from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 
 from ._agent_card import HTTP_JSON, resolve_interface, restore_interface
+from ._simulation import simulate_reply, simulated_context_id
 from .long_running import (
     A2aCallOutcome,
     A2aPollSettings,
@@ -388,7 +389,18 @@ def _create_a2a_tool(
         ``uipath.custom_instrumentation`` so the LLMOps exporter keeps it. The
         a2a-sdk's own transport spans are disabled in this package's __init__,
         so this is the single node representing the call.
+
+        A simulated agent is not called, so it gets no such span.
         """
+        simulated = await simulate_reply(config.name, tool_description, message)
+        if simulated is not None:
+            return (
+                simulated,
+                "completed",
+                None,
+                context_id or simulated_context_id(config.name, message),
+            )
+
         parent_ctx = UiPathSpanUtils.get_parent_context()
         tracer = otel_trace.get_tracer(__name__)
         with tracer.start_as_current_span(

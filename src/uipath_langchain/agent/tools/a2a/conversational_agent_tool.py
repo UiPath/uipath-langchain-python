@@ -71,6 +71,7 @@ from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resourc
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
 from ._agent_card import select_protocol_version
+from ._simulation import simulate_reply, simulated_context_id
 from .a2a_tool import (
     _TERMINAL_TASK_STATES,
     A2aStructuredToolWithWrapper,
@@ -846,6 +847,7 @@ def _create_conversational_agent_tool(
 ) -> BaseTool:
     """Create the LangChain tool for one conversational agent."""
     display_name = agent_card.name or config.name
+    description = _build_description(agent_card)
     metadata = {
         "tool_type": "a2a",
         "display_name": display_name,
@@ -867,7 +869,18 @@ def _create_conversational_agent_tool(
         disabled in this package's __init__, so this is the single node
         representing the call. Failures, including resolving the client, are
         raised as ``_A2aRequestError``.
+
+        A simulated agent is not called, so it gets no such span.
         """
+        simulated = await simulate_reply(config.name, description, message)
+        if simulated is not None:
+            return (
+                simulated,
+                "input_required",
+                None,
+                context_id or simulated_context_id(config.name, message),
+            )
+
         parent_ctx = UiPathSpanUtils.get_parent_context()
         tracer = otel_trace.get_tracer(__name__)
         with tracer.start_as_current_span(
@@ -912,7 +925,7 @@ def _create_conversational_agent_tool(
 
     return _create_conversation_tool(
         sanitize_tool_name(config.name),
-        _build_description(agent_card),
+        description,
         metadata,
         _invoke,
         config.settings.conversation_mode or "single",
