@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterator, Sequence
 from datetime import date
 from enum import Enum
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 from uipath.core.guardrails import (
@@ -26,12 +28,14 @@ from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import DetectionScope
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 
+from tests.agent.attachments.fake_uploads import image_block, patch_uploads, png
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.messages.guardrail_payloads import (
     answer_payload,
     apply_answer_edit,
 )
-from uipath_langchain.guardrails import GuardrailExecutionStage
+from uipath_langchain.guardrails import EscalateAction, GuardrailExecutionStage
+from uipath_langchain.guardrails import escalate_action as escalate_module
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
 from uipath_langchain.guardrails.middlewares import UiPathPIIDetectionMiddleware, _base
 from uipath_langchain.guardrails.middlewares._attachments import NO_TEXT_PLACEHOLDER
@@ -875,6 +879,54 @@ class TestRejectedFiles:
             AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
         )
         assert uipath.guardrails.evaluate_guardrail.call_count == 1
+
+
+class TestImageOnlyInput:
+    @pytest.mark.parametrize("action", ["block", "log", "escalate"])
+    async def test_an_image_without_text_reaches_the_action(
+        self, monkeypatch: pytest.MonkeyPatch, action: str
+    ) -> None:
+        """A Log check runs in the model call, the others in a node before it."""
+        orchestrator = patch_uploads(monkeypatch)
+        config = SimpleNamespace(tenant_name=None, base_url=None)
+        monkeypatch.setattr(escalate_module, "UiPathConfig", config)
+        middleware = UiPathPIIDetectionMiddleware(
+            scopes=[GuardrailScope.LLM],
+            action={
+                "block": BlockAction(),
+                "log": LogAction(),
+                "escalate": EscalateAction(app_name="app", app_folder_path="Shared"),
+            }[action],
+            entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            stage=_PRE,
+            detection_scope=DetectionScope.FILES,
+        )
+        model = _model()
+        agent = create_agent(
+            model, middleware=list(middleware), checkpointer=InMemorySaver()
+        )
+        state: Any = {"messages": [HumanMessage(content=[image_block(png())])]}
+        thread: Any = {"configurable": {"thread_id": "t"}}
+
+        with patch(
+            "uipath.platform.guardrails.GuardrailsService.evaluate_guardrail",
+            return_value=_failed_result(),
+        ) as evaluate:
+            if action == "block":
+                with pytest.raises(AgentRuntimeError) as raised:
+                    await agent.ainvoke(state, thread)
+                assert raised.value.error_info.code == AgentRuntimeError.full_code(
+                    AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+                )
+            else:
+                result = await agent.ainvoke(state, thread)
+                assert ("__interrupt__" in result) is (action == "escalate")
+
+        assert [upload.content for upload in orchestrator.uploads] == [png()]
+        [call] = evaluate.call_args_list
+        assert call.args[0] == NO_TEXT_PLACEHOLDER
+        assert [a.id for a in call.kwargs["attachments"]] == orchestrator.ids
+        assert len(model.seen) == (1 if action == "log" else 0)
 
 
 def _failed_result() -> GuardrailValidationResult:

@@ -22,6 +22,10 @@ from uipath.platform.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.inline_media import (
+    reads_inline_media,
+    upload_inline_media,
+)
 from uipath_langchain.agent.attachments.job_attachments import (
     files_read,
     files_sent_key,
@@ -307,14 +311,20 @@ async def _resolve_attachments(
 
     Without a source the guardrail judges the conversation so far, so it reads the run's
     whole attachment registry; an LLM input check (``files_check``) only the files it
-    has not sent yet (see :func:`unsent_attachments`). With a source it judges a
-    single payload, so it reads only the files that payload mentions. ``None`` lets
-    the backend fall back to the text; a source that raises gets that too. Never
-    raises.
+    has not sent yet (see :func:`unsent_attachments`), after the inline media of the
+    new messages, which it uploads. With a source it judges a single payload, so it
+    reads only the files that payload mentions. ``None`` lets the backend fall back to
+    the text; a source that raises gets that too. Raises only when the check could not
+    read all of the inline media (see :func:`upload_inline_media`).
     """
     registry = state.inner_state.job_attachments
     if attachment_source is None:
         if files_check is not None:
+            if reads_inline_media(guardrail):
+                inline = await asyncio.to_thread(
+                    upload_inline_media, state.messages, guardrail.name, registry.keys()
+                )
+                registry = {**inline, **registry}
             registry = unsent_attachments(
                 registry, state.inner_state.guardrail_files_sent, files_check
             )

@@ -291,6 +291,19 @@ def new_input(
     return [m for m in messages[start:] if not isinstance(m, SystemMessage)]
 
 
+def new_media(
+    messages: Sequence[BaseMessage], task: ForkTask | None = None
+) -> list[dict[str, Any]]:
+    """The media parts of the new messages, which the text payload leaves out."""
+    return [
+        part
+        for message in new_input(messages, task)
+        if isinstance(message.content, list)
+        for part in message.content
+        if isinstance(part, dict) and _kind(part) in _MEDIA
+    ]
+
+
 class _InputNode(NamedTuple):
     key: str
     parts: list[_Part]

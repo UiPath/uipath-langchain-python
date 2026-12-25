@@ -104,6 +104,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         state: Mapping[str, Any] | None,
         tool_args: Any = None,
         tool_result: Any = None,
+        input_messages: Sequence[BaseMessage] = (),
     ) -> list[GuardrailAttachment] | None:
         _publish_agent_input(state)
         return super()._attachments_for(
@@ -112,6 +113,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             state=state,
             tool_args=tool_args,
             tool_result=tool_result,
+            input_messages=input_messages,
         )
 
     async def _run_tool_guardrail(

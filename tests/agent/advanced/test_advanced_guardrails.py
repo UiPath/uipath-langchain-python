@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -59,6 +59,7 @@ from uipath_langchain.guardrails.middlewares._enforcement import action_type
 from uipath_langchain.guardrails.middlewares._spans import action_name
 
 from ..attachments.fake_orchestrator import patch_orchestrator
+from ..attachments.fake_uploads import image_block, patch_uploads, png
 from .test_job_attachments_middleware import CHILD_ID, _producer, _reader
 
 _FLAG = "FLAG"
@@ -1504,3 +1505,21 @@ def test_the_parent_sends_a_file_only_another_check_of_its_subagent_sent(
     _run_holding_the_cv(script, _reader([]), subagents, other)
 
     assert sent == [[_CV_ID], [_CV_ID], [CHILD_ID], [CHILD_ID]]
+
+
+def test_an_llm_input_check_reads_an_inline_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orchestrator = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+    guardrail = _guardrail("pii", ["Llm"], _LOG, detection_scope="Files")
+    graph = create_advanced_agent(
+        model=_Model(messages=iter([AIMessage(content="A card.")])),
+        middleware=build_advanced_agent_guardrails([guardrail], []).main,
+    )
+    message = HumanMessage(content=[image_block(png())])
+
+    asyncio.run(graph.ainvoke({"messages": [message]}))
+
+    assert [upload.content for upload in orchestrator.uploads] == [png()]
+    assert sent == [orchestrator.ids]

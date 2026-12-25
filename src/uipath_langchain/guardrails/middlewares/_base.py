@@ -61,6 +61,10 @@ from uipath.platform.guardrails.decorators import (
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.inline_media import (
+    reads_inline_media,
+    upload_inline_media,
+)
 from uipath_langchain.agent.attachments.job_attachments import (
     files_read,
     files_sent_key,
@@ -884,16 +888,19 @@ class BuiltInGuardrailMiddlewareMixin:
         state: Mapping[str, Any] | None,
         tool_args: Any = None,
         tool_result: Any = None,
+        input_messages: Sequence[BaseMessage] = (),
     ) -> list[GuardrailAttachment] | None:
         """Return the attachment references one evaluation forwards.
 
         An agent input check forwards every file the run holds; an LLM input check
-        those it has not sent yet (see :meth:`_llm_input_attachments`); an output
+        those it has not sent yet (see :meth:`_llm_input_attachments`), after the
+        inline media of ``input_messages``, the messages it reads; an output
         check only the held files the output names. A tool call forwards the held
         files its arguments name, and its result also the files the tool returned.
         ``None`` says nothing about files: the guardrail is scoped to text, by
         ``detection_scope`` or by a ``detectionScope`` validator parameter, or the
         state cannot be read, so the text is evaluated as before instead of failing.
+        Inline media that can't be sent ends the run (see :meth:`_inline_media`).
 
         The files of a tool result held for review count, except at the start of
         a run, where an earlier run left it unreviewed and it is removed.
@@ -904,36 +911,65 @@ class BuiltInGuardrailMiddlewareMixin:
             or not detection_scope_includes_files(self._guardrail)
         ):
             return None
+        registry: Mapping[str, Attachment] | None = None
         try:
             run_starts = (
                 scope == GuardrailScope.AGENT and stage == GuardrailExecutionStage.PRE
             )
             viewed = state if run_starts else _with_held_results(state)
             registry = build_registry(viewed)
+        except Exception:
+            self._log_unread_attachments()
+        inline = self._inline_media(input_messages, registry or {}, state)
+        if registry is None:
+            return registry_references(inline) if inline else None
+        try:
             if scope == GuardrailScope.TOOL:
                 if stage == GuardrailExecutionStage.PRE:
                     return referenced_guardrail_attachments(tool_args, registry)
                 return tool_result_references(tool_result, registry)
             if stage == GuardrailExecutionStage.PRE:
                 if scope == GuardrailScope.LLM:
-                    return self._llm_input_attachments(state, registry)
+                    return self._llm_input_attachments(state, {**inline, **registry})
                 return registry_references(registry)
             return _output_attachments(scope, state, registry)
         except Exception:
-            logger.debug(
-                "Could not collect attachments for guardrail '%s'; evaluating "
-                "without files.",
-                self._name,
-                exc_info=True,
-            )
-            return None
+            self._log_unread_attachments()
+            return registry_references(inline) if inline else None
+
+    def _log_unread_attachments(self) -> None:
+        logger.debug(
+            "Could not collect attachments for guardrail '%s'; evaluating without them.",
+            self._name,
+            exc_info=True,
+        )
+
+    def _inline_media(
+        self,
+        messages: Sequence[BaseMessage],
+        registry: Mapping[str, Attachment],
+        state: Mapping[str, Any] | None,
+    ) -> dict[str, Attachment]:
+        """The inline media of the new messages, uploaded for this LLM input check.
+
+        None in an action's node, which uses the files saved with its verdict.
+        """
+        review = _review.get()
+        if review is not None and review.verdict is not None:
+            return {}
+        guardrail = cast(BuiltInValidatorGuardrail, self._guardrail)
+        if not messages or not reads_inline_media(guardrail):
+            return {}
+        return upload_inline_media(
+            messages, self._name, registry.keys(), read_fork_task(state)
+        )
 
     _files_sent_key: str = ""
 
     def _llm_input_attachments(
         self, state: Mapping[str, Any] | None, registry: Mapping[str, Attachment]
     ) -> list[GuardrailAttachment]:
-        """The held files neither this LLM input check nor a caller's has sent yet.
+        """The files neither this LLM input check nor a caller's has sent yet.
 
         The state records the files each LLM input check sent, by its hook and
         settings, and a caller that starts this agent passes its own record and
@@ -2091,14 +2127,16 @@ class BuiltInGuardrailMiddlewareMixin:
 
         Returns the state update recording the files the check sent.
         """
+        messages = cast(list[BaseMessage], without_review_notes(request))
         sent = self._check_messages(
-            cast(list[BaseMessage], without_review_notes(request)),
+            messages,
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
             attachments=self._attachments_for(
                 scope=GuardrailScope.LLM,
                 stage=GuardrailExecutionStage.PRE,
                 state=request.state,
+                input_messages=messages,
             ),
             fork_task=read_fork_task(request.state),
         )
@@ -2123,6 +2161,7 @@ class BuiltInGuardrailMiddlewareMixin:
                 scope=GuardrailScope.LLM,
                 stage=GuardrailExecutionStage.PRE,
                 state=state,
+                input_messages=checked,
             ),
             beside_node=True,
             fork_task=read_fork_task(state),

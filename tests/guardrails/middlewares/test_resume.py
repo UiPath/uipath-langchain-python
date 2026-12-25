@@ -44,6 +44,7 @@ from uipath.platform.common import CreateTask
 from uipath.platform.guardrails import DetectionScope, GuardrailAttachment
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 
+from tests.agent.attachments.fake_uploads import image_block, patch_uploads, png
 from uipath_langchain._utils._attachments import (
     ATTACHMENT_ID_EXTRA,
     ATTACHMENT_MIME_TYPE_EXTRA,
@@ -1780,6 +1781,59 @@ def test_parallel_held_command_results_each_apply_their_writes(
 
 
 _FILE_ID = "0b8f5a5e-8e7e-4d9b-9b7a-3f1c2d4e5f60"
+
+
+def test_an_approved_review_of_an_inline_image_uploads_it_once(
+    service: _Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator = patch_uploads(monkeypatch)
+    service.failing = {"pii"}
+    middleware = _llm_input_check(_INPUT_ACTIONS["escalate"])
+    run = _Run(_model(), [], list(middleware))
+    message = HumanMessage(content=[image_block(png())])
+
+    asyncio.run(run.graph.ainvoke({"messages": [message]}, run.config))
+    (pending,) = run.pending()
+    done = run.answer(_APPROVE)
+
+    [upload] = orchestrator.uploads
+    assert json.loads(pending.value.data["Inputs"])["Files"] == {upload.name: ""}
+    assert done["messages"][-1].content == "all done"
+    assert service.files["pii"] == [[upload.id]]
+    assert run.values()[_verdicts._FILES_SENT_KEY] == {
+        middleware._files_sent_key: [upload.id]
+    }
+
+
+def test_an_llm_input_check_listed_first_reads_the_image_of_a_held_result(
+    service: _Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchestrator = patch_uploads(monkeypatch)
+    service.failing = {"pii"}
+
+    def lookup(query: str) -> list[dict[str, Any]]:
+        return [{"type": "text", "text": f"card of {query}"}, image_block(png())]
+
+    files_check = UiPathPIIDetectionMiddleware(
+        name="files",
+        scopes=[_LLM],
+        action=BlockAction(),
+        entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+        stage=_PRE,
+        detection_scope=DetectionScope.FILES,
+    )
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("a@b.com", "c1")])),
+        [StructuredTool.from_function(func=lookup, name="lookup", description="x")],
+        [*files_check, *_escalating("pii", _TOOL, _POST)],
+    )
+
+    run.start()
+
+    assert len(run.pending()) == 1
+    assert "card of a@b.com" in service.texts("files")[-1]
+    assert service.files["files"][-1] == orchestrator.ids
+    assert [upload.content for upload in orchestrator.uploads] == [png()]
 
 
 @pytest.mark.parametrize("files_check_first", [True, False], ids=["first", "last"])

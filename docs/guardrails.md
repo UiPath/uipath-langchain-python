@@ -38,7 +38,7 @@ agent = create_agent(
 
 | Check | What it reads |
 |---|---|
-| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `User prompt`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. Each input check sends the held files this guardrail has not sent yet: every file the run holds on the first call, then each file the run holds since, such as one a tool returned. A file counts as sent once the service read it and the check let it through, so one a reviewer approved isn't checked again; one the service didn't inspect (it lists the files it inspected, or says it read none), or a check that couldn't run, is sent again. Changing the guardrail's settings starts over. |
+| LLM input, before each model call | Everything new since the model's last answer, as an object with one node per message: each tool result under its tool's name, the user's message under `User prompt`. That is the user's input on the first call, then the results of every tool call the model made. System messages and earlier turns aren't read again. Each input check sends the held files this guardrail has not sent yet: every file the run holds on the first call, then each file the run holds since, such as one a tool returned. A file counts as sent once the service read it and the check let it through, so one a reviewer approved isn't checked again; one the service didn't inspect (it lists the files it inspected, or says it read none), or a check that couldn't run, is sent again. Changing the guardrail's settings starts over. A check that scans files also uploads and sends the images and files the new messages hold as bytes (see [Files](#files-attachments)). |
 | LLM output, after each model call | An answer with tool calls is an object: its text under `Answer`, when it has any, then each call's arguments under its tool's name. A structured-output tool call (such as `end_execution`) and a delegation to a subagent (`task`) are tool calls like any other. An answer with only text is checked as its text. |
 
 A tool that is called twice gets a numbered node (`lookup`, `lookup (2)`), and so does a tool named `Answer`. The guardrail evaluates the object as its JSON, and an escalation shows it as nodes the reviewer edits. For example, before the model's second call, after two parallel calls:
@@ -62,7 +62,7 @@ And the answer that made them:
 
 Text parts are read as they are. Images and files go to the guardrail as attachments when it scans files. In the model's answer only text and refusals are read; tool calls, reasoning and a provider's own parts, such as web search results, are skipped. In any other message, a part that is neither text nor media is read as its JSON.
 
-Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail. Files are different: the first input check sends every file the run holds, those of the history included.
+Because the input check reads only what is new, a chat history passed in as the agent's input isn't read: before the first model call the check reads the messages after the history's last answer. To check the whole input, add an Agent-scope guardrail. Files are different: the first input check sends every file the run holds, those of the history included. An image or file held as bytes in a message follows the text: only those of the new messages are sent.
 
 A reviewer's edit (an approved escalation, or what a custom action returns, an object like the one checked) goes back onto what was checked, node by node. A null node leaves its message, the answer's text or its call as it was:
 
@@ -92,6 +92,8 @@ A middleware guardrail that cannot give a verdict ends the run. It never lets th
 | The service could not complete the validation (`PROVIDER_ERROR`, `INTERNAL_ERROR`, `RATE_LIMIT_EXCEEDED`) | The check counts as failed, so the guardrail's action runs. |
 | The action raises | The action's error ends the run as it is. |
 | The service rejects the files of a check that has no text (HTTP 400) | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. With text, the check is evaluated again on the text alone. |
+| An LLM input check that scans files finds an image or file in the new messages that it can't send: one given as a URL or a provider's file id, one whose content can't be read, or more than five in one check | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. Nothing is uploaded. The detail names the guardrail and the problem. Send the bytes in the message, or a job attachment, instead of a URL or a file id. |
+| Uploading an image or file of the new messages fails | `AgentRuntimeError` with code `TERMINATION_GUARDRAIL_ERROR`. |
 
 Where the error is raised matters when the agent also lists retry or fallback middleware before the guardrail:
 
@@ -279,7 +281,7 @@ agent = create_agent(
 
 ### Files (attachments)
 
-Every built-in middleware class except `UiPathDeterministicGuardrailMiddleware` can forward references to the files the run holds; which files each hook sends is in the table below, and `detection_scope=Text` sends none. `UiPathByoGuardrailMiddleware` accepts `detection_scope`, but BYO guardrails evaluate text only; the files are not read. Only references are forwarded: `{id, fileName, mimeType}` for each file, at most 5 per evaluation. The Agents backend downloads each file by its Orchestrator id, decodes or extracts it, and evaluates it. File reading is gated by the tenant's guardrail file-support flags; where they are off, a guardrail configured for files degrades to text. `detection_scope` sets whether the validator evaluates the text, the files or both (see the common parameters above).
+Every built-in middleware class except `UiPathDeterministicGuardrailMiddleware` can forward references to the files the run holds; which files each hook sends is in the table below, and `detection_scope=Text` sends none. `UiPathByoGuardrailMiddleware` accepts `detection_scope`, but BYO guardrails evaluate text only; the files are not read. Only references are forwarded: `{id, fileName, mimeType}` for each file, at most 5 per evaluation. An LLM input check first uploads the images and files that the new messages hold as bytes, then forwards their references too. The Agents backend downloads each file by its Orchestrator id, decodes or extracts it, and evaluates it. File reading is gated by the tenant's guardrail file-support flags; where they are off, a guardrail configured for files degrades to text. `detection_scope` sets whether the validator evaluates the text, the files or both (see the common parameters above).
 
 ```python
 from uipath_langchain.guardrails import DetectionScope
@@ -311,7 +313,7 @@ How a file becomes visible to a guardrail:
 | Tool arguments | Nothing: the model copies `{"ID", "FullName", "MimeType"}` from the block | The ids in the arguments that the run already holds |
 | Tool results | Return `{"ID", "FullName", "MimeType"}` from the tool, as Create File does | The files the result returns. Later hooks treat them as held |
 | SDK-built multimodal blocks | Build them with `build_file_content_blocks_for` from a `FileInfo` that has an `attachment_id`, and keep them in the messages | The id each image or file block carries in `extras["uipath_attachment_id"]` (TIFF pages are not tagged) |
-| Author-built raw base64 blocks | — | Nothing. Raw bytes carry no attachment id, so they are not forwarded (known gap) |
+| Author-built raw base64 blocks | Nothing | An LLM input check uploads the bytes in the new messages and sends the id of the upload. The other hooks find nothing, since raw bytes carry no attachment id |
 
 An advanced agent's `uipath__job_attachments` state is read too.
 
@@ -344,7 +346,7 @@ Which files each hook forwards:
 | Hook | Forwards |
 |---|---|
 | `before_agent` | Every file the run holds |
-| `wrap_model_call`, PRE | The held files this guardrail has not sent yet: on the first model call every file the run holds, then the files held since. Past the limit of 5, the rest go to the next check |
+| `wrap_model_call`, PRE | The images and files the new messages hold as bytes, uploaded first, then the held files this guardrail has not sent yet: on the first model call every file the run holds, then the files held since. Past the limit of 5, the rest go to the next check |
 | `wrap_tool_call`, PRE | The files the tool arguments name, if the run holds them |
 | `wrap_tool_call`, POST | The files the tool result names: held ones, and new ones it describes with a name and a type |
 | `wrap_model_call`, POST | The held files the model's message names, in its content or its tool calls |
@@ -354,7 +356,8 @@ Notes:
 
 - **An id the run never held is not forwarded.** Ids in tool arguments and in the model's or the agent's output are matched against the files the run holds, so an id a prompt-injected argument names is skipped instead of being sent for lookup. A file a tool result describes with its own name and type counts as that tool's output, and is held from then on.
 - **Text is evaluated with the files.** A message whose only text is the `<uip:attachments>` block is not empty: that text is sent with the files. A check that has files but no text at all, such as one on a message made only of file blocks, evaluates the placeholder `[no text content]` as its text.
-- **No file found, or none readable.** When the detection scope includes files (`Files` or `Both`, set by `detection_scope` or a `detectionScope` parameter) and a check finds no file, the request carries an empty attachment list: a `Files` guardrail then passes without a provider call and a `Both` guardrail still evaluates the text. When a payload or the state cannot be read, the request says nothing about files and the text is evaluated as before.
+- **Inline media is uploaded as an attachment of the job.** An LLM input check that scans files uploads each image or file that a new message holds as bytes, such as a base64 block, a `data:` URL or an image an MCP tool returned, and links it to the running job when there is one. The same content is uploaded once per job, and an image tagged with the id of a held file is not uploaded again. Only the new messages are read, so media in a chat history passed in as input is not sent. Media that can't be sent, or an upload that fails, ends the run (see [When a check cannot run](#when-a-check-cannot-run)); a guardrail that evaluates text only is not affected.
+- **No file found, or none readable.** When the detection scope includes files (`Files` or `Both`, set by `detection_scope` or a `detectionScope` parameter) and a check finds no file, the request carries an empty attachment list: a `Files` guardrail then passes without a provider call and a `Both` guardrail still evaluates the text. When a payload or the state cannot be read, the request says nothing about files and the text is evaluated as before; an LLM input check still sends the inline media.
 - **A rejected reference never disables a guardrail.** When the validate API rejects the attachment references (HTTP 400), the check runs again without them and logs a warning. The check then degrades to text.
 - **Filters apply to text only.** An action that returns modified data, like the `RedactAction` in [Custom actions](#custom-actions), rewrites text; a verdict about a file cannot rewrite the file. For `Files`, use `BlockAction`, `LogAction` or `EscalateAction`.
 

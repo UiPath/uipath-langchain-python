@@ -22,7 +22,15 @@ from uipath.core.guardrails import (
 )
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailAttachment
 
+from tests.agent.attachments.fake_uploads import (
+    UNSENDABLE,
+    b64,
+    image_block,
+    patch_uploads,
+    png,
+)
 from uipath_langchain.agent.attachments.job_attachments import files_sent_key
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.guardrails.guardrail_nodes import (
     _create_guardrail_node,
     create_agent_init_guardrail_node,
@@ -3217,3 +3225,207 @@ class TestGuardrailTerminationModeForwarding:
             ("filtering", GuardrailTerminationMode.EVALUATE_ALL),
             ("logging", GuardrailTerminationMode.FAIL_FAST),
         ]
+
+
+class TestInlineMedia:
+    """An LLM input check that reads files gets the inline media of the new messages."""
+
+    _HELD = "0b6f3a2d-5e4c-4b1a-8f9e-1d2c3b4a5f60"
+
+    @staticmethod
+    def _guardrail(
+        scope: str = "Files", *, name: str = "Files check", byo: str | None = None
+    ) -> BuiltInValidatorGuardrail:
+        return BuiltInValidatorGuardrail.model_validate(
+            {
+                "$guardrailType": "builtInValidator",
+                "id": name,
+                "name": name,
+                "description": "",
+                "enabledForEvals": True,
+                "selector": {"scopes": ["Llm"]},
+                "validatorType": "pii_detection",
+                "byoValidatorName": byo,
+                "validatorParameters": [
+                    {"$parameterType": "enum", "id": "detectionScope", "value": scope}
+                ],
+            }
+        )
+
+    @staticmethod
+    def _state(*messages: AnyMessage, held: tuple[str, ...] = ()) -> Any:
+        from uipath.platform.attachments import Attachment
+
+        return AgentGuardrailsGraphState(
+            messages=list(messages),
+            inner_state=InnerAgentGuardrailsGraphState(
+                job_attachments={
+                    key: Attachment(
+                        id=uuid.UUID(key), full_name="cv.pdf", mime_type="image/png"
+                    )
+                    for key in held
+                }
+            ),
+        )
+
+    async def _check(
+        self,
+        monkeypatch: MonkeyPatch,
+        state: Any,
+        guardrail: BuiltInValidatorGuardrail | None = None,
+        result: GuardrailValidationResultType = GuardrailValidationResultType.PASSED,
+    ) -> tuple[FakeGuardrails, Any]:
+        fake = _patch_uipath(monkeypatch, result=result)
+        _, node = create_llm_guardrail_node(
+            guardrail=guardrail or self._guardrail(),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+        return fake.guardrails, await node(state)
+
+    @staticmethod
+    def _sent(service: FakeGuardrails) -> list[str]:
+        return [attachment.id for attachment in service.last_attachments or []]
+
+    @staticmethod
+    def _is_guardrail_error(error: AgentRuntimeError) -> bool:
+        return error.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR
+        )
+
+    async def test_an_image_without_text_is_uploaded_and_checked(self, monkeypatch):
+        orchestrator = patch_uploads(monkeypatch)
+        state = self._state(HumanMessage(content=[image_block(png())]))
+
+        service, command = await self._check(
+            monkeypatch, state, result=GuardrailValidationResultType.VALIDATION_FAILED
+        )
+
+        assert [upload.content for upload in orchestrator.uploads] == [png()]
+        assert service.call_count == 1
+        assert service.last_text == NO_TEXT_PLACEHOLDER
+        assert self._sent(service) == orchestrator.ids
+        assert command.goto == "nope"
+
+    async def test_an_mcp_image_beside_a_tool_results_text_is_checked(
+        self, monkeypatch
+    ):
+        orchestrator = patch_uploads(monkeypatch)
+        image = {"type": "image", "data": b64(png()), "mimeType": "image/png"}
+        call = {"name": "read_card", "args": {}, "id": "c1"}
+        state = self._state(
+            HumanMessage("Read the card."),
+            AIMessage(content="", tool_calls=[call]),
+            ToolMessage(
+                content=[{"type": "text", "text": "The card."}, image],
+                name="read_card",
+                tool_call_id="c1",
+            ),
+        )
+
+        service, command = await self._check(monkeypatch, state)
+
+        assert json.loads(service.last_text or "") == {"read_card": "The card."}
+        assert self._sent(service) == orchestrator.ids
+        assert len(orchestrator.uploads) == 1
+        [recorded] = command.update["inner_state"]["guardrail_files_sent"].values()
+        assert recorded == orchestrator.ids
+
+    @pytest.mark.parametrize("media", UNSENDABLE.values(), ids=UNSENDABLE.keys())
+    async def test_media_without_bytes_ends_the_run_of_a_files_check_only(
+        self, monkeypatch, media
+    ):
+        orchestrator = patch_uploads(monkeypatch)
+        fake = _patch_uipath(monkeypatch)
+        text = {"type": "text", "text": "Read this."}
+        state = self._state(HumanMessage(content=[text, media]))
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await self._check(monkeypatch, state)
+
+        assert self._is_guardrail_error(raised.value)
+        assert "secret" not in str(raised.value.error_info)
+        assert fake.guardrails.call_count == 0
+        for guardrail in (self._guardrail("Text"), self._guardrail(byo="mine")):
+            service, command = await self._check(monkeypatch, state, guardrail)
+            assert service.call_count == 1
+            assert self._sent(service) == []
+            assert command.goto == "ok"
+        assert orchestrator.uploads == []
+
+    async def test_six_images_end_the_run(self, monkeypatch):
+        orchestrator = patch_uploads(monkeypatch)
+        message = HumanMessage([image_block(png(str(number))) for number in range(6)])
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await self._check(monkeypatch, self._state(message))
+
+        assert self._is_guardrail_error(raised.value)
+        assert orchestrator.uploads == []
+
+    async def test_a_failed_upload_ends_the_run(self, monkeypatch):
+        orchestrator = patch_uploads(monkeypatch)
+        orchestrator.upload_error = RuntimeError("storage is down")
+        state = self._state(HumanMessage(content=[image_block(png())]))
+
+        with pytest.raises(AgentRuntimeError) as raised:
+            await self._check(monkeypatch, state)
+
+        assert self._is_guardrail_error(raised.value)
+        assert raised.value.__cause__ is orchestrator.upload_error
+
+    async def test_two_guardrails_share_one_upload_within_a_job(self, monkeypatch):
+        orchestrator = patch_uploads(monkeypatch)
+        state = self._state(HumanMessage(content=[image_block(png())]))
+
+        first, _ = await self._check(monkeypatch, state)
+        second, _ = await self._check(monkeypatch, state, self._guardrail(name="Other"))
+        shared = list(orchestrator.ids)
+        monkeypatch.setenv("UIPATH_JOB_KEY", str(uuid.uuid4()))
+        other_job, _ = await self._check(monkeypatch, state)
+
+        assert self._sent(first) == self._sent(second) == shared
+        assert len(shared) == 1
+        assert self._sent(other_job) == orchestrator.ids[1:]
+        assert len(orchestrator.uploads) == 2
+
+    async def test_only_the_image_of_a_held_file_is_sent_without_an_upload(
+        self, monkeypatch
+    ):
+        orchestrator = patch_uploads(monkeypatch)
+        state = self._state(
+            HumanMessage(
+                content=[
+                    image_block(png("held"), uipath_attachment_id=self._HELD),
+                    image_block(png("untagged")),
+                    image_block(
+                        png("unknown tag"), uipath_attachment_id=str(uuid.uuid4())
+                    ),
+                ]
+            ),
+            held=(self._HELD,),
+        )
+
+        service, _ = await self._check(monkeypatch, state)
+
+        assert [u.content for u in orchestrator.uploads] == [
+            png("untagged"),
+            png("unknown tag"),
+        ]
+        assert self._sent(service) == [*orchestrator.ids, self._HELD]
+
+    async def test_inline_media_goes_ahead_of_the_held_files(self, monkeypatch):
+        orchestrator = patch_uploads(monkeypatch)
+        held = tuple(str(uuid.uuid4()) for _ in range(5))
+        state = self._state(HumanMessage(content=[image_block(png())]), held=held)
+
+        first, command = await self._check(monkeypatch, state)
+        state.inner_state.guardrail_files_sent = command.update["inner_state"][
+            "guardrail_files_sent"
+        ]
+        second, _ = await self._check(monkeypatch, state)
+
+        assert self._sent(first) == [*orchestrator.ids, *held[:4]]
+        assert self._sent(second) == [held[4]]
+        assert len(orchestrator.uploads) == 1
