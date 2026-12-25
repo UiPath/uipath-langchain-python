@@ -2,9 +2,10 @@
 
 import asyncio
 import copy
+import hashlib
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
@@ -120,6 +121,35 @@ async def resolve_input_attachments(
     for item in worklist:
         item.location.update(result, {**item.ticket, "FilePath": f"/{item.file_name}"})
     return result
+
+
+def _sha256(path: Path) -> str | None:
+    try:
+        with path.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+async def attachment_digests(
+    backend: BackendProtocol | None, attachments: Iterable[Attachment]
+) -> dict[str, str]:
+    """The SHA-256, by attachment id, of the attachments downloaded to the workspace.
+
+    A guardrail recognises by it a file the agent reads back. Computed before the
+    agent starts, so that a file it overwrites later is not taken for the attachment.
+    """
+    if not isinstance(backend, FilesystemBackend):
+        return {}
+    digests = {
+        str(attachment.id): await asyncio.to_thread(
+            _sha256,
+            backend.cwd / _workspace_file_name(attachment.id, attachment.full_name),
+        )
+        for attachment in attachments
+        if attachment.id is not None
+    }
+    return {key: digest for key, digest in digests.items() if digest}
 
 
 def _with_attachments_block(

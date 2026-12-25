@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import json
 import logging
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from enum import Enum
@@ -61,9 +61,15 @@ from uipath.platform.guardrails.decorators import (
 from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.inline_media import (
+    reads_inline_media,
+    upload_inline_media,
+)
 from uipath_langchain.agent.attachments.job_attachments import (
+    ATTACHMENT_DIGESTS_STATE_KEY,
     files_read,
     files_sent_key,
+    guardrail_references,
     merge_files_sent,
     referenced_guardrail_attachments,
     unsent_attachments,
@@ -204,6 +210,7 @@ logger = logging.getLogger(__name__)
 @dataclasses.dataclass
 class _FilesSent:
     attachments: list[GuardrailAttachment] | None
+    inline_ids: Collection[str] = ()
 
 
 _files_sent: ContextVar[_FilesSent | None] = ContextVar(
@@ -255,11 +262,19 @@ def report_files_sent(record: Any) -> None:
     reported.update(merged)
 
 
-def _files_not_sent() -> None:
-    """Record that the evaluation in flight read the text only."""
+def _files_not_sent(but: list[GuardrailAttachment] | None = None) -> None:
+    """Record that the evaluation in flight reads the text, and no file ``but`` these."""
     record = _files_sent.get()
     if record is not None:
-        record.attachments = None
+        record.attachments = but
+
+
+def _inline_among(
+    attachments: list[GuardrailAttachment],
+) -> list[GuardrailAttachment]:
+    """The files the evaluation in flight uploaded from the messages it checks."""
+    record = _files_sent.get()
+    return [a for a in attachments if record and a.id in record.inline_ids]
 
 
 def _saved_attachments(
@@ -706,13 +721,14 @@ class BuiltInGuardrailMiddlewareMixin:
         scope: GuardrailScope | None,
         stage: GuardrailExecutionStage | None,
         tool_args: dict[str, Any] | None = None,
+        inline_ids: Collection[str] = (),
     ) -> tuple[GuardrailValidationResult, list[GuardrailAttachment] | None]:
         """The verdict on ``payload``, and the files sent with it.
 
-        No files after a retry with the text alone. In an action's node, the
-        files saved with its verdict.
+        After a retry, only the files it kept: those of ``inline_ids``, uploaded from
+        the messages. In an action's node, the files saved with its verdict.
         """
-        record = _FilesSent(attachments)
+        record = _FilesSent(attachments, inline_ids)
         token = _files_sent.set(record)
         try:
             result = self._evaluated(payload, attachments, scope, stage, tool_args)
@@ -738,7 +754,9 @@ class BuiltInGuardrailMiddlewareMixin:
         nothing about files, so a text-only evaluation sends the same request as
         before files were supported. When the service
         rejects the attachment references (HTTP 400), the input is evaluated again
-        without them, so a file never disables the guardrail. A check the
+        without the files the run holds, so a held file never disables the guardrail.
+        Inline media uploaded for the check is kept: the model reads it next, so the
+        run ends when the service rejects that too. A check the
         organization's AI Trust Layer policy blocked is not retried: it stops the run.
         ``enforcement`` adds the check's ``scope``, ``execution_stage`` and
         ``action_type`` to the request.
@@ -782,16 +800,21 @@ class BuiltInGuardrailMiddlewareMixin:
         try:
             return evaluate(attachments=attachments)
         except EnrichedException as exc:
+            if exc.status_code != 400:
+                raise
+            inline = _inline_among(attachments)
             # Without the files, a check of the no-text placeholder reads nothing.
-            if exc.status_code != 400 or input_data == NO_TEXT_PLACEHOLDER:
+            if len(inline) == len(attachments) or (
+                not inline and input_data == NO_TEXT_PLACEHOLDER
+            ):
                 raise
             logger.warning(
                 "Guardrail '%s' rejected the attachment references (HTTP 400); "
-                "re-evaluating without attachments.",
+                "re-evaluating without the attachments the run holds.",
                 self._name,
             )
-            _files_not_sent()
-            return evaluate()
+            _files_not_sent(but=inline or None)
+            return evaluate(attachments=inline) if inline else evaluate()
 
     def _send_for_evaluation(
         self,
@@ -933,25 +956,73 @@ class BuiltInGuardrailMiddlewareMixin:
     def _llm_input_attachments(
         self, state: Mapping[str, Any] | None, registry: Mapping[str, Attachment]
     ) -> list[GuardrailAttachment]:
-        """The held files neither this LLM input check nor a caller's has sent yet.
+        """The held files this LLM input check has not sent yet (see :meth:`_unsent`).
 
-        The state records the files each LLM input check sent, by its hook and
-        settings, and a caller that starts this agent passes its own record and
-        those of the agent runs it started before in the same call (see
-        ``files_sent_by_caller``); an action's node is given the files its verdict
-        was saved with.
+        An action's node is given the files its verdict was saved with.
         """
         review = _review.get()
         if review is not None and review.verdict is not None:
             saved = _saved_attachments(review.verdict)
             if saved is not None:
                 return saved
+        return registry_references(self._unsent(state, registry))
+
+    def _unsent(
+        self, state: Mapping[str, Any] | None, files: Mapping[str, Attachment]
+    ) -> dict[str, Attachment]:
+        """The files neither this LLM input check nor a caller's has sent yet.
+
+        The state records the files each LLM input check sent, by its hook and
+        settings, and a caller that starts this agent passes its own record and
+        those of the agent runs it started before in the same call (see
+        ``files_sent_by_caller``).
+        """
         record = (state or {}).get(_FILES_SENT_KEY)
-        unsent = unsent_attachments(registry, record, self._files_sent_key)
+        unsent = unsent_attachments(files, record, self._files_sent_key)
         for caller_record, reported in _files_sent_by_callers.get():
             unsent = unsent_attachments(unsent, caller_record, self._files_sent_key)
             unsent = unsent_attachments(unsent, reported, self._files_sent_key)
-        return registry_references(unsent)
+        return unsent
+
+    def _model_input_attachments(
+        self, state: Mapping[str, Any] | None, messages: Sequence[BaseMessage]
+    ) -> tuple[list[GuardrailAttachment] | None, Collection[str]]:
+        """The files an LLM input check of ``messages`` sends, and the ids of those
+        uploaded from the messages.
+
+        For a guardrail that reads files, the inline media of the model's new input,
+        uploaded as attachments of the job, comes ahead of the held files (see
+        :meth:`_attachments_for`). Media with the bytes of a held file this guardrail
+        already sent is that file; before that it is new, since a held file can wait
+        for a later check. An action's node uploads nothing: its verdict was saved
+        with the files it is about.
+
+        Raises:
+            AgentRuntimeError: If inline media can't be sent to the guardrail or its
+                upload fails (see :func:`upload_inline_media`).
+        """
+        held = self._attachments_for(
+            scope=GuardrailScope.LLM, stage=GuardrailExecutionStage.PRE, state=state
+        )
+        review = _review.get()
+        acts_on_verdict = review is not None and review.verdict is not None
+        if acts_on_verdict or not reads_inline_media(self._guardrail):
+            return held, ()
+        registry = build_registry(_with_held_results(state))
+        digests = (state or {}).get(ATTACHMENT_DIGESTS_STATE_KEY) or {}
+        sent = registry.keys() - self._unsent(state, registry).keys()
+        inline = upload_inline_media(
+            messages,
+            guardrail_name=self._name,
+            held_ids=registry,
+            checked_digests={digests[key] for key in sent if key in digests},
+            get_uipath=self._get_uipath,
+            task=read_fork_task(state),
+        )
+        unsent = self._unsent(state, inline)
+        if not unsent:
+            return held, ()
+        return guardrail_references(unsent.values(), held or []), unsent.keys()
 
     def _files_sent_update(
         self, sent: list[GuardrailAttachment] | None
@@ -2087,20 +2158,20 @@ class BuiltInGuardrailMiddlewareMixin:
         return self._run_input_check
 
     def _check_model_input(self, request: ModelRequest) -> dict[str, Any]:
-        """Check the messages the model gets (Log only: no edits, no raise).
+        """Check the messages the model gets (Log only: no edits, and only a check
+        that can't run raises).
 
         Returns the state update recording the files the check sent.
         """
+        messages = cast(list[BaseMessage], without_review_notes(request))
+        attachments, inline_ids = self._model_input_attachments(request.state, messages)
         sent = self._check_messages(
-            cast(list[BaseMessage], without_review_notes(request)),
+            messages,
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
-            attachments=self._attachments_for(
-                scope=GuardrailScope.LLM,
-                stage=GuardrailExecutionStage.PRE,
-                state=request.state,
-            ),
+            attachments=attachments,
             fork_task=read_fork_task(request.state),
+            inline_ids=inline_ids,
         )
         return self._files_sent_update(sent)
 
@@ -2115,17 +2186,15 @@ class BuiltInGuardrailMiddlewareMixin:
         """
         viewed = _as_released(state)
         checked = [view.message.model_copy() for view in viewed]
+        attachments, inline_ids = self._model_input_attachments(state, checked)
         sent = self._check_messages(
             checked,
             scope=GuardrailScope.LLM,
             stage=GuardrailExecutionStage.PRE,
-            attachments=self._attachments_for(
-                scope=GuardrailScope.LLM,
-                stage=GuardrailExecutionStage.PRE,
-                state=state,
-            ),
+            attachments=attachments,
             beside_node=True,
             fork_task=read_fork_task(state),
+            inline_ids=inline_ids,
         )
         changed = [
             (view, copy)
@@ -2392,6 +2461,7 @@ class BuiltInGuardrailMiddlewareMixin:
         *,
         beside_node: bool = False,
         fork_task: ForkTask | None = None,
+        inline_ids: Collection[str] = (),
     ) -> list[GuardrailAttachment] | None:
         """Evaluate guardrail against message text; apply action on violation.
 
@@ -2404,8 +2474,9 @@ class BuiltInGuardrailMiddlewareMixin:
         message that produced the flagged output — so an escalation can show it
         as ``Inputs`` alongside the flagged ``Outputs``. ``attachments`` are the
         file references sent with the text; with files but no text, the
-        placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead. Returns the files
-        the service read (see :func:`files_read`).
+        placeholder ``NO_TEXT_PLACEHOLDER`` is evaluated instead. ``inline_ids`` are
+        the ids of those uploaded from the messages. Returns the files the service
+        read (see :func:`files_read`).
         """
         llm_input = scope == GuardrailScope.LLM and stage == GuardrailExecutionStage.PRE
         llm_output = (
@@ -2421,7 +2492,11 @@ class BuiltInGuardrailMiddlewareMixin:
         with self._guardrail_errors():
             with guardrail_stage(scope, stage, beside_node=beside_node):
                 result, sent = self._evaluated_with_files(
-                    payload_text(payload), attachments, scope, stage
+                    payload_text(payload),
+                    attachments,
+                    scope,
+                    stage,
+                    inline_ids=inline_ids,
                 )
                 modified_text = self._handle_validation_result(
                     result,

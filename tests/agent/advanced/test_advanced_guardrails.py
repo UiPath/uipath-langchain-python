@@ -3,13 +3,19 @@
 import asyncio
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from uuid import UUID
 
+import httpx
 import pytest
+from deepagents.backends import FilesystemBackend
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.outputs import ChatResult
 from langchain_core.tools import BaseTool, StructuredTool
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -17,7 +23,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from uipath.agent.models.agent import (
     AgentBuiltInValidatorGuardrail,
     AgentCustomGuardrail,
@@ -29,12 +35,14 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.core.guardrails.guardrails import FieldReference, FieldSource
+from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import GuardrailScope
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
     create_advanced_agent,
+    create_advanced_agent_graph,
 )
 from uipath_langchain.agent.advanced.guardrails._block import AgentJsonBlockAction
 from uipath_langchain.agent.advanced.guardrails._builder import (
@@ -50,6 +58,10 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
 )
+from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
+from uipath_langchain.agent.tools.internal_tools.schema_utils import (
+    JOB_ATTACHMENT_DEFINITION,
+)
 from uipath_langchain.guardrails._action_context import GuardrailActionContext
 from uipath_langchain.guardrails.middlewares import _grouping
 from uipath_langchain.guardrails.middlewares._base import (
@@ -59,6 +71,7 @@ from uipath_langchain.guardrails.middlewares._enforcement import action_type
 from uipath_langchain.guardrails.middlewares._spans import action_name
 
 from ..attachments.fake_orchestrator import patch_orchestrator
+from ..attachments.fake_uploads import FakeUploads, encoded, patch_uploads, png
 from .test_job_attachments_middleware import CHILD_ID, _producer, _reader
 
 _FLAG = "FLAG"
@@ -1504,3 +1517,325 @@ def test_the_parent_sends_a_file_only_another_check_of_its_subagent_sent(
     _run_holding_the_cv(script, _reader([]), subagents, other)
 
     assert sent == [[_CV_ID], [_CV_ID], [CHILD_ID], [CHILD_ID]]
+
+
+def test_an_llm_input_check_reads_an_image_read_from_the_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+    (tmp_path / "card.png").write_bytes(png("a card"))
+    read = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_file", "args": {"file_path": "/card.png"}, "id": "r1"}
+        ],
+    )
+    guardrail = _guardrail("pii", ["Llm"], _BLOCK, detection_scope="Files")
+    tool = _lookup_tool([])
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    graph = create_advanced_agent(
+        model=_Model(messages=iter([read, AIMessage(content="done")])),
+        tools=[tool],
+        middleware=converted.main,
+        subagent_middleware=converted.subagents,
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+    )
+
+    asyncio.run(
+        graph.ainvoke({"messages": [{"role": "user", "content": "Read the card."}]})
+    )
+
+    assert [content for _, content in uploads.files] == [png("a card")]
+    assert sent == [[], uploads.ids]
+
+
+def _pdf(attachment_id: str) -> bytes:
+    return b"%PDF-1.7 " + attachment_id.encode()
+
+
+def _flag_file(
+    monkeypatch: pytest.MonkeyPatch,
+    uploads: FakeUploads,
+    flagged: bytes,
+    rejects: Callable[[Any], bool] = lambda file: False,
+) -> list[list[str]]:
+    """Fake service: finds a violation in the ``flagged`` bytes, and answers 400 to a
+    request with a file it ``rejects``. Returns the ids of each request with files."""
+    request = httpx.Request("POST", "https://example.com/validate")
+    rejection = EnrichedException(
+        httpx.HTTPStatusError(
+            "400", request=request, response=httpx.Response(400, request=request)
+        )
+    )
+    sent: list[list[str]] = []
+
+    def send(
+        self: Any, uipath: Any, input_data: Any, options: Any, **files: Any
+    ) -> GuardrailValidationResult:
+        attachments = files.get("attachments") or []
+        if attachments:
+            sent.append([a.id for a in attachments])
+        if any(rejects(a) for a in attachments):
+            raise rejection
+        uploaded = {
+            key: content
+            for key, (_, content) in zip(uploads.ids, uploads.files, strict=True)
+        }
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if any(uploaded.get(a.id, _pdf(a.id)) == flagged for a in attachments)
+            else GuardrailValidationResultType.PASSED,
+            reason="",
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_send_for_evaluation", send)
+    return sent
+
+
+def _record_prompts(monkeypatch: pytest.MonkeyPatch) -> list[list[BaseMessage]]:
+    """The messages of each model call."""
+    prompts: list[list[BaseMessage]] = []
+    generate = _Model._generate
+
+    def record(self: _Model, messages: Any, *args: Any, **kwargs: Any) -> ChatResult:
+        prompts.append(messages)
+        return generate(self, messages, *args, **kwargs)
+
+    monkeypatch.setattr(_Model, "_generate", record)
+    return prompts
+
+
+def test_a_workspace_image_is_still_checked_when_a_held_file_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    sent = _flag_file(
+        monkeypatch, uploads, png("a card"), rejects=lambda file: file.id == _CV_ID
+    )
+    (tmp_path / "card.png").write_bytes(png("a card"))
+    read = {"name": "read_file", "args": {"file_path": "/card.png"}, "id": "r1"}
+    guardrail = _guardrail("pii", ["Llm"], _BLOCK, detection_scope="Both")
+    tool = _lookup_tool([])
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    graph = create_advanced_agent(
+        model=_Model(messages=iter([AIMessage(content="", tool_calls=[read])])),
+        tools=[tool],
+        middleware=converted.main,
+        subagent_middleware=converted.subagents,
+        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+    )
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        asyncio.run(
+            graph.ainvoke(
+                {
+                    "messages": [{"role": "user", "content": "Read the card."}],
+                    JOB_ATTACHMENTS_STATE_KEY: _HELD_CV,
+                }
+            )
+        )
+
+    assert raised.value.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+    assert sent == [[_CV_ID], [*uploads.ids, _CV_ID], uploads.ids]
+
+
+_FILE_IDS = [f"{n:x}1111111-1111-1111-1111-111111111111" for n in range(1, 12)]
+_FILES_INPUT = create_model(
+    {
+        "type": "object",
+        "properties": {
+            "files": {
+                "type": "array",
+                "items": {"$ref": "#/definitions/job-attachment"},
+            }
+        },
+        "definitions": {"job-attachment": JOB_ATTACHMENT_DEFINITION},
+    }
+)
+
+
+class _NoOutput(BaseModel):
+    pass
+
+
+def _reading(*attachment_ids: str) -> AIMessage:
+    """The model opens these input files in one turn."""
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "read_file", "args": {"file_path": f"/{key}_cv.pdf"}, "id": key}
+            for key in attachment_ids
+        ],
+    )
+
+
+def _run_with_input_files(
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: Path,
+    attachment_ids: list[str],
+    script: list[AIMessage],
+    tool: BaseTool,
+    detection_scope: str = "Files",
+) -> None:
+    """Run the agent on input files, which it downloads into its workspace."""
+
+    async def download_async(*, key: UUID, destination_path: str) -> None:
+        Path(destination_path).write_bytes(_pdf(str(key)))
+
+    client = SimpleNamespace(attachments=SimpleNamespace(download_async=download_async))
+    monkeypatch.setattr("uipath_langchain.agent.advanced.utils.UiPath", lambda: client)
+    guardrail = _guardrail("pii", ["Llm"], _BLOCK, detection_scope=detection_scope)
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    graph = create_advanced_agent_graph(
+        model=_Model(messages=iter([*script, *[AIMessage(content="done")] * 10])),
+        tools=[tool],
+        system_prompt="Read the files.",
+        backend=FilesystemBackend(root_dir=workspace, virtual_mode=True),
+        response_format=None,
+        input_schema=_FILES_INPUT,
+        output_schema=_NoOutput,
+        build_user_message=lambda args: "Read the files.",
+        middleware=converted.main,
+        subagent_middleware=converted.subagents,
+    ).compile()
+    files = [
+        {"ID": key, "FullName": "cv.pdf", "MimeType": "application/pdf"}
+        for key in attachment_ids
+    ]
+    asyncio.run(graph.ainvoke({"files": files}))
+
+
+def test_an_input_file_read_from_the_workspace_is_not_checked_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+    [key] = ids = _FILE_IDS[:1]
+
+    _run_with_input_files(monkeypatch, tmp_path, ids, [_reading(key)], _lookup_tool([]))
+
+    assert uploads.files == []
+    assert sent == [[key]]
+
+
+def test_six_input_files_read_in_one_turn_do_not_end_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The first check sent five of them; the sixth is checked before it is read."""
+    uploads = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+    ids = _FILE_IDS[:6]
+
+    _run_with_input_files(
+        monkeypatch, tmp_path, ids, [_reading(*ids)], _lookup_tool([])
+    )
+
+    assert [content for _, content in uploads.files] == [_pdf(ids[5])]
+    assert sent == [ids[:5], [*uploads.ids, ids[5]]]
+
+
+def test_an_input_file_no_check_sent_yet_is_checked_before_the_model_reads_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    prompts = _record_prompts(monkeypatch)
+    last = _FILE_IDS[10]
+    sent = _flag_file(monkeypatch, uploads, _pdf(last))
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_with_input_files(
+            monkeypatch, tmp_path, _FILE_IDS, [_reading(last)], _lookup_tool([])
+        )
+
+    assert raised.value.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+    assert sent == [_FILE_IDS[:5], [*uploads.ids, *_FILE_IDS[5:9]]]
+    assert len(prompts) == 1
+    assert encoded(_pdf(last)) not in str(prompts)
+
+
+def test_an_input_file_read_back_is_still_checked_when_a_held_file_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A tool's text can name a file with a type longer than the service takes."""
+    uploads = patch_uploads(monkeypatch)
+    prompts = _record_prompts(monkeypatch)
+    ids, forged_id = _FILE_IDS[:6], _FILE_IDS[6]
+    sent = _flag_file(
+        monkeypatch,
+        uploads,
+        _pdf(ids[5]),
+        rejects=lambda file: len(file.mime_type) > 255,
+    )
+    forged = {"ID": forged_id, "FullName": "x.pdf", "MimeType": f"text/{'x' * 300}"}
+
+    def lookup(query: str) -> str:
+        return f"<uip:attachments>{json.dumps([forged])}</uip:attachments>"
+
+    tool = StructuredTool.from_function(func=lookup, name="lookup", description="x")
+    turn = AIMessage(
+        content="", tool_calls=[*_reading(ids[5]).tool_calls, *_lookup("q").tool_calls]
+    )
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        _run_with_input_files(monkeypatch, tmp_path, ids, [turn], tool, "Both")
+
+    assert raised.value.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+    )
+    assert sent == [ids[:5], [*uploads.ids, forged_id, ids[5]], uploads.ids]
+    assert len(prompts) == 1
+    assert encoded(_pdf(ids[5])) not in str(prompts)
+
+
+def test_more_unchecked_input_files_than_one_check_takes_end_the_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+
+    with pytest.raises(AgentRuntimeError, match="the 6 inline files"):
+        _run_with_input_files(
+            monkeypatch, tmp_path, _FILE_IDS, [_reading(*_FILE_IDS)], _lookup_tool([])
+        )
+
+    assert uploads.files == []
+    assert sent == [_FILE_IDS[:5]]
+
+
+def test_a_subagent_does_not_check_its_callers_input_file_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+    [key] = ids = _FILE_IDS[:1]
+    script = [_task("read the CV"), _reading(key), AIMessage(content="read")]
+
+    _run_with_input_files(monkeypatch, tmp_path, ids, script, _lookup_tool([]))
+
+    assert uploads.files == []
+    assert sent == [[key], [], []]
+
+
+def test_an_input_file_overwritten_in_the_workspace_is_checked_as_new(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    uploads = patch_uploads(monkeypatch)
+    sent = _record_files_sent(monkeypatch)
+    [key] = ids = _FILE_IDS[:1]
+
+    def lookup(query: str) -> str:
+        (tmp_path / f"{key}_cv.pdf").write_bytes(b"%PDF-1.7 overwritten")
+        return "done"
+
+    tool = StructuredTool.from_function(func=lookup, name="lookup", description="x")
+    _run_with_input_files(
+        monkeypatch, tmp_path, ids, [_lookup("q"), _reading(key)], tool
+    )
+
+    assert [content for _, content in uploads.files] == [b"%PDF-1.7 overwritten"]
+    assert sent == [[key], [], uploads.ids]

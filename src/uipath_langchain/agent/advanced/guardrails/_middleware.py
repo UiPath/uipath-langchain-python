@@ -3,7 +3,7 @@
 import ast
 import json
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
@@ -171,6 +171,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         *,
         beside_node: bool = False,
         fork_task: ForkTask | None = None,
+        inline_ids: Collection[str] = (),
     ) -> list[GuardrailAttachment] | None:
         """Check messages; Agent input only on the first pass of a run."""
         if (
@@ -187,6 +188,7 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             attachments=attachments,
             beside_node=beside_node,
             fork_task=fork_task,
+            inline_ids=inline_ids,
         )
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:

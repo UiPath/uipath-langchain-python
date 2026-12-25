@@ -75,6 +75,9 @@ _MEDIA = frozenset(
     }
 )
 
+# An OpenAI Responses file goes to the guardrail too, and is still read as its JSON.
+_FILE_PARTS = _MEDIA | {"input_file"}
+
 # In the model's answer, tool calls and reasoning are not its content.
 _NOT_ANSWER_TEXT = frozenset(
     {
@@ -289,6 +292,22 @@ def new_input(
             start = index
             break
     return [m for m in messages[start:] if not isinstance(m, SystemMessage)]
+
+
+def new_media(
+    messages: Sequence[BaseMessage], task: ForkTask | None = None
+) -> list[dict[str, Any]]:
+    """The files and media of :func:`new_input`, in order, whose bytes no payload reads.
+
+    A provider's own part comes without its ``non_standard`` wrapper.
+    """
+    return [
+        part["value"] if part.get("type") == "non_standard" else part
+        for message in new_input(messages, task)
+        if isinstance(message.content, list)
+        for part in message.content
+        if isinstance(part, dict) and _kind(part) in _FILE_PARTS
+    ]
 
 
 class _InputNode(NamedTuple):

@@ -78,6 +78,7 @@ from uipath_langchain.guardrails.middlewares._utils import (
 )
 from uipath_langchain.guardrails.models import PIIDetectionEntity
 
+from ...agent.attachments.fake_uploads import inline_image, patch_uploads
 from ._reviews import ReviewTracker, tracking_reviews
 
 _PRE, _POST = GuardrailExecutionStage.PRE, GuardrailExecutionStage.POST
@@ -644,6 +645,62 @@ def test_a_review_of_files_alone_runs_its_action(service: _Service) -> None:
     assert json.loads(pending.value.data["Inputs"])["Files"] == {"cv.pdf": ""}
     assert done["messages"][-1].content == "all done"
     assert service.files["pii"] == [[cv]]
+
+
+def test_a_review_of_an_inline_image_acts_on_its_upload(
+    service: _Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The action's node gets the uploaded file, and uploads and checks nothing."""
+    uploads = patch_uploads(monkeypatch)
+    service.failing = {"pii"}
+    middleware = _llm_input_check(_INPUT_ACTIONS["escalate"])
+    run = _Run(_model(), [], list(middleware))
+    message = HumanMessage(content=[inline_image()])
+
+    asyncio.run(run.graph.ainvoke({"messages": [message]}, run.config))
+    (pending,) = run.pending()
+    [(name, _)] = uploads.files
+    assert json.loads(pending.value.data["Inputs"])["Files"] == {name: ""}
+    assert not run.values().get(_verdicts._FILES_SENT_KEY)
+
+    # Resumed in another process, which remembers no upload.
+    monkeypatch.setenv("UIPATH_JOB_KEY", str(uuid4()))
+    done = run.answer(_APPROVE)
+
+    assert done["messages"][-1].content == "all done"
+    assert len(uploads.files) == 1
+    assert service.files["pii"] == [uploads.ids]
+    assert run.values()[_verdicts._FILES_SENT_KEY] == {
+        middleware._files_sent_key: uploads.ids
+    }
+
+
+def test_an_llm_input_check_reads_the_inline_image_of_a_held_result(
+    service: _Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result waits for its review out of the messages; the check reads it as
+    the model will."""
+    uploads = patch_uploads(monkeypatch)
+    service.failing = {"review"}
+
+    def lookup(query: str) -> list[Any]:
+        return [{"type": "text", "text": "a@b.com"}, inline_image()]
+
+    tool = StructuredTool.from_function(func=lookup, name="lookup", description="x")
+    run = _Run(
+        _model(AIMessage("looking", tool_calls=[_call("x", "c1")])),
+        [tool],
+        [
+            *_llm_input_check(_INPUT_ACTIONS["block"]),
+            *_escalating("review", _TOOL, _POST),
+        ],
+    )
+
+    run.start()
+    run.answer(_APPROVE)
+
+    assert service.files["pii"] == [[], uploads.ids]
+    assert len(uploads.files) == 1
 
 
 def test_parallel_tool_results_are_reviewed_in_turn_and_each_tool_runs_once(

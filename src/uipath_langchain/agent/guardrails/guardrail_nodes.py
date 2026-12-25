@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Collection
 from typing import Any, Callable
 
 from langgraph.types import Command
@@ -12,6 +13,7 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.platform import UiPath
+from uipath.platform.attachments import Attachment
 from uipath.platform.errors import EnrichedException
 from uipath.platform.guardrails import (
     BaseGuardrail,
@@ -22,6 +24,10 @@ from uipath.platform.guardrails import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.attachments.inline_media import (
+    reads_inline_media,
+    upload_inline_media,
+)
 from uipath_langchain.agent.attachments.job_attachments import (
     files_read,
     files_sent_key,
@@ -102,6 +108,7 @@ async def _evaluate_builtin_guardrail(
     attachments: list[GuardrailAttachment] | None = None,
     termination_mode: GuardrailTerminationMode | None = None,
     enforcement_context: GuardrailEnforcementContext | None = None,
+    inline_ids: Collection[str] = (),
 ) -> tuple[GuardrailValidationResult, list[GuardrailAttachment] | None]:
     """Evaluate built-in validator guardrail.
 
@@ -113,10 +120,16 @@ async def _evaluate_builtin_guardrail(
             at the first violation.
         enforcement_context: What the check guards, when, and what the agent
             does on a violation; the service records it on the evaluation span.
+        inline_ids: The ids of the attachments uploaded from the messages. The model
+            reads them next, so a retry keeps them.
 
     Returns:
         The guardrail evaluation result and the attachments the verdict was based on
         (``None`` after a text-only retry).
+
+    Raises:
+        AgentRuntimeError: If the service rejects the files and a retry would leave
+            inline files, or everything, unchecked.
     """
     uipath = UiPath()
     enforcement_kwargs: dict[str, Any] = (
@@ -141,32 +154,38 @@ async def _evaluate_builtin_guardrail(
     except EnrichedException as exc:
         if (blocked := centralized_guardrail_error(exc)) is not None:
             raise blocked from exc
-        # Any other 400 with attachments means the references were rejected; a file
-        # must never fail the run, so evaluate the text alone.
+        # Any other 400 with attachments means the references were rejected; a held
+        # file must never fail the run, so evaluate the rest without those.
         if not attachments or exc.status_code != 400:
             raise
-        if text == NO_TEXT_PLACEHOLDER:
+        inline = [a for a in attachments if a.id in inline_ids]
+        only_inline = len(inline) == len(attachments)
+        if only_inline or (not inline and text == NO_TEXT_PLACEHOLDER):
+            reason = (
+                "inline files of the model's input, so they can't be checked."
+                if only_inline
+                else "files, and there is no text to check without them."
+            )
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
                 title="The guardrail could not check the files",
                 detail=f"Guardrail '{guardrail.name}': the service rejected the "
-                "files, and there is no text to check without them.",
+                f"{reason}",
                 category=UiPathErrorCategory.USER,
             ) from exc
         logger.warning(
             "Guardrail '%s' rejected the attachment references (HTTP 400); "
-            "re-evaluating without attachments.",
+            "re-evaluating without the attachments the run holds.",
             guardrail.name,
         )
-        result = await asyncio.to_thread(
-            uipath.guardrails.evaluate_guardrail,
-            text,
+        return await _evaluate_builtin_guardrail(
             guardrail,
-            attachments=None,
-            termination_mode=termination_mode,
-            **enforcement_kwargs,
+            text,
+            inline or None,
+            termination_mode,
+            enforcement_context,
+            inline_ids,
         )
-        return result, None
 
 
 def _flagged_file_names(
@@ -302,23 +321,38 @@ async def _resolve_attachments(
     guardrail: BuiltInValidatorGuardrail,
     attachment_source: AttachmentSource | None,
     files_check: str | None = None,
-) -> list[GuardrailAttachment] | None:
-    """Attachment references for one built-in guardrail evaluation.
+) -> tuple[list[GuardrailAttachment] | None, Collection[str]]:
+    """Attachment references for one built-in guardrail evaluation, and the ids of
+    the files among them that were uploaded from the messages.
 
     Without a source the guardrail judges the conversation so far, so it reads the run's
     whole attachment registry; an LLM input check (``files_check``) only the files it
-    has not sent yet (see :func:`unsent_attachments`). With a source it judges a
-    single payload, so it reads only the files that payload mentions. ``None`` lets
-    the backend fall back to the text; a source that raises gets that too. Never
-    raises.
+    has not sent yet (see :func:`unsent_attachments`), after the inline media of the
+    model's new input, which it uploads. With a source it judges a single payload, so
+    it reads only the files that payload mentions. ``None`` references let the backend
+    fall back to the text; a source that raises gets that too.
+
+    Raises:
+        AgentRuntimeError: If inline media can't be sent to the guardrail or its
+            upload fails (see :func:`upload_inline_media`).
     """
     registry = state.inner_state.job_attachments
+    inline: dict[str, Attachment] = {}
     if attachment_source is None:
         if files_check is not None:
+            if reads_inline_media(guardrail):
+                inline = await asyncio.to_thread(
+                    upload_inline_media,
+                    state.messages,
+                    guardrail_name=guardrail.name,
+                    held_ids=registry,
+                    get_uipath=UiPath,
+                )
+                registry = {**inline, **registry}
             registry = unsent_attachments(
                 registry, state.inner_state.guardrail_files_sent, files_check
             )
-        return await resolve_guardrail_attachments(registry, guardrail)
+        return await resolve_guardrail_attachments(registry, guardrail), inline.keys()
     try:
         source = attachment_source(state)
     except Exception:
@@ -328,8 +362,8 @@ async def _resolve_attachments(
             guardrail.name,
             exc_info=True,
         )
-        return None
-    return resolve_referenced_attachments(source, registry, guardrail)
+        return None, ()
+    return resolve_referenced_attachments(source, registry, guardrail), ()
 
 
 def _create_guardrail_node(
@@ -413,7 +447,7 @@ def _create_guardrail_node(
             elif isinstance(guardrail, BuiltInValidatorGuardrail):
                 # Generate and store payload for observability
                 payload = payload_generator(state)
-                attachments = await _resolve_attachments(
+                attachments, inline_ids = await _resolve_attachments(
                     state, guardrail, attachment_source, files_check
                 )
                 # The guardrails API rejects a blank input (HTTP 400); a blank
@@ -435,6 +469,7 @@ def _create_guardrail_node(
                     attachments,
                     termination_mode,
                     enforcement_context,
+                    inline_ids,
                 )
             else:
                 # Provide specific error message for DeterministicGuardrails with wrong scope

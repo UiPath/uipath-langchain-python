@@ -63,6 +63,7 @@ from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain._utils import get_unique_model_field_name
 from uipath_langchain.agent.attachments.job_attachments import (
+    ATTACHMENT_DIGESTS_STATE_KEY,
     get_job_attachment_paths,
     get_job_attachments,
 )
@@ -126,6 +127,7 @@ from .types import (
 from .unknown_tool_middleware import UnknownToolMiddleware
 from .utils import (
     MEMORY_INDEX_VIRTUAL_PATH,
+    attachment_digests,
     create_state_with_input,
     resolve_input_attachments,
     resolve_message_attachments,
@@ -1498,6 +1500,7 @@ def create_advanced_agent_graph(
         get_job_attachment_paths(input_schema) if input_schema is not None else []
     )
     state_fields[JOB_ATTACHMENTS_STATE_KEY] = (dict[str, dict[str, Any]], {})
+    state_fields[ATTACHMENT_DIGESTS_STATE_KEY] = (dict[str, str], {})
     keeps_agent_input = _reads_agent_input(middleware)
     if keeps_agent_input:
         state_fields[AGENT_INPUT_STATE_KEY] = (dict[str, Any], {})
@@ -1526,15 +1529,17 @@ def create_advanced_agent_graph(
         # attachment reference the standard agent searches on, not a FilePath.
         update.update(await recalled.recall(input_args))
         if attachment_paths and input_schema is not None:
-            update[JOB_ATTACHMENTS_STATE_KEY] = dump_attachments(
-                {
-                    str(attachment.id): attachment
-                    for attachment in get_job_attachments(input_schema, input_args)
-                    if attachment.id is not None
-                }
-            )
+            attachments = {
+                str(attachment.id): attachment
+                for attachment in get_job_attachments(input_schema, input_args)
+                if attachment.id is not None
+            }
+            update[JOB_ATTACHMENTS_STATE_KEY] = dump_attachments(attachments)
             input_args = await resolve_input_attachments(
                 backend, attachment_paths, input_args
+            )
+            update[ATTACHMENT_DIGESTS_STATE_KEY] = await attachment_digests(
+                backend, attachments.values()
             )
         user_text = build_user_message(input_args)
         update["messages"] = [HumanMessage(content=user_text, id="user-input")]
