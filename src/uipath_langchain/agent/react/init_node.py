@@ -2,13 +2,7 @@
 
 from typing import Any, Callable, Sequence
 
-from langchain_core.messages import (
-    AIMessage,
-    AnyMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage,
-)
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import Overwrite
 from pydantic import BaseModel
 
@@ -23,33 +17,6 @@ from .job_attachments import (
     get_job_attachments,
     parse_attachments_from_conversation_messages,
 )
-
-
-def _answer_open_tool_calls(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
-    """Answer the tool calls that a failed turn left open.
-
-    Model providers reject a history in which a tool call has no answer, so without
-    this the conversation could not go on after such a turn.
-    """
-    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
-    result: list[AnyMessage] = []
-    for message in messages:
-        result.append(message)
-        if isinstance(message, AIMessage):
-            result.extend(
-                ToolMessage(
-                    content=(
-                        "The turn stopped before this call was answered. "
-                        "It may or may not have taken effect."
-                    ),
-                    name=call["name"],
-                    tool_call_id=call["id"],
-                    status="error",
-                )
-                for call in message.tool_calls
-                if call["id"] not in answered
-            )
-    return result
 
 
 def create_init_node(
@@ -90,7 +57,6 @@ def create_init_node(
                 preserved_messages = state.messages[1:]
             else:
                 preserved_messages = state.messages
-            preserved_messages = _answer_open_tool_calls(preserved_messages)
             resolved_messages = Overwrite([*resolved_messages, *preserved_messages])
 
         schema = input_schema if input_schema is not None else BaseModel

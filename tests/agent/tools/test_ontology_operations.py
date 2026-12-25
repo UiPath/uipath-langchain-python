@@ -253,7 +253,7 @@ def _unknown_outcome(cause: Exception, reason: str) -> Exception:
     return error
 
 
-@pytest.mark.parametrize(
+UNKNOWN = pytest.mark.parametrize(
     ("cause", "reason", "relayed"),
     [
         (httpx.ReadTimeout("slow"), "ReadTimeout", "ReadTimeout"),
@@ -264,17 +264,15 @@ def _unknown_outcome(cause: Exception, reason: str) -> Exception:
         ),
     ],
 )
-@pytest.mark.parametrize("is_conversational", [False, True])
-async def test_unknown_outcome_stops_the_agent(
-    client: MagicMock,
-    is_conversational: bool,
-    cause: Exception,
-    reason: str,
-    relayed: str,
+
+
+@UNKNOWN
+async def test_unknown_outcome_stops_an_autonomous_agent(
+    client: MagicMock, cause: Exception, reason: str, relayed: str
 ) -> None:
     client.invoke_operation_async.side_effect = _unknown_outcome(cause, reason)
     model = _model_that_calls(WRITE_TOOL)
-    graph = await _agent(model, is_conversational=is_conversational)
+    graph = await _agent(model, is_conversational=False)
 
     with pytest.raises(AgentRuntimeError) as raised:
         await graph.ainvoke({})
@@ -283,9 +281,25 @@ async def test_unknown_outcome_stops_the_agent(
     assert "ONTOLOGY_OPERATION_OUTCOME_UNKNOWN" in str(info.code)
     assert "not safe to retry" in info.detail
     assert relayed in info.detail
-    # The model never gets a turn in which it could send the write again.
     assert client.invoke_operation_async.await_count == 1
     assert model.ainvoke.await_count == 1
+
+
+@UNKNOWN
+async def test_a_chat_agent_tells_the_model_about_an_unknown_outcome(
+    client: MagicMock, cause: Exception, reason: str, relayed: str
+) -> None:
+    client.invoke_operation_async.side_effect = _unknown_outcome(cause, reason)
+    model = _model_that_calls(WRITE_TOOL)
+    graph = await _agent(model, is_conversational=True)
+
+    await graph.ainvoke({})
+
+    answer = model.ainvoke.await_args_list[1].args[0][-1]
+    assert answer.status == "error"
+    assert "not safe to retry" in answer.content
+    assert relayed in answer.content
+    assert client.invoke_operation_async.await_count == 1
 
 
 async def test_a_chat_agent_tells_the_model_about_a_refusal(client: MagicMock) -> None:
