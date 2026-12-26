@@ -249,10 +249,13 @@ def _tool(
 
 
 def _description(operation: OntologyOperation) -> str:
-    description = operation.description or operation.label or operation.name
-    if operation.kind == "READ":
-        return description
-    return f"{description}\n\nThis operation changes data."
+    parts = [operation.description or operation.label or operation.name]
+    # Names only: the service does not say which of them a WRITE only reads.
+    if targets := (operation.model_extra or {}).get("targets"):
+        parts.append(f"Ontology objects it uses: {', '.join(targets)}.")
+    if operation.kind != "READ":
+        parts.append("This operation changes data.")
+    return "\n\n".join(parts)
 
 
 def _model_schema(schema: dict[str, Any]) -> dict[str, Any]:

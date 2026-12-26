@@ -147,6 +147,25 @@ async def test_without_a_list_every_operation_is_a_tool(client: MagicMock) -> No
     }
 
 
+async def test_the_model_is_told_which_objects_an_operation_uses(
+    client: MagicMock,
+) -> None:
+    fields = {"name": "holdCase", "kind": "WRITE", "description": "Holds a case"}
+    client.list_operations_async.return_value = [
+        OntologyOperation.model_validate({**fields, "targets": targets})
+        for targets in (["Case", "Hold"], [], None)
+    ]
+
+    named, empty, missing = await create_ontology_operation_tools(_resource())
+
+    assert named.description == (
+        "Holds a case\n\nOntology objects it uses: Case, Hold."
+        "\n\nThis operation changes data."
+    )
+    unnamed = "Holds a case\n\nThis operation changes data."
+    assert empty.description == missing.description == unnamed
+
+
 async def test_with_a_list_only_those_are_tools(client: MagicMock) -> None:
     tools = await create_ontology_operation_tools(
         _resource([{"name": "listOpenCases", "kind": "READ"}])
