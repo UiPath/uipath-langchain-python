@@ -11,7 +11,11 @@ from uipath.eval.mocks import UiPathMockRuntime
 from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
 from uipath.eval.mocks._types import MockingContext, MockitoMockingStrategy
 
-from uipath_langchain.agent.tools import create_datafabric_tool, create_ontology_tool
+from uipath_langchain.agent.tools import (
+    _simulated_query,
+    create_datafabric_tool,
+    create_ontology_tool,
+)
 from uipath_langchain.agent.tools.context_tool import create_context_tool
 from uipath_langchain.agent.tools.ontology import DATAFABRIC_ONTOLOGY_FF
 
@@ -88,7 +92,7 @@ def _set_run(tool: BaseTool, monkeypatch: pytest.MonkeyPatch, run: AsyncMock) ->
     [
         ({"answer": "3 orders"}, "3 orders"),
         ("3 orders", "3 orders"),
-        ([{"id": 1}], '[{"id": 1}]'),
+        ([{"city": "München"}], '[{"city": "München"}]'),
     ],
 )
 async def test_a_simulated_query_does_not_read_the_data(
@@ -105,6 +109,21 @@ async def test_a_simulated_query_does_not_read_the_data(
 
     assert result == expected
     run.assert_not_called()
+
+
+async def test_the_simulator_gets_the_description_of_the_tool(
+    tool_and_name: tuple[BaseTool, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool, name = tool_and_name
+    _set_run(tool, monkeypatch, AsyncMock(return_value="[]"))
+    mockable = MagicMock(side_effect=lambda **_: lambda query: query)
+    monkeypatch.setattr(_simulated_query, "mockable", mockable)
+
+    await tool.ainvoke({"user_query": "open orders"})
+
+    sent = mockable.call_args.kwargs
+    assert (sent["name"], sent["description"]) == (name, tool.description)
+    assert sent["input_schema"] == tool.get_input_jsonschema()
 
 
 async def test_a_failed_simulation_does_not_read_the_data(

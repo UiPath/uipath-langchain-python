@@ -68,6 +68,7 @@ class DataFabricOntologyQueryHandler:
         base_system_prompt: str = "",
         requires_feature_flag: bool = True,
         simulation_name: str = "query_datafabric_ontology",
+        simulation_description: str = "",
     ) -> None:
         self._ontology_id = ontology_id
         self._llm = llm
@@ -75,6 +76,7 @@ class DataFabricOntologyQueryHandler:
         self._base_system_prompt = base_system_prompt
         self._requires_feature_flag = requires_feature_flag
         self._simulation_name = simulation_name
+        self._simulation_description = simulation_description
         self._compiled: CompiledStateGraph[Any] | None = None
         self._init_lock = asyncio.Lock()
 
@@ -154,8 +156,9 @@ class DataFabricOntologyQueryHandler:
         logger.debug("query_datafabric_ontology called with: %s", user_query)
         return await answer_query(
             self._simulation_name,
-            self._resource_description,
+            self._simulation_description,
             user_query,
+            OntologyQueryInput,
             self._run_query,
         )
 
@@ -238,24 +241,21 @@ def create_datafabric_ontology_tool(
             first.name,
         )
     ontology_name = (first.name if first else None) or resource.name
+    description = (
+        f"Query the business data described by the ontology '{ontology_name}' "
+        "with natural language. Describe the data you need; the tool grounds on "
+        "the ontology's business objects and relationships, translates your "
+        "request to SQL, runs it on the Ontology service, and returns the rows."
+    )
     handler = DataFabricOntologyQueryHandler(
         ontology_id=getattr(first, "id", None) if first else None,
         llm=llm,
         resource_description=resource.description or "",
         base_system_prompt=base_system_prompt,
         simulation_name=resource.name,
+        simulation_description=description,
     )
-
-    return _build_ontology_tool(
-        handler,
-        name=tool_name,
-        description=(
-            f"Query the business data described by the ontology '{ontology_name}' "
-            "with natural language. Describe the data you need; the tool grounds on "
-            "the ontology's business objects and relationships, translates your "
-            "request to SQL, runs it on the Ontology service, and returns the rows."
-        ),
-    )
+    return _build_ontology_tool(handler, name=tool_name, description=description)
 
 
 def create_ontology_tool(
@@ -291,6 +291,7 @@ def create_ontology_tool(
         base_system_prompt=base_system_prompt,
         requires_feature_flag=False,
         simulation_name=name,
+        simulation_description=description,
     )
     return _build_ontology_tool(handler, name=name, description=description)
 
