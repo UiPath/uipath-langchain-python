@@ -73,6 +73,9 @@ async def create_ontology_operation_tools(
 
     # One node holds one ontology, as for the query tool.
     item = next(iter(resource.ontology_set or []), None)
+    if item is not None and item.operations == []:
+        # The builder chose none, so do not let an unreachable service stop the agent.
+        return []
     ontology_id = validate_ontology_id(item.id if item else None)
     label = item.name if item else resource.name
     client = UiPath().ontology

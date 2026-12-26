@@ -196,6 +196,7 @@ async def test_with_a_list_only_those_are_tools(client: MagicMock) -> None:
 
 async def test_an_empty_list_gives_no_tools(client: MagicMock) -> None:
     assert await create_ontology_operation_tools(_resource([])) == []
+    client.list_operations_async.assert_not_awaited()
 
 
 CHANGED = pytest.mark.parametrize(
