@@ -374,6 +374,41 @@ async def test_unreadable_operations_stop_the_agent(client: MagicMock) -> None:
         await create_ontology_operation_tools(_resource())
 
 
+@pytest.mark.parametrize(
+    "error", [httpx.ReadTimeout(""), httpx.ConnectError("refused"), ValueError("html")]
+)
+async def test_no_usable_answer_at_start_is_a_startup_error(
+    client: MagicMock, error: Exception
+) -> None:
+    client.list_operations_async.side_effect = error
+
+    with pytest.raises(AgentStartupError, match=type(error).__name__):
+        await create_ontology_operation_tools(_resource())
+
+
+@pytest.mark.parametrize(
+    ("tool", "error"),
+    [
+        (READ_TOOL, httpx.ReadTimeout("")),
+        (READ_TOOL, ValueError("html")),
+        (WRITE_TOOL, httpx.ConnectTimeout("")),
+    ],
+)
+async def test_a_chat_agent_tells_the_model_when_no_answer_came(
+    client: MagicMock, tool: str, error: Exception
+) -> None:
+    client.invoke_operation_async.side_effect = error
+    model = _model_that_calls(tool)
+    graph = await _agent(model, is_conversational=True)
+
+    await graph.ainvoke({})
+
+    answer = model.ainvoke.await_args_list[1].args[0][-1]
+    assert answer.status == "error"
+    assert type(error).__name__ in answer.content
+    assert ("Nothing was sent" in answer.content) is (tool == WRITE_TOOL)
+
+
 async def test_the_flag_is_off_by_default(client: MagicMock) -> None:
     assert await _build_tool_for_resource(_resource(), MagicMock()) is None
     client.list_operations_async.assert_not_awaited()
@@ -399,6 +434,22 @@ async def test_both_flags_give_the_query_tool_and_the_operations(
 
     assert isinstance(tools, list)
     assert [tool.name for tool in tools] == ["Cases", READ_TOOL, WRITE_TOOL]
+    assert "only when none of the tools" in tools[0].description
+
+
+async def test_without_operations_the_query_tool_is_not_a_fallback(
+    client: MagicMock,
+) -> None:
+    client.list_operations_async.return_value = []
+    FeatureFlags.configure_flags(
+        {"DataFabricOntologyEnabled": True, ONTOLOGY_OPERATION_TOOLS_FF: True}
+    )
+
+    tools = await _build_tool_for_resource(_resource(), MagicMock())
+
+    assert isinstance(tools, list)
+    assert [tool.name for tool in tools] == ["Cases"]
+    assert "only when none of the tools" not in tools[0].description
 
 
 async def test_two_ontologies_can_have_the_same_operation(client: MagicMock) -> None:

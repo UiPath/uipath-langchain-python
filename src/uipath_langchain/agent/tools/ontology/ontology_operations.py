@@ -14,6 +14,7 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
 
+import httpx
 from langchain_core.tools import BaseTool
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.eval.mocks import mockable
@@ -47,6 +48,9 @@ _MAX_TOOL_NAME_LENGTH = 64
 _DIGEST_LENGTH = 8
 # What a shortened context name keeps, enough to tell two of them apart by eye.
 _MIN_RESOURCE_LENGTH = 8
+
+# No answer came back, or it could not be read (a JSON error is a ``ValueError``).
+_NO_USABLE_ANSWER = (httpx.HTTPError, ValueError)
 
 
 async def create_ontology_operation_tools(
@@ -82,6 +86,13 @@ async def create_ontology_operation_tools(
             detail=f"The Ontology service answered: {_server_message(e)}",
             category=UiPathErrorCategory.DEPLOYMENT,
             status=e.status_code,
+        ) from e
+    except _NO_USABLE_ANSWER as e:
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.HTTP_ERROR,
+            title=f"Could not read the operations of ontology '{label}'",
+            detail=_no_answer_message(e),
+            category=UiPathErrorCategory.SYSTEM,
         ) from e
 
     changed: list[BaseTool] = []
@@ -242,6 +253,17 @@ def _operation_tool(
                 status=e.status_code,
                 should_wrap=False,
             ) from e
+        except _NO_USABLE_ANSWER as e:
+            # A WRITE gets here only when it was never sent; any other failure of a
+            # WRITE is an unknown outcome, above.
+            not_sent = " Nothing was sent." if kind == "WRITE" else ""
+            raise AgentRuntimeError(
+                code=AgentRuntimeErrorCode.HTTP_ERROR,
+                title=f"Operation '{operation.name}' failed",
+                detail=f"{_no_answer_message(e)}{not_sent}",
+                category=UiPathErrorCategory.SYSTEM,
+                should_wrap=False,
+            ) from e
 
     return _tool(resource_name, operation.name, description, input_schema, invoke)
 
@@ -275,6 +297,11 @@ def _description(operation: OntologyOperation) -> str:
     if operation.kind != "READ":
         parts.append("This operation changes data.")
     return "\n\n".join(parts)
+
+
+def _no_answer_message(error: Exception) -> str:
+    # Some of these errors have no text of their own, so name the type.
+    return f"No usable answer came from the Ontology service ({type(error).__name__})."
 
 
 def _server_message(error: EnrichedException) -> str:

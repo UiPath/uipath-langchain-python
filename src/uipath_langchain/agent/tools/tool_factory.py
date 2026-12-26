@@ -125,6 +125,12 @@ async def _build_tool_for_resource(
             )
 
             operations = await create_ontology_operation_tools(resource)
+            if tool and operations:
+                # Both can answer a read, and the model picks by what the tools say.
+                tool.description += (
+                    " Use it only when none of the tools that run this ontology's "
+                    "operations fits the request."
+                )
             return [tool, *operations] if tool else operations
         return tool
 
