@@ -9,6 +9,7 @@ happened. An operation of any other kind never becomes a tool, because nobody kn
 what it would do.
 """
 
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
@@ -32,12 +33,19 @@ from ...exceptions import (
     AgentStartupErrorCode,
 )
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
-from ..utils import qualified_tool_name, sanitize_tool_name
+from ..utils import sanitize_tool_name
 from .ontology_service_client import validate_ontology_id
 
 logger = logging.getLogger(__name__)
 
 _KINDS = ("READ", "WRITE")
+
+# Providers cap a tool name at 64 characters. A shortened name ends in a digest that
+# keeps it unique. ``mcp_tool_identity`` has the same rule for MCP tools.
+_MAX_TOOL_NAME_LENGTH = 64
+_DIGEST_LENGTH = 8
+# What a shortened context name keeps, enough to tell two of them apart by eye.
+_MIN_RESOURCE_LENGTH = 8
 
 
 async def create_ontology_operation_tools(
@@ -109,18 +117,28 @@ def operation_tool_name(resource_name: str, operation: str) -> str:
     Two ontologies can both have a ``createTask``, and the model gets one flat list of
     tools, so the context that holds the operation comes first. An operation name has no
     hyphen, so the last hyphen always parts the two.
+
+    A name past the cap keeps as much of the operation as it can, since that is what
+    the model reads when it chooses, and shortens the context.
     """
     resource = sanitize_tool_name(resource_name)
     if not resource[:1].isalpha():
         # Not every provider accepts a name that starts with something else.
         resource = f"ontology-{resource}".rstrip("-")
-    return qualified_tool_name(
-        "",
-        resource,
-        "-",
-        sanitize_tool_name(operation),
-        identity=(resource_name, operation),
-    )
+    tool = sanitize_tool_name(operation)
+    name = f"{resource}-{tool}"
+    if len(name) <= _MAX_TOOL_NAME_LENGTH:
+        return name
+
+    # What the two names share, without the two hyphens and the digest.
+    budget = _MAX_TOOL_NAME_LENGTH - _DIGEST_LENGTH - 2
+    tool = tool[: budget - min(len(resource), _MIN_RESOURCE_LENGTH)]
+    resource = resource[: budget - len(tool)]
+    # No name can contain the separator, so distinct pairs cannot hash alike.
+    digest = hashlib.blake2s(
+        f"{resource_name}\x00{operation}".encode(), digest_size=_DIGEST_LENGTH // 2
+    ).hexdigest()
+    return f"{resource}-{tool}-{digest}"
 
 
 def _known_operations(
