@@ -186,8 +186,7 @@ def _operation_tool(
         name=operation.name,
         description=description,
         input_schema=input_schema,
-        output_schema=(operation.model_extra or {}).get("output_schema")
-        or {"type": "object", "properties": {}},
+        output_schema=operation.output_schema or {"type": "object", "properties": {}},
     )
     async def invoke(**kwargs: Any) -> dict[str, Any]:
         try:
@@ -252,8 +251,8 @@ def _tool(
 def _description(operation: OntologyOperation) -> str:
     parts = [operation.description or operation.label or operation.name]
     # Names only: the service does not say which of them a WRITE only reads.
-    if targets := (operation.model_extra or {}).get("targets"):
-        parts.append(f"Ontology objects it uses: {', '.join(targets)}.")
+    if operation.targets:
+        parts.append(f"Ontology objects it uses: {', '.join(operation.targets)}.")
     if operation.kind != "READ":
         parts.append("This operation changes data.")
     return "\n\n".join(parts)
