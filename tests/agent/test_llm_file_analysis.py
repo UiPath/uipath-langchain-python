@@ -43,9 +43,13 @@ def _api_error(status_code: int, body: dict[str, object]) -> UiPathAPIError:
     return UiPathAPIError.from_response(response)
 
 
-def _raised(error: UiPathAPIError, *, all_pdf: bool = False) -> AgentRuntimeError:
+def _raised(
+    error: UiPathAPIError, *, all_pdf: bool = False, rendered_pdf: bool = False
+) -> AgentRuntimeError:
     with pytest.raises(AgentRuntimeError) as exc_info:
-        raise_for_file_analysis_http_error(error, _FILES, all_pdf=all_pdf)
+        raise_for_file_analysis_http_error(
+            error, _FILES, all_pdf=all_pdf, rendered_pdf=rendered_pdf
+        )
     return exc_info.value
 
 
@@ -146,6 +150,67 @@ def test_rejected_pdfs_are_not_told_to_convert_to_pdf() -> None:
     assert info.title == "The model could not read the attached files"
     assert "Convert the file to PDF" not in info.detail
     assert "password-protected" in info.detail
+
+
+_INVALID_IMAGE_400: dict[str, object] = {
+    "error": {"type": "invalid_request_error", "message": "invalid image"}
+}
+
+
+def test_rejected_rendered_pdfs_are_told_to_render_natively() -> None:
+    """A PDF that rendered fine is not damaged; the model may not take images."""
+    raised = _raised(_api_error(400, _INVALID_IMAGE_400), rendered_pdf=True)
+
+    info = raised.error_info
+    assert info.code.endswith(AgentRuntimeErrorCode.FILE_ERROR.value)
+    assert info.title == "The model could not read the attached files"
+    assert "pdfRenderingMode to 'native'" in info.detail
+    assert "accepts images" in info.detail
+    assert "password-protected" not in info.detail
+    assert "Convert the file to PDF" not in info.detail
+    assert "invalid image" not in info.detail
+
+
+def test_rendered_pdf_flag_wins_over_all_pdf() -> None:
+    raised = _raised(
+        _api_error(400, _INVALID_IMAGE_400), all_pdf=True, rendered_pdf=True
+    )
+
+    info = raised.error_info
+    assert "pdfRenderingMode to 'native'" in info.detail
+    assert "password-protected" not in info.detail
+
+
+def test_context_window_400_for_rendered_pdfs_says_too_large() -> None:
+    body: dict[str, object] = {
+        "error": {"message": "prompt is too long: 1046814 tokens > 1000000 maximum"}
+    }
+    raised = _raised(_api_error(400, body), rendered_pdf=True)
+
+    info = raised.error_info
+    assert info.title == "The attached files are too large for the model"
+    assert "pdfRenderingMode" not in info.detail
+
+
+def test_unsupported_mime_type_for_rendered_pdfs_advises_native_rendering() -> None:
+    error = UiPathError(
+        error_code=UiPathLLMErrorCode.UNSUPPORTED_MIME_TYPE,
+        detail="Unsupported MIME type: image/jpeg",
+    )
+
+    with pytest.raises(AgentRuntimeError) as exc_info:
+        raise_for_llm_client_error(
+            error,
+            [describe_attachment("doc.pdf", "application/pdf")],
+            rendered_pdf=True,
+        )
+
+    info = exc_info.value.error_info
+    assert info.title == "Unsupported file attachment format."
+    assert "page images rendered from 'doc.pdf' (application/pdf)" in info.detail
+    assert "pdfRenderingMode to 'native'" in info.detail
+    assert "convert it to a supported format" not in info.detail
+    assert info.detail.endswith("Provider detail: Unsupported MIME type: image/jpeg")
 
 
 def test_content_filter_rejection_is_not_a_file_error() -> None:

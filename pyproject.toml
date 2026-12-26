@@ -29,6 +29,7 @@ dependencies = [
     # an installed vulnerable release. >=0.0.36 fixes CVE-2026-149228, -154999 and -154331.
     "python-multipart>=0.0.36",
     "pillow>=13.0.0, <14.0.0",
+    "pypdfium2>=5.0.0, <6.0.0",
     # Unused here since the ontology tool moved to the Ontology service. Kept because some
     # agents import rdflib without declaring it and get it through this package.
     "rdflib>=7.0.0, <8.0.0",
@@ -149,6 +150,10 @@ check_untyped_defs = true
 no_implicit_reexport = true
 
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = "pypdfium2"
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

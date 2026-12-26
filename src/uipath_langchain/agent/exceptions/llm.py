@@ -292,7 +292,10 @@ def _printable(text: str) -> str:
 
 
 def raise_for_llm_client_error(
-    error: UiPathError, attachments: Sequence[str] = ()
+    error: UiPathError,
+    attachments: Sequence[str] = (),
+    *,
+    rendered_pdf: bool = False,
 ) -> None:
     """Raise a structured agent error for known LLM-client error codes.
 
@@ -300,20 +303,33 @@ def raise_for_llm_client_error(
         error: The LLM-client error.
         attachments: Descriptions of the files sent with the request (see
             :func:`describe_attachment`), named in the error when given.
+        rendered_pdf: Every attachment is a PDF that was sent as page images
+            (pdfRenderingMode is not 'native'), so the advice is to send PDFs
+            natively or use a model that accepts images.
     """
     if error.error_code == UiPathLLMErrorCode.UNSUPPORTED_MIME_TYPE:
-        subject = (
-            f"one of these attachments: {', '.join(attachments)}"
-            if attachments
-            else "this attachment"
-        )
+        if rendered_pdf:
+            files = ", ".join(attachments) or "the PDF attachments"
+            message = (
+                f"The model does not support the page images rendered from {files}. "
+                "Set the Analyze Files tool's pdfRenderingMode to 'native' or use a "
+                "model that accepts images."
+            )
+        else:
+            subject = (
+                f"one of these attachments: {', '.join(attachments)}"
+                if attachments
+                else "this attachment"
+            )
+            message = (
+                f"The model does not support the file type of {subject}. "
+                "Remove the attachment or convert it to a supported format."
+            )
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.FILE_ERROR,
             title="Unsupported file attachment format.",
             detail=(
-                f"The model does not support the file type of {subject}. "
-                "Remove the attachment or convert it to a supported format."
-                + (f" Provider detail: {error.detail}" if error.detail else "")
+                message + (f" Provider detail: {error.detail}" if error.detail else "")
             ),
             category=UiPathErrorCategory.USER,
         ) from error
@@ -339,7 +355,11 @@ _CONTEXT_LIMIT_MARKERS = (
 
 
 def raise_for_file_analysis_http_error(
-    error: UiPathAPIError, attachments: Sequence[str], *, all_pdf: bool = False
+    error: UiPathAPIError,
+    attachments: Sequence[str],
+    *,
+    all_pdf: bool = False,
+    rendered_pdf: bool = False,
 ) -> NoReturn:
     """Convert a provider rejection of a file-analysis request into an agent error.
 
@@ -362,8 +382,12 @@ def raise_for_file_analysis_http_error(
         error: The normalized provider error.
         attachments: Descriptions of the files sent with the request (see
             :func:`describe_attachment`).
-        all_pdf: Every attachment was sent as a PDF, so converting to PDF is
-            not the advice to give.
+        all_pdf: Every attachment was sent to the model as a PDF document, so
+            converting to PDF is not the advice to give. A PDF sent as page
+            images is not one (see ``rendered_pdf``).
+        rendered_pdf: Every attachment is a PDF that was sent as page images, so
+            the advice is to set pdfRenderingMode to 'native' or use a model that
+            accepts images. Wins over ``all_pdf``.
     """
     if (blocked := centralized_guardrail_error(error)) is not None:
         raise blocked from error
@@ -383,6 +407,14 @@ def raise_for_file_analysis_http_error(
             f"The content of {files} does not fit in the model's context window. "
             "Split the file or reduce its content, or use a model with a larger "
             "context window."
+        )
+    elif rendered_pdf:
+        title = "The model could not read the attached files"
+        detail = (
+            f"The model provider rejected the request to analyze {files}. The "
+            "PDF pages were sent as images, which the model may not accept. Set "
+            "the Analyze Files tool's pdfRenderingMode to 'native' or use a model "
+            "that accepts images, then run the agent again."
         )
     elif all_pdf:
         title = "The model could not read the attached files"
