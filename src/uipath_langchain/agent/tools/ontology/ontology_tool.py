@@ -15,9 +15,8 @@ The model writes SQL over business objects and properties; the service applies t
 mapping to the data. Nothing here reads Data Fabric directly, and the ontology id
 comes only from the agent definition, never from the model.
 
-This package shares nothing with the entity-set context tool
-(``datafabric_tool``/``datafabric_subgraph``) except the ``BASE_SYSTEM_PROMPT``
-agent-config key, so both tools read the outer prompt from the same place.
+This package uses nothing from the entity-set context tool (``datafabric_tool``).
+Both check their SQL with the shared ``DataFabricQueryTool``.
 """
 
 import asyncio
@@ -32,8 +31,7 @@ from uipath.agent.models.agent import AgentContextResourceConfig
 
 from .._simulated_query import answer_query
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
-from ..datafabric_tool.datafabric_tool import BASE_SYSTEM_PROMPT
-from ..datafabric_tool.models import DataFabricQueryInput
+from .models import OntologyQueryInput
 from .ontology_grounding import read_ontology_source, select_grounding_source
 from .ontology_service_client import (
     ensure_deployed,
@@ -160,7 +158,7 @@ class DataFabricOntologyQueryHandler:
             self._simulation_name,
             self._simulation_description,
             user_query,
-            DataFabricQueryInput,
+            OntologyQueryInput,
             self._run_query,
         )
 
@@ -218,7 +216,7 @@ def create_datafabric_ontology_tool(
     resource: AgentContextResourceConfig,
     llm: BaseChatModel,
     tool_name: str = "query_datafabric_ontology",
-    agent_config: dict[str, str] | None = None,
+    base_system_prompt: str = "",
 ) -> BaseTool:
     """Create the ontology tool from a ``datafabricontology`` context.
 
@@ -231,10 +229,8 @@ def create_datafabric_ontology_tool(
         resource: The ontology context resource configuration.
         llm: The language model for the inner SQL generation loop.
         tool_name: Tool name surfaced to the outer agent.
-        agent_config: Optional dict; key ``base_system_prompt`` carries the outer
-            agent's system prompt.
+        base_system_prompt: The outer agent's system prompt.
     """
-    config = agent_config or {}
     items = list(resource.ontology_set or [])
     first = next(iter(items), None)
     if first is not None and len(items) > 1:
@@ -255,7 +251,7 @@ def create_datafabric_ontology_tool(
         ontology_id=getattr(first, "id", None) if first else None,
         llm=llm,
         resource_description=resource.description or "",
-        base_system_prompt=config.get(BASE_SYSTEM_PROMPT, ""),
+        base_system_prompt=base_system_prompt,
         simulation_name=resource.name,
         simulation_description=description,
     )
@@ -307,7 +303,7 @@ def _build_ontology_tool(
     return BaseUiPathStructuredTool(
         name=name,
         description=description,
-        args_schema=DataFabricQueryInput,
+        args_schema=OntologyQueryInput,
         # The bound method, not the handler: LangGraph's ToolNode reads the type
         # hints of the coroutine and refuses a callable object.
         coroutine=handler.__call__,
