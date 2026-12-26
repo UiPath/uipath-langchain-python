@@ -18,12 +18,15 @@ a missing model, deployment or relay is Deployment, and anything else keeps the
 5xx/other split -- but still emits its own text.
 Where the gateway supplied no ``detail``, 400 and a named 404 fall back to a canned,
 actionable message and everything else falls back to ``UiPathAPIError.message``,
-the HTTP reason phrase (an unmarked 403 reports "Forbidden"). The reason-phrase
+the HTTP reason phrase (an unmarked 403 reports "Forbidden"). The one other
+gateway message shown is its fixed text for a spent hosted-model allowance. The reason-phrase
 fallback is what made 49% of fleet failures two words long, so the statuses that
 dominate that bucket now carry real text that is still free of provider content.
 
 The tests below pin all of that down as the current contract.
 """
+
+from collections.abc import Callable
 
 import httpx
 import pytest
@@ -214,6 +217,87 @@ def test_provider_body_is_not_copied_into_the_agent_error(err_factory):
     for rendered in (error.error_info.detail, str(error), repr(error)):
         assert "403 Forbidden" not in rendered
         assert "doctype" not in rendered.lower()
+
+
+# --------------------------------------------------------------------------
+# The gateway's spend cap on UiPath-hosted models
+# --------------------------------------------------------------------------
+
+_SPEND_CAP_NEXT_STEPS = "use your own model (BYOM), upgrade your plan or contact sales."
+_DAILY_CAP = (
+    "This organization has used today's allowance for UiPath-hosted models. "
+    f"It resets on 2026-12-25 00:00 UTC. To continue now, {_SPEND_CAP_NEXT_STEPS}"
+)
+_MONTHLY_CAP = (
+    "This organization has used this month's allowance for UiPath-hosted models. "
+    f"It resets on 2027-01-01 UTC. To continue now, {_SPEND_CAP_NEXT_STEPS}"
+)
+_CAP_WITHOUT_RESET = (
+    "This organization has used its allowance for UiPath-hosted models. "
+    f"To continue, {_SPEND_CAP_NEXT_STEPS}"
+)
+_SPEND_CAP_HEADERS = {"X-UiPath-LlmGateway-ErrorCode": "4000"}
+
+
+def _assert_spend_cap(error: AgentRuntimeError, detail: str) -> None:
+    info = error.error_info
+    assert info.status == 403
+    assert info.category == UiPathErrorCategory.DEPLOYMENT
+    assert info.code.endswith(AgentRuntimeErrorCode.LLM_PROVIDER_FORBIDDEN.value)
+    assert info.title == "Allowance for UiPath-hosted models used up"
+    assert info.detail == detail
+
+
+@pytest.mark.parametrize("message", [_DAILY_CAP, _MONTHLY_CAP, _CAP_WITHOUT_RESET])
+@pytest.mark.parametrize("headers", [_SPEND_CAP_HEADERS, {}])
+def test_spent_hosted_allowance_shows_the_gateway_message(
+    message: str, headers: dict[str, str]
+) -> None:
+    bodies: list[dict[str, object]] = [
+        {"StatusCode": 403, "ErrorCode": "4000", "Message": message},
+        {"error": {"message": message, "type": None, "code": None, "param": None}},
+        {"error": {"code": 403, "message": message, "status": "PERMISSION_DENIED"}},
+        {"type": "error", "error": {"type": "permission_error", "message": message}},
+        {"message": message},
+    ]
+    for body in bodies:
+        _assert_spend_cap(_raise(_api_error_with_headers(403, body, headers)), message)
+
+
+def test_spend_cap_code_with_another_message_does_not_quote_it() -> None:
+    err = _api_error_with_headers(
+        403, {"error": {"message": f"{_DAILY_CAP} secret"}}, _SPEND_CAP_HEADERS
+    )
+
+    _assert_spend_cap(_raise(err), _CAP_WITHOUT_RESET)
+
+
+@pytest.mark.parametrize(
+    "err_factory",
+    [
+        pytest.param(
+            lambda: _api_error(403, {"error": {"message": f"{_DAILY_CAP} secret"}}),
+            id="no-code-and-not-the-whole-message",
+        ),
+        pytest.param(
+            lambda: _api_error(403, {"ErrorCode": "4020", "Message": _DAILY_CAP}),
+            id="another-gateway-code",
+        ),
+        pytest.param(
+            lambda: _api_error_with_headers(
+                500, {"message": _DAILY_CAP}, _SPEND_CAP_HEADERS
+            ),
+            id="another-status",
+        ),
+    ],
+)
+def test_other_errors_are_not_a_spent_hosted_allowance(
+    err_factory: Callable[[], UiPathAPIError],
+) -> None:
+    info = _raise(err_factory()).error_info
+
+    assert info.title == f"LLM provider returned HTTP {info.status}"
+    assert "allowance" not in info.detail
 
 
 # --------------------------------------------------------------------------
