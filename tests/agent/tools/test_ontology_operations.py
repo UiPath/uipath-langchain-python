@@ -141,11 +141,8 @@ async def test_without_a_list_every_operation_is_a_tool(client: MagicMock) -> No
     assert (read.name, write.name) == (READ_TOOL, WRITE_TOOL)
     assert "changes data" not in read.description
     assert "changes data" in write.description
-    assert write.args_schema == {
-        "type": "object",
-        "properties": {"case_id": {"type": "string"}},
-        "required": ["case_id"],
-    }
+    # As the service sends it, with its own ``boundProperties`` key.
+    assert write.args_schema == _operations(holdCase="WRITE")[0].input_schema
 
 
 async def test_the_model_is_told_which_objects_an_operation_uses(

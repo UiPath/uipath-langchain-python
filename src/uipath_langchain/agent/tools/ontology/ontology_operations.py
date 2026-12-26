@@ -39,6 +39,7 @@ from .ontology_service_client import validate_ontology_id
 logger = logging.getLogger(__name__)
 
 _KINDS = ("READ", "WRITE")
+_EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 
 # Providers cap a tool name at 64 characters. A shortened name ends in a digest that
 # keeps it unique. ``mcp_tool_identity`` has the same rule for MCP tools.
@@ -183,7 +184,7 @@ def _changed_operation_tool(
         resource_name,
         name,
         _description(current) if current else name,
-        _model_schema(current.input_schema if current else {}),
+        current.input_schema if current and current.input_schema else _EMPTY_SCHEMA,
         refuse,
     )
 
@@ -197,14 +198,14 @@ def _operation_tool(
     # Only operations of a known kind become tools, and the SDK checks it again.
     kind = cast(OntologyOperationKind, operation.kind)
     description = _description(operation)
-    input_schema = _model_schema(operation.input_schema)
+    input_schema = operation.input_schema or _EMPTY_SCHEMA
 
     # Evaluations can simulate the call, so that they do not write real data.
     @mockable(
         name=operation.name,
         description=description,
         input_schema=input_schema,
-        output_schema=operation.output_schema or {"type": "object", "properties": {}},
+        output_schema=operation.output_schema or _EMPTY_SCHEMA,
     )
     async def invoke(**kwargs: Any) -> dict[str, Any]:
         try:
@@ -274,15 +275,6 @@ def _description(operation: OntologyOperation) -> str:
     if operation.kind != "READ":
         parts.append("This operation changes data.")
     return "\n\n".join(parts)
-
-
-def _model_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """The input schema without ``boundProperties``, which is not JSON Schema."""
-    properties = {
-        name: {k: v for k, v in node.items() if k != "boundProperties"}
-        for name, node in (schema.get("properties") or {}).items()
-    }
-    return {**schema, "type": "object", "properties": properties}
 
 
 def _server_message(error: EnrichedException) -> str:
