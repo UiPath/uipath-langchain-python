@@ -24,6 +24,7 @@ from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.platform.entities import DataFabricEntityItem
 
+from .._simulated_query import answer_query
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
 from .models import DataFabricQueryInput
 
@@ -48,6 +49,7 @@ class _DataFabricToolConfig:
     entities: tuple[DataFabricEntityItem, ...]
     resource_description: str = ""
     base_system_prompt: str = ""
+    simulation_name: str = ""
 
 
 class DataFabricTextQueryHandler:
@@ -64,11 +66,15 @@ class DataFabricTextQueryHandler:
         llm: BaseChatModel,
         resource_description: str = "",
         base_system_prompt: str = "",
+        simulation_name: str = "query_datafabric",
+        simulation_description: str = "",
     ) -> None:
         self._entity_set = entity_set
         self._llm = llm
         self._resource_description = resource_description
         self._base_system_prompt = base_system_prompt
+        self._simulation_name = simulation_name
+        self._simulation_description = simulation_description
         self._compiled: CompiledStateGraph[Any] | None = None
         self._init_lock = asyncio.Lock()
 
@@ -116,7 +122,14 @@ class DataFabricTextQueryHandler:
 
     async def __call__(self, user_query: str) -> str:
         logger.debug("query_datafabric called with: %s", user_query)
+        return await answer_query(
+            self._simulation_name,
+            self._simulation_description,
+            user_query,
+            self._run_query,
+        )
 
+    async def _run_query(self, user_query: str) -> str:
         compiled_graph = await self._ensure_datafabric_graph()
         result_state = await compiled_graph.ainvoke(
             {"messages": [HumanMessage(content=user_query)]}
@@ -204,6 +217,8 @@ def _build_datafabric_tool(
         llm=llm,
         resource_description=config.resource_description,
         base_system_prompt=config.base_system_prompt,
+        simulation_name=config.simulation_name or config.name,
+        simulation_description=config.description,
     )
     return BaseUiPathStructuredTool(
         name=config.name,
@@ -243,6 +258,7 @@ def create_datafabric_query_tool(
             entities=entity_set,
             resource_description=resource.description or "",
             base_system_prompt=config.get(BASE_SYSTEM_PROMPT, ""),
+            simulation_name=resource.name,
         ),
         llm,
     )
