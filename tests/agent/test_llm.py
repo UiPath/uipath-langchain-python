@@ -259,6 +259,7 @@ def test_spent_hosted_allowance_shows_the_gateway_message(
         {"error": {"code": 403, "message": message, "status": "PERMISSION_DENIED"}},
         {"type": "error", "error": {"type": "permission_error", "message": message}},
         {"message": message},
+        {"detail": {"message": message}},
     ]
     for body in bodies:
         _assert_spend_cap(_raise(_api_error_with_headers(403, body, headers)), message)
@@ -900,6 +901,10 @@ def _text_block() -> UiPathAPIError:
         pytest.param(
             lambda: _api_error(400, {"StatusCode": 400, "Message": _HARM_BLOCK}),
             id="normalized-no-code",
+        ),
+        pytest.param(
+            lambda: _api_error(400, {"detail": {"message": _HARM_BLOCK}}),
+            id="classifier-no-code",
         ),
     ],
 )
