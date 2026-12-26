@@ -34,6 +34,9 @@ from .pydantic_json import extract_values_by_paths, get_json_paths_by_type
 
 logger = logging.getLogger(__name__)
 
+# The SHA-256, by attachment id, of the files an advanced agent put in its workspace.
+ATTACHMENT_DIGESTS_STATE_KEY = "uipath__attachment_digests"
+
 _JOB_ATTACHMENT_ERRORS: dict[
     tuple[int, str | None], tuple[str, UiPathErrorCategory]
 ] = {

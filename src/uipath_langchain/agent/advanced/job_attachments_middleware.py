@@ -35,14 +35,17 @@ JOB_ATTACHMENTS_STATE_KEY = "uipath__job_attachments"
 
 
 def _merge_attachments(
-    left: dict[str, dict[str, Any]] | None, right: dict[str, dict[str, Any]] | None
-) -> dict[str, dict[str, Any]]:
+    left: dict[str, Any] | None, right: dict[str, Any] | None
+) -> dict[str, Any]:
     return {**(left or {}), **(right or {})}
 
 
 class JobAttachmentsState(AgentState[Any]):
     uipath__job_attachments: NotRequired[
         Annotated[dict[str, dict[str, Any]], _merge_attachments]
+    ]
+    uipath__attachment_digests: NotRequired[
+        Annotated[dict[str, str], _merge_attachments]
     ]
 
 

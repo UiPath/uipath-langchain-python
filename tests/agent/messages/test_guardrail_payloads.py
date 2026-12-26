@@ -22,6 +22,7 @@ from uipath_langchain.agent.messages.guardrail_payloads import (
     input_payload,
     message_text,
     new_input,
+    new_media,
     payload_text,
     with_tool_calls,
 )
@@ -220,6 +221,58 @@ class TestNewInput:
         assert input_payload(_turn("", "john.roe@example.com")) == {
             "lookup": "john.roe@example.com"
         }
+
+
+class TestNewMedia:
+    _IMAGE = {"type": "image", "base64": "iVBORw0=", "mime_type": "image/png"}
+    _MCP_IMAGE = {"type": "image", "data": "iVBORw0=", "mimeType": "image/png"}
+
+    def test_the_users_media_is_read_in_order_beside_its_text(self) -> None:
+        file = {"type": "file", "file_id": "file-1"}
+        messages: list[BaseMessage] = [
+            SystemMessage([self._MCP_IMAGE]),
+            HumanMessage(["Compare", self._IMAGE, {"type": "text", "text": "and"}]),
+            HumanMessage([file]),
+        ]
+
+        assert new_media(messages) == [self._IMAGE, file]
+        assert input_payload(messages) == {"User prompt": "Compare\nand"}
+
+    def test_an_openai_responses_file_is_media_and_still_read_as_its_json(self) -> None:
+        file = {"type": "input_file", "file_id": "file-1"}
+        messages = [HumanMessage(["Read it", file])]
+
+        assert new_media(messages) == [file]
+        assert input_payload(messages) == {
+            "User prompt": f"Read it\n{json.dumps(file)}"
+        }
+
+    def test_only_the_media_after_the_last_answer_is_read(self) -> None:
+        text = {"type": "text", "text": "Here is the card."}
+        messages: list[BaseMessage] = [
+            HumanMessage([self._IMAGE]),
+            AIMessage("", tool_calls=_calls({"id": 1})),
+            ToolMessage([text, self._MCP_IMAGE], tool_call_id="c0"),
+        ]
+
+        assert new_media(messages) == [self._MCP_IMAGE]
+        assert input_payload(messages) == {"lookup": "Here is the card."}
+
+    def test_a_wrapped_part_is_unwrapped(self) -> None:
+        wrapped = {"type": "non_standard", "value": self._MCP_IMAGE}
+        reasoning = {"type": "non_standard", "value": {"type": "reasoning"}}
+
+        assert new_media([HumanMessage([wrapped, reasoning])]) == [self._MCP_IMAGE]
+
+    def test_a_forks_first_check_leaves_the_parents_media_to_the_parent(self) -> None:
+        messages: list[BaseMessage] = [
+            HumanMessage([self._IMAGE], id="user"),
+            HumanMessage("preamble read the card", id="task"),
+        ]
+
+        task = ForkTask(message_id="task", start=9)
+
+        assert new_media(messages, task) == []
 
 
 class TestMessageText:
