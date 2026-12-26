@@ -275,10 +275,13 @@ def _gateway_messages(body: object) -> list[str]:
     if not isinstance(body, dict):
         return []
     error = body.get("error")
+    detail = body.get("detail")
     candidates = (
         body.get("Message"),
         body.get("message"),
         error.get("message") if isinstance(error, dict) else error,
+        # The classifier tool's TypeSafe calls put the message under "detail".
+        detail.get("message") if isinstance(detail, dict) else None,
     )
     return [message for message in candidates if isinstance(message, str)]
 
