@@ -24,6 +24,7 @@ from uipath_langchain.agent.react import AgentGraphConfig, create_agent
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     create_tools_guardrails_subgraph,
 )
+from uipath_langchain.agent.tools.ontology import ontology_operations
 from uipath_langchain.agent.tools.ontology.ontology_operations import (
     create_ontology_operation_tools,
     operation_tool_name,
@@ -164,6 +165,28 @@ async def test_the_model_is_told_which_objects_an_operation_uses(
     )
     unnamed = "Holds a case\n\nThis operation changes data."
     assert empty.description == missing.description == unnamed
+
+
+async def test_an_evaluation_simulates_the_answer_the_service_describes(
+    client: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer = {"type": "object", "properties": {"rowsAffected": {"type": "integer"}}}
+    fields = {"name": "holdCase", "kind": "WRITE"}
+    client.list_operations_async.return_value = [
+        OntologyOperation.model_validate({**fields, **described})
+        for described in ({"output_schema": answer}, {"output_schema": None}, {})
+    ]
+    mockable = MagicMock(return_value=lambda function: function)
+    monkeypatch.setattr(ontology_operations, "mockable", mockable)
+
+    await create_ontology_operation_tools(_resource())
+
+    unknown: dict[str, Any] = {"type": "object", "properties": {}}
+    assert [call.kwargs["output_schema"] for call in mockable.call_args_list] == [
+        answer,
+        unknown,
+        unknown,
+    ]
 
 
 async def test_with_a_list_only_those_are_tools(client: MagicMock) -> None:

@@ -186,7 +186,8 @@ def _operation_tool(
         name=operation.name,
         description=description,
         input_schema=input_schema,
-        output_schema={"type": "object", "properties": {}},
+        output_schema=(operation.model_extra or {}).get("output_schema")
+        or {"type": "object", "properties": {}},
     )
     async def invoke(**kwargs: Any) -> dict[str, Any]:
         try:
