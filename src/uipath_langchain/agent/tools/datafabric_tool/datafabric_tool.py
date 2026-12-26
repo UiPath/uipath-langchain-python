@@ -126,6 +126,7 @@ class DataFabricTextQueryHandler:
             self._simulation_name,
             self._simulation_description,
             user_query,
+            DataFabricQueryInput,
             self._run_query,
         )
 
