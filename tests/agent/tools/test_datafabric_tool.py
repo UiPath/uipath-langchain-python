@@ -101,7 +101,7 @@ def test_low_code_context_uses_resource_based_datafabric_query_factory():
         "Query the following Data Fabric entities using natural language:\n"
         "- agentTest: Agent test records\n"
         "Describe what data you need and the tool will translate it to SQL, "
-        "execute the query, and return a natural language answer."
+        "execute the query, and return the rows."
     )
     assert tool.coroutine is not None
     handler = cast(Any, tool.coroutine).__self__
