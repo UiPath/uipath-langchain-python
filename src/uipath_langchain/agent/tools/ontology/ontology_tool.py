@@ -29,7 +29,7 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 
-from .._simulated_query import answer_query
+from .._simulated_query import answer_query, join_descriptions
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
 from .models import OntologyQueryInput
 from .ontology_grounding import read_ontology_source, select_grounding_source
@@ -253,7 +253,7 @@ def create_datafabric_ontology_tool(
         resource_description=resource.description or "",
         base_system_prompt=base_system_prompt,
         simulation_name=resource.name,
-        simulation_description=description,
+        simulation_description=join_descriptions(description, resource.description),
     )
     return _build_ontology_tool(handler, name=tool_name, description=description)
 
