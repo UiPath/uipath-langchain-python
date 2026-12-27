@@ -14,12 +14,18 @@ _ANSWER_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": (
                 "The rows that the query finds, as JSON: "
-                '{"records": [...], "total_count": 2}.'
+                '{"records": [...], "total_count": 2}. '
+                "When nothing matches, one sentence that says so."
             ),
         }
     },
     "required": ["answer"],
 }
+
+
+def join_descriptions(*descriptions: str | None) -> str:
+    """Join the descriptions of a tool and its context, without empty or equal ones."""
+    return "\n".join(dict.fromkeys(text for text in descriptions if text))
 
 
 async def answer_query(

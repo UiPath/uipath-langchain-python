@@ -123,7 +123,9 @@ async def test_the_simulator_gets_the_description_of_the_tool(
     await tool.ainvoke({"user_query": "open orders"})
 
     sent = mockable.call_args.kwargs
-    assert (sent["name"], sent["description"]) == (name, tool.description)
+    assert sent["name"] == name
+    assert tool.description in sent["description"]
+    assert "Orders and customers" in sent["description"]
     assert sent["input_schema"] == DataFabricQueryInput.model_json_schema()
 
 

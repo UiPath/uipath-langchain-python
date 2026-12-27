@@ -24,7 +24,7 @@ from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.platform.entities import DataFabricEntityItem
 
-from .._simulated_query import answer_query
+from .._simulated_query import answer_query, join_descriptions
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
 from .models import DataFabricQueryInput
 
@@ -204,7 +204,7 @@ def _default_tool_description(entities: Sequence[DataFabricEntityItem]) -> str:
         "Query the following Data Fabric entities using natural language:\n"
         f"{entity_summary}\n"
         "Describe what data you need and the tool will translate it to SQL, "
-        "execute the query, and return a natural language answer."
+        "execute the query, and return the rows."
     )
 
 
@@ -219,7 +219,9 @@ def _build_datafabric_tool(
         resource_description=config.resource_description,
         base_system_prompt=config.base_system_prompt,
         simulation_name=config.simulation_name or config.name,
-        simulation_description=config.description,
+        simulation_description=join_descriptions(
+            config.description, config.resource_description
+        ),
     )
     return BaseUiPathStructuredTool(
         name=config.name,
