@@ -7,9 +7,21 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
+from langgraph.errors import GraphInterrupt
+from opentelemetry import trace as otel_trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import StatusCode
 from uipath.agent.models.agent import (
     AgentA2aResourceConfig,
     AgentConversationalAgentToolResourceConfig,
+)
+from uipath.eval._helpers.evaluators_helpers import (
+    extract_tool_calls,
+    extract_tool_calls_outputs,
 )
 from uipath.eval.mocks import UiPathMockRuntime
 from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
@@ -22,6 +34,7 @@ from uipath_langchain.agent.tools.a2a import (
 )
 
 AGENT_NAME = "Travel Agent"
+A2A = "uipath_langchain.agent.tools.a2a"
 
 
 def _remote_tool() -> tuple[BaseTool, Any]:
@@ -204,3 +217,72 @@ async def test_failed_simulation_fails_the_run_without_calling_the_agent(
         await _simulated(lambda: _call_in_graph(tool), error=ValueError("no reply"))
 
     connect.assert_not_called()
+
+
+@pytest.fixture
+def spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otel_trace, "get_tracer", provider.get_tracer)
+    return exporter
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_evaluators_see_a_simulated_call_once(
+    spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, _ = create()
+
+    result, _ = await _simulated(lambda: _call_in_graph(tool), reply="Booked.")
+
+    finished = spans.get_finished_spans()
+    (called,) = extract_tool_calls(finished)
+    assert (called.name, called.args) == ("Travel_Agent", {"message": "hi"})
+    (output,) = extract_tool_calls_outputs(finished)
+    assert json.loads(output.output) == result
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_the_call_of_a_canvas_tool_has_its_id(
+    spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, _ = create()
+    tool.metadata["tool_id"] = "node-1"
+
+    await _simulated(lambda: _call_in_graph(tool), reply="Booked.")
+
+    (called,) = extract_tool_calls(spans.get_finished_spans())
+    assert called.id == "node-1"
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_a_suspended_call_counts_when_it_ends(
+    monkeypatch: pytest.MonkeyPatch, spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, client = create()
+    monkeypatch.setattr(client, "get", AsyncMock(side_effect=GraphInterrupt()))
+
+    # The remote agent's own request catches only errors, so both raise from here.
+    monkeypatch.setattr(
+        f"{A2A}.a2a_tool._send_a2a_message", AsyncMock(side_effect=GraphInterrupt())
+    )
+    with pytest.raises(GraphInterrupt):
+        await _call_in_graph(tool)
+
+    finished = spans.get_finished_spans()
+    assert [s.name for s in finished] == [AGENT_NAME, "Tool call - Travel_Agent"]
+    assert finished[0].parent and finished[1].context
+    assert finished[0].parent.span_id == finished[1].context.span_id
+    assert extract_tool_calls(finished) == []
+
+
+async def test_a_failed_call_counts(spans: InMemorySpanExporter) -> None:
+    tool, _ = _remote_tool()
+
+    with pytest.raises(UiPathMockResponseGenerationError):
+        await _simulated(lambda: _call_in_graph(tool), error=ValueError("no reply"))
+
+    (span,) = spans.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert [c.name for c in extract_tool_calls([span])] == ["Travel_Agent"]

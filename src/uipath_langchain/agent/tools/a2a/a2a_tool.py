@@ -52,6 +52,7 @@ from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resourc
 
 from ._agent_card import HTTP_JSON, resolve_interface, restore_interface
 from ._simulation import simulate_call
+from ._tracing import trace_tool_call
 from .long_running import (
     A2aCallOutcome,
     A2aPollSettings,
@@ -460,11 +461,14 @@ def _create_a2a_tool(
         task_id = prior.get("task_id")
         context_id = prior.get("context_id")
 
-        text, task_state, new_task_id, new_context_id = await _invoke(
-            message=call["args"]["message"],
-            task_id=task_id,
-            context_id=context_id,
-        )
+        with trace_tool_call(tool, call) as record_result:
+            text, task_state, new_task_id, new_context_id = await _invoke(
+                message=call["args"]["message"],
+                task_id=task_id,
+                context_id=context_id,
+            )
+            response = _format_response(text, task_state)
+            record_result(response)
 
         # The server rejects messages to a terminal task, so start a new task
         # next turn, keeping context_id to stay in the same conversation.
@@ -475,7 +479,7 @@ def _create_a2a_tool(
             update={
                 "messages": [
                     ToolMessage(
-                        content=_format_response(text, task_state),
+                        content=response,
                         name=call["name"],
                         tool_call_id=call["id"],
                     )
