@@ -851,10 +851,15 @@ def test_a_file_written_beside_create_file_is_never_saved_unchecked(
         result = None
 
     assert (tmp_path / "totals.md").read_text() == _TABLE
-    assert created == []
+    # write_file creates the file before it fills it, so Create File can also find it
+    # empty. It then saves that empty text, which is what its check read.
+    assert [call["saved"] for call in created] in ([], [""])
     if result is not None:
         assert "__interrupt__" not in result
-        assert "does not exist in your workspace" in str(_tool_result(result).content)
+        if not created:
+            assert "does not exist in your workspace" in str(
+                _tool_result(result).content
+            )
 
 
 def test_a_retargeted_link_saves_the_text_its_check_read(
