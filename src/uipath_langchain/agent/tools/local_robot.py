@@ -192,7 +192,7 @@ def matches_configured_process(
 
     The tool starts its server job in the job's folder: by path when ``UIPATH_FOLDER_PATH`` is
     set, otherwise by the folder key, which is all a cloud job gets. So every folder identifier
-    set on both the entry and the job must match, and at least one must be compared.
+    the job has must be on the entry and match, and the job must have at least one.
 
     Fails closed, so a tampered job input can't redirect the call to a different process. All
     comparisons ignore case (Orchestrator names and folder paths are case-insensitive, and CAS
@@ -203,12 +203,13 @@ def matches_configured_process(
     ):
         return False
     entry_path, entry_key = process["folderPath"], process["folderKey"]
-    if folder_path and entry_path and entry_path.casefold() != folder_path.casefold():
+    if not (folder_path or folder_key):
         return False
-    if folder_key and entry_key and entry_key.casefold() != folder_key.casefold():
+    if folder_path and (entry_path or "").casefold() != folder_path.casefold():
         return False
-    # At least one folder identifier must have been compared.
-    return bool((folder_path and entry_path) or (folder_key and entry_key))
+    if folder_key and (entry_key or "").casefold() != folder_key.casefold():
+        return False
+    return True
 
 
 def _optional_str(value: object) -> str | None:

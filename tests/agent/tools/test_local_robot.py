@@ -773,14 +773,15 @@ class TestRuntimeLocalRobotCloudFolder:
 
         assert self._filter(runtime, folderKey="folder-key-2") == {}
 
-    def test_uses_the_key_when_the_entry_has_no_folder_path(
-        self, save_note_resource, monkeypatch
+    @pytest.mark.parametrize("missing", ["folderPath", "folderKey"])
+    def test_drops_the_entry_without_a_folder_identifier_the_job_has(
+        self, save_note_resource, monkeypatch, missing
     ):
-        """CAS sends no path when it can't resolve the folder; the key still identifies it."""
+        """An identifier the entry leaves out is rejected, not skipped."""
         monkeypatch.setenv("UIPATH_FOLDER_PATH", "Shared/Agents")
         runtime = self._runtime(save_note_resource)
 
-        assert list(self._filter(runtime, folderPath=None)) == ["Save_note"]
+        assert self._filter(runtime, **{missing: None}) == {}
 
 
 class TestPeekMessageIdForToolCall:
