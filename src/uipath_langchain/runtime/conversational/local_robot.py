@@ -18,6 +18,7 @@ from uipath.core.chat import (
 from uipath.core.chat import (
     UiPathConversationMessageEvent as UiPathChatMessageEvent,
 )
+from uipath.platform.common import UiPathConfig
 from uipath.runtime import UiPathRuntimeResult
 from uipath.runtime.events import UiPathRuntimeMessageEvent
 
@@ -133,7 +134,10 @@ class ConversationalLocalRobot:
                 continue
             metadata = tool.metadata or {}
             if not matches_configured_process(
-                process, metadata.get("display_name"), metadata.get("folder_path")
+                process,
+                metadata.get("display_name"),
+                metadata.get("folder_path"),
+                UiPathConfig.folder_key,
             ):
                 # Names and release key only: folder paths name the user's personal workspace.
                 logger.warning(
