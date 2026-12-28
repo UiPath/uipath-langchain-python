@@ -183,21 +183,33 @@ def is_local_execution_fallback(resume_value: object) -> TypeGuard[Mapping[str, 
 
 
 def matches_configured_process(
-    process: LocalRobotProcess, process_name: str | None, folder_path: str | None
+    process: LocalRobotProcess,
+    process_name: str | None,
+    folder_path: str | None,
+    folder_key: str | None = None,
 ) -> bool:
     """Whether a local robot entry names the tool's configured process and folder.
 
-    Fails closed, so a tampered job input can't redirect the call to a different process: the
-    process name and both folder paths must be set and match, ignoring case (Orchestrator names
-    and folder paths are case-insensitive, and CAS returns the release's own capitalization).
+    The tool starts its server job in the job's folder: by path when ``UIPATH_FOLDER_PATH`` is
+    set, otherwise by the folder key, which is all a cloud job gets. So every folder identifier
+    the job has must be on the entry and match, and the job must have at least one.
+
+    Fails closed, so a tampered job input can't redirect the call to a different process. All
+    comparisons ignore case (Orchestrator names and folder paths are case-insensitive, and CAS
+    returns the release's own capitalization).
     """
-    entry_folder = process["folderPath"]
-    if not (process_name and folder_path and entry_folder):
+    if not (
+        process_name and process["processName"].casefold() == process_name.casefold()
+    ):
         return False
-    return (
-        process["processName"].casefold() == process_name.casefold()
-        and entry_folder.casefold() == folder_path.casefold()
-    )
+    entry_path, entry_key = process["folderPath"], process["folderKey"]
+    if not (folder_path or folder_key):
+        return False
+    if folder_path and (entry_path or "").casefold() != folder_path.casefold():
+        return False
+    if folder_key and (entry_key or "").casefold() != folder_key.casefold():
+        return False
+    return True
 
 
 def _optional_str(value: object) -> str | None:
