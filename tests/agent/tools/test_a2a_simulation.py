@@ -5,9 +5,14 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from a2a.helpers import new_text_message
+from a2a.types import Role
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphInterrupt
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -32,6 +37,7 @@ from uipath_langchain.agent.tools.a2a import (
     create_a2a_tools_and_clients,
     create_conversational_agent_tools_and_clients,
 )
+from uipath_langchain.agent.tools.a2a.long_running import A2aCallOutcome
 
 AGENT_NAME = "Travel Agent"
 A2A = "uipath_langchain.agent.tools.a2a"
@@ -275,6 +281,50 @@ async def test_a_suspended_call_counts_when_it_ends(
     assert finished[0].parent and finished[1].context
     assert finished[0].parent.span_id == finished[1].context.span_id
     assert extract_tool_calls(finished) == []
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_a_resumed_call_counts_once(
+    monkeypatch: pytest.MonkeyPatch, spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, client = create()
+    monkeypatch.setattr(client, "get", AsyncMock())
+
+    async def suspend_then_reply(*_: Any) -> A2aCallOutcome:
+        interrupt("poll")
+        return A2aCallOutcome(new_text_message("Booked.", role=Role.ROLE_AGENT))
+
+    for module in ("a2a_tool", "conversational_agent_tool"):
+        monkeypatch.setattr(f"{A2A}.{module}.send_and_wait", suspend_then_reply)
+
+    async def call_tool(state: AgentGraphState) -> Any:
+        message = state.messages[-1]
+        assert isinstance(message, AIMessage)
+        return await tool.awrapper(tool, message.tool_calls[0], state)
+
+    graph = (
+        StateGraph(AgentGraphState)
+        .add_node("tool", call_tool)
+        .add_edge(START, "tool")
+        .compile(checkpointer=InMemorySaver())
+    )
+    call = {"name": tool.name, "args": {"message": "hi"}, "id": "call-1"}
+    thread: Any = {"configurable": {"thread_id": "1"}}
+
+    await graph.ainvoke(
+        AgentGraphState(messages=[AIMessage(content="", tool_calls=[call])]), thread
+    )
+    assert extract_tool_calls(spans.get_finished_spans()) == []
+
+    result = await graph.ainvoke(Command(resume="woken"), thread)
+
+    finished = spans.get_finished_spans()
+    assert [s.name for s in finished].count("Tool call - Travel_Agent") == 2
+    (called,) = extract_tool_calls(finished)
+    assert (called.name, called.args) == ("Travel_Agent", {"message": "hi"})
+    (output,) = extract_tool_calls_outputs(finished)
+    assert output.output == result["messages"][-1].content
+    assert json.loads(output.output)["agent_response"] == "Booked."
 
 
 async def test_a_failed_call_counts(spans: InMemorySpanExporter) -> None:
