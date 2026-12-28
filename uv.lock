@@ -5132,7 +5132,7 @@ wheels = [
 
 [[package]]
 name = "uipath"
-version = "2.17.5"
+version = "2.17.20"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "applicationinsights" },
@@ -5159,9 +5159,9 @@ dependencies = [
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7e/7d/97af4f6eb0389b71e719d10b597bd0a96d70b751f3c35a483c2385462d9c/uipath-2.17.5.tar.gz", hash = "sha256:fe9b83011592c508c6ec73293f0ed7d692b61471cb4e0a1c63b07c1fd9bda681", size = 4786964, upload-time = "2026-12-25T06:17:36.116Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/37/90/b0ec3fc7c8000cf11cad1ec451039fd9da37695e59a685413f81cd328741/uipath-2.17.20.tar.gz", hash = "sha256:893e8045b0817974f2b95f4d2bde31c0b0eb2dac4156d77d37fcfb6e95030b91", size = 4806652, upload-time = "2026-12-27T23:35:06.25Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d1/ca/b512c598d28d2913a12cc145b3115d1485db8a506ef15003c81348d30d79/uipath-2.17.5-py3-none-any.whl", hash = "sha256:48f130ffcf242918fd44ecea97ed9c61c0ec810fbfc86dc199b11710a72baff8", size = 538285, upload-time = "2026-12-25T06:17:33.686Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/9f/a6188675fed20bffb59728fd18e4c16ec1018f6fbdf5098828fe79d1a35b/uipath-2.17.20-py3-none-any.whl", hash = "sha256:ed53dfbf3d5e1712998ada61c8308dd3258a8a97f9843da8f151eeaad41ba08f", size = 543071, upload-time = "2026-12-27T23:35:03.968Z" },
 ]
 
 [[package]]
@@ -5189,7 +5189,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.63"
+version = "0.22.64"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5291,7 +5291,7 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.2,<2.0.0" },
     { name = "python-multipart", specifier = ">=0.0.36" },
     { name = "rdflib", specifier = ">=7.0.0,<8.0.0" },
-    { name = "uipath", specifier = ">=2.17.5,<2.18.0" },
+    { name = "uipath", specifier = ">=2.17.20,<2.18.0" },
     { name = "uipath-core", specifier = ">=0.6.2,<0.7.0" },
     { name = "uipath-langchain", extras = ["code-interpreter"], marker = "extra == 'all'" },
     { name = "uipath-langchain", extras = ["video"], marker = "extra == 'all'" },

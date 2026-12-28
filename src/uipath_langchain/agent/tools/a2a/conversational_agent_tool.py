@@ -72,6 +72,7 @@ from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
 from ._agent_card import select_protocol_version
 from ._simulation import simulate_call
+from ._tracing import trace_tool_call
 from .a2a_tool import (
     _TERMINAL_TASK_STATES,
     A2aStructuredToolWithWrapper,
@@ -779,17 +780,20 @@ def _create_conversation_tool(
                     ", ".join(ignored),
                     tool.name,
                 )
-            result, updated_state = await _converse_single(
-                A2aSingleConversationInput.model_validate(call["args"]).message,
-                conversation_state,
-                send,
-            )
-        else:
-            result, updated_state = await _converse(
-                A2aConversationInput.model_validate(call["args"]),
-                conversation_state,
-                send,
-            )
+        with trace_tool_call(tool, call) as record_result:
+            if mode == "single":
+                result, updated_state = await _converse_single(
+                    A2aSingleConversationInput.model_validate(call["args"]).message,
+                    conversation_state,
+                    send,
+                )
+            else:
+                result, updated_state = await _converse(
+                    A2aConversationInput.model_validate(call["args"]),
+                    conversation_state,
+                    send,
+                )
+            record_result(result)
 
         return Command(
             update={

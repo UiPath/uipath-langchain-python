@@ -5,11 +5,28 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from a2a.helpers import new_text_message
+from a2a.types import Role
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphInterrupt
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
+from opentelemetry import trace as otel_trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+from opentelemetry.trace import StatusCode
 from uipath.agent.models.agent import (
     AgentA2aResourceConfig,
     AgentConversationalAgentToolResourceConfig,
+)
+from uipath.eval._helpers.evaluators_helpers import (
+    extract_tool_calls,
+    extract_tool_calls_outputs,
 )
 from uipath.eval.mocks import UiPathMockRuntime
 from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
@@ -20,8 +37,10 @@ from uipath_langchain.agent.tools.a2a import (
     create_a2a_tools_and_clients,
     create_conversational_agent_tools_and_clients,
 )
+from uipath_langchain.agent.tools.a2a.long_running import A2aCallOutcome
 
 AGENT_NAME = "Travel Agent"
+A2A = "uipath_langchain.agent.tools.a2a"
 
 
 def _remote_tool() -> tuple[BaseTool, Any]:
@@ -204,3 +223,116 @@ async def test_failed_simulation_fails_the_run_without_calling_the_agent(
         await _simulated(lambda: _call_in_graph(tool), error=ValueError("no reply"))
 
     connect.assert_not_called()
+
+
+@pytest.fixture
+def spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otel_trace, "get_tracer", provider.get_tracer)
+    return exporter
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_evaluators_see_a_simulated_call_once(
+    spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, _ = create()
+
+    result, _ = await _simulated(lambda: _call_in_graph(tool), reply="Booked.")
+
+    finished = spans.get_finished_spans()
+    (called,) = extract_tool_calls(finished)
+    assert (called.name, called.args) == ("Travel_Agent", {"message": "hi"})
+    (output,) = extract_tool_calls_outputs(finished)
+    assert json.loads(output.output) == result
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_the_call_of_a_canvas_tool_has_its_id(
+    spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, _ = create()
+    tool.metadata["tool_id"] = "node-1"
+
+    await _simulated(lambda: _call_in_graph(tool), reply="Booked.")
+
+    (called,) = extract_tool_calls(spans.get_finished_spans())
+    assert called.id == "node-1"
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_a_suspended_call_counts_when_it_ends(
+    monkeypatch: pytest.MonkeyPatch, spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, client = create()
+    monkeypatch.setattr(client, "get", AsyncMock(side_effect=GraphInterrupt()))
+
+    # The remote agent's own request catches only errors, so both raise from here.
+    monkeypatch.setattr(
+        f"{A2A}.a2a_tool._send_a2a_message", AsyncMock(side_effect=GraphInterrupt())
+    )
+    with pytest.raises(GraphInterrupt):
+        await _call_in_graph(tool)
+
+    finished = spans.get_finished_spans()
+    assert [s.name for s in finished] == [AGENT_NAME, "Tool call - Travel_Agent"]
+    assert finished[0].parent and finished[1].context
+    assert finished[0].parent.span_id == finished[1].context.span_id
+    assert extract_tool_calls(finished) == []
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+async def test_a_resumed_call_counts_once(
+    monkeypatch: pytest.MonkeyPatch, spans: InMemorySpanExporter, create: Any
+) -> None:
+    tool, client = create()
+    monkeypatch.setattr(client, "get", AsyncMock())
+
+    async def suspend_then_reply(*_: Any) -> A2aCallOutcome:
+        interrupt("poll")
+        return A2aCallOutcome(new_text_message("Booked.", role=Role.ROLE_AGENT))
+
+    for module in ("a2a_tool", "conversational_agent_tool"):
+        monkeypatch.setattr(f"{A2A}.{module}.send_and_wait", suspend_then_reply)
+
+    async def call_tool(state: AgentGraphState) -> Any:
+        message = state.messages[-1]
+        assert isinstance(message, AIMessage)
+        return await tool.awrapper(tool, message.tool_calls[0], state)
+
+    graph = (
+        StateGraph(AgentGraphState)
+        .add_node("tool", call_tool)
+        .add_edge(START, "tool")
+        .compile(checkpointer=InMemorySaver())
+    )
+    call = {"name": tool.name, "args": {"message": "hi"}, "id": "call-1"}
+    thread: Any = {"configurable": {"thread_id": "1"}}
+
+    await graph.ainvoke(
+        AgentGraphState(messages=[AIMessage(content="", tool_calls=[call])]), thread
+    )
+    assert extract_tool_calls(spans.get_finished_spans()) == []
+
+    result = await graph.ainvoke(Command(resume="woken"), thread)
+
+    finished = spans.get_finished_spans()
+    assert [s.name for s in finished].count("Tool call - Travel_Agent") == 2
+    (called,) = extract_tool_calls(finished)
+    assert (called.name, called.args) == ("Travel_Agent", {"message": "hi"})
+    (output,) = extract_tool_calls_outputs(finished)
+    assert output.output == result["messages"][-1].content
+    assert json.loads(output.output)["agent_response"] == "Booked."
+
+
+async def test_a_failed_call_counts(spans: InMemorySpanExporter) -> None:
+    tool, _ = _remote_tool()
+
+    with pytest.raises(UiPathMockResponseGenerationError):
+        await _simulated(lambda: _call_in_graph(tool), error=ValueError("no reply"))
+
+    (span,) = spans.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert [c.name for c in extract_tool_calls([span])] == ["Travel_Agent"]
