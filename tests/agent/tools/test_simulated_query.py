@@ -17,7 +17,6 @@ from uipath_langchain.agent.tools import (
     create_ontology_tool,
 )
 from uipath_langchain.agent.tools.context_tool import create_context_tool
-from uipath_langchain.agent.tools.datafabric_tool.models import DataFabricQueryInput
 from uipath_langchain.agent.tools.ontology import DATAFABRIC_ONTOLOGY_FF
 
 CONTEXT_NAME = "Order Data"
@@ -126,7 +125,7 @@ async def test_the_simulator_gets_the_description_of_the_tool(
     assert sent["name"] == name
     assert tool.description in sent["description"]
     assert "Orders and customers" in sent["description"]
-    assert sent["input_schema"] == DataFabricQueryInput.model_json_schema()
+    assert sent["input_schema"] == tool.get_input_jsonschema()
 
 
 async def test_a_failed_simulation_does_not_read_the_data(

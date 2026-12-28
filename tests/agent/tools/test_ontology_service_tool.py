@@ -19,6 +19,7 @@ from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent import tools as agent_tools
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from uipath_langchain.agent.tools.context_tool import create_context_tool
 from uipath_langchain.agent.tools.ontology import (
     ontology_subgraph as _sg,
 )
@@ -201,6 +202,25 @@ def test_factory_without_an_id_fails_on_first_use(monkeypatch):
 
 
 # --- coded-agent factory ----------------------------------------------------
+
+
+def test_low_code_context_passes_the_agent_prompt_to_the_ontology_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(FeatureFlags, "is_flag_enabled", lambda *a, **k: True)
+    monkeypatch.setattr(
+        "uipath_langchain.agent.tools.context_tool._extract_system_prompt",
+        lambda agent: "Low-code system prompt.",
+    )
+
+    tool = create_context_tool(
+        _resource([{"id": "onto-1", "name": "nxorders", "folderId": "f-1"}]),
+        MagicMock(),
+    )
+
+    handler = tool.coroutine.__self__  # type: ignore[union-attr]
+    assert isinstance(handler, DataFabricOntologyQueryHandler)
+    assert handler._base_system_prompt == "Low-code system prompt."
 
 
 def _coded_tool(ontology_id: str = ONTOLOGY_ID):
@@ -487,3 +507,13 @@ def test_format_terminal_all_empty_returns_fallback():
         [ToolMessage(content="", tool_call_id="1")]
     )
     assert out == "Unable to generate an answer from the available data."
+
+
+def test_tool_inputs_speak_of_the_ontology_not_of_data_fabric() -> None:
+    client = _FakeOntologyClient()
+    inner = create_service_execute_sql_tool(client, "onto-1", "Orders")
+
+    for tool in (_coded_tool(), inner):
+        text = str(tool.args).lower()
+        assert "ontology" in text
+        assert "data fabric" not in text
