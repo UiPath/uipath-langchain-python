@@ -829,8 +829,24 @@ def test_a_file_changed_after_its_approval_is_checked_again(
 
 @pytest.mark.parametrize("action", [_ESCALATE, _BLOCK], ids=["escalate", "block"])
 def test_a_file_written_beside_create_file_is_never_saved_unchecked(
-    tmp_path: Path, created: list[dict[str, Any]], action: dict[str, Any]
+    tmp_path: Path,
+    created: list[dict[str, Any]],
+    action: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    checked: list[Any] = []
+    evaluate_rules = BuiltInGuardrailMiddlewareMixin._evaluate_rules
+
+    def record(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> GuardrailValidationResult:
+        checked.append(input_data)
+        return evaluate_rules(self, input_data, *args, **kwargs)
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_rules", record)
     backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
     answer = AIMessage(
         content="",
@@ -854,6 +870,8 @@ def test_a_file_written_beside_create_file_is_never_saved_unchecked(
     # write_file creates the file before it fills it, so Create File can also find it
     # empty. It then saves that empty text, which is what its check read.
     assert [call["saved"] for call in created] in ([], [""])
+    if created:
+        assert [payload["content"] for payload in _inputs(checked)] == [""]
     if result is not None:
         assert "__interrupt__" not in result
         if not created:
