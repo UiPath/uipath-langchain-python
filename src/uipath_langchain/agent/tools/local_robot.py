@@ -191,24 +191,25 @@ def matches_configured_process(
     """Whether a local robot entry names the tool's configured process and folder.
 
     The tool starts its server job in the job's folder: by path when ``UIPATH_FOLDER_PATH`` is
-    set, otherwise by the folder key, which is all a cloud job gets. So the entry's folder is
-    compared by path when both paths are set, else by key.
+    set, otherwise by the folder key, which is all a cloud job gets. So every folder identifier
+    set on both the entry and the job must match, and at least one must be compared.
 
-    Fails closed, so a tampered job input can't redirect the call to a different process: the
-    process name and one folder pair must be set and match, ignoring case (Orchestrator names
-    and folder paths are case-insensitive, and CAS returns the release's own capitalization).
+    Fails closed, so a tampered job input can't redirect the call to a different process. All
+    comparisons ignore case (Orchestrator names and folder paths are case-insensitive, and CAS
+    returns the release's own capitalization).
     """
     if not (
         process_name and process["processName"].casefold() == process_name.casefold()
     ):
         return False
-    entry_path = process["folderPath"]
-    if folder_path and entry_path:
-        return entry_path.casefold() == folder_path.casefold()
-    entry_key = process["folderKey"]
-    if not (folder_key and entry_key):
-        return False
-    return entry_key.casefold() == folder_key.casefold()
+    folder_pairs = [
+        (process["folderPath"], folder_path),
+        (process["folderKey"], folder_key),
+    ]
+    compared = [(entry, job) for entry, job in folder_pairs if entry and job]
+    return bool(compared) and all(
+        entry.casefold() == job.casefold() for entry, job in compared
+    )
 
 
 def _optional_str(value: object) -> str | None:

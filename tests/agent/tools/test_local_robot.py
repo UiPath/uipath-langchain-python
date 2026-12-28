@@ -764,6 +764,15 @@ class TestRuntimeLocalRobotCloudFolder:
         assert self._filter(runtime, folderPath="Shared/Other") == {}
         assert list(self._filter(runtime)) == ["Save_note"]
 
+    def test_drops_the_entry_when_the_path_matches_but_the_key_does_not(
+        self, save_note_resource, monkeypatch
+    ):
+        """Every folder identifier set on both sides must match."""
+        monkeypatch.setenv("UIPATH_FOLDER_PATH", "Shared/Agents")
+        runtime = self._runtime(save_note_resource)
+
+        assert self._filter(runtime, folderKey="folder-key-2") == {}
+
     def test_uses_the_key_when_the_entry_has_no_folder_path(
         self, save_note_resource, monkeypatch
     ):
