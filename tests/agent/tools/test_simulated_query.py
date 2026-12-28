@@ -124,7 +124,8 @@ async def test_the_simulator_gets_the_description_of_the_tool(
     sent = mockable.call_args.kwargs
     assert sent["name"] == name
     assert tool.description in sent["description"]
-    assert "Orders and customers" in sent["description"]
+    # A coded tool passes the same text as its own description and its resource's.
+    assert sent["description"].count("Orders and customers") == 1
     assert sent["input_schema"] == tool.get_input_jsonschema()
 
 
