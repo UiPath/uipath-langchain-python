@@ -8,6 +8,7 @@ from .a2a import (
     open_a2a_tools,
     open_conversational_agent_tools,
 )
+from .agent_memory_tools import create_agent_memory_tools
 from .context_tool import create_context_tool
 from .datafabric_tool import create_datafabric_tool
 from .escalation_tool import create_escalation_tool
@@ -35,6 +36,7 @@ __all__ = [
     "create_conversational_agent_tools_and_clients",
     "open_a2a_tools",
     "open_conversational_agent_tools",
+    "create_agent_memory_tools",
     "create_tools_from_resources",
     "create_tool_node",
     "create_context_tool",
