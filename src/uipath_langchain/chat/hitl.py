@@ -8,8 +8,11 @@ from langchain_core.messages.tool import ToolCall, ToolMessage
 from langchain_core.tools import BaseTool, InjectedToolCallId
 from langchain_core.tools import tool as langchain_tool
 from uipath.core.chat import UiPathConversationToolCallConfirmationEvent
+from uipath.eval.mocks import is_tool_simulated, mockable
 
+from uipath_langchain._utils._eval_run import eval_run
 from uipath_langchain._utils.durable_interrupt import durable_interrupt
+from uipath_langchain.agent.exceptions import tool_needs_simulation_error
 
 CANCELLED_MESSAGE = "Cancelled by user"
 ARGS_MODIFIED_MESSAGE = "User has modified the tool arguments"
@@ -183,6 +186,21 @@ def request_conversational_tool_confirmation(
     )
 
 
+def _simulated_answer(
+    fn: Callable[..., Any], tool: BaseTool, tool_args: dict[str, Any]
+) -> Any:
+    """The row's simulated answer. A tool that isn't simulated ends the row, as nobody can approve it."""
+
+    @functools.wraps(fn)
+    def not_simulated(**_: Any) -> Any:
+        raise tool_needs_simulation_error(tool.name, "needs approval")
+
+    # A simulation is keyed on the function's name when the tool was renamed.
+    name = fn.__name__ if is_tool_simulated(fn.__name__) else tool.name
+    args = {k: v for k, v in tool_args.items() if k != "tool_call_id"}
+    return mockable(name=name, description=tool.description)(not_simulated)(**args)
+
+
 # for conversational coded agents
 def requires_approval(
     func: Callable[..., Any] | None = None,
@@ -196,9 +214,7 @@ def requires_approval(
     def decorator(fn: Callable[..., Any]) -> BaseTool:
         _created_tool: list[BaseTool] = []
 
-        # wrap the tool/function
-        @functools.wraps(fn)
-        def wrapper(**tool_args: Any) -> Any:
+        def ask_then_run(**tool_args: Any) -> Any:
             approved_args = request_approval(tool_args, _created_tool[0])
             if approved_args is None:
                 return json.dumps({"meta": CANCELLED_MESSAGE})
@@ -212,6 +228,13 @@ def requires_approval(
                 return _wrap_with_args_modified_meta(result, approved_args)
 
             return result
+
+        # wrap the tool/function
+        @functools.wraps(fn)
+        def wrapper(**tool_args: Any) -> Any:
+            if eval_run.get():
+                return _simulated_answer(fn, _created_tool[0], tool_args)
+            return ask_then_run(**tool_args)
 
         # rewrite the signature: e.g. (query: str) -> (query: str, *, tool_call_id: str)
         original_sig = inspect.signature(fn)

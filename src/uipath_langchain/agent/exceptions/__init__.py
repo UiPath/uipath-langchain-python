@@ -5,6 +5,8 @@ from .exceptions import (
     AgentStartupErrorCode,
     llm_raised_error,
     max_iterations_error,
+    needs_simulation,
+    tool_needs_simulation_error,
 )
 from .helpers import raise_for_enriched
 from .llm import centralized_guardrail_error
@@ -17,5 +19,7 @@ __all__ = [
     "raise_for_enriched",
     "max_iterations_error",
     "llm_raised_error",
+    "needs_simulation",
+    "tool_needs_simulation_error",
     "centralized_guardrail_error",
 ]

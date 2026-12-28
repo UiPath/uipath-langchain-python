@@ -24,6 +24,7 @@ from ..exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
     AgentStartupErrorCode,
+    needs_simulation,
 )
 from ..guardrails.actions import GuardrailAction
 from ..tools.internal_tools.create_file_tool import create_file_tool_name
@@ -82,6 +83,11 @@ def _user_file_error_message(error: Exception) -> str | None:
     ):
         return f"{error.error_info.title}: {error.error_info.detail}"
     return None
+
+
+def _conversational_error_message(error: Exception) -> str | None:
+    # The model could answer around it, and the evaluation row would pass.
+    return None if needs_simulation(error) else str(error)
 
 
 def create_agent(
@@ -180,7 +186,7 @@ def create_agent(
     processed_tool_nodes = dict(tool_nodes_with_guardrails)
     if config.is_conversational:
         processed_tool_nodes = wrap_tools_with_error_handling(
-            tool_nodes_with_guardrails
+            tool_nodes_with_guardrails, _conversational_error_message
         )
     else:
         file_error_nodes = {

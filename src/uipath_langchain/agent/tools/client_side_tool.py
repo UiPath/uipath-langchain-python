@@ -9,6 +9,7 @@ from langchain_core.tools import InjectedToolCallId, StructuredTool
 from uipath.agent.models.agent import AgentClientSideToolResourceConfig
 from uipath.eval.mocks import mockable
 
+from uipath_langchain._utils._eval_run import eval_run
 from uipath_langchain._utils.durable_interrupt import (
     SUSPENDS_RUN,
     durable_interrupt,
@@ -16,6 +17,7 @@ from uipath_langchain._utils.durable_interrupt import (
 from uipath_langchain.agent.contracts.client_side_tools import (
     ClientSideToolInfo as ClientSideToolInfo,
 )
+from uipath_langchain.agent.exceptions import tool_needs_simulation_error
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_model as create_model_from_schema,
 )
@@ -73,7 +75,8 @@ def create_client_side_tool(
         *, tool_call_id: Annotated[str, InjectedToolCallId], **kwargs: Any
     ) -> Any:
         allowed = available_client_side_tools.get()
-        if allowed is not None and tool_name not in allowed:
+        # An evaluation has no client, so only the simulation matters there.
+        if not eval_run.get() and allowed is not None and tool_name not in allowed:
             return ToolMessage(
                 content=f"Tool '{tool_name}' is not available — the client has not registered a handler for it.",
                 tool_call_id=tool_call_id,
@@ -89,6 +92,10 @@ def create_client_side_tool(
         )
         async def execute_tool() -> dict[str, Any]:
             """Execute client-side tool, pausing for client response."""
+            if eval_run.get():
+                raise tool_needs_simulation_error(
+                    resource.name, "runs in the user's app"
+                )
 
             @durable_interrupt
             async def wait_for_client_execution() -> dict[str, Any]:
