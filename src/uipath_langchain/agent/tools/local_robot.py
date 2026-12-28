@@ -202,14 +202,13 @@ def matches_configured_process(
         process_name and process["processName"].casefold() == process_name.casefold()
     ):
         return False
-    folder_pairs = [
-        (process["folderPath"], folder_path),
-        (process["folderKey"], folder_key),
-    ]
-    compared = [(entry, job) for entry, job in folder_pairs if entry and job]
-    return bool(compared) and all(
-        entry.casefold() == job.casefold() for entry, job in compared
-    )
+    entry_path, entry_key = process["folderPath"], process["folderKey"]
+    if folder_path and entry_path and entry_path.casefold() != folder_path.casefold():
+        return False
+    if folder_key and entry_key and entry_key.casefold() != folder_key.casefold():
+        return False
+    # At least one folder identifier must have been compared.
+    return bool((folder_path and entry_path) or (folder_key and entry_key))
 
 
 def _optional_str(value: object) -> str | None:
