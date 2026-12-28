@@ -348,6 +348,7 @@ class UiPathLangGraphRuntimeFactory:
                 if self.context.job_id
                 else None
             ),
+            is_eval=self.context.is_eval,
         )
 
         return UiPathReviewTaskRuntime(

@@ -60,6 +60,7 @@ class AgentRuntimeErrorCode(str, Enum):
 
     LLM_INVALID_RESPONSE = "LLM_INVALID_RESPONSE"
     TOOL_INVALID_WRAPPER_STATE = "TOOL_INVALID_WRAPPER_STATE"
+    TOOL_NEEDS_SIMULATION = "TOOL_NEEDS_SIMULATION"
 
     # Resources
     CONTEXT_GROUNDING_INDEX_NOT_FOUND = "CONTEXT_GROUNDING_INDEX_NOT_FOUND"
@@ -220,4 +221,22 @@ def llm_raised_error(message: str, details: str) -> AgentRuntimeError:
         title=message,
         detail=details,
         category=UiPathErrorCategory.USER,
+    )
+
+
+def tool_needs_simulation_error(tool_name: str, reason: str) -> AgentRuntimeError:
+    """The error that ends an evaluation row, as nobody is there to answer the tool."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TOOL_NEEDS_SIMULATION,
+        title=f"Tool '{tool_name}' has to be simulated",
+        detail=f"{tool_name} {reason}, so it can't run in an evaluation. Simulate it in the dataset.",
+        category=UiPathErrorCategory.USER,
+    )
+
+
+def needs_simulation(error: Exception) -> bool:
+    return isinstance(
+        error, AgentRuntimeError
+    ) and error.error_info.code == AgentRuntimeError.full_code(
+        AgentRuntimeErrorCode.TOOL_NEEDS_SIMULATION
     )

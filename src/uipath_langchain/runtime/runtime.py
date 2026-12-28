@@ -34,6 +34,7 @@ from uipath.runtime.events import (
 )
 from uipath.runtime.schema import UiPathRuntimeSchema
 
+from uipath_langchain._utils._eval_run import eval_run
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
 from uipath_langchain.agent.tools.local_robot import exchange_local_robot_processes
 from uipath_langchain.chat.hitl import (
@@ -122,6 +123,7 @@ class UiPathLangGraphRuntime:
         callbacks: list[BaseCallbackHandler] | None = None,
         storage: UiPathRuntimeStorageProtocol | None = None,
         metadata: dict[str, Any] | None = None,
+        is_eval: bool = False,
     ):
         """
         Initialize the runtime.
@@ -133,12 +135,14 @@ class UiPathLangGraphRuntime:
             callbacks: Callbacks for the graph run, inherited by every run in it
             storage: Storage for chat message mapping
             metadata: Metadata for the graph run, inherited by every run in it
+            is_eval: Whether the run is an evaluation, where nobody can answer a tool
         """
         self.graph: CompiledStateGraph[Any, Any, Any, Any] = graph
         self.runtime_id: str = runtime_id or "default"
         self.entrypoint: str | None = entrypoint
         self.callbacks: list[BaseCallbackHandler] = callbacks or []
         self.metadata: dict[str, Any] = metadata or {}
+        self.is_eval: bool = is_eval
         self.chat = UiPathChatMessagesMapper(self.runtime_id, storage)
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
@@ -195,6 +199,7 @@ class UiPathLangGraphRuntime:
         """Execute the graph with the provided input and configuration."""
         ref_ctx_token = self._push_reference_context()
         local_robot_token = exchange_local_robot_processes.set(None)
+        eval_token = eval_run.set(self.is_eval)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -217,6 +222,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            eval_run.reset(eval_token)
             exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
@@ -255,6 +261,7 @@ class UiPathLangGraphRuntime:
         """
         ref_ctx_token = self._push_reference_context()
         local_robot_token = exchange_local_robot_processes.set(None)
+        eval_token = eval_run.set(self.is_eval)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -393,6 +400,7 @@ class UiPathLangGraphRuntime:
                 raise
             raise error from e
         finally:
+            eval_run.reset(eval_token)
             exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
