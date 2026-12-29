@@ -24,6 +24,9 @@ FLOW_CONTROL_TOOLS = [
     SET_CONVERSATIONAL_OUTPUT_TOOL.name,
 ]
 
+GUARDRAIL_FAILED_ATTEMPT = "uipath_guardrail_failed_attempt"
+"""Response metadata key of the tool result of a call a guardrail failed."""
+
 
 class InnerAgentGraphState(BaseModel):
     job_attachments: Annotated[dict[str, Attachment], merge_dicts] = {}

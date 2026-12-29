@@ -1,11 +1,11 @@
 [project]
 name = "uipath-langchain"
-version = "0.22.66"
+version = "0.22.67"
 description = "Python SDK that enables developers to build and deploy LangGraph agents to the UiPath Cloud Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 dependencies = [
-    "uipath>=2.17.30,<2.18.0",
+    "uipath==2.17.48.dev1021209239",
     "uipath-core>=0.6.2, <0.7.0",
     "uipath-platform>=0.3.53, <0.4.0",
     "uipath-runtime>=0.13.11, <0.14.0",
@@ -184,6 +184,7 @@ exclude-newer = "2 days"
 [tool.uv.exclude-newer-package]
 uipath-langchain = false
 uipath = false
+uipath-evals = false
 uipath-core = false
 uipath-platform = false
 uipath-runtime = false
@@ -196,3 +197,6 @@ name = "testpypi"
 url = "https://test.pypi.org/simple/"
 publish-url = "https://test.pypi.org/legacy/"
 explicit = true
+
+[tool.uv.sources]
+uipath = { index = "testpypi" }

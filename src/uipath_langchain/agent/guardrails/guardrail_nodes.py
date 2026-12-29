@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import re
+from functools import wraps
 from typing import Any, Callable
 
 from langgraph.types import Command
 from uipath.core.guardrails import (
     DeterministicGuardrail,
     DeterministicGuardrailsService,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
@@ -641,3 +643,36 @@ def create_tool_guardrail_node(
         ),
         enforcement_context=enforcement_context,
     )
+
+
+def failed_check_as_attempt(
+    node: Callable[[AgentGuardrailsGraphState], Any], action_node: str
+) -> Callable[[AgentGuardrailsGraphState], Any]:
+    """Send a check that raises to the action, like one the service couldn't do.
+
+    A violation still ends the run: an AI Trust Layer policy blocked the check's own
+    call, or the guardrail isn't available, and another attempt changes neither.
+    """
+
+    @wraps(node)
+    async def guarded(state: AgentGuardrailsGraphState) -> Any:
+        try:
+            return await node(state)
+        except Exception as exc:
+            if isinstance(
+                exc, AgentRuntimeError
+            ) and exc.error_info.code == AgentRuntimeError.full_code(
+                AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
+            ):
+                raise
+            return _create_validation_command(
+                GuardrailValidationResult(
+                    result=GuardrailValidationResultType.VALIDATION_FAILED,
+                    reason=str(exc) or type(exc).__name__,
+                    error_type=GuardrailValidationErrorType.INTERNAL_ERROR,
+                ),
+                success_node=action_node,
+                failure_node=action_node,
+            )
+
+    return guarded

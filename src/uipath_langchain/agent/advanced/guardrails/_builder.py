@@ -13,6 +13,7 @@ from uipath.agent.models.agent import (
     AgentGuardrail,
     AgentGuardrailBlockAction,
     AgentGuardrailEscalateAction,
+    AgentGuardrailFailAndRetryAction,
     AgentGuardrailFilterAction,
     AgentGuardrailLogAction,
     ArgumentEmailRecipient,
@@ -21,7 +22,9 @@ from uipath.agent.models.agent import (
 from uipath.core.guardrails import DeterministicGuardrail
 from uipath.platform.guardrails import BuiltInValidatorGuardrail, GuardrailScope
 from uipath.platform.guardrails.decorators import GuardrailAction
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.guardrails.guardrails_factory import (
     _convert_agent_custom_guardrail_to_deterministic,
     _require_tool_scope,
@@ -216,6 +219,13 @@ def _convert_action(
         return AgentJsonLogAction(
             severity_level=log_severity_level(action.severity_level),
             message=action.message,
+        )
+    if isinstance(action, AgentGuardrailFailAndRetryAction):
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+            title="Unsupported guardrail action",
+            detail=f"Guardrail '{guardrail.name}' uses Fail & retry, which advanced agents don't support yet.",
+            category=UiPathErrorCategory.USER,
         )
     logger.warning(
         "Guardrail '%s' uses an unknown action %s; skipped.",

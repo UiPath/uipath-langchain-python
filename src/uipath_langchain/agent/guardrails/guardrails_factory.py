@@ -6,11 +6,13 @@ from uipath.agent.models.agent import (
     AgentAllFieldsSelector,
     AgentBooleanOperator,
     AgentBooleanRule,
+    AgentBuiltInValidatorGuardrail,
     AgentCustomGuardrail,
     AgentFieldSelector,
     AgentGuardrail,
     AgentGuardrailBlockAction,
     AgentGuardrailEscalateAction,
+    AgentGuardrailFailAndRetryAction,
     AgentGuardrailFilterAction,
     AgentGuardrailLogAction,
     AgentGuardrailSeverityLevel,
@@ -39,6 +41,7 @@ from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErr
 from uipath_langchain.agent.guardrails.actions import (
     BlockAction,
     EscalateAction,
+    FailAndRetryAction,
     FilterAction,
     GuardrailAction,
     LogAction,
@@ -535,6 +538,37 @@ def _require_tool_scope(guardrail: DeterministicGuardrail) -> None:
         )
 
 
+def _require_only_tools(
+    guardrail: AgentBuiltInValidatorGuardrail | AgentCustomGuardrail,
+) -> None:
+    """Raise if a Fail & retry guardrail has any scope other than TOOL."""
+    scopes = guardrail.selector.scopes if guardrail.selector is not None else []
+    if any(scope != GuardrailScope.TOOL for scope in scopes):
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG,
+            title="Invalid guardrail scope",
+            detail=f"Guardrail '{guardrail.name}' uses Fail & retry, which only works on tools.",
+            category=UiPathErrorCategory.USER,
+        )
+
+
+def require_supported_actions(guardrails: Sequence[AgentGuardrail] | None) -> None:
+    """Raise if a guardrail's action can't be used where the guardrail applies."""
+    for guardrail in guardrails or []:
+        if isinstance(guardrail, AgentUnknownGuardrail):
+            continue
+        if isinstance(guardrail.action, AgentGuardrailFailAndRetryAction):
+            _require_only_tools(guardrail)
+
+
+def _tool_display_names(tools: Sequence[BaseTool]) -> dict[str, str]:
+    return {
+        tool.name: tool.metadata["display_name"]
+        for tool in tools
+        if tool.metadata and tool.metadata.get("display_name")
+    }
+
+
 def build_guardrails_with_actions(
     guardrails: Sequence[AgentGuardrail] | None, tools: list[BaseTool]
 ) -> list[tuple[BaseGuardrail, GuardrailAction]]:
@@ -548,6 +582,8 @@ def build_guardrails_with_actions(
     """
     if not guardrails:
         return []
+
+    require_supported_actions(guardrails)
 
     result: list[tuple[BaseGuardrail, GuardrailAction]] = []
     for guardrail in guardrails:
@@ -590,4 +626,13 @@ def build_guardrails_with_actions(
             )
         elif isinstance(action, AgentGuardrailFilterAction):
             result.append((converted_guardrail, FilterAction(fields=action.fields)))
+        elif isinstance(action, AgentGuardrailFailAndRetryAction):
+            result.append(
+                (
+                    converted_guardrail,
+                    FailAndRetryAction(
+                        action.max_failed_attempts, _tool_display_names(tools)
+                    ),
+                )
+            )
     return result

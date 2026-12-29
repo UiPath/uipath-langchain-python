@@ -5,7 +5,7 @@ import types
 from typing import cast
 
 import pytest
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from uipath.agent.models.agent import (  # type: ignore[attr-defined]
     AgentBooleanOperator,
     AgentBooleanRule,
@@ -16,6 +16,7 @@ from uipath.agent.models.agent import (  # type: ignore[attr-defined]
     AgentGuardrailBlockAction,
     AgentGuardrailEscalateAction,
     AgentGuardrailEscalateActionApp,
+    AgentGuardrailFailAndRetryAction,
     AgentGuardrailFilterAction,
     AgentGuardrailLogAction,
     AgentGuardrailSeverityLevel,
@@ -50,6 +51,9 @@ from uipath.platform.guardrails import BuiltInValidatorGuardrail
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 from uipath_langchain.agent.guardrails.actions.block_action import BlockAction
 from uipath_langchain.agent.guardrails.actions.escalate_action import EscalateAction
+from uipath_langchain.agent.guardrails.actions.fail_and_retry_action import (
+    FailAndRetryAction,
+)
 from uipath_langchain.agent.guardrails.actions.filter_action import FilterAction
 from uipath_langchain.agent.guardrails.actions.log_action import LogAction
 from uipath_langchain.agent.guardrails.guardrails_factory import (
@@ -62,6 +66,22 @@ from uipath_langchain.agent.guardrails.guardrails_factory import (
     build_guardrails_with_actions,
 )
 from uipath_langchain.agent.tools.process_tool import create_process_tool
+
+
+def _fail_and_retry_guardrail(scopes: list[str]) -> AgentBuiltInValidatorGuardrail:
+    return AgentBuiltInValidatorGuardrail.model_validate(
+        {
+            "$guardrailType": "builtInValidator",
+            "id": "pii",
+            "name": "No PII",
+            "description": "",
+            "enabledForEvals": True,
+            "selector": {"scopes": scopes, "matchNames": ["s_mail"]},
+            "validatorType": "pii_detection",
+            "validatorParameters": [],
+            "action": AgentGuardrailFailAndRetryAction(max_failed_attempts=4),
+        }
+    )
 
 
 class TestGuardrailsFactory:
@@ -115,6 +135,33 @@ class TestGuardrailsFactory:
         assert isinstance(action, LogAction)
         assert action.message == "note this"
         assert action.level == logging.WARNING
+
+    def test_fail_and_retry_action_is_mapped(self) -> None:
+        guardrail = _fail_and_retry_guardrail(["Tool"])
+        tool = StructuredTool.from_function(
+            lambda: "",
+            name="s_mail",
+            description=".",
+            metadata={"display_name": "Mail"},
+        )
+
+        [(_, action)] = build_guardrails_with_actions([guardrail], [tool])
+
+        assert isinstance(action, FailAndRetryAction)
+        assert action.max_failed_attempts == 4
+        assert action.display_names == {"s_mail": "Mail"}
+
+    @pytest.mark.parametrize("scopes", [["Agent"], ["Llm"], ["Tool", "Llm"]])
+    def test_fail_and_retry_only_works_on_tools(self, scopes: list[str]) -> None:
+        with pytest.raises(AgentStartupError) as raised:
+            build_guardrails_with_actions([_fail_and_retry_guardrail(scopes)], [])
+
+        assert raised.value.error_info.code == AgentStartupError.full_code(
+            AgentStartupErrorCode.INVALID_GUARDRAIL_CONFIG
+        )
+        assert raised.value.error_info.detail == (
+            "Guardrail 'No PII' uses Fail & retry, which only works on tools."
+        )
 
     def test_unknown_actions_are_ignored(self) -> None:
         """Unknown actions are ignored by the factory."""

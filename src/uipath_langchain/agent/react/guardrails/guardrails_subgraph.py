@@ -13,6 +13,7 @@ from uipath.platform.guardrails import (
     GuardrailTerminationMode,
 )
 
+from uipath_langchain.agent.exceptions import is_blocked_tool_call
 from uipath_langchain.agent.guardrails.actions.base_action import (
     GuardrailAction,
     GuardrailActionNode,
@@ -23,6 +24,7 @@ from uipath_langchain.agent.guardrails.guardrail_nodes import (
     create_agent_terminate_guardrail_node,
     create_llm_guardrail_node,
     create_tool_guardrail_node,
+    failed_check_as_attempt,
 )
 from uipath_langchain.agent.guardrails.types import (
     ExecutionStage,
@@ -218,6 +220,8 @@ def _build_guardrail_node_chain(
         "action_type": action.action_type,
         "node_type": "guardrail_evaluation",
     }
+    if action.returns_failed_calls and execution_stage == ExecutionStage.PRE_EXECUTION:
+        guardrail_node = failed_check_as_attempt(guardrail_node, first_fail_node_name)
 
     subgraph.add_node(
         guardrail_node_name, guardrail_node, metadata={**guardrail_node_metadata}
@@ -455,7 +459,8 @@ def create_tool_guardrails_subgraph(
 
     Returns:
         Either the original tool node callable (if no matching guardrails) or a compiled
-        LangGraph subgraph that enforces the matching tool guardrails.
+        LangGraph subgraph that enforces the matching tool guardrails. With a Fail &
+        retry guardrail, a node that also turns a failed attempt into the tool's error.
     """
     tool_name, _ = tool_node
     # Tool-scope selectors are sanitized before they reach here
@@ -475,7 +480,7 @@ def create_tool_guardrails_subgraph(
     if applicable_guardrails is None or len(applicable_guardrails) == 0:
         return tool_node[1]
 
-    return _create_guardrails_subgraph(
+    subgraph = _create_guardrails_subgraph(
         main_inner_node=tool_node,
         guardrails=applicable_guardrails,
         scope=GuardrailScope.TOOL,
@@ -485,3 +490,15 @@ def create_tool_guardrails_subgraph(
         ),
         input_schema=input_schema,
     )
+    if any(action.returns_failed_calls for _, action in applicable_guardrails):
+        return _return_failed_attempts_to_model(tool_name, subgraph)
+    return subgraph
+
+
+def _return_failed_attempts_to_model(tool_name: str, subgraph: Any) -> RunnableCallable:
+    from uipath_langchain.agent.tools.tool_node import wrap_tools_with_error_handling
+
+    return wrap_tools_with_error_handling(
+        {tool_name: subgraph},
+        lambda error: str(error) if is_blocked_tool_call(error) else None,
+    )[tool_name]
