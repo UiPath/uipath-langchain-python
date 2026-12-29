@@ -4,6 +4,8 @@ They were never checked if their run stopped or failed first. An agent-scope che
 would let them through, as it reads only the newest message, and an LLM input check
 would block every later message for them. So each run leaves out the ones a Block
 guardrail stops. A tool result keeps its place, as providers reject a call without one.
+The files of a message left out are not checked again, or that check would block every
+later message.
 """
 
 import asyncio
@@ -126,6 +128,7 @@ def leave_out_blocked_messages(
         unanswered = _unanswered(state.messages)
         blocked = await asyncio.gather(*map(is_blocked, unanswered))
         left_out = {id(m) for m, stop in zip(unanswered, blocked, strict=True) if stop}
+        dropped: list[BaseMessage] = []
         if left_out:
             logger.info("Leaving %d unanswered messages out", len(left_out))
             messages = [
@@ -135,7 +138,18 @@ def leave_out_blocked_messages(
                 for m in state.messages
                 if isinstance(m, ToolMessage) or id(m) not in left_out
             ]
+            dropped = [m for m in state.messages if id(m) in left_out]
             state = state.model_copy(update={"messages": messages})
-        return init_node(state)
+        update = init_node(state)
+        # A file the user sends again is checked again.
+        update["inner_state"]["left_out_files"] = {
+            **dict.fromkeys(
+                parse_attachments_from_conversation_messages(dropped), True
+            ),
+            **dict.fromkeys(
+                parse_attachments_from_conversation_messages(state.messages), False
+            ),
+        }
+        return update
 
     return init
