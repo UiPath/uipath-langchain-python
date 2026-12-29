@@ -12,9 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from langgraph.constants import END
 
-from uipath_langchain.agent.tools.datafabric_tool.models import (
-    DataFabricExecuteSqlInput,
-)
+from uipath_langchain.agent.tools.ontology.models import OntologyExecuteSqlInput
 from uipath_langchain.agent.tools.ontology.ontology_subgraph import (
     OntologyGraph,
     OntologySubgraphState,
@@ -34,7 +32,7 @@ def execute_sql_tool(executor):
         coroutine=executor,
         name="execute_sql",
         description="run",
-        args_schema=DataFabricExecuteSqlInput,
+        args_schema=OntologyExecuteSqlInput,
     )
 
 

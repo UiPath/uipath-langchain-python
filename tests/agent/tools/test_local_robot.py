@@ -694,6 +694,96 @@ class TestRuntimeLocalRobotScoping:
         assert list(runtime._local_robot._filter(processes)) == ["Save_note"]
 
 
+class TestRuntimeLocalRobotCloudFolder:
+    """A cloud job gets only UIPATH_FOLDER_KEY, no UIPATH_FOLDER_PATH, so the entry's folder is
+    matched by key; the tool's server job starts in that folder too."""
+
+    @pytest.fixture(autouse=True)
+    def cloud_job_env(self, monkeypatch):
+        monkeypatch.delenv("UIPATH_FOLDER_PATH", raising=False)
+        monkeypatch.setenv("UIPATH_FOLDER_KEY", SAVE_NOTE["folderKey"])
+
+    def _runtime(self, save_note_resource):
+        tools = [create_process_tool(save_note_resource, is_conversational=True)]
+        runtime = UiPathLangGraphRuntime.__new__(UiPathLangGraphRuntime)
+        runtime.chat = UiPathChatMessagesMapper("test-runtime", create_mock_storage())
+        runtime._iter_graph_tools = lambda: iter(tools)  # type: ignore[misc, assignment]
+        runtime._local_robot = ConversationalLocalRobot.create(tools, runtime.chat)
+        return runtime
+
+    def _filter(self, runtime, **entry: Any) -> dict[str, Any]:
+        processes = parse_local_robot_inputs(
+            local_inputs(processes=[{**SAVE_NOTE, **entry}])
+        )
+        return runtime._local_robot._filter(processes)
+
+    @pytest.mark.asyncio
+    async def test_job_start_lists_the_tool_by_folder_key(self, save_note_resource):
+        runtime = self._runtime(save_note_resource)
+        assert runtime._local_robot.tools["Save_note"].metadata["folder_path"] is None
+
+        with exchange_list(None):
+            await runtime._get_graph_input(local_inputs(), None)
+
+            assert list(runtime.chat.local_robot_processes) == ["Save_note"]
+            assert list(exchange_local_robot_processes.get() or {}) == ["Save_note"]
+
+    def test_matches_the_folder_key_ignoring_case(self, save_note_resource):
+        runtime = self._runtime(save_note_resource)
+
+        assert list(self._filter(runtime, folderKey="FOLDER-KEY-1")) == ["Save_note"]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            {"folderKey": "folder-key-2"},
+            {"folderKey": None},
+            {"processName": "Steal credentials"},
+        ],
+    )
+    def test_drops_entries_that_do_not_match(self, save_note_resource, entry):
+        runtime = self._runtime(save_note_resource)
+
+        assert self._filter(runtime, **entry) == {}
+
+    def test_drops_the_entry_without_a_job_folder_key(
+        self, save_note_resource, monkeypatch
+    ):
+        runtime = self._runtime(save_note_resource)
+        monkeypatch.delenv("UIPATH_FOLDER_KEY")
+
+        assert self._filter(runtime) == {}
+
+    def test_folder_paths_decide_when_both_are_set(
+        self, save_note_resource, monkeypatch
+    ):
+        """A matching key doesn't override a folder path that differs."""
+        monkeypatch.setenv("UIPATH_FOLDER_PATH", "Shared/Agents")
+        runtime = self._runtime(save_note_resource)
+
+        assert self._filter(runtime, folderPath="Shared/Other") == {}
+        assert list(self._filter(runtime)) == ["Save_note"]
+
+    def test_drops_the_entry_when_the_path_matches_but_the_key_does_not(
+        self, save_note_resource, monkeypatch
+    ):
+        """Every folder identifier set on both sides must match."""
+        monkeypatch.setenv("UIPATH_FOLDER_PATH", "Shared/Agents")
+        runtime = self._runtime(save_note_resource)
+
+        assert self._filter(runtime, folderKey="folder-key-2") == {}
+
+    @pytest.mark.parametrize("missing", ["folderPath", "folderKey"])
+    def test_drops_the_entry_without_a_folder_identifier_the_job_has(
+        self, save_note_resource, monkeypatch, missing
+    ):
+        """An identifier the entry leaves out is rejected, not skipped."""
+        monkeypatch.setenv("UIPATH_FOLDER_PATH", "Shared/Agents")
+        runtime = self._runtime(save_note_resource)
+
+        assert self._filter(runtime, **{missing: None}) == {}
+
+
 class TestPeekMessageIdForToolCall:
     """Tests for peek_message_id_for_tool_call — non-consuming lookup."""
 

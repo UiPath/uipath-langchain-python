@@ -9,9 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import (
-    HumanMessage,
-)
+from langchain_core.messages import HumanMessage, ToolMessage
 from uipath.core.guardrails import (
     ApplyTo,
     FieldReference,
@@ -26,6 +24,7 @@ from uipath_langchain.agent.guardrails.actions import (
     FilterAction,
     LogAction,
 )
+from uipath_langchain.agent.guardrails.unanswered_messages import LEFT_OUT_RESULT
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
 from ._guarded_chat import (
@@ -305,6 +304,14 @@ def _user_texts(model: _Model) -> list[Any]:
     return [m.content for m in model.seen[-1] if isinstance(m, HumanMessage)]
 
 
+def _results_seen(model: _Model) -> list[tuple[str, Any]]:
+    return [
+        (m.tool_call_id, m.content)
+        for m in model.seen[-1]
+        if isinstance(m, ToolMessage)
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["Agent", "Llm"])
 @pytest.mark.parametrize("verdict", [FAILED, _service_error()], ids=["blocks", "fails"])
@@ -348,6 +355,55 @@ async def test_an_unanswered_message_stays_left_out_once_a_later_one_was_answere
 
     assert run.error is None
     assert _user_texts(model) == ["Hi", "And now?"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_tool_result_does_not_block_later_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def lookup(to: str = "") -> str:
+        return f"mail {SECRET}"
+
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    model = _Model(replies=[_answer("", ("Lookup", {}, "c1")), _answer("Hello")])
+    graph = _graph(model, [_tool("Lookup", lookup)], [_guardrail("Llm")])
+    runtime = _runtime(graph)
+
+    blocked = await _stream(runtime, "Look up")
+    later = await _stream(runtime, "Hello")
+
+    _assert_blocked(blocked)
+    assert later.error is None
+    assert list(later.texts().values()) == ["Hello"]
+    assert _results_seen(model) == [("c1", LEFT_OUT_RESULT)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "checked"),
+    [("Llm", True), ("Agent", False)],
+)
+async def test_only_model_checks_read_unanswered_tool_results(
+    monkeypatch: pytest.MonkeyPatch, scope: str, checked: bool
+) -> None:
+    service = _serve(monkeypatch, lambda name, text: SECRET in text)
+    model = _Model(replies=[_answer("Hello")])
+    graph = _graph(model, guardrails=[_guardrail(scope)])
+
+    run = await _stream(
+        _runtime(graph),
+        history=[
+            HumanMessage("Look up", id="u1"),
+            _answer("", ("Lookup", {}, "c1"), ("Lookup", {}, "c2"), message_id="a1"),
+            ToolMessage(SECRET, tool_call_id="c1"),
+            ToolMessage("fine", tool_call_id="c2"),
+        ],
+    )
+
+    assert run.error is None
+    first = LEFT_OUT_RESULT if checked else SECRET
+    assert _results_seen(model) == [("c1", first), ("c2", "fine")]
+    assert (SECRET in [text for _, text in service.calls]) is checked
 
 
 @pytest.mark.asyncio

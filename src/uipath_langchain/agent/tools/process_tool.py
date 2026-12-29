@@ -5,7 +5,7 @@ from typing import Any
 
 from langchain_core.tools import StructuredTool
 from uipath.agent.models.agent import AgentProcessToolResourceConfig, AgentToolType
-from uipath.eval.mocks import mockable
+from uipath.eval.mocks import get_child_simulation, mockable
 from uipath.platform import UiPath
 from uipath.platform.common import WaitJobRaw
 from uipath.platform.errors import EnrichedException
@@ -95,6 +95,8 @@ def create_process_tool(
         and not entry_point_path
     )
 
+    calls_agent = resource.type == AgentToolType.AGENT
+
     input_model: Any = create_model(resource.input_schema)
     output_model: Any = create_output_model(resource.output_schema, resource.name)
 
@@ -111,6 +113,7 @@ def create_process_tool(
             input_schema=input_model.model_json_schema(),
             output_schema=output_model.model_json_schema(),
             example_calls=resource.properties.example_calls,
+            passes_child_simulations=calls_agent,
         )
         async def invoke_process(**_tool_kwargs: Any):
             parent_span_id = _span_context.pop("parent_span_id", None)
@@ -154,6 +157,9 @@ def create_process_tool(
                         parent_operation_id=parent_operation_id,
                         run_as_me=True if run_as_me else None,
                         entry_point_path=entry_point_path,
+                        simulation=get_child_simulation(resource.name)
+                        if calls_agent
+                        else None,
                     )
                 except EnrichedException as e:
                     raise_for_enriched(
@@ -166,9 +172,7 @@ def create_process_tool(
 
                 if job.key:
                     bts_key = (
-                        "wait_for_agent_job_key"
-                        if resource.type == AgentToolType.AGENT
-                        else "wait_for_job_key"
+                        "wait_for_agent_job_key" if calls_agent else "wait_for_job_key"
                     )
                     _bts_context[bts_key] = str(job.key)
 
