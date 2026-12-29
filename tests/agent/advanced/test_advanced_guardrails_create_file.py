@@ -806,6 +806,21 @@ def test_a_file_written_after_the_review_check_is_checked_again(
     assert created == []
 
 
+def test_a_file_created_empty_after_the_review_check_is_checked_again(
+    tmp_path: Path,
+    evaluated: list[Any],
+    created: list[dict[str, Any]],
+    before_evaluate: list[Callable[[], object]],
+) -> None:
+    before_evaluate.append(lambda: (tmp_path / "totals.md").touch())
+    run = _Run(tmp_path, [_guardrail(_ESCALATE)], [_save(filePath="/totals.md")])
+
+    run.start()
+
+    assert [payload["content"] for payload in _inputs(evaluated)] == [None, ""]
+    assert [call["saved"] for call in created] == [""]
+
+
 @pytest.mark.parametrize(
     ("written", "ends"),
     [("| East | 1,500 |\n| West | 2 |\n", True), ("| East | 2 |\n", False)],
@@ -829,7 +844,9 @@ def test_a_file_changed_after_its_approval_is_checked_again(
 
 @pytest.mark.parametrize("action", [_ESCALATE, _BLOCK], ids=["escalate", "block"])
 def test_a_file_written_beside_create_file_is_never_saved_unchecked(
-    tmp_path: Path, created: list[dict[str, Any]], action: dict[str, Any]
+    tmp_path: Path,
+    created: list[dict[str, Any]],
+    action: dict[str, Any],
 ) -> None:
     backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
     answer = AIMessage(
@@ -851,10 +868,16 @@ def test_a_file_written_beside_create_file_is_never_saved_unchecked(
         result = None
 
     assert (tmp_path / "totals.md").read_text() == _TABLE
-    assert created == []
+    # write_file creates the file before it fills it, so Create File can also find it
+    # empty. It then saves that empty text, which is what its check read: the tests
+    # of an empty file and of one created after the review check cover that check.
+    assert [call["saved"] for call in created] in ([], [""])
     if result is not None:
         assert "__interrupt__" not in result
-        assert "does not exist in your workspace" in str(_tool_result(result).content)
+        if not created:
+            assert "does not exist in your workspace" in str(
+                _tool_result(result).content
+            )
 
 
 def test_a_retargeted_link_saves_the_text_its_check_read(
