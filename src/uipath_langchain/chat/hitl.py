@@ -12,6 +12,7 @@ from uipath.core.chat import UiPathConversationToolCallConfirmationEvent
 from uipath_langchain._utils.durable_interrupt import durable_interrupt
 
 CANCELLED_MESSAGE = "Cancelled by user"
+CANCELLED_RESULT = json.dumps({"meta": CANCELLED_MESSAGE})
 ARGS_MODIFIED_MESSAGE = "User has modified the tool arguments"
 
 IS_CONVERSATIONAL_CLIENT_SIDE_TOOL = "uipath_client_tool"
@@ -161,7 +162,7 @@ def request_approval(
 def cancelled_confirmation(call: ToolCall) -> ConfirmationResult:
     """The result of a call the user rejected."""
     cancelled_msg = ToolMessage(
-        content=json.dumps({"meta": CANCELLED_MESSAGE}),
+        content=CANCELLED_RESULT,
         name=call["name"],
         tool_call_id=call["id"],
     )

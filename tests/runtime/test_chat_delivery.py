@@ -43,6 +43,7 @@ from uipath_langchain.agent.guardrails.actions import (
 from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.tools.tool_node import UiPathToolNode
 from uipath_langchain.chat.hitl import (
+    CANCELLED_RESULT,
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
 )
 from uipath_langchain.runtime._block_note import UNCHECKED_RESULT
@@ -868,6 +869,67 @@ async def test_a_block_after_a_rejected_confirmation_closes_its_card(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold_results", [True, False])
+@pytest.mark.parametrize("scope", ["Llm", "Tool"])
+async def test_a_declined_call_is_not_said_to_have_run(
+    monkeypatch: pytest.MonkeyPatch, scope: str, hold_results: bool
+) -> None:
+    service = _serve(monkeypatch, verdict=_service_error())
+    sent, send = _sent_emails()
+    model = _Model(replies=[_answer("", ("Send_Email", {"to": "c"}, "c1"))])
+    guardrail = (
+        _guardrail("Llm", validator="prompt_injection")
+        if scope == "Llm"
+        else _guardrail("Tool", tools=["Send_Email"])
+    )
+    graph, storage = _confirmed_run(model, [guardrail], run=send)
+    paused = await _stream(_runtime(graph, storage=storage, hold_results=hold_results))
+    # The checks before the confirmation passed; the next one can't be done.
+    monkeypatch.setattr(service, "fails", lambda name, text: True)
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage, hold_results=hold_results),
+        resume=_approval(paused, approved=False),
+    )
+
+    _assert_unchecked(resumed)
+    assert sent == []
+    declined = json.loads(CANCELLED_RESULT)
+    assert resumed.of("result") == [("result", "c1", declined, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_held_declined_call_is_not_said_to_have_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: name == "Tool")
+    sent, send = _sent_emails()
+    calls = [("Send_Email", {"to": "c"}, "c1"), ("Look_Up", {"to": "c"}, "c2")]
+    graph, storage = _confirmed_run(
+        _Model(replies=[_answer("", *calls)]),
+        [
+            _guardrail("Llm", validator="prompt_injection"),
+            _guardrail("Tool", tools=["Look_Up"]),
+        ],
+        [_tool("Look_Up")],
+        run=send,
+    )
+    paused = await _stream(_runtime(graph, storage=storage, hold_results=True))
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage, hold_results=True),
+        resume=_approval(paused, approved=False),
+    )
+
+    _assert_blocked(resumed)
+    assert sent == []
+    declined = json.loads(CANCELLED_RESULT)
+    assert [part for part in resumed.of("result") if part[1] == "c1"] == [
+        ("result", "c1", declined, False)
+    ]
+
+
+@pytest.mark.asyncio
 async def test_an_edited_confirmation_is_checked_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -986,6 +1048,29 @@ async def test_a_result_waits_across_a_confirmation(
 
 
 @pytest.mark.asyncio
+async def test_a_call_that_ran_before_a_confirmation_is_still_known_to_have_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _serve(monkeypatch, verdict=_service_error())
+    model, look_up = _found_secret(Look_Up="c1", Send_Email="c2")
+    guardrails = [_guardrail("Llm", validator="prompt_injection")]
+    graph, storage = _confirmed_run(model, guardrails, [look_up])
+    paused = await _stream(_runtime(graph, storage=storage, hold_results=True))
+    monkeypatch.setattr(service, "fails", lambda name, text: True)
+
+    resumed = await _stream(
+        _runtime(graph, storage=storage, hold_results=True),
+        resume=_approval(paused, approved=False),
+    )
+
+    assert resumed.of("result") == [
+        ("result", "c1", UNCHECKED_RESULT, False),
+        ("result", "c2", json.loads(CANCELLED_RESULT), False),
+    ]
+    resumed.assert_never_sent(SECRET)
+
+
+@pytest.mark.asyncio
 async def test_a_result_still_unchecked_when_another_call_is_blocked_is_not_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1031,8 +1116,9 @@ async def test_a_result_the_model_check_could_not_read_says_the_tool_ran(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold_results", [True, False])
 async def test_a_failed_tool_whose_result_was_not_checked_stays_failed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, hold_results: bool
 ) -> None:
     async def fails(to: str = "") -> str:
         raise ValueError(SECRET)
@@ -1045,10 +1131,11 @@ async def test_a_failed_tool_whose_result_was_not_checked_stays_failed(
         [_guardrail("Llm", validator="prompt_injection")],
     )
 
-    run = await _stream(_runtime(graph, hold_results=True))
+    run = await _stream(_runtime(graph, hold_results=hold_results))
 
-    assert run.of("result") == [("result", "c1", UNCHECKED_RESULT, True)]
-    run.assert_never_sent(SECRET)
+    assert run.of("result")[-1] == ("result", "c1", UNCHECKED_RESULT, True)
+    if hold_results:
+        run.assert_never_sent(SECRET)
 
 
 # A sibling running when another call is blocked.

@@ -33,6 +33,7 @@ from uipath_langchain.agent.exceptions.guardrail_block import (
 from uipath_langchain.agent.messages.chat_exchange import exchange_start
 from uipath_langchain.agent.tools.local_robot import server_fallback_tool_call_id
 from uipath_langchain.chat.hitl import (
+    CANCELLED_RESULT,
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
 )
@@ -76,6 +77,10 @@ class _Call:
     from_chat: bool = False
     sent: bool = False
     done: bool = False
+    ran: bool = False
+    # What the result sent to the chat said; it isn't kept after that.
+    failed: bool = False
+    declined: bool = False
 
 
 class ChatDelivery:
@@ -211,6 +216,7 @@ class ChatDelivery:
         if call is None:
             return []
         call.guarded = entry.guarded
+        call.ran = call.ran or entry.executing
         self._ran = self._ran or entry.executing
         requested = entry.confirmation_requested
         confirmation = get_confirmation_schema(entry.tool, requested)
@@ -332,6 +338,8 @@ class ChatDelivery:
                 return self._end_if_complete(call.message_id)
             events += self._send_call(call_id, call)
         call.done = True
+        call.failed = result.status == "error"
+        call.declined = not call.ran and result.content == CANCELLED_RESULT
         from_chat = _is_from_chat(result)
         entry = self._record.entries.get(call_id)
         # The tool's checks may have changed it, and the trace has what the tool
@@ -461,10 +469,14 @@ class ChatDelivery:
             if not call.sent or (call.done and call_id not in replaced):
                 continue
             is_error = True
-            if call_id in not_checked:
+            if call_id in not_checked and call.ran:
                 content = UNCHECKED_RESULT
                 result = self._results.get(call_id)
-                is_error = result is not None and result.status == "error"
+                is_error = result.status == "error" if result else call.failed
+            elif call_id in not_checked and self._was_declined(call_id, call):
+                if call.done:
+                    continue
+                content, is_error = CANCELLED_RESULT, False
             elif call_id in replaced or _is_about(block, call.name):
                 content = note
             else:
@@ -496,6 +508,16 @@ class ChatDelivery:
             self._mapper.map_to_content_part_end_event(note_id),
             self._mapper.map_to_message_end_event(note_id),
         ]
+
+    def _was_declined(self, call_id: str, call: _Call) -> bool:
+        """Whether the user declined a call that never started."""
+        if call.done:
+            return call.declined
+        # A result still in its tool's checks is only in the record.
+        result = self._results.get(call_id)
+        entry = self._record.entries.get(call_id)
+        content = result.content if result else entry and entry.returned
+        return content == CANCELLED_RESULT
 
     def _last_step_calls(self, state: Mapping[str, Any]) -> set[str]:
         """The calls of the last answer that has results in the conversation."""
