@@ -11,7 +11,7 @@ from uipath.core.guardrails import (
 )
 from uipath.runtime import UiPathRuntimeStatus
 
-from uipath_langchain.agent.exceptions import AgentStartupError
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentStartupError
 from uipath_langchain.agent.guardrails.actions import UserConfirmationAction
 from uipath_langchain.agent.react.agent import create_agent
 from uipath_langchain.chat.hitl import (
@@ -67,6 +67,7 @@ class _Chat:
         conversational_guardrails: bool = True,
         result: str = "sent",
         restarts: bool = True,
+        hold_results: bool = False,
     ) -> None:
         self.sent, send = _sent_emails()
 
@@ -86,6 +87,7 @@ class _Chat:
         self._checkpointer = InMemorySaver()
         self._storage = _Storage()
         self._restarts = restarts
+        self._hold_results = hold_results
         self._runtime = self._start()
 
     def _start(self) -> UiPathLangGraphRuntime:
@@ -100,7 +102,7 @@ class _Chat:
             graph=graph,
             runtime_id="run",
             storage=self._storage,
-            chat_guardrails=ChatGuardrails()
+            chat_guardrails=ChatGuardrails(hold_results=self._hold_results)
             if self._conversational_guardrails
             else None,
         )
@@ -167,6 +169,28 @@ async def test_a_rejected_call_is_cancelled_like_one_that_always_asks(
     cancelled = {"meta": "Cancelled by user"}
     assert resumed.of("result") == [("result", "c0", cancelled, False)]
     assert json.loads(str(chat.model.seen[-1][-1].content)) == cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_results", [True, False])
+@pytest.mark.parametrize("next_check", ["ask", "Llm"])
+async def test_a_rejected_call_stays_cancelled_when_the_next_check_cannot_be_done(
+    monkeypatch: pytest.MonkeyPatch, next_check: str, hold_results: bool
+) -> None:
+    service = _serve(monkeypatch, lambda name, text: name == "ask")
+    chat = _Chat(
+        SECRET, guardrails=[_asks(), _guardrail("Llm")], hold_results=hold_results
+    )
+    paused = await chat.turn()
+    service.fails = lambda name, text: name == next_check
+    service.verdict = _service_error()
+
+    resumed = await chat.turn(_approval(paused, approved=False))
+
+    assert isinstance(resumed.error, AgentRuntimeError)
+    assert chat.sent == []
+    cancelled = {"meta": "Cancelled by user"}
+    assert resumed.of("result") == [("result", "c0", cancelled, False)]
 
 
 @pytest.mark.asyncio
