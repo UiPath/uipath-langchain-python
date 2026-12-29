@@ -44,16 +44,29 @@ class GuardrailAction(ABC):
     handles_failed_check: bool = False
     """Whether the action also runs when the check raises, instead of ending the run."""
 
+    asks_user: bool = False
+    """Whether the action has the chat's user confirm the tool call."""
+
     def for_chat(self) -> "GuardrailAction":
         """The action as a guarded chat applies it."""
         action = copy(self)
         action.guards_chat = True
         return action
 
+    def without_asking(self) -> "GuardrailAction":
+        """The action for a tool the chat runs itself.
+
+        The chat runs such a call as soon as the user confirms it, before an input
+        they edited is checked again.
+        """
+        action = copy(self)
+        action.asks_user = False
+        return action
+
     @property
     @abstractmethod
     def action_type(self) -> str:
-        """Return the action type identifier (e.g., 'Block', 'Log', 'Filter', 'Escalate')."""
+        """Return the action type identifier (e.g., 'Block', 'Log', 'Filter', 'Escalate', 'UserConfirmation')."""
         ...
 
     @property

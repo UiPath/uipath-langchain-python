@@ -226,11 +226,12 @@ class ChatDelivery:
         call.guarded = entry.guarded
         call.ran = call.ran or entry.executing
         self._ran = self._ran or entry.executing
-        confirmation = get_confirmation_schema(entry.tool)
+        requested = entry.confirmation_requested
+        confirmation = get_confirmation_schema(entry.tool, requested)
         if call.sent or not (entry.executing or confirmation is not None):
             return []
         # A tool inside a guardrail subgraph isn't found when the runtime starts.
-        if confirmation is not None:
+        if confirmation is not None and not requested:
             self._mapper.tools_requiring_confirmation[call.name] = confirmation
         metadata = entry.tool.metadata or {}
         if metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL):
@@ -242,7 +243,7 @@ class ChatDelivery:
                 },
             )
         call.args = entry.args
-        return self._send_call(entry.call_id, call)
+        return self._send_call(entry.call_id, call, confirmation)
 
     def _register(self, message: AIMessage) -> None:
         if message.id is None or not message.tool_calls:
@@ -276,10 +277,14 @@ class ChatDelivery:
         state.ended = True
         return [self._mapper.map_to_message_end_event(message_id)]
 
-    def _send_call(self, call_id: str, call: _Call) -> Events:
+    def _send_call(
+        self, call_id: str, call: _Call, confirmation: dict[str, Any] | None = None
+    ) -> Events:
         call.sent = True
         tool_call = ToolCall(name=call.name, args=call.args, id=call_id)
-        events = self._mapper.map_tool_call_to_events(call.message_id, tool_call)
+        events = self._mapper.map_tool_call_to_events(
+            call.message_id, tool_call, confirmation
+        )
         for event in events:
             self._hide_unchecked_trace(call, event)
         return self._open(call.message_id) + events

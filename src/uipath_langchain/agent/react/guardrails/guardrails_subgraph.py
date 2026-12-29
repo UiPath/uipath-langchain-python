@@ -41,6 +41,7 @@ from uipath_langchain.agent.react.types import (
 )
 from uipath_langchain.agent.react.utils import create_guardrails_state_with_input
 from uipath_langchain.agent.tools.utils import sanitize_tool_name
+from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
 
 class GuardrailNodeFactory(Protocol):
@@ -348,7 +349,8 @@ def create_tools_guardrails_subgraph(
         guardrails: Optional sequence of (guardrail, action) tuples.
         input_schema: Optional input schema to include in state.
         recheck_edited_input: Whether an input the user edits while confirming the
-            call goes through the input guardrails again.
+            call goes through the input guardrails again. A guardrail's action can
+            only have the user asked with this on.
 
     Returns:
         A mapping of tool name to either the original `ToolNode` or a compiled subgraph
@@ -359,19 +361,26 @@ def create_tools_guardrails_subgraph(
     result: dict[str, RunnableCallable] = {}
     for tool_name, tool_node in tool_nodes.items():
         metadata = _tool_metadata(tool_node)
+        display_name = metadata.get("display_name") if metadata else None
+        checks = _tool_guardrails(guardrails, tool_name, display_name)
+        if metadata and metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL):
+            checks = [(check, action.without_asking()) for check, action in checks]
         confirm = None
         if (
             recheck_edited_input
             and isinstance(tool_node, UiPathToolNode)
-            and tool_node.requires_confirmation
+            and (
+                tool_node.requires_confirmation
+                or any(action.asks_user for _, action in checks)
+            )
         ):
             confirm = tool_node.confirm
         subgraph = create_tool_guardrails_subgraph(
             (tool_name, tool_node),
-            guardrails,
+            checks,
             input_schema=input_schema,
             tool_type=metadata.get("tool_type") if metadata else None,
-            display_name=metadata.get("display_name") if metadata else None,
+            display_name=display_name,
             confirm=confirm,
         )
         result[tool_name] = subgraph
@@ -515,6 +524,28 @@ def create_agent_terminate_guardrails_subgraph(
     return run_terminate_subgraph
 
 
+def _tool_guardrails(
+    guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
+    tool_name: str,
+    display_name: str | None,
+) -> list[tuple[BaseGuardrail, GuardrailAction]]:
+    """The guardrails that check the tool."""
+    # Tool-scope selectors are sanitized before they reach here
+    # (_sanitize_selector_tool_names), so the display name is normalized the same
+    # way before being matched against them.
+    selector_names = {tool_name}
+    if display_name:
+        selector_names.add(sanitize_tool_name(display_name))
+    return [
+        (guardrail, action)
+        for (guardrail, action) in (guardrails or [])
+        if guardrail.selector is not None
+        and GuardrailScope.TOOL in guardrail.selector.scopes
+        and guardrail.selector.match_names is not None
+        and not selector_names.isdisjoint(guardrail.selector.match_names)
+    ]
+
+
 def create_tool_guardrails_subgraph(
     tool_node: tuple[str, Any],
     guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
@@ -542,21 +573,8 @@ def create_tool_guardrails_subgraph(
         LangGraph subgraph that enforces the matching tool guardrails.
     """
     tool_name, _ = tool_node
-    # Tool-scope selectors are sanitized before they reach here
-    # (_sanitize_selector_tool_names), so the display name is normalized the same
-    # way before being matched against them.
-    selector_names = {tool_name}
-    if display_name:
-        selector_names.add(sanitize_tool_name(display_name))
-    applicable_guardrails = [
-        (guardrail, action)
-        for (guardrail, action) in (guardrails or [])
-        if guardrail.selector is not None
-        and GuardrailScope.TOOL in guardrail.selector.scopes
-        and guardrail.selector.match_names is not None
-        and not selector_names.isdisjoint(guardrail.selector.match_names)
-    ]
-    if applicable_guardrails is None or len(applicable_guardrails) == 0:
+    applicable_guardrails = _tool_guardrails(guardrails, tool_name, display_name)
+    if not applicable_guardrails:
         return tool_node[1]
 
     return _create_guardrails_subgraph(
