@@ -18,7 +18,9 @@ from uipath.core.guardrails import (
     GuardrailValidationResult,
     UniversalRule,
 )
+from uipath.platform.guardrails import DetectionScope, with_detection_scope
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.agent.exceptions.guardrail_block import get_guardrail_block
 from uipath_langchain.agent.guardrails.actions import (
     FilterAction,
@@ -29,6 +31,7 @@ from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
 from ._guarded_chat import (
     FAILED,
+    PASSED,
     SECRET,
     _answer,
     _approval,
@@ -473,6 +476,40 @@ async def test_a_file_of_a_message_left_out_is_not_the_runs(
 
     state = (await graph.aget_state(config)).values
     assert state["inner_state"].job_attachments == {}
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_file_does_not_block_later_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file_id = str(uuid4())
+    sent: list[list[str]] = []
+
+    def evaluate(text: str, guardrail: Any, attachments: Any, **kwargs: Any) -> Any:
+        sent.append([attachment.id for attachment in attachments or []])
+        return FAILED if file_id in sent[-1] else PASSED
+
+    monkeypatch.setattr(_serve(monkeypatch), "evaluate_guardrail", evaluate)
+    guardrail, block = _guardrail("Llm")
+    guardrail = with_detection_scope(guardrail, DetectionScope.BOTH)
+    model = _Model(replies=[_answer("Hello")])
+    runtime = _runtime(_graph(model, guardrails=[(guardrail, block)]))
+    attachment = {
+        "id": file_id,
+        "full_name": "invoice.pdf",
+        "mime_type": "application/pdf",
+    }
+    with_file = HumanMessage(
+        "Read it", id="u1", additional_kwargs={"attachments": [attachment]}
+    )
+
+    with pytest.raises(AgentRuntimeError):
+        async for _ in runtime.stream({"messages": [with_file]}):
+            pass
+    later = await _stream(runtime, "Hello")
+
+    assert later.error is None
+    assert sent[-1] == []
 
 
 @pytest.mark.asyncio

@@ -372,6 +372,8 @@ async def _resolve_attachments(
     registry = state.inner_state.job_attachments
     if attachment_source is None:
         if files_check is not None:
+            left_out = state.inner_state.left_out_files
+            registry = {k: v for k, v in registry.items() if not left_out.get(k)}
             registry = unsent_attachments(
                 registry, state.inner_state.guardrail_files_sent, files_check
             )
