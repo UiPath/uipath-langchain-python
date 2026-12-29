@@ -1,17 +1,23 @@
 """Unit tests for UiPathLangGraphRuntime helper methods (no graph execution)."""
 
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.errors import EmptyInputError, GraphRecursionError, InvalidUpdateError
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import StateSnapshot
 from uipath.runtime import UiPathRuntimeStatus
 from uipath.runtime.errors import UiPathErrorCategory
 from uipath.runtime.events import UiPathRuntimeMessageEvent
 
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    DISABLE_TOOL_CALL_STREAMING_METADATA_KEY,
+)
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from uipath_langchain.chat.exceptions import ChatModelError, ChatModelErrorCode
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
@@ -107,7 +113,9 @@ class TestIsInsideToolCall:
         self.rt.graph.astream = astream  # type: ignore[method-assign]
         self.rt._get_graph_input = AsyncMock(return_value={})  # type: ignore[method-assign]
         self.rt._create_runtime_result = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-        self.rt.chat.map_event = AsyncMock(side_effect=lambda message: [message])  # type: ignore[method-assign]
+        self.rt.chat.map_event = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda message, metadata: [message]
+        )
 
         payloads = [
             event.payload
@@ -116,6 +124,24 @@ class TestIsInsideToolCall:
         ]
 
         assert payloads == [agent_message]
+
+    @pytest.mark.asyncio
+    async def test_stream_passes_the_message_metadata_to_the_mapper(self) -> None:
+        """The mapper reads marks such as disabled tool-call streaming from it."""
+        message = AIMessage(content="answer", id="answer")
+        metadata = {DISABLE_TOOL_CALL_STREAMING_METADATA_KEY: True}
+
+        async def astream(*args: Any, **kwargs: Any) -> Any:
+            yield (("advanced_agent:a",), "messages", (message, metadata))
+
+        self.rt.graph.astream = astream  # type: ignore[method-assign]
+        self.rt._get_graph_input = AsyncMock(return_value={})  # type: ignore[method-assign]
+        self.rt._create_runtime_result = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
+        self.rt.chat.map_event = AsyncMock(return_value=[])  # type: ignore[method-assign]
+
+        [_ async for _ in self.rt.stream()]
+
+        self.rt.chat.map_event.assert_awaited_once_with(message, metadata)
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +218,118 @@ class TestCreateRuntimeError:
         result = self.rt.create_runtime_error(RuntimeError("boom"))
         assert result.error_info.code == "LANGGRAPH.EXECUTION_ERROR"
         assert "boom" in result.error_info.detail
+
+    def test_agent_runtime_error_returned_unchanged(self) -> None:
+        err = _guardrail_violation()
+
+        result = self.rt.create_runtime_error(err)
+
+        assert result is err
+        assert result.error_info.code == "AGENT_RUNTIME.TERMINATION_GUARDRAIL_VIOLATION"
+        assert result.error_info.title == "Guardrail [pii] blocked execution"
+        assert result.error_info.detail == "Guardrail triggered"
+        assert result.error_info.category == UiPathErrorCategory.USER
+
+    def test_other_uipath_runtime_error_returned_unchanged(self) -> None:
+        err = ChatModelError(
+            ChatModelErrorCode.UNSUCCESSFUL_STOP_REASON, "Stopped", "length"
+        )
+
+        result = self.rt.create_runtime_error(err)
+
+        assert result is err
+        assert result.error_info.code == "CHAT_MODEL.UNSUCCESSFUL_STOP_REASON"
+
+
+def _guardrail_violation() -> AgentRuntimeError:
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
+        title="Guardrail [pii] blocked execution",
+        detail="Guardrail triggered",
+        category=UiPathErrorCategory.USER,
+    )
+
+
+class _State(TypedDict):
+    value: str
+
+
+def _runtime_raising(error: Exception) -> UiPathLangGraphRuntime:
+    def fail(state: _State) -> _State:
+        raise error
+
+    builder = StateGraph(_State)
+    builder.add_node("fail", fail)
+    builder.add_edge(START, "fail")
+    builder.add_edge("fail", END)
+    return UiPathLangGraphRuntime(graph=builder.compile())
+
+
+def _chained_violation() -> tuple[AgentRuntimeError, ValueError]:
+    inner = ValueError("blocked by the guardrail")
+    try:
+        raise _guardrail_violation() from inner
+    except AgentRuntimeError as err:
+        return err, inner
+
+
+async def _drain(runtime: UiPathLangGraphRuntime) -> None:
+    async for _ in runtime.stream({"value": "x"}):
+        pass
+
+
+class TestRuntimeErrorPropagation:
+    async def test_execute_reraises_a_uipath_error_with_its_cause(self) -> None:
+        err, inner = _chained_violation()
+
+        run = _runtime_raising(err).execute({"value": "x"})
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await run
+
+        assert exc_info.value is err
+        assert (
+            exc_info.value.error_info.code
+            == "AGENT_RUNTIME.TERMINATION_GUARDRAIL_VIOLATION"
+        )
+        assert exc_info.value.__cause__ is inner
+
+    async def test_stream_reraises_a_uipath_error_with_its_cause(self) -> None:
+        err, inner = _chained_violation()
+
+        run = _drain(_runtime_raising(err))
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await run
+
+        assert exc_info.value is err
+        assert (
+            exc_info.value.error_info.code
+            == "AGENT_RUNTIME.TERMINATION_GUARDRAIL_VIOLATION"
+        )
+        assert exc_info.value.__cause__ is inner
+
+    async def test_execute_wraps_a_plain_error(self) -> None:
+        inner = ValueError("boom")
+
+        run = _runtime_raising(inner).execute({"value": "x"})
+
+        with pytest.raises(LangGraphRuntimeError) as exc_info:
+            await run
+
+        assert exc_info.value.error_info.code == "LANGGRAPH.EXECUTION_ERROR"
+        assert exc_info.value.__cause__ is inner
+
+    async def test_stream_wraps_a_plain_error(self) -> None:
+        inner = ValueError("boom")
+
+        run = _drain(_runtime_raising(inner))
+
+        with pytest.raises(LangGraphRuntimeError) as exc_info:
+            await run
+
+        assert exc_info.value.error_info.code == "LANGGRAPH.EXECUTION_ERROR"
+        assert exc_info.value.__cause__ is inner
 
 
 # ---------------------------------------------------------------------------

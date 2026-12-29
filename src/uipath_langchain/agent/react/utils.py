@@ -2,7 +2,12 @@
 
 from typing import Any, Sequence, TypeVar, cast
 
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    ToolMessage,
+)
 from pydantic import BaseModel
 from pydantic import create_model as pydantic_create_model
 from uipath.agent.react import END_EXECUTION_TOOL
@@ -12,11 +17,13 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
+from uipath_langchain.agent.messages.message_utils import has_gemini_call_signature
 from uipath_langchain.agent.react.constants import (
     UIPATH_CONVERSATIONAL_AGENT_RESPONSE_MESSAGES_FIELD,
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import create_model
 from uipath_langchain.agent.react.types import (
+    FLOW_CONTROL_TOOLS,
     AgentGraphState,
     AgentGuardrailsGraphState,
 )
@@ -181,6 +188,16 @@ def find_latest_ai_message(messages: list[AnyMessage]) -> AIMessage | None:
         if isinstance(message, AIMessage):
             return message
     return None
+
+
+def should_defer_control_calls(message: AIMessage) -> bool:
+    """Keep mixed batches with end_execution or a Gemini call signature intact."""
+    names = {call["name"] for call in message.tool_calls}
+    controls = names.intersection(FLOW_CONTROL_TOOLS)
+    if not controls or controls == names:
+        return False
+    # Any control call, including raise_error, can carry the batch signature.
+    return END_EXECUTION_TOOL.name in controls or has_gemini_call_signature(message)
 
 
 def extract_current_tool_call_index(

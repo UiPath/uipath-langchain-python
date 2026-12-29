@@ -27,15 +27,20 @@ from uipath_langchain.agent.tools.structured_tool_with_argument_properties impor
     StructuredToolWithArgumentProperties,
 )
 
-from ..utils import sanitize_tool_name
+from ..utils import sanitize_tool_name, stamp_resource_id
 from .mcp_client import McpClient, SessionInfoFactory
 from .mcp_task_suspension import (
     PollWindowElapsed,
     Submission,
     TaskJob,
+    TaskWatch,
+    TaskWatchTerms,
+    _WatchUnavailable,
     call_with_suspension,
     durable_call_in_play,
+    retention_deadline,
     task_job,
+    task_watch_terms,
 )
 from .mcp_tasks import McpTaskHandle, McpTaskPollBudgetExhausted
 from .protocol_strategy import ProtocolMode
@@ -510,6 +515,20 @@ class _SessionTaskCall:
     def job(self, handle: McpTaskHandle) -> TaskJob | None:
         return task_job(handle.meta)
 
+    def watch_terms(self, handle: McpTaskHandle) -> TaskWatchTerms | None:
+        return task_watch_terms(handle.meta)
+
+    async def watch(
+        self, handle: McpTaskHandle, *, job_key: str, folder_key: str
+    ) -> CallToolResult | str | TaskWatch | _WatchUnavailable | None:
+        return await self._client.watch_task(
+            self._mcp_tool.name, handle, job_key=job_key, folder_key=folder_key
+        )
+
+    def retention_ends_at(self, handle: McpTaskHandle) -> float | None:
+        extra = handle.model_extra or {}
+        return retention_deadline(extra.get("createdAt"), extra.get("ttlMs"))
+
 
 def build_mcp_tool(
     mcp_tool: AgentMcpTool,
@@ -634,6 +653,7 @@ async def create_mcp_tools_and_clients(
         clients.append(mcpClient)
 
         resource_tools = await create_mcp_tools(resource, mcpClient)
+        stamp_resource_id(resource_tools, resource)
         tools.extend(resource_tools)
         logger.info(
             f"Created {len(resource_tools)} tools for MCP resource '{resource.name}'"

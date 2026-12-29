@@ -1,6 +1,5 @@
 # type: ignore
 import dataclasses
-import time
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -37,9 +36,6 @@ def create_action_node(input: Input) -> Command:
             app_folder_path="app-folder-path",
         )
     )
-
-    # sleep 1 sec to increase the new trigger timestamp
-    time.sleep(1)
 
     return Command(update={"message": response["Answer"]})
 

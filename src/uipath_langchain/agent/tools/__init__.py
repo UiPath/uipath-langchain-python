@@ -10,12 +10,12 @@ from .a2a import (
 )
 from .context_tool import create_context_tool
 from .datafabric_tool import create_datafabric_tool
-from .datafabric_tool.ontology import create_ontology_tool
 from .escalation_tool import create_escalation_tool
 from .extraction_tool import create_ixp_extraction_tool
 from .integration_tool import create_integration_tool
 from .ixp_escalation_tool import create_ixp_escalation_tool
 from .mcp import open_mcp_tools
+from .ontology import create_ontology_tool
 from .process_tool import create_process_tool
 from .tool_factory import (
     create_tools_from_resources,

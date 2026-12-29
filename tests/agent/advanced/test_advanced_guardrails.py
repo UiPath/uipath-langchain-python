@@ -36,8 +36,15 @@ from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
     create_advanced_agent,
 )
-from uipath_langchain.agent.advanced.guardrails._builder import _convert_action
+from uipath_langchain.agent.advanced.guardrails._block import AgentJsonBlockAction
+from uipath_langchain.agent.advanced.guardrails._builder import (
+    _convert_action,
+    _NotInForks,
+)
 from uipath_langchain.agent.advanced.guardrails._filter import FilterAction
+from uipath_langchain.agent.advanced.job_attachments_middleware import (
+    JOB_ATTACHMENTS_STATE_KEY,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -50,6 +57,9 @@ from uipath_langchain.guardrails.middlewares._base import (
 )
 from uipath_langchain.guardrails.middlewares._enforcement import action_type
 from uipath_langchain.guardrails.middlewares._spans import action_name
+
+from ..attachments.fake_orchestrator import patch_orchestrator
+from .test_job_attachments_middleware import CHILD_ID, _producer, _reader
 
 _FLAG = "FLAG"
 
@@ -73,10 +83,16 @@ def _guardrail(
     guardrail_type: str = "builtInValidator",
     validator_type: str = "pii_detection",
     rules: list[dict[str, Any]] | None = None,
+    detection_scope: str | None = None,
 ) -> AgentGuardrail:
     selector: dict[str, Any] = {"scopes": scopes}
     if match_names is not None:
         selector["matchNames"] = match_names
+    scoped = (
+        [{"$parameterType": "enum", "id": "detectionScope", "value": detection_scope}]
+        if detection_scope
+        else []
+    )
     adapter: TypeAdapter[Any] = TypeAdapter(cast(Any, AgentGuardrail))
     return adapter.validate_python(
         {
@@ -95,6 +111,7 @@ def _guardrail(
                     "id": "entityThresholds",
                     "value": {"Email": 0.5},
                 },
+                *scoped,
             ],
             "rules": rules or [],
         }
@@ -142,7 +159,7 @@ def _lookup_tool(calls: list[str]) -> BaseTool:
     )
 
 
-def _task(description: str) -> AIMessage:
+def _task(description: str, subagent_type: str = "general-purpose") -> AIMessage:
     return AIMessage(
         content="",
         tool_calls=[
@@ -150,7 +167,7 @@ def _task(description: str) -> AIMessage:
                 "name": "task",
                 "args": {
                     "description": description,
-                    "subagent_type": "general-purpose",
+                    "subagent_type": subagent_type,
                 },
                 "id": "t1",
             }
@@ -170,6 +187,7 @@ def _run(
     script: list[AIMessage],
     tool: BaseTool,
     user: str = "hi",
+    subagents: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     converted = build_advanced_agent_guardrails(guardrails, [tool])
     model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
@@ -178,6 +196,7 @@ def _run(
         tools=[tool],
         middleware=converted.main,
         subagent_middleware=converted.subagents,
+        subagents=cast(Any, subagents),
     )
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": user}]}))
 
@@ -192,10 +211,12 @@ def test_subagents_get_llm_and_tool_scope_only() -> None:
     )
 
     main = sorted(m.name for m in converted.main)
-    subagents = sorted(m.name for m in converted.subagents)
+    hooks = [m for m in converted.subagents if not isinstance(m, _NotInForks)]
+    stand_ins = [m.name for m in converted.subagents if isinstance(m, _NotInForks)]
     assert len(main) == 4
-    assert all(not n.startswith("agent_only") for n in subagents)
-    assert len(subagents) == 2
+    assert all(not m.name.startswith("agent_only") for m in hooks)
+    assert len(hooks) == 2
+    assert sorted(stand_ins) == [n for n in main if n.startswith("agent_only")]
 
 
 def test_duplicate_names_get_distinct_hooks() -> None:
@@ -212,6 +233,16 @@ def _filter(*fields: tuple[str, str]) -> dict[str, Any]:
         "$actionType": "filter",
         "fields": [{"path": path, "source": source} for path, source in fields],
     }
+
+
+def test_block_keeps_its_configured_reason() -> None:
+    guardrail = _guardrail("block", ["Agent"], _BLOCK)
+    assert isinstance(guardrail, AgentBuiltInValidatorGuardrail)
+
+    action = _convert_action(guardrail)
+
+    assert isinstance(action, AgentJsonBlockAction)
+    assert action.configured_reason == "PII found"
 
 
 def test_filter_converts_to_the_filter_action() -> None:
@@ -373,6 +404,47 @@ def test_tool_block_inside_subagent_ends_the_run(
         AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION
     )
     assert calls == []
+
+
+_FORK = [{"name": "forked", "description": "forks", "mode": "fork"}]
+
+
+def test_agent_scope_does_not_check_a_forks_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [_task("brief", "forked"), AIMessage(content=f"fork found {_FLAG}")]
+
+    result = _run(
+        [_guardrail("agent", ["Agent"], _BLOCK)],
+        script,
+        _lookup_tool([]),
+        subagents=_FORK,
+    )
+
+    assert result["messages"][-1].content == "done"
+    agent = [text for scope, text in evaluated if scope == "Agent"]
+    assert len(agent) == 2  # the main agent's input and its answer
+    assert all("fork found" not in text for text in agent)
+
+
+def test_agent_scope_still_checks_the_main_agents_answer_after_a_fork(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _task("brief", "forked"),
+        AIMessage(content="clean"),
+        AIMessage(content=f"main says {_FLAG}"),
+    ]
+
+    with pytest.raises(AgentRuntimeError):
+        _run(
+            [_guardrail("agent", ["Agent"], _BLOCK)],
+            script,
+            _lookup_tool([]),
+            subagents=_FORK,
+        )
+
+    assert ("Agent", f"main says {_FLAG}") in evaluated
 
 
 def _word_rule(source: str, path: str, value: str) -> dict[str, Any]:
@@ -567,7 +639,7 @@ def test_prompt_injection_checks_the_user_message_once(
 ) -> None:
     _run([_pi()], [_lookup("a"), _lookup("b")], _lookup_tool([]), user="hello")
 
-    assert [t for _, t in evaluated].count("hello") == 1
+    assert [t for _, t in evaluated].count(json.dumps({"User prompt": "hello"})) == 1
 
 
 def test_unknown_guardrail_types_and_actions_are_skipped() -> None:
@@ -681,6 +753,38 @@ def _run_structured(guardrails: list[AgentGuardrail], answer: dict[str, Any]) ->
         ),
     )
     return asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}))
+
+
+def test_llm_checks_read_a_delegation_a_tool_call_and_their_results(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    calls: list[str] = []
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        [_task("brief for the subagent"), _lookup("weather")],
+        _lookup_tool(calls),
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    delegation = {
+        "description": "brief for the subagent",
+        "subagent_type": "general-purpose",
+    }
+    assert json.dumps({"task": delegation}) in llm
+    assert (
+        json.dumps({"User prompt": "brief for the subagent"}) in llm
+    )  # the subagent's
+    assert json.dumps({"lookup": {"query": "weather"}}) in llm
+    assert json.dumps({"lookup": "result for weather"}) in llm
+    assert llm.count(json.dumps({"User prompt": "hi"})) == 1  # not read again
+
+
+def test_llm_output_checks_the_structured_answer(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    _run_structured([_guardrail("llm", ["Llm"], _LOG)], {"reply": f"mail {_FLAG}"})
+
+    assert ("Llm", json.dumps({"answer": {"reply": f"mail {_FLAG}"}})) in evaluated
 
 
 def test_agent_post_checks_a_structured_answer(
@@ -882,7 +986,7 @@ def _no_verdict_at(
         (GuardrailScope.LLM, _PRE, 0),
         (GuardrailScope.TOOL, _PRE, 0),
         (GuardrailScope.TOOL, _POST, 1),
-        (GuardrailScope.LLM, _POST, 1),
+        (GuardrailScope.LLM, _POST, 0),
         (GuardrailScope.AGENT, _POST, 1),
     ],
     ids=lambda value: getattr(value, "value", value),
@@ -928,7 +1032,7 @@ def test_a_guardrail_service_error_inside_a_subagent_ends_the_run(
         _run(guardrails, script, tool)
 
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
-    assert hit == ["brief for the subagent"]
+    assert hit == [json.dumps({"User prompt": "brief for the subagent"})]
     assert calls == []
 
 
@@ -1008,3 +1112,395 @@ def test_a_custom_rule_that_cannot_be_evaluated_ends_the_run(
     assert exc.value.error_info.code == _GUARDRAIL_ERROR
     assert "'rule" in exc.value.error_info.detail
     assert calls == []
+
+
+_REVIEW = {
+    "$actionType": "escalate",
+    "app": {"name": "App", "folderName": "Shared", "version": 1},
+    "recipient": {"type": "UserEmail", "value": "reviewer@example.com"},
+}
+
+
+def test_a_custom_rule_checks_an_edited_tool_result_with_the_call_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    def pii_service(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        failed = "a@b.com" in str(input_data)
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_verdict_for", pii_service)
+    calls: list[str] = []
+
+    def lookup(query: str) -> str:
+        calls.append(query)
+        return "apollo budget is 5M, owner a@b.com"
+
+    tool = StructuredTool.from_function(func=lookup, name="lookup", description="x")
+    guardrails = [
+        _guardrail("pii", ["Tool"], _REVIEW, match_names=["lookup"]),
+        _guardrail(
+            "secret_project",
+            ["Tool"],
+            _REVIEW,
+            match_names=["lookup"],
+            guardrail_type="custom",
+            rules=[
+                _word_rule("input", "query", "apollo"),
+                _word_rule("output", "output", "budget"),
+            ],
+        ),
+    ]
+    model = _Model(messages=iter([_lookup("apollo"), *[AIMessage(content="done")] * 5]))
+    graph = create_advanced_agent(
+        model=model,
+        tools=[tool],
+        middleware=build_advanced_agent_guardrails(guardrails, [tool]).main,
+    )
+    graph.checkpointer = InMemorySaver()
+    config: Any = {"configurable": {"thread_id": "custom-recheck"}}
+
+    def pending() -> list[Any]:
+        snapshot = graph.get_state(config, subgraphs=True)
+        found = {i.id: i for i in snapshot.interrupts}
+        for task in snapshot.tasks:
+            found.update({i.id: i for i in task.interrupts})
+        return list(found.values())
+
+    asyncio.run(
+        graph.ainvoke({"messages": [{"role": "user", "content": "hi"}]}, config)
+    )
+    (first,) = pending()
+    assert first.value.data["GuardrailName"] == "pii"
+    # The PII reviewer removes the email; the budget for 'apollo' is still there.
+    edit = {"ReviewedOutputs": json.dumps({"output": "apollo budget is 5M"})}
+    asyncio.run(
+        graph.ainvoke(
+            Command(resume={first.id: {"action": "Approve", "data": edit}}), config
+        )
+    )
+
+    (second,) = pending()
+    assert second.value.data["GuardrailName"] == "secret_project"
+    assert calls == ["apollo"]
+
+
+def test_an_llm_input_check_sends_a_file_a_lookup_holds_though_the_user_named_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The user writes the id of a file the run doesn't hold; the tool call that
+    names it holds it by a lookup. The next input check sends it."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent: list[list[str]] = []
+
+    def fake(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append([a.id for a in attachments or []])
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.PASSED, reason=""
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    received: list[dict[str, Any]] = []
+    guardrail = _guardrail("pii", ["Llm"], _LOG, detection_scope="Both")
+    read = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "read_document",
+                "args": {"document": {"ID": CHILD_ID}},
+                "id": "r1",
+            }
+        ],
+    )
+
+    result = _run([guardrail], [read], _reader(received), user=f"Read {CHILD_ID}.")
+
+    assert received[0]["FullName"] == "rpa.md"
+    assert CHILD_ID in result[JOB_ATTACHMENTS_STATE_KEY]
+    assert sent == [[], [CHILD_ID]]
+
+
+_REVIEWER = [
+    {
+        "name": "reviewer",
+        "description": "reviews",
+        "mode": "fork",
+        "system_prompt": "Act as a reviewer.",
+    }
+]
+
+
+def test_a_forks_first_llm_input_check_reads_only_its_task(
+    evaluated: list[tuple[str, str]],
+) -> None:
+    script = [
+        _lookup("q"),
+        _task("check the result", "reviewer"),
+        AIMessage(content="looks right"),
+    ]
+
+    _run(
+        [_guardrail("llm", ["Llm"], _LOG)],
+        script,
+        _lookup_tool([]),
+        subagents=_REVIEWER,
+    )
+
+    llm = [text for scope, text in evaluated if scope == "Llm"]
+    assert json.dumps({"User prompt": "check the result"}) in llm
+    assert sum("result for q" in text for text in llm) == 1
+    assert all("Act as a reviewer." not in text for text in llm)
+    assert all("prior conversation" not in text for text in llm)
+
+
+_CV_ID = "11111111-1111-1111-1111-111111111111"
+_HELD_CV = {_CV_ID: {"ID": _CV_ID, "FullName": "cv.pdf", "MimeType": "application/pdf"}}
+
+
+def _record_files_sent(
+    monkeypatch: pytest.MonkeyPatch, read: Any = None
+) -> list[list[str]]:
+    """Fake service: records the ids each LLM input check sends; reads them all,
+    or none on the calls ``read`` says no to (by call index)."""
+    sent: list[list[str]] = []
+
+    def fake(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append(ids)
+        inspected = ids if read is None or read(len(sent) - 1) else []
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.PASSED,
+            reason="",
+            inspected_attachment_ids=inspected,
+        )
+
+    monkeypatch.setattr(BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", fake)
+    return sent
+
+
+def _run_holding_the_cv(
+    script: list[AIMessage],
+    tool: BaseTool,
+    subagents: list[dict[str, Any]] | None,
+    subagent_guardrail: AgentGuardrail | None = None,
+) -> dict[str, Any]:
+    guardrail = _guardrail("pii", ["Llm"], _LOG, detection_scope="Files")
+    converted = build_advanced_agent_guardrails([guardrail], [tool])
+    subagent_middleware = (
+        build_advanced_agent_guardrails([subagent_guardrail], [tool]).subagents
+        if subagent_guardrail is not None
+        else converted.subagents
+    )
+    model = _Model(messages=iter([*script, *[AIMessage(content="done")] * 10]))
+    graph = create_advanced_agent(
+        model=model,
+        tools=[tool],
+        middleware=converted.main,
+        subagent_middleware=subagent_middleware,
+        subagents=cast(Any, subagents),
+    )
+    return asyncio.run(
+        graph.ainvoke(
+            {
+                "messages": [{"role": "user", "content": "Screen the CV."}],
+                JOB_ATTACHMENTS_STATE_KEY: _HELD_CV,
+            }
+        )
+    )
+
+
+_SUBAGENT_KINDS = pytest.mark.parametrize(
+    ("subagent_type", "subagents"),
+    [
+        ("general-purpose", None),
+        (
+            "cv-reader",
+            [{"name": "cv-reader", "description": "reads", "system_prompt": "Read."}],
+        ),
+        ("reviewer", _REVIEWER),
+    ],
+    ids=["general-purpose", "isolated", "fork"],
+)
+
+
+@_SUBAGENT_KINDS
+def test_a_subagents_first_llm_input_check_skips_the_files_its_parent_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    sent = _record_files_sent(monkeypatch)
+    script = [_task("read the CV", subagent_type), AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _lookup_tool([]), subagents)
+
+    assert sent == [[_CV_ID], [], []]
+
+
+@pytest.mark.parametrize(
+    ("subagent_type", "subagents"),
+    [
+        ("general-purpose", None),
+        (
+            "cv-reader",
+            [{"name": "cv-reader", "description": "reads", "system_prompt": "Read."}],
+        ),
+    ],
+    ids=["general-purpose", "isolated"],
+)
+@pytest.mark.parametrize(
+    "subagent_guardrail",
+    [
+        _guardrail(
+            "harmful",
+            ["Llm"],
+            _LOG,
+            validator_type="harmful_content",
+            detection_scope="Files",
+        ),
+        _guardrail("pii-subagent", ["Llm"], _LOG, detection_scope="Files"),
+        _guardrail("pii", ["Llm"], _LOG, detection_scope="Both"),
+    ],
+    ids=["other-validator", "other-name", "other-parameters"],
+)
+def test_a_subagents_own_guardrail_reads_a_file_its_parent_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+    subagent_guardrail: AgentGuardrail,
+) -> None:
+    """The caller's record counts only for the same check; a fork runs the parent's."""
+    sent = _record_files_sent(monkeypatch)
+    script = [_task("read the CV", subagent_type), AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _lookup_tool([]), subagents, subagent_guardrail)
+
+    assert sent == [[_CV_ID], [_CV_ID], []]
+
+
+@_SUBAGENT_KINDS
+def test_a_subagent_sends_a_file_its_parents_check_did_not_read(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    sent = _record_files_sent(monkeypatch, read=lambda call: call > 0)
+    script = [_task("read the CV", subagent_type), AIMessage(content="read")]
+
+    _run_holding_the_cv(script, _lookup_tool([]), subagents)
+
+    assert sent == [[_CV_ID], [_CV_ID], []]
+
+
+def _read_child() -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "read_document",
+                "args": {"document": {"ID": CHILD_ID}},
+                "id": "r1",
+            }
+        ],
+    )
+
+
+@_SUBAGENT_KINDS
+def test_a_file_a_subagent_reads_itself_is_sent_once_in_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent = _record_files_sent(monkeypatch)
+    script = [
+        _task("read the other file", subagent_type),
+        _read_child(),
+        AIMessage(content="read"),
+    ]
+
+    _run_holding_the_cv(script, _reader([]), subagents)
+
+    assert sent == [[_CV_ID], [], [CHILD_ID], []]
+
+
+@_SUBAGENT_KINDS
+def test_a_file_a_subagent_creates_is_sent_once_in_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "child.md"})
+    sent = _record_files_sent(monkeypatch)
+    produce = AIMessage(
+        content="",
+        tool_calls=[{"name": "produce_file", "args": {}, "id": "p1"}],
+    )
+    script = [
+        _task("make the file", subagent_type),
+        produce,
+        AIMessage(content="made"),
+    ]
+
+    result = _run_holding_the_cv(script, _producer(), subagents)
+
+    assert CHILD_ID in result[JOB_ATTACHMENTS_STATE_KEY]
+    assert sent == [[_CV_ID], [], [CHILD_ID], []]
+
+
+@pytest.mark.parametrize(
+    ("subagent_type", "subagents"),
+    [
+        ("general-purpose", None),
+        (
+            "cv-reader",
+            [{"name": "cv-reader", "description": "reads", "system_prompt": "Read."}],
+        ),
+    ],
+    ids=["general-purpose", "isolated"],
+)
+def test_the_parent_sends_a_file_only_another_check_of_its_subagent_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    subagent_type: str,
+    subagents: list[dict[str, Any]] | None,
+) -> None:
+    """The subagent's record counts only for the same check."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent = _record_files_sent(monkeypatch)
+    script = [
+        _task("read the other file", subagent_type),
+        _read_child(),
+        AIMessage(content="read"),
+    ]
+    other = _guardrail("pii-subagent", ["Llm"], _LOG, detection_scope="Files")
+
+    _run_holding_the_cv(script, _reader([]), subagents, other)
+
+    assert sent == [[_CV_ID], [_CV_ID], [CHILD_ID], [CHILD_ID]]

@@ -463,3 +463,26 @@ class InputModel(TypedDict):
         output_schema = entire_schema.output
         check_attachment_in_schema(input_schema)
         check_attachment_in_schema(output_schema)
+
+
+class TestOptionalFieldKeepsMetadata:
+    async def test_optional_field_keeps_description_and_bounds(self) -> None:
+        class Model(BaseModel):
+            score: float | None = Field(None, ge=0, le=1, description="d")
+
+        runtime = UiPathLangGraphRuntime(
+            graph=generate_simple_langgraph_graph(
+                input_schema=Model, output_schema=Model
+            ),
+            entrypoint="test_entrypoint",
+        )
+
+        schema = await runtime.get_schema()
+
+        for side in (schema.input, schema.output):
+            score = side["properties"]["score"]
+            assert score["type"] == "number"
+            assert score["description"] == "d"
+            assert score["minimum"] == 0
+            assert score["maximum"] == 1
+            assert "default" not in score

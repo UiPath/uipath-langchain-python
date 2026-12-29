@@ -1,10 +1,10 @@
 """Payload handler for Fireworks AI."""
 
-from typing import Any, Literal, Sequence
+from typing import Any, Sequence
 
 from langchain_core.tools import BaseTool
 
-from .base import ModelPayloadHandler
+from .base import ModelPayloadHandler, ToolChoice
 
 
 class FireworksPayloadHandler(ModelPayloadHandler):
@@ -13,7 +13,7 @@ class FireworksPayloadHandler(ModelPayloadHandler):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:

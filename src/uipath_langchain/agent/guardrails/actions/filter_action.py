@@ -227,7 +227,10 @@ def _filter_tool_input_fields(
 
             # Update the tool call with filtered args
             if isinstance(tool_call, dict):
-                tool_call["args"] = filtered_args
+                tool_calls[current_tool_call_index] = {
+                    **tool_call,
+                    "args": filtered_args,
+                }
             else:
                 tool_call.args = filtered_args
     else:

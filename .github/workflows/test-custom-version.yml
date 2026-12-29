@@ -81,7 +81,7 @@ jobs:
         run: uv sync --all-extras
 
       - name: Run all tests
-        run: uv run pytest
+        run: uv run pytest -n auto
         env:
           UIPATH_URL: ${{ secrets.UIPATH_URL }}
           UIPATH_CLIENT_ID: ${{ secrets.UIPATH_CLIENT_ID }}

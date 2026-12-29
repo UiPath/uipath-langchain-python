@@ -9,10 +9,11 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 import httpx
 import pytest
+from a2a.client import Client
 from a2a.client.errors import A2AClientError, A2AClientTimeoutError
 from a2a.types import (
     Artifact,
@@ -48,6 +49,7 @@ from uipath.platform.common import WaitUntil
 
 import uipath_langchain.agent.tools.a2a.long_running as long_running
 from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.tools.a2a._agent_card import _card_error
 from uipath_langchain.agent.tools.a2a.a2a_tool import create_a2a_tools_and_clients
 from uipath_langchain.agent.tools.a2a.conversational_agent_tool import (
     create_conversational_agent_tools_and_clients,
@@ -116,6 +118,7 @@ class _ScriptedClient:
         self._polls = list(polls)
         self.sent: list[SendMessageRequest] = []
         self.polled: list[str] = []
+        self.connection = cast(Client, self)
 
     async def send_message(self, request: SendMessageRequest):
         self.sent.append(request)
@@ -163,7 +166,7 @@ def _network_error() -> A2AClientError:
 async def test_send_asks_the_agent_to_return_immediately(clock: _Clock) -> None:
     client = _ScriptedClient(_completed(), [])
 
-    await send_and_wait(client, _message(), NO_INLINE_WAIT)  # type: ignore[arg-type]
+    await send_and_wait(client.connection, _message(), NO_INLINE_WAIT)
 
     assert client.sent[0].configuration.return_immediately is True
 
@@ -172,7 +175,7 @@ async def test_message_reply_returns_without_polling(clock: _Clock) -> None:
     reply = Message(role=Role.ROLE_AGENT, parts=[Part(text="hi")], context_id="c")
     client = _ScriptedClient(reply, [])
 
-    outcome = await send_and_wait(client, _message(), NO_INLINE_WAIT)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, _message(), NO_INLINE_WAIT)
 
     assert isinstance(outcome.reply, Message)
     assert outcome.timed_out is False
@@ -188,7 +191,7 @@ async def test_inline_wait_returns_a_task_that_settles_in_the_job(
     )
     client = _ScriptedClient(_working(), [_working(), _completed()])
 
-    outcome = await send_and_wait(client, _message(), settings)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, _message(), settings)
 
     assert isinstance(outcome.reply, Task)
     assert outcome.reply.status.state == TaskState.TASK_STATE_COMPLETED
@@ -202,7 +205,7 @@ async def test_inline_wait_stops_at_its_limit(clock: _Clock) -> None:
     )
     client = _ScriptedClient(_working(), [_working(), _working()])
 
-    outcome = await send_and_wait(client, _message(), settings)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, _message(), settings)
 
     # Outside a graph the call cannot suspend: the task is reported as running.
     assert outcome.timed_out is True
@@ -264,7 +267,7 @@ async def test_continued_task_skips_the_previous_turns_finished_state(
         _stamped(_working(), SENT_STAMP), [_previous_turn(), answer]
     )
 
-    outcome = await send_and_wait(client, message, INLINE_5S)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, message, INLINE_5S)
 
     assert _reply_text(outcome.reply) == "turn 2 reply"
     assert client.polled == ["task-1", "task-1"]
@@ -289,7 +292,7 @@ async def test_earlier_finished_state_is_taken_when_it_cannot_be_the_previous_tu
     )
     client = _ScriptedClient(reply, [polled])
 
-    outcome = await send_and_wait(client, message, INLINE_5S)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, message, INLINE_5S)
 
     assert _reply_text(outcome.reply) == "turn 1 reply"
     assert client.polled == ["task-1"]
@@ -304,7 +307,7 @@ async def test_previous_turn_check_ends_a_minute_after_the_send(
         _stamped(_working(), SENT_STAMP), [_previous_turn() for _ in range(12)]
     )
 
-    outcome = await send_and_wait(client, _next_turn(), INLINE_5S)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, _next_turn(), INLINE_5S)
 
     assert _reply_text(outcome.reply) == "turn 1 reply"
     assert len(client.polled) == 12
@@ -321,7 +324,7 @@ async def test_previous_turn_seen_until_the_wait_ends_is_not_reported(
         _stamped(_working(), SENT_STAMP), [_previous_turn(), _previous_turn()]
     )
 
-    outcome = await send_and_wait(client, _next_turn(), settings)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, _next_turn(), settings)
 
     # Reported as still running, not with the previous turn's reply.
     assert outcome.timed_out is True
@@ -350,7 +353,7 @@ async def test_in_job_poll_error_a_retry_cannot_fix_fails_the_call(
     client = _ScriptedClient(_working(), [error])
 
     with pytest.raises(error_class) as raised:
-        await send_and_wait(client, _message(), INLINE_30S)  # type: ignore[arg-type]
+        await send_and_wait(client.connection, _message(), INLINE_30S)
 
     assert type(raised.value) is error_class
     assert len(client.sent) == 1
@@ -362,7 +365,7 @@ async def test_task_lost_during_the_in_job_wait_is_not_reported_as_not_found(
     client = _ScriptedClient(_working(), [TaskNotFoundError("expired")])
 
     with pytest.raises(A2aTaskLostError, match="task-1"):
-        await send_and_wait(client, _message(), INLINE_30S)  # type: ignore[arg-type]
+        await send_and_wait(client.connection, _message(), INLINE_30S)
 
 
 async def test_transient_in_job_poll_error_leaves_the_task_to_the_suspended_polls(
@@ -370,7 +373,7 @@ async def test_transient_in_job_poll_error_leaves_the_task_to_the_suspended_poll
 ) -> None:
     client = _ScriptedClient(_working(), [_network_error()])
 
-    outcome = await send_and_wait(client, _message(), INLINE_30S)  # type: ignore[arg-type]
+    outcome = await send_and_wait(client.connection, _message(), INLINE_30S)
 
     # Outside a graph the call cannot suspend: the task is reported as running.
     assert outcome.timed_out is True
@@ -381,14 +384,14 @@ async def test_send_error_keeps_its_a2a_type(clock: _Clock) -> None:
     client = _ScriptedClient(TaskNotFoundError("gone"), [])
 
     with pytest.raises(TaskNotFoundError, match="gone"):
-        await send_and_wait(client, _message(), NO_INLINE_WAIT)  # type: ignore[arg-type]
+        await send_and_wait(client.connection, _message(), NO_INLINE_WAIT)
 
 
 async def test_other_send_errors_become_a2a_errors(clock: _Clock) -> None:
     client = _ScriptedClient(ConnectionError("refused"), [])
 
     with pytest.raises(A2AError, match="refused"):
-        await send_and_wait(client, _message(), NO_INLINE_WAIT)  # type: ignore[arg-type]
+        await send_and_wait(client.connection, _message(), NO_INLINE_WAIT)
 
 
 def test_poll_interval_grows_then_repeats() -> None:
@@ -417,7 +420,9 @@ def _graph(
 ) -> Any:
     async def node(state: _State) -> dict[str, Any]:
         try:
-            outcome = await send_and_wait(client, message or _message(), settings)  # type: ignore[arg-type]
+            outcome = await send_and_wait(
+                client.connection, message or _message(), settings
+            )
         except A2AError as e:
             return {"result": {"error": type(e).__name__, "message": str(e)}}
         reply = outcome.reply
@@ -477,6 +482,30 @@ async def test_running_task_suspends_until_the_timer_then_returns(
     # Resumed runs replay the send from the checkpoint, so it is not logged again.
     sends = [r for r in caplog.records if r.getMessage().startswith("A2A send:")]
     assert len(sends) == 1
+
+
+async def test_legacy_checkpoint_retries_discovery_on_the_next_timer(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    # A send with an already-open client has no endpoint in its checkpoint.
+    client = _ScriptedClient(_working(), [_working(), _completed()])
+    graph = _graph(client, NO_INLINE_WAIT)
+    config: Any = {"configurable": {"thread_id": "legacy"}}
+    first = await graph.ainvoke({"result": None}, config)
+
+    async def unavailable(*_: Any) -> None:
+        raise _card_error("agent", "unavailable", 503)
+
+    clock.advance(timedelta(minutes=5))
+    with monkeypatch.context() as patch:
+        patch.setattr(long_running, "_get_client", unavailable)
+        retry = await graph.ainvoke(_timer_fired(_wait_until(first)), config)
+
+    clock.advance(timedelta(minutes=10))
+    final = await graph.ainvoke(_timer_fired(_wait_until(retry)), config)
+    assert final["result"]["state"] == "TASK_STATE_COMPLETED"
+    assert len(client.sent) == 1
+    assert client.polled == ["task-1", "task-1"]
 
 
 async def test_previous_turn_seen_by_a_poll_step_suspends_instead(
@@ -618,7 +647,7 @@ async def test_a2a_tool_resumes_and_answers_with_the_finished_task(
     tools, clients = create_a2a_tools_and_clients([_a2a_resource()])
     tool = tools[0]
 
-    async def _get() -> _ScriptedClient:
+    async def _get(endpoint: dict[str, Any] | None = None) -> _ScriptedClient:
         return client
 
     monkeypatch.setattr(clients[0], "get", _get)

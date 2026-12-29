@@ -28,6 +28,7 @@ from uipath.agent.models.agent import (
     AgentToolStaticArgumentProperties,
 )
 from uipath.llm_client import UiPathAPIError, UiPathError
+from uipath.platform.attachments import BlobFileAccessInfo
 from uipath.platform.errors import EnrichedException
 from uipath.platform.pii_detection import (
     PiiDetectionResponse,
@@ -36,6 +37,11 @@ from uipath.platform.pii_detection import (
 )
 from uipath.runtime.errors import UiPathErrorCategory
 
+from tests.agent.multimodal._downloads import (
+    STREAM_DOWNLOAD,
+    streamed_download,
+    streamed_download_base64,
+)
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
@@ -109,6 +115,7 @@ class MockBlobInfo(BaseModel):
 
     uri: str
     name: str
+    headers: dict[str, str] = {}
 
 
 _ATTACHMENT_ARG = {
@@ -120,6 +127,18 @@ _ATTACHMENT_ARG = {
 _TEST_PDF = FileInfo(
     url="https://example.com/file.pdf", name="test.pdf", mime_type="application/pdf"
 )
+
+
+@pytest.fixture(autouse=True)
+def _offline_policy_client():
+    """Keep the deployed-policy lookup off the network."""
+    client = Mock()
+    client.automation_ops.get_deployed_policy_async = AsyncMock(return_value=None)
+    with patch(
+        "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.UiPath",
+        return_value=client,
+    ):
+        yield client
 
 
 class TestCreateAnalyzeFileTool:
@@ -543,10 +562,7 @@ class TestCreateAnalyzeFileTool:
         "uipath_langchain.agent.tools.internal_tools.analyze_files_tool.accepts_only_pdf_documents",
         return_value=True,
     )
-    @patch(
-        "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-        return_value="YSxiCjEsMgo=",  # "a,b\n1,2\n"
-    )
+    @patch(STREAM_DOWNLOAD, new=streamed_download(b"a,b\n1,2\n"))
     @patch(
         "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
     )
@@ -557,7 +573,6 @@ class TestCreateAnalyzeFileTool:
         self,
         mock_resolve_attachments,
         mock_get_wrapper,
-        mock_download,
         mock_accepts_only_pdf,
         resource_config,
         mock_llm,
@@ -888,6 +903,32 @@ class TestResolveJobAttachmentArguments:
             key=attachment_id
         )
 
+    async def test_resolved_attachment_keeps_the_download_headers(
+        self, mock_uipath_client
+    ):
+        # The real SDK type, so the test breaks if the SDK drops the field.
+        headers = {"Authorization": "Bearer token"}
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=BlobFileAccessInfo(
+                id=uuid.uuid4(),
+                uri="https://orchestrator.example/offload",
+                name="scan.pdf",
+                headers=headers,
+            )
+        )
+
+        result = await resolve_attachments_to_file_infos(
+            [
+                MockAttachment(
+                    ID=str(uuid.uuid4()),
+                    FullName="scan.pdf",
+                    MimeType="application/pdf",
+                )
+            ]
+        )
+
+        assert result[0].headers == headers
+
     async def test_resolve_multiple_attachments(self, mock_uipath_client):
         """Test resolving multiple attachments."""
         attachment_id_1 = uuid.uuid4()
@@ -1070,14 +1111,32 @@ class TestResolveJobAttachmentArguments:
         attachment = {"ID": str(uuid.uuid4()), "FullName": "scan.tif", "MimeType": ""}
 
         (file,) = await _resolve_job_attachment_arguments([attachment])
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64"
-        ) as download:
-            blocks = await build_file_content_blocks_for(file)
+        blocks = await build_file_content_blocks_for(file)
 
-        download.assert_not_called()
+        assert len(httpx_mock.get_requests()) == 1
         assert file.mime_type == ""
         assert [block["mime_type"] for block in blocks] == ["image/png", "image/png"]
+
+    async def test_resolved_bmp_with_an_empty_mime_type_is_sent_as_a_png(
+        self, mock_uipath_client, httpx_mock: HTTPXMock
+    ):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (2, 2), "red").save(buf, format="BMP")
+        url = "https://blob.storage.com/files/photo.bmp"
+        httpx_mock.add_response(url=url, content=buf.getvalue())
+        mock_uipath_client.attachments.get_blob_file_access_uri_async = AsyncMock(
+            return_value=MockBlobInfo(uri=url, name="photo.bmp")
+        )
+        attachment = {"ID": str(uuid.uuid4()), "FullName": "photo.bmp", "MimeType": ""}
+
+        (file,) = await _resolve_job_attachment_arguments([attachment])
+        blocks = await build_file_content_blocks_for(file)
+
+        assert file.mime_type == ""
+        assert [block["mime_type"] for block in blocks] == ["image/png"]
+        assert blocks[0]["type"] == "image"
 
     @pytest.mark.parametrize(
         ("name", "guessed"),
@@ -1113,10 +1172,7 @@ class TestResolveJobAttachmentArguments:
         )
         [file] = await _resolve_job_attachment_arguments([mock_attachment])
 
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            AsyncMock(return_value=base64.b64encode(b"%PDF-1.7\n%x").decode()),
-        ):
+        with patch(STREAM_DOWNLOAD, streamed_download(b"%PDF-1.7\n%x")):
             await add_files_to_message(HumanMessage(content="t"), [file])
 
         assert file.sent_mime_type == "application/pdf"
@@ -1766,7 +1822,6 @@ class TestPiiMaskingRejectsUnlabeledFiles:
         client.pii_detection.detect_pii_async = AsyncMock(side_effect=rejection)
         llm = AsyncMock()
         llm.model_copy = Mock(return_value=llm)
-        download = AsyncMock(return_value=base64.b64encode(content).decode())
         resource = AgentInternalToolResourceConfig(
             name="analyze_files",
             description="Analyze files",
@@ -1794,11 +1849,7 @@ class TestPiiMaskingRejectsUnlabeledFiles:
                     ]
                 ),
             ),
-            patch(
-                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                download,
-            ),
-            patch("uipath_langchain.agent.multimodal.utils._stream_download") as stream,
+            patch(STREAM_DOWNLOAD) as stream,
             patch(
                 "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
             ),
@@ -1816,7 +1867,6 @@ class TestPiiMaskingRejectsUnlabeledFiles:
         )
         sent = client.pii_detection.detect_pii_async.call_args[0][0]
         assert [f.file_type for f in sent.files] == ["imgx"]
-        download.assert_not_called()
         stream.assert_not_called()
         assert httpx_mock.get_requests() == []
         llm.ainvoke.assert_not_called()
@@ -1874,7 +1924,6 @@ class TestPiiMaskingTypesFilesAsMain:
         llm = AsyncMock()
         llm.model_copy = Mock(return_value=llm)
         llm.ainvoke = AsyncMock(return_value=AIMessage(content="ok"))
-        download = AsyncMock(return_value=base64.b64encode(data).decode())
         resource = AgentInternalToolResourceConfig(
             name="analyze_files",
             description="Analyze files",
@@ -1907,11 +1956,7 @@ class TestPiiMaskingTypesFilesAsMain:
                     ]
                 ),
             ),
-            patch(
-                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                download,
-            ),
-            patch(f"{module}.pii_masker.download_file_base64", download),
+            patch(STREAM_DOWNLOAD, streamed_download(data)),
             patch(
                 "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
             ),
@@ -2121,10 +2166,7 @@ class TestSentTypeInTracesAndErrors:
                 "uipath_langchain.agent.tools.internal_tools.analyze_files_tool._resolve_job_attachment_arguments",
                 AsyncMock(return_value=[file]),
             ),
-            patch(
-                "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-                AsyncMock(return_value=_PNG_B64),
-            ),
+            patch(STREAM_DOWNLOAD, streamed_download_base64(_PNG_B64)),
             patch(
                 "uipath_langchain.agent.wrappers.job_attachment_wrapper.get_job_attachment_wrapper"
             ),
@@ -2185,10 +2227,7 @@ class TestSentTypeInTracesAndErrors:
             masked_attachment_url="https://blob/r-masked",
             masked_attachment_id="id-r-masked",
         )
-        with patch(
-            "uipath_langchain.agent.multimodal.invoke.download_file_base64",
-            AsyncMock(return_value=_PNG_B64),
-        ):
+        with patch(STREAM_DOWNLOAD, streamed_download_base64(_PNG_B64)):
             message = await add_files_to_message(HumanMessage(content="t"), [file])
 
         assert file.sent_mime_type == "image/png"

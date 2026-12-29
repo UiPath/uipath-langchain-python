@@ -5,6 +5,7 @@ from typing import Any, Final
 
 from langchain_core.callbacks import BaseCallbackHandler, Callbacks
 from langchain_core.language_models import BaseChatModel
+from uipath.llm_client.settings import get_default_client_settings
 from uipath.llm_client.utils.exceptions import ModelNotFoundError
 from uipath.llm_client.utils.headers import (
     get_dynamic_request_headers,
@@ -62,6 +63,10 @@ DEFAULT_MAX_TOKENS: Final[int] = 1000
 DEFAULT_TEMPERATURE: Final[float] = 0.0
 # 5 total attempts (initial request + up to 4 retries), matching uipath-llm-client defaults.
 DEFAULT_MAX_RETRIES: Final[int] = 5
+_LISTED_MODELS_LIMIT: Final[int] = 5
+_LICENSING_DOCS_URL: Final[str] = (
+    "https://docs.uipath.com/agents/automation-cloud/latest/user-guide/licensing"
+)
 
 
 def get_chat_model(
@@ -148,11 +153,12 @@ def get_chat_model(
                 "Model Configuration is available on this tenant."
             )
         else:
-            detail = (
-                f"The model '{model}' is not available. Verify the model name in "
-                "the agent configuration is correct and that the model is enabled "
-                "for this tenant. If the error persists, contact your administrator."
+            names = (
+                []
+                if e.__cause__
+                else _suggested_model_names(client_settings, vendor_type)
             )
+            detail = _hosted_model_not_available_detail(model, names)
 
         raise AgentStartupError(
             code=AgentStartupErrorCode.LLM_INVALID_MODEL,
@@ -160,6 +166,56 @@ def get_chat_model(
             detail=detail,
             category=UiPathErrorCategory.DEPLOYMENT,
         ) from e
+
+
+def _is_suggested_model(
+    model_info: dict[str, Any], vendor_type: VendorType | str | None
+) -> bool:
+    return (
+        "Chat" in (model_info.get("capabilities") or [])
+        and model_info.get("modelType") == "RequestResponse"
+        and not model_info.get("isDeprecated")
+        and not model_info.get("isBlockedByPolicy")
+        and model_info.get("byomDetails") is None
+        and model_info.get("modelSubscriptionType") == "UiPathOwned"
+        and (
+            vendor_type is None
+            or (model_info.get("vendor") or "").lower() == str(vendor_type).lower()
+        )
+    )
+
+
+def _suggested_model_names(
+    client_settings: UiPathBaseSettings | None,
+    vendor_type: VendorType | str | None,
+) -> list[str]:
+    try:
+        settings = client_settings or get_default_client_settings()
+        names = [
+            m["modelName"]
+            for m in settings.get_available_models()
+            if _is_suggested_model(m, vendor_type)
+        ]
+    except Exception:
+        return []
+    return list(dict.fromkeys(names))
+
+
+def _hosted_model_not_available_detail(model: str, names: list[str]) -> str:
+    if names:
+        listed = ", ".join(names[:_LISTED_MODELS_LIMIT])
+        listed += ", ..." if len(names) > _LISTED_MODELS_LIMIT else "."
+        next_step = (
+            f"Available models: {listed} Select one of them in the agent "
+            "configuration, or connect your own model (BYOM)."
+        )
+    else:
+        next_step = "Connect your own model (BYOM) instead."
+    return (
+        f"The model '{model}' is not available for your organization. {next_step} "
+        "To see which UiPath-hosted models your plan includes, see "
+        f"{_LICENSING_DOCS_URL}"
+    )
 
 
 def _ensure_trace_context_callback(callbacks: Callbacks) -> list[BaseCallbackHandler]:

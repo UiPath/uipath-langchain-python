@@ -19,18 +19,25 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from uipath.platform.guardrails import GuardrailAttachment
+
 from .enums import GuardrailExecutionStage, GuardrailScope
 
 
 @dataclass(frozen=True)
 class GuardrailActionContext:
-    """The guardrail context active while an action handles a violation."""
+    """The guardrail context active while an action handles a violation.
+
+    ``attachments`` are the files sent with the evaluation whose verdict the
+    action handles; empty when it checked text only.
+    """
 
     scope: GuardrailScope | None = None
     execution_stage: GuardrailExecutionStage | None = None
     component: str | None = None
     description: str | None = None
     input_payload: str | None = None
+    attachments: tuple[GuardrailAttachment, ...] = ()
 
 
 _action_context: ContextVar[GuardrailActionContext | None] = ContextVar(

@@ -109,7 +109,7 @@ class TestMessageContextPublishing:
         mw = _message_mw(action, scope=GuardrailScope.LLM)
         with patch.object(mw, "_evaluate_guardrail", return_value=_FAILED):
             mw._check_messages(
-                [HumanMessage(content="hi a@b.com")],
+                [AIMessage(content="hi a@b.com")],
                 scope=GuardrailScope.LLM,
                 stage=GuardrailExecutionStage.POST,
             )
