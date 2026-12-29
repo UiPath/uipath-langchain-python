@@ -1,6 +1,6 @@
 [project]
 name = "uipath-langchain"
-version = "0.22.70"
+version = "0.22.73"
 description = "Python SDK that enables developers to build and deploy LangGraph agents to the UiPath Cloud Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -73,6 +73,10 @@ video = [
 ]
 all = [
     "uipath-langchain-client[all]>=1.24.3, <1.25.0",
+    # Not imported here: comes through langchain-litellm, whose litellm>=1.77.2 lets an upgrade
+    # keep an installed vulnerable release. >=1.114.1 is outside the affected ranges of
+    # CVE-2026-156181, -154864, -145671 and -145675.
+    "litellm>=1.114.1",
     "uipath-langchain[code-interpreter]",
     "uipath-langchain[video]",
 ]
