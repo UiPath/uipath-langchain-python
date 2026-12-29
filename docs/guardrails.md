@@ -100,6 +100,18 @@ Where the error is raised matters when the agent also lists retry or fallback mi
 
 The `@guardrail` decorators don't follow this yet: an evaluation error there is logged and the run continues.
 
+### Guardrail spans in the trace
+
+Each stage's checks are grouped under one span, such as `LLM input guardrail check`. Guardrail spans carry a verbosity level, and the trace view lists Information and above by default:
+
+| Span | Level |
+|---|---|
+| A stage whose checks all passed, and a custom rule that passed | Trace |
+| A violation: the stage, the rule's evaluation, the action and the `Review task` | Warning |
+| A check that could not evaluate or stopped the run | Error |
+
+A run whose guardrails all pass therefore shows no guardrail spans in the default view. Lower the trace view's verbosity filter to Trace to see every check that ran.
+
 ### Imports
 
 ```python

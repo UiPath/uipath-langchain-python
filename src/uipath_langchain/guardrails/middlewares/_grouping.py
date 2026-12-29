@@ -32,13 +32,21 @@ from opentelemetry.trace import (
     StatusCode,
     TraceFlags,
 )
-from uipath.core.guardrails import GuardrailScope
+from uipath.core.guardrails import GuardrailScope, GuardrailValidationResult
 from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.platform.guardrails.decorators import GuardrailExecutionStage
+from uipath.platform.guardrails.decorators._exceptions import GuardrailBlockException
+from uipath.tracing import VerbosityLevel
 
 from ._enforcement import container_attributes
 from ._span_name import SpanName, SpanType
-from ._spans import error_text, new_span
+from ._spans import (
+    VERBOSITY_LEVEL,
+    check_verbosity,
+    error_text,
+    new_span,
+    raise_verbosity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -383,10 +391,22 @@ def guardrail_stage(
         raise
     except Exception as exc:
         container.span.set_status(StatusCode.ERROR, error_text(exc))
+        blocked = isinstance(exc, GuardrailBlockException)
+        raise_verbosity(
+            container.span,
+            VerbosityLevel.WARNING if blocked else VerbosityLevel.ERROR,
+        )
         raise
     finally:
         _current_container.reset(token)
         container.last_check_end = time.time_ns()
+
+
+def raise_container_verbosity(result: GuardrailValidationResult) -> None:
+    """List the running check's container at the level of ``result``, if higher."""
+    container = _current_container.get()
+    if container is not None:
+        raise_verbosity(container, check_verbosity(result))
 
 
 def guardrail_aware(
@@ -511,6 +531,7 @@ def _start_container(stage: _Stage, parent: SpanContext, node: Span) -> _Contain
         context=trace.set_span_in_context(NonRecordingSpan(parent)),
         **stage.attributes,
         **{
+            VERBOSITY_LEVEL: VerbosityLevel.TRACE.value,
             # Its parent is non-recording, so this isn't inherited.
             "execution.id": (getattr(node, "attributes", None) or {}).get(
                 "execution.id"

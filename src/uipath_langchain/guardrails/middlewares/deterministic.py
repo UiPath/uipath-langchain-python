@@ -24,7 +24,11 @@ from uipath_langchain.agent.exceptions import AgentRuntimeError
 from ..enums import GuardrailExecutionStage
 from ..models import GuardrailAction
 from ._enforcement import EnforcementContext
-from ._grouping import guardrail_stage, guardrails_in_use
+from ._grouping import (
+    guardrail_stage,
+    guardrails_in_use,
+    raise_container_verbosity,
+)
 from ._spans import (
     guardrail_action_span,
     guardrail_evaluation_span,
@@ -257,6 +261,7 @@ class UiPathDeterministicGuardrailMiddleware:
                 with guardrail_evaluation_span(self._name, self._description) as span:
                     result = self._evaluate_rules(rules, stage, input_data, output_data)
                     set_validation_result(span, result, enforcement)
+                raise_container_verbosity(result)
                 if result.result != GuardrailValidationResultType.VALIDATION_FAILED:
                     return request, input_data, tool_result
                 modified_data = self._handle_validation_result(

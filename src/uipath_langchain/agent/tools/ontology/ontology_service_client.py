@@ -16,7 +16,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from uipath.runtime.errors import UiPathErrorCategory
 
-from ....exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 
 #: The only ontology state the tool queries. Anything else fails the call.
 DEPLOYED_STATE = "DEPLOYED"

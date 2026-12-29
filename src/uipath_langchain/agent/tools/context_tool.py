@@ -184,21 +184,20 @@ def create_context_tool(
     if resource.context_type == AgentContextType.DATA_FABRIC_ONTOLOGY:
         from uipath.core.feature_flags import FeatureFlags
 
-        from .datafabric_tool.datafabric_tool import BASE_SYSTEM_PROMPT
-        from .datafabric_tool.ontology import DATAFABRIC_ONTOLOGY_FF
+        from .ontology import DATAFABRIC_ONTOLOGY_FF
 
         if not FeatureFlags.is_flag_enabled(DATAFABRIC_ONTOLOGY_FF, default=False):
             return None
         if llm is None:
             raise ValueError("Data Fabric ontology tools require an LLM instance")
 
-        from .datafabric_tool.ontology import create_datafabric_ontology_tool
+        from .ontology import create_datafabric_ontology_tool
 
         return create_datafabric_ontology_tool(
             resource,
             llm,
             tool_name=tool_name,
-            agent_config={BASE_SYSTEM_PROMPT: _extract_system_prompt(agent)},
+            base_system_prompt=_extract_system_prompt(agent),
         )
 
     if resource.context_type == AgentContextType.DATA_FABRIC_ENTITY_SET:

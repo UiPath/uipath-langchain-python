@@ -26,6 +26,7 @@ from uipath.core.chat import (
     UiPathConversationContentPartEvent,
     UiPathConversationContentPartStartEvent,
     UiPathConversationExecutingToolCallEvent,
+    UiPathConversationLocalExecution,
     UiPathConversationMessage,
     UiPathConversationMessageData,
     UiPathConversationMessageEndEvent,
@@ -44,6 +45,11 @@ from uipath.runtime import UiPathRuntimeStorageProtocol
 from uipath_langchain._utils._attachments import render_attachments_block
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
 from uipath_langchain.agent.contracts.tool_call_streaming import streams_tool_calls
+from uipath_langchain.agent.tools.local_robot import (
+    LocalRobotProcess,
+    local_execution_details,
+    server_fallback_tool_call_id,
+)
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
 from ._citations import (
@@ -56,6 +62,9 @@ logger = logging.getLogger(__name__)
 
 STORAGE_NAMESPACE_EVENT_MAPPER = "chat-event-mapper"
 STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP = "tool_call_map"
+STORAGE_KEY_LOCAL_ROBOT_PROCESSES = "local_robot_processes"
+# Local tool call id -> the server call id that replaced it after the client couldn't run it.
+STORAGE_KEY_SERVER_FALLBACK_CALLS = "server_fallback_calls"
 
 
 class UiPathChatMessagesMapper:
@@ -73,6 +82,8 @@ class UiPathChatMessagesMapper:
         self.tools_requiring_confirmation: dict[str, Any] = {}
         self.client_side_tools: dict[str, ClientSideToolInfo] = {}
         self.registered_tool_names: frozenset[str] = frozenset()
+        # Process tools the client runs on the user's local robot this exchange, by tool name.
+        self.local_robot_processes: dict[str, LocalRobotProcess] = {}
         self.seen_message_ids: set[str] = set()
         self._attachment_metadata: dict[str, dict[str, str]] = {}
         self._storage_lock = asyncio.Lock()
@@ -515,12 +526,23 @@ class UiPathChatMessagesMapper:
                             tool_name in self.tools_requiring_confirmation
                         )
                         input_schema = self.tools_requiring_confirmation.get(tool_name)
-                        is_client_side = tool_name in self.client_side_tools
+                        local_process = self.local_robot_processes.get(tool_name)
+                        is_client_side = (
+                            tool_name in self.client_side_tools
+                            or local_process is not None
+                        )
                         output_schema = (
                             self.client_side_tools[tool_name].get("output_schema")
-                            if is_client_side
+                            if tool_name in self.client_side_tools
                             else None
                         )
+                        if local_process is not None:
+                            logger.info(
+                                "[local-robot] Marking tool call %s (%s) client-side for the local robot, release %s",
+                                tool_call_id,
+                                tool_name,
+                                local_process["releaseKey"],
+                            )
                         events.append(
                             self.map_tool_call_to_tool_call_start_event(
                                 self.current_message.id,
@@ -529,13 +551,17 @@ class UiPathChatMessagesMapper:
                                 input_schema=input_schema,
                                 is_client_side_tool=is_client_side or None,
                                 output_schema=output_schema,
+                                local_execution=local_execution_details(local_process)
+                                if local_process is not None
+                                else None,
                             )
                         )
 
-                        # Emit executingToolCall for tools without confirmation.
-                        # Confirmed tools get executingToolCall from the runtime
-                        # loop after the confirmation resumes.
-                        if not require_confirmation:
+                        # Emit executingToolCall for tools that don't need a deferred execution signal.
+                        # Confirmed tools get executingToolCall from the runtime loop after confirmation resumes.
+                        # Local robot tools get executingToolCall from the runtime when the graph suspends at
+                        # wait_for_local_robot (after guardrails).
+                        if not require_confirmation and local_process is None:
                             events.append(
                                 UiPathConversationMessageEvent(
                                     message_id=self.current_message.id,
@@ -586,11 +612,19 @@ class UiPathChatMessagesMapper:
         events: list[UiPathConversationMessageEvent] = []
 
         if not is_client_side:
+            # The client already ended a local call it couldn't run; the server result ends the
+            # server call that replaced it. Only exchanges with local robot tools can have one.
+            end_tool_call_id = message.tool_call_id
+            if self.local_robot_processes:
+                end_tool_call_id = (
+                    await self.get_server_fallback_call(message.tool_call_id)
+                    or end_tool_call_id
+                )
             events.append(
                 UiPathConversationMessageEvent(
                     message_id=message_id,
                     tool_call=UiPathConversationToolCallEvent(
-                        tool_call_id=message.tool_call_id,
+                        tool_call_id=end_tool_call_id,
                         end=UiPathConversationToolCallEndEvent(
                             timestamp=self.get_timestamp(),
                             output=content_value,
@@ -604,6 +638,124 @@ class UiPathChatMessagesMapper:
             events.append(self.map_to_message_end_event(message_id))
 
         return events
+
+    async def set_local_robot_processes(
+        self, processes: dict[str, LocalRobotProcess]
+    ) -> None:
+        """Record this exchange's local robot tools, and keep them across job resumes."""
+        self.local_robot_processes = processes
+        if self.storage is not None:
+            await self.storage.set_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_LOCAL_ROBOT_PROCESSES,
+                processes,
+            )
+
+    async def load_local_robot_processes(self) -> None:
+        """Restore the exchange's local robot tools after the job resumes."""
+        if self.storage is None:
+            return
+        processes = await self.storage.get_value(
+            self.runtime_id,
+            STORAGE_NAMESPACE_EVENT_MAPPER,
+            STORAGE_KEY_LOCAL_ROBOT_PROCESSES,
+        )
+        self.local_robot_processes = processes if isinstance(processes, dict) else {}
+
+    async def map_server_fallback_start_events(
+        self, local_tool_call_id: str, tool_name: str, tool_input: Any
+    ) -> tuple[str, list[UiPathConversationMessageEvent]] | None:
+        """startToolCall and executingToolCall for the server call that replaces a local call.
+
+        Returns None when the server call was already started (the job replayed the resume) or
+        the local call's message is unknown. The caller records the server call with
+        ``record_server_fallback_call`` once it has sent these events.
+        """
+        if self.storage is None:
+            return None
+        if await self.get_server_fallback_call(local_tool_call_id) is not None:
+            logger.info(
+                "[local-robot] Server call for %s already started; not starting it again",
+                local_tool_call_id,
+            )
+            return None
+        message_id = await self.peek_message_id_for_tool_call(local_tool_call_id)
+        if message_id is None:
+            logger.warning(
+                "[local-robot] No message for local tool call %s; not starting its server call",
+                local_tool_call_id,
+            )
+            return None
+
+        server_tool_call_id = server_fallback_tool_call_id(local_tool_call_id)
+        server_tool_call = ToolCall(
+            name=tool_name, args=tool_input or {}, id=server_tool_call_id
+        )
+        events = [
+            self.map_tool_call_to_tool_call_start_event(message_id, server_tool_call),
+            UiPathConversationMessageEvent(
+                message_id=message_id,
+                tool_call=UiPathConversationToolCallEvent(
+                    tool_call_id=server_tool_call_id,
+                    executing=UiPathConversationExecutingToolCallEvent(
+                        input=tool_input,
+                    ),
+                ),
+            ),
+        ]
+        return server_tool_call_id, events
+
+    async def record_server_fallback_call(
+        self, local_tool_call_id: str, server_tool_call_id: str
+    ) -> None:
+        """Remember the server call so its result ends it, and so it isn't started twice."""
+        if self.storage is None:
+            return
+        async with self._storage_lock:
+            calls = await self._get_server_fallback_calls()
+            calls[local_tool_call_id] = server_tool_call_id
+            await self.storage.set_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_SERVER_FALLBACK_CALLS,
+                calls,
+            )
+
+    async def get_server_fallback_call(self, local_tool_call_id: str) -> str | None:
+        """The server call that replaced this local call, if the client couldn't run it."""
+        if self.storage is None:
+            return None
+        return (await self._get_server_fallback_calls()).get(local_tool_call_id)
+
+    async def _get_server_fallback_calls(self) -> dict[str, str]:
+        assert self.storage is not None
+        calls = await self.storage.get_value(
+            self.runtime_id,
+            STORAGE_NAMESPACE_EVENT_MAPPER,
+            STORAGE_KEY_SERVER_FALLBACK_CALLS,
+        )
+        return dict(calls) if isinstance(calls, dict) else {}
+
+    async def peek_message_id_for_tool_call(self, tool_call_id: str) -> str | None:
+        """Look up the message ID for a tool call without removing it from storage.
+
+        Used by ConversationalLocalRobot.executing_events, which needs the message ID to emit
+        executingToolCall but must leave the mapping intact for the final tool completion.
+        """
+        if self.storage is None:
+            return None
+        async with self._storage_lock:
+            tool_call_id_to_message_id_map: dict[
+                str, str
+            ] = await self.storage.get_value(
+                self.runtime_id,
+                STORAGE_NAMESPACE_EVENT_MAPPER,
+                STORAGE_KEY_TOOL_CALL_ID_TO_MESSAGE_ID_MAP,
+            )
+            if tool_call_id_to_message_id_map is None:
+                return None
+            return tool_call_id_to_message_id_map.get(tool_call_id)
 
     async def get_message_id_for_tool_call(
         self, tool_call_id: str
@@ -658,6 +810,7 @@ class UiPathChatMessagesMapper:
         input_schema: Any | None = None,
         is_client_side_tool: bool | None = None,
         output_schema: Any | None = None,
+        local_execution: UiPathConversationLocalExecution | None = None,
     ) -> UiPathConversationMessageEvent:
         return UiPathConversationMessageEvent(
             message_id=message_id,
@@ -671,6 +824,7 @@ class UiPathChatMessagesMapper:
                     input_schema=input_schema,
                     is_client_side_tool=is_client_side_tool,
                     output_schema=output_schema,
+                    local_execution=local_execution,
                 ),
             ),
         )

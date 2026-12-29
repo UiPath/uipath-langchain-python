@@ -426,6 +426,34 @@ class TestAgentInitGuardrailNodes:
             }
         }
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "messages",
+        [[], [HumanMessage("")], [HumanMessage("  \n\t")]],
+        ids=["no-messages", "empty-input", "blank-input"],
+    )
+    async def test_agent_init_without_text_passes_without_an_evaluation(
+        self, monkeypatch: MonkeyPatch, messages: list[AnyMessage]
+    ) -> None:
+        """The guardrails API rejects a blank input with HTTP 400 (AL-810): a run
+        started without text input must not fail on it."""
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "Example"
+        fake = _patch_uipath(monkeypatch)
+
+        _, node = create_agent_init_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        cmd = await node(AgentGuardrailsGraphState(messages=messages))
+
+        assert cmd.goto == "ok"
+        assert cmd.update["inner_state"]["guardrail_validation_result"] is True
+        assert fake.guardrails.call_count == 0
+
 
 class TestAgentTerminateGuardrailNodes:
     @pytest.mark.asyncio
@@ -659,6 +687,30 @@ class TestToolGuardrailNodes:
                 "guardrail_attachments": None,
             }
         }
+
+    @pytest.mark.asyncio
+    async def test_tool_with_empty_output_passes_without_an_evaluation(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        guardrail = MagicMock(spec=BuiltInValidatorGuardrail)
+        guardrail.name = "Example"
+        fake = _patch_uipath(monkeypatch)
+
+        _, node = create_tool_guardrail_node(
+            guardrail=guardrail,
+            execution_stage=ExecutionStage.POST_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+            tool_name="my_tool",
+        )
+        state = AgentGuardrailsGraphState(
+            messages=[ToolMessage(content="", tool_call_id="call_1")]
+        )
+
+        cmd = await node(state)
+
+        assert cmd.goto == "ok"
+        assert fake.guardrails.call_count == 0
 
 
 class TestGuardrailHelperFunctions:
@@ -2178,6 +2230,9 @@ class TestGuardrailNodeAttachments:
             ]
             if stage == ExecutionStage.POST_EXECUTION
             or factory is create_llm_guardrail_node
+            # The agent input check reads the run's input text.
+            else [HumanMessage("payload")]
+            if factory is create_agent_init_guardrail_node
             else [
                 AIMessage(
                     content="",
@@ -2216,6 +2271,30 @@ class TestGuardrailNodeAttachments:
             ),
         )
         _, node = create_llm_guardrail_node(
+            guardrail=self._scoped_guardrail("Files"),
+            execution_stage=ExecutionStage.PRE_EXECUTION,
+            success_node="ok",
+            failure_node="nope",
+        )
+
+        await node(state)
+
+        assert fake.guardrails.last_text == NO_TEXT_PLACEHOLDER
+        assert fake.guardrails.last_attachments
+
+    @pytest.mark.asyncio
+    async def test_an_agent_init_check_with_files_but_no_text_sends_the_placeholder(
+        self, monkeypatch
+    ):
+        fake = _patch_uipath(monkeypatch, reason="ok")
+        state = AgentGuardrailsGraphState(
+            # A run started with files and no text input.
+            messages=[HumanMessage("")],
+            inner_state=InnerAgentGuardrailsGraphState(
+                job_attachments=self._registry_with_input_and_output()
+            ),
+        )
+        _, node = create_agent_init_guardrail_node(
             guardrail=self._scoped_guardrail("Files"),
             execution_stage=ExecutionStage.PRE_EXECUTION,
             success_node="ok",

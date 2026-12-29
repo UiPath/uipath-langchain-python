@@ -360,9 +360,9 @@ def _create_guardrail_node(
     read under its node's name and settings, so it sends each held file once; a
     failed check leaves them in ``guardrail_files_sent_pending`` for an action that
     lets the run continue. ``enforcement_context`` is sent with a built-in check for
-    the service's evaluation span. On the LLM scope a built-in check with neither
-    text nor files passes without an evaluation, and one with files but no text
-    evaluates ``NO_TEXT_PLACEHOLDER``.
+    the service's evaluation span. A built-in check with neither text nor files
+    passes without an evaluation, and one with files but no text evaluates
+    ``NO_TEXT_PLACEHOLDER``; whitespace counts as no text.
     """
     raw_node_name = f"{scope.name}_{execution_stage.name}_{guardrail.name}"
     node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
@@ -416,7 +416,9 @@ def _create_guardrail_node(
                 attachments = await _resolve_attachments(
                     state, guardrail, attachment_source, files_check
                 )
-                if scope == GuardrailScope.LLM and not payload:
+                # The guardrails API rejects a blank input (HTTP 400); a blank
+                # payload is not a violation, so there is nothing to evaluate.
+                if not payload.strip():
                     if not attachments:
                         return _create_validation_command(
                             _NOTHING_TO_CHECK, success_node, failure_node

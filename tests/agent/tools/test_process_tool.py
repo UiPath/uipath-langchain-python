@@ -9,6 +9,7 @@ from uipath.agent.models.agent import (
     AgentProcessToolResourceConfig,
     AgentToolType,
 )
+from uipath.eval.mocks import SimulationConfig, UiPathMockRuntime, build_mocking_context
 from uipath.platform.common import WaitJob
 from uipath.platform.orchestrator import Job
 
@@ -181,6 +182,7 @@ class TestProcessToolInvocation:
             parent_operation_id=None,
             run_as_me=None,
             entry_point_path=None,
+            simulation=None,
         )
 
     @pytest.mark.asyncio
@@ -573,6 +575,7 @@ class TestProcessToolFlowType:
             parent_operation_id=None,
             run_as_me=None,
             entry_point_path=None,
+            simulation=None,
         )
 
     @pytest.mark.asyncio
@@ -655,6 +658,7 @@ class TestProcessToolFunctionType:
             parent_operation_id=None,
             run_as_me=None,
             entry_point_path=None,
+            simulation=None,
         )
 
     @pytest.mark.asyncio
@@ -686,3 +690,54 @@ class TestProcessToolFunctionType:
         bts_context = tool.metadata["_bts_context"]
         assert bts_context.get("wait_for_job_key") == "function-job-key"
         assert "wait_for_agent_job_key" not in bts_context
+
+
+class TestNestedSimulations:
+    """An agent tool hands the simulations of the called agent's tools to its job."""
+
+    @pytest.mark.parametrize("tool_type", [AgentToolType.AGENT, AgentToolType.PROCESS])
+    @patch("uipath_langchain._utils.durable_interrupt.decorator.interrupt")
+    @patch("uipath_langchain.agent.tools.process_tool.UiPath")
+    async def test_only_an_agent_tool_starts_with_the_nested_simulations(
+        self, mock_uipath_class, mock_interrupt, tool_type, process_resource
+    ):
+        mock_client = MagicMock()
+        mock_client.processes.invoke_async = AsyncMock(
+            return_value=MagicMock(spec=Job, key="job-key", folder_key="folder-key")
+        )
+        mock_client.jobs.extract_output_async = AsyncMock(return_value='{"sum": 70}')
+        mock_uipath_class.return_value = mock_client
+        mock_interrupt.return_value = MagicMock(spec=Job, state="successful")
+        nested = {"componentId": "AddNumbers", "mockValue": {"sum": 70}}
+        context = build_mocking_context(
+            SimulationConfig.model_validate(
+                {
+                    "components": [
+                        {"componentId": "Inner_Agent", "childSimulations": [nested]}
+                    ]
+                }
+            )
+        )
+        tool = create_process_tool(
+            process_resource.model_copy(
+                update={"type": tool_type, "name": "Inner Agent"}
+            )
+        )
+
+        async def call_tool(*_):
+            return await tool.ainvoke({})
+
+        delegate = MagicMock(execute=call_tool)
+        run = UiPathMockRuntime(delegate, context).execute({})
+
+        if tool_type == AgentToolType.PROCESS:
+            with pytest.raises(Exception, match="was not run"):
+                await run
+            mock_client.processes.invoke_async.assert_not_called()
+            return
+
+        assert await run == {"sum": 70}
+        assert mock_client.processes.invoke_async.call_args[1]["simulation"] == {
+            "enabled": True,
+            "components": [nested],
+        }

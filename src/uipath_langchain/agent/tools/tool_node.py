@@ -27,6 +27,7 @@ from uipath_langchain.agent.react.utils import (
 )
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
+    LOCAL_ROBOT_CAPABLE,
     REQUIRE_CONVERSATIONAL_CONFIRMATION,
     request_conversational_tool_confirmation,
 )
@@ -305,6 +306,15 @@ def _wrap_tool_error_handling(
 
     tool = getattr(tool_node, "tool", None)
 
+    # For compiled guardrail subgraphs, the direct .tool is absent. Recover the
+    # underlying tool only for local robot tools, so the runtime can still find them.
+    # Other guarded tools stay as on main: recovering an authored client-side tool would
+    # let the client run it on executingToolCall, before its input guardrails.
+    if tool is None:
+        inner = _resolve_tool_from_subgraph(tool_node, tool_name)
+        if inner is not None and (inner.metadata or {}).get(LOCAL_ROBOT_CAPABLE):
+            tool = inner
+
     # Preserve tool ref so the runtime can discover tool metadata
     # (confirmation requirements, client-side markers, etc.)
     metadata = getattr(tool, "metadata", None) or {}
@@ -312,12 +322,34 @@ def _wrap_tool_error_handling(
         metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION)
         or metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL)
         or metadata.get(RETURN_FILE_ERRORS_TO_MODEL)
+        or metadata.get(LOCAL_ROBOT_CAPABLE)
     ):
         return RunnableCallableWithTool(
             func=_func, afunc=_afunc, name=tool_name, tool=tool
         )
 
     return RunnableCallable(func=_func, afunc=_afunc, name=tool_name)
+
+
+def _resolve_tool_from_subgraph(
+    tool_node: RunnableCallable, tool_name: str
+) -> BaseTool | None:
+    """Recover the underlying BaseTool from a compiled guardrail subgraph.
+
+    When a tool-scope guardrail wraps a process tool, the resulting compiled subgraph
+    has no direct .tool attribute. The original tool node lives inside the subgraph's
+    builder as the node named after the tool.
+    """
+    builder = getattr(tool_node, "builder", None)
+    if builder is None:
+        return None
+    nodes = getattr(builder, "nodes", None)
+    if not isinstance(nodes, Mapping) or tool_name not in nodes:
+        return None
+    inner_spec = nodes[tool_name]
+    # StateGraph.nodes stores StateNodeSpec objects; the actual runnable is in .runnable
+    tool = getattr(getattr(inner_spec, "runnable", None), "tool", None)
+    return tool if isinstance(tool, BaseTool) else None
 
 
 class RunnableCallableWithTool(RunnableCallable):

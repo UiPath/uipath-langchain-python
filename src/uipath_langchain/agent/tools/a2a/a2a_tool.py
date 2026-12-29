@@ -3,7 +3,7 @@
 Each tool maintains conversation context (task_id/context_id) across calls
 using deterministic persistence via LangGraph graph state (tools_storage).
 
-Authentication uses the UiPath SDK Bearer token, resolved lazily on first call.
+Authentication uses the job's current access token, resolved lazily on first call.
 Client lifecycle is managed by the caller via ``A2aClient.dispose()`` or the
 ``open_a2a_tools`` async context manager.
 """
@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.agent.models.agent import AgentA2aResourceConfig
 from uipath.core.tracing.span_utils import UiPathSpanUtils
+from uipath.platform.common import get_access_token_async
 
 from uipath_langchain._utils import get_execution_folder_path
 from uipath_langchain._utils.durable_interrupt import SUSPENDS_RUN
@@ -50,6 +51,8 @@ from uipath_langchain.agent.tools.tool_node import (
 from uipath_langchain.agent.tools.utils import sanitize_tool_name, stamp_resource_id
 
 from ._agent_card import HTTP_JSON, resolve_interface, restore_interface
+from ._simulation import simulate_call
+from ._tracing import trace_tool_call
 from .long_running import (
     A2aCallOutcome,
     A2aPollSettings,
@@ -127,8 +130,16 @@ class A2aClient:
         from uipath.platform import UiPath
 
         sdk = UiPath()
+        try:
+            token = await get_access_token_async()
+        except Exception:
+            # As the SDK's own requests do: the token we have may still be valid.
+            logger.warning(
+                "Could not get the job's current access token", exc_info=True
+            )
+            token = sdk._config.secret
         client_kwargs = get_httpx_client_kwargs(
-            headers={"Authorization": f"Bearer {sdk._config.secret}"},
+            headers={"Authorization": f"Bearer {token}"},
         )
         client_kwargs["timeout"] = httpx.Timeout(300.0, connect=10.0)
         http_client = httpx.AsyncClient(**client_kwargs)
@@ -379,7 +390,15 @@ def _create_a2a_tool(
         ``uipath.custom_instrumentation`` so the LLMOps exporter keeps it. The
         a2a-sdk's own transport spans are disabled in this package's __init__,
         so this is the single node representing the call.
+
+        A simulated agent is not called, so it gets no such span.
         """
+        simulated = await simulate_call(
+            config.name, tool_description, message, context_id, task_state="completed"
+        )
+        if simulated is not None:
+            return simulated
+
         parent_ctx = UiPathSpanUtils.get_parent_context()
         tracer = otel_trace.get_tracer(__name__)
         with tracer.start_as_current_span(
@@ -442,11 +461,14 @@ def _create_a2a_tool(
         task_id = prior.get("task_id")
         context_id = prior.get("context_id")
 
-        text, task_state, new_task_id, new_context_id = await _invoke(
-            message=call["args"]["message"],
-            task_id=task_id,
-            context_id=context_id,
-        )
+        with trace_tool_call(tool, call) as record_result:
+            text, task_state, new_task_id, new_context_id = await _invoke(
+                message=call["args"]["message"],
+                task_id=task_id,
+                context_id=context_id,
+            )
+            response = _format_response(text, task_state)
+            record_result(response)
 
         # The server rejects messages to a terminal task, so start a new task
         # next turn, keeping context_id to stay in the same conversation.
@@ -457,7 +479,7 @@ def _create_a2a_tool(
             update={
                 "messages": [
                     ToolMessage(
-                        content=_format_response(text, task_state),
+                        content=response,
                         name=call["name"],
                         tool_call_id=call["id"],
                     )
