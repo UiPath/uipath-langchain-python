@@ -9,7 +9,6 @@ from langchain_core.messages import HumanMessage
 
 from ..messages.chat_exchange import (
     exchange_start,
-    reply,
     reply_text,
     user_files,
     user_message,
@@ -56,13 +55,8 @@ def _output_text(state: AgentGuardrailsGraphState) -> str:
     return "\n".join(part for part in parts if part)
 
 
-def _output_files(state: AgentGuardrailsGraphState) -> list[Any]:
-    calls = [
-        call["args"]
-        for answer in reply(state.messages, _start(state))
-        for call in answer.tool_calls
-    ]
-    return [*calls, state.inner_state.conversational_output]
+def _output_files(state: AgentGuardrailsGraphState) -> dict[str, Any] | None:
+    return state.inner_state.conversational_output
 
 
 CHAT_AGENT_SCOPE = AgentScopeIO(

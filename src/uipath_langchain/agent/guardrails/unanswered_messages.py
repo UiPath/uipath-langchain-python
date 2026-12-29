@@ -5,7 +5,7 @@ would let them through, as it reads only the newest message, and an LLM input ch
 would block every later message for them. So each run leaves out the ones a Block
 guardrail stops. A tool result keeps its place, as providers reject a call without one.
 The files of a message left out are not checked again, or that check would block every
-later message.
+later message. A call whose run was stopped before it had a result gets one.
 """
 
 import asyncio
@@ -13,7 +13,12 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 from uipath.platform.guardrails import (
     BaseGuardrail,
     BuiltInValidatorGuardrail,
@@ -34,6 +39,7 @@ logger = logging.getLogger(__name__)
 _Check = tuple[BuiltInValidatorGuardrail, GuardrailAction, GuardrailScope]
 
 LEFT_OUT_RESULT = "This tool result was left out by a guardrail."
+NO_RESULT = "Stopped before there was a result. The tool may have run."
 
 
 def _unanswered(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
@@ -49,6 +55,26 @@ def _unanswered(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
         if not isinstance(message, ToolMessage):
             following = message
     return unanswered
+
+
+def _with_every_result(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    """The messages, with a result for the tool calls that have none."""
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    complete: list[BaseMessage] = []
+    for message in messages:
+        complete.append(message)
+        if isinstance(message, AIMessage):
+            complete += [
+                ToolMessage(
+                    NO_RESULT,
+                    tool_call_id=call["id"],
+                    name=call["name"],
+                    status="error",
+                )
+                for call in message.tool_calls
+                if call["id"] is not None and call["id"] not in answered
+            ]
+    return complete
 
 
 def _block_checks(
@@ -112,11 +138,9 @@ def leave_out_blocked_messages(
     guardrails: Sequence[tuple[BaseGuardrail, GuardrailAction]] | None,
 ) -> Callable[[Any], Any]:
     """Run ``init_node`` without the unanswered messages and results a guardrail
-    blocks."""
+    blocks, and with a result for every tool call."""
     user_checks = _block_checks(guardrails, GuardrailScope.AGENT, GuardrailScope.LLM)
     result_checks = _block_checks(guardrails, GuardrailScope.LLM)
-    if not user_checks:
-        return init_node
 
     async def is_blocked(message: BaseMessage) -> bool:
         checks = result_checks if isinstance(message, ToolMessage) else user_checks
@@ -128,18 +152,17 @@ def leave_out_blocked_messages(
         unanswered = _unanswered(state.messages)
         blocked = await asyncio.gather(*map(is_blocked, unanswered))
         left_out = {id(m) for m, stop in zip(unanswered, blocked, strict=True) if stop}
-        dropped: list[BaseMessage] = []
         if left_out:
             logger.info("Leaving %d unanswered messages out", len(left_out))
-            messages = [
-                m.model_copy(update={"content": LEFT_OUT_RESULT})
-                if isinstance(m, ToolMessage) and id(m) in left_out
-                else m
-                for m in state.messages
-                if isinstance(m, ToolMessage) or id(m) not in left_out
-            ]
-            dropped = [m for m in state.messages if id(m) in left_out]
-            state = state.model_copy(update={"messages": messages})
+        dropped = [m for m in state.messages if id(m) in left_out]
+        messages = [
+            m.model_copy(update={"content": LEFT_OUT_RESULT})
+            if isinstance(m, ToolMessage) and id(m) in left_out
+            else m
+            for m in state.messages
+            if isinstance(m, ToolMessage) or id(m) not in left_out
+        ]
+        state = state.model_copy(update={"messages": _with_every_result(messages)})
         update = init_node(state)
         # A file the user sends again is checked again.
         update["inner_state"]["left_out_files"] = {

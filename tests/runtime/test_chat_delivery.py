@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from langchain_core.messages import (
+    AIMessage,
     BaseMessage,
     HumanMessage,
     ToolMessage,
@@ -1019,6 +1020,45 @@ async def test_a_result_is_sent_once_the_model_may_read_it(
     assert order[order.index("card") : order.index("result")].count("check") == 1
     assert run.trace_hidden() == [("start", "c1", True), ("end", "c1", False)]
     run.assert_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_result_does_not_wait_when_nothing_checks_the_models_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    model, look_up = _found_secret(Look_Up="c1")
+    graph = _graph(model, [look_up], [_guardrail("Tool", tools=["Look_Up"])])
+
+    run = await _stream(_runtime(graph, hold_results=True))
+
+    kinds = [part[0] for part in run.chat]
+    assert kinds.index("result") < kinds.index("text")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_the_agents_check_blocked_is_not_sent_to_the_model_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, lambda name, text: SECRET in text)
+    model = _Model(
+        replies=[
+            _answer(f"Looking up {SECRET}", ("Look_Up", {}, "c1")),
+            _answer("Found it."),
+            _answer("Hello"),
+        ]
+    )
+    graph = _graph(model, [_tool("Look_Up")], [_guardrail("Agent")])
+    runtime = _runtime(graph, ChatHoldBack.EXCHANGE)
+
+    blocked = await _stream(runtime, "Look up")
+    later = await _stream(runtime, "Hello")
+
+    _assert_blocked(blocked)
+    assert later.error is None
+    answers = [m for m in model.seen[-1] if isinstance(m, AIMessage)]
+    assert [answer.content for answer in answers] == [blocked.note()] * 2
+    assert [call["id"] for call in answers[0].tool_calls] == ["c1"]
 
 
 @pytest.mark.asyncio
