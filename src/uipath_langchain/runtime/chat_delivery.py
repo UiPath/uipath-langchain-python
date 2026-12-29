@@ -21,6 +21,7 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.tool import ToolCall
 from uipath.core.chat import UiPathConversationMessageEvent
+from uipath.platform.guardrails import GuardrailScope
 from uipath.runtime import UiPathRuntimeStorageProtocol
 
 from uipath_langchain._utils._tool_call_record import ToolCallEntry, ToolCallRecord
@@ -30,7 +31,11 @@ from uipath_langchain.agent.exceptions.guardrail_block import (
     GuardrailBlock,
     get_guardrail_block,
 )
-from uipath_langchain.agent.messages.chat_exchange import exchange_start
+from uipath_langchain.agent.messages.chat_exchange import exchange_start, reply
+from uipath_langchain.agent.messages.guardrail_payloads import (
+    apply_text_edit,
+    message_text,
+)
 from uipath_langchain.agent.tools.local_robot import server_fallback_tool_call_id
 from uipath_langchain.chat.hitl import (
     CANCELLED_RESULT,
@@ -93,9 +98,12 @@ class ChatDelivery:
         runtime_id: str,
         storage: UiPathRuntimeStorageProtocol | None,
         record: ToolCallRecord,
+        *,
+        model_is_guarded: bool,
     ) -> None:
         self.hold_back = guardrails.hold_back
-        self.hold_results = guardrails.hold_results
+        # Only the start of a guarded model call releases what is held.
+        self.hold_results = guardrails.hold_results and model_is_guarded
         self._mapper = mapper
         self._runtime_id = runtime_id
         self._storage = storage
@@ -502,6 +510,24 @@ class ChatDelivery:
             self._mapper.map_to_content_part_end_event(note_id),
             self._mapper.map_to_message_end_event(note_id),
         ]
+
+    def blocked_reply(
+        self, error: BaseException, state: Mapping[str, Any] | None
+    ) -> list[AIMessage]:
+        """The answers of a reply the agent's own check stopped, with the note as
+        their text: the conversation's next message sends them to the model."""
+        block = get_guardrail_block(error)
+        if block is None or block.scope != GuardrailScope.AGENT or not block.output:
+            return []
+        messages = (state or {}).get("messages") or []
+        start = exchange_start(messages, _initial_message_count(state))
+        note = closing_note(block, _is_unchecked(error))
+        edits = [
+            apply_text_edit(answer, note)
+            for answer in reply(messages, start)
+            if message_text(answer)
+        ]
+        return [answer for answer in edits if answer is not None]
 
     def _was_declined(self, call_id: str, call: _Call) -> bool:
         """Whether the user declined a call that never started."""

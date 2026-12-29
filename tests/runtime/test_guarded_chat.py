@@ -26,7 +26,10 @@ from uipath_langchain.agent.guardrails.actions import (
     FilterAction,
     LogAction,
 )
-from uipath_langchain.agent.guardrails.unanswered_messages import LEFT_OUT_RESULT
+from uipath_langchain.agent.guardrails.unanswered_messages import (
+    LEFT_OUT_RESULT,
+    NO_RESULT,
+)
 from uipath_langchain.runtime.runtime import UiPathLangGraphRuntime
 
 from ._guarded_chat import (
@@ -382,6 +385,36 @@ async def test_a_blocked_tool_result_does_not_block_later_messages(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ['"to"', "Send_Email done"])
+async def test_a_block_in_a_tool_leaves_no_call_without_a_result(
+    monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    _serve(monkeypatch, lambda name, text: blocked in text)
+    calls = [("Look_Up", {}, "c1"), ("Send_Email", {"to": "x"}, "c2")]
+    model = _Model(replies=[_answer("", *calls), _answer("Hello")])
+    runtime = _runtime(
+        _graph(
+            model,
+            [_tool("Look_Up"), _tool("Send_Email")],
+            [_guardrail("Tool", tools=["Send_Email"])],
+        )
+    )
+
+    _assert_blocked(await _stream(runtime, "Send it"))
+    later = await _stream(runtime, "Hello")
+
+    assert later.error is None
+    results = _results_seen(model)
+    assert sorted(call_id for call_id, _ in results) == ["c1", "c2"]
+    assert dict(results)["c2"] == NO_RESULT
+    assert [type(m).__name__ for m in model.seen[-1]][-3:] == [
+        "ToolMessage",
+        "ToolMessage",
+        "HumanMessage",
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scope", "checked"),
     [("Llm", True), ("Agent", False)],
@@ -510,6 +543,44 @@ async def test_a_blocked_file_does_not_block_later_messages(
 
     assert later.error is None
     assert sent[-1] == []
+
+
+@pytest.mark.asyncio
+async def test_the_reply_check_skips_files_only_a_tool_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[list[str]] = []
+
+    def evaluate(text: str, guardrail: Any, attachments: Any, **kwargs: Any) -> Any:
+        sent.append([attachment.id for attachment in attachments or []])
+        return PASSED
+
+    monkeypatch.setattr(_serve(monkeypatch), "evaluate_guardrail", evaluate)
+    guardrail, block = _guardrail("Agent")
+    guardrail = with_detection_scope(guardrail, DetectionScope.BOTH)
+    file_id = str(uuid4())
+    attachment = {
+        "id": file_id,
+        "full_name": "invoice.pdf",
+        "mime_type": "application/pdf",
+    }
+
+    async def read(file: dict[str, str]) -> str:
+        return "fine"
+
+    given = {"ID": file_id, "FullName": "invoice.pdf", "MimeType": "application/pdf"}
+    model = _Model(
+        replies=[_answer("", ("Read_File", {"file": given}, "c1")), _answer("Done")]
+    )
+    runtime = _runtime(_graph(model, [_tool("Read_File", read)], [(guardrail, block)]))
+    with_file = HumanMessage(
+        "Read it", id="u1", additional_kwargs={"attachments": [attachment]}
+    )
+
+    async for _ in runtime.stream({"messages": [with_file]}):
+        pass
+
+    assert sent == [[file_id], []]
 
 
 @pytest.mark.asyncio

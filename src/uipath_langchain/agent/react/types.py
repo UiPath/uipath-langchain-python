@@ -160,7 +160,9 @@ class AgentGraphConfig(BaseModel):
             "With is_conversational, guardrails guard a chat: agent-scope checks "
             "read the user's message and the reply, and a tool error meant to end "
             "the run ends the exchange instead of going back to the model. The "
-            "Escalate action isn't supported: its review can't read or edit a reply."
+            "Escalate action isn't supported: its review can't read or edit a reply. "
+            "Turn it on together with the runtime's chat_guardrails: without that, "
+            "the chat can already have what a check blocks."
         ),
     )
     tool_choice: Literal["auto", "any"] = Field(

@@ -281,6 +281,7 @@ class UiPathLangGraphRuntime:
                 self.runtime_id,
                 self._storage,
                 record,
+                model_is_guarded=self._model_is_guarded(),
             )
         graph_config: RunnableConfig | None = None
         local_robot_token = exchange_local_robot_processes.set(None)
@@ -500,6 +501,15 @@ class UiPathLangGraphRuntime:
                     logger.warning(
                         "Could not close the chat exchange: %s", type(e).__name__
                     )
+            if graph_config is not None and (
+                blocked := delivery.blocked_reply(cause, state)
+            ):
+                try:
+                    await self.graph.aupdate_state(graph_config, {"messages": blocked})
+                except Exception as e:
+                    logger.warning(
+                        "Could not leave the blocked reply out: %s", type(e).__name__
+                    )
         try:
             await delivery.clear()
         except Exception as e:
@@ -508,6 +518,14 @@ class UiPathLangGraphRuntime:
             )
         for chat_event in events:
             yield UiPathRuntimeMessageEvent(payload=chat_event)
+
+    def _model_is_guarded(self) -> bool:
+        """Whether the model is called inside a guardrail subgraph."""
+        from uipath_langchain.agent.react.types import AgentGraphNode
+
+        return any(
+            name == AgentGraphNode.AGENT for name, _ in self.graph.get_subgraphs()
+        )
 
     async def _readable_values(
         self, graph_config: RunnableConfig
