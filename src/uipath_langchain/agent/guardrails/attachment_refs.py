@@ -3,7 +3,8 @@
 Two sources feed the same reference shape:
 
 * Pre-execution guardrails at Agent and LLM scope judge the conversation so far, so they
-  read the whole job-attachment registry (:func:`resolve_guardrail_attachments`).
+  read the whole job-attachment registry (:func:`resolve_guardrail_attachments`); the
+  LLM one skips the files it has already sent.
 * Every other guardrail judges one payload, so it reads only the attachments that payload
   mentions (:func:`resolve_referenced_attachments`): the ``{"ID": ...}`` objects in a tool
   call's arguments or result, in the tool-call arguments an LLM produced, or in the

@@ -205,3 +205,66 @@ class TestToolNotAvailableEnforcement:
                     assert result.status != "error"
         finally:
             available_client_side_tools.reset(token)
+
+
+class TestClientSideToolResult:
+    """The client's endToolCall reply becomes the tool message, for any client-side tool."""
+
+    def _resume_with(self, reply: Any) -> Any:
+        from unittest.mock import patch
+
+        from uipath.agent.models.agent import AgentClientSideToolResourceConfig
+
+        from uipath_langchain.agent.tools.client_side_tool import (
+            create_client_side_tool,
+        )
+
+        resource = AgentClientSideToolResourceConfig(
+            name="pick_date",
+            description="A form the user fills in",
+            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+            output_schema=None,
+        )
+
+        def resumes_with_reply(fn: Any) -> Any:
+            async def resumed() -> Any:
+                return reply
+
+            return resumed
+
+        token = available_client_side_tools.set(None)
+        try:
+            with (
+                patch(
+                    "uipath_langchain.agent.tools.client_side_tool.durable_interrupt",
+                    side_effect=resumes_with_reply,
+                ),
+                patch(
+                    "uipath_langchain.agent.tools.client_side_tool.mockable",
+                    side_effect=lambda **kw: lambda fn: fn,
+                ),
+            ):
+                tool = create_client_side_tool(resource)
+                assert tool.coroutine is not None
+                return _run_sync(tool.coroutine(tool_call_id="tc-1", q="x"))
+        finally:
+            available_client_side_tools.reset(token)
+
+    def test_is_error_from_the_chat_bridge_marks_the_message_as_an_error(self):
+        """The bridge returns endToolCall fields by name, so the error flag arrives as is_error."""
+        result = self._resume_with({"is_error": True, "output": "failed"})
+
+        assert result.status == "error"
+        assert result.content == "failed"
+
+    def test_is_error_by_its_alias_still_marks_the_message_as_an_error(self):
+        result = self._resume_with({"isError": True, "output": "failed"})
+
+        assert result.status == "error"
+        assert result.content == "failed"
+
+    def test_a_reply_without_an_error_flag_succeeds(self):
+        result = self._resume_with({"output": {"date": "2026-12-24"}})
+
+        assert result.status == "success"
+        assert result.content == '{"date": "2026-12-24"}'

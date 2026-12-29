@@ -185,6 +185,21 @@ class TestBedrockConverseGetToolBindingKwargs:
             handler.get_tool_binding_kwargs([], "any")
         assert any("tool_choice" in r.message for r in caplog.records)
 
+    def test_none_omits_tool_choice(self) -> None:
+        result = self.handler.get_tool_binding_kwargs([], "none")
+        assert "tool_choice" not in result
+
+    def test_none_emits_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The model can still call a tool, so say so rather than drop it silently."""
+        with caplog.at_level(logging.INFO):
+            self.handler.get_tool_binding_kwargs([], "none")
+        assert any("tool_choice" in r.message for r in caplog.records)
+
+    def test_auto_emits_no_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO):
+            self.handler.get_tool_binding_kwargs([], "auto")
+        assert not caplog.records
+
 
 # ---------------------------------------------------------------------------
 # BedrockInvokePayloadHandler — check_stop_reason

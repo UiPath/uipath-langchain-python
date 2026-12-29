@@ -1,6 +1,5 @@
 # type: ignore
 import dataclasses
-import time
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -33,8 +32,6 @@ def create_process_node(input: Input) -> Command:
         )
     )
 
-    # sleep 1 sec to increase the new trigger timestamp
-    time.sleep(1)
     return Command(update={"process_output": response["output_arg_1"]})
 
 

@@ -1,5 +1,6 @@
 """LLM-scope checks run inside the model node, around the model call."""
 
+import json
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -33,7 +34,11 @@ from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErr
 from uipath_langchain.guardrails import EscalateAction, GuardrailExecutionStage
 from uipath_langchain.guardrails import escalate_action as escalate_module
 from uipath_langchain.guardrails.enums import PIIDetectionEntityType
-from uipath_langchain.guardrails.middlewares import UiPathPIIDetectionMiddleware, _base
+from uipath_langchain.guardrails.middlewares import (
+    UiPathPIIDetectionMiddleware,
+    _base,
+    _verdicts,
+)
 from uipath_langchain.guardrails.models import GuardrailAction, PIIDetectionEntity
 
 from ._llm_hooks import model_hook, model_request
@@ -93,6 +98,16 @@ def _approve(reviewed: str, field: str) -> Command[Any]:
     return Command(resume={"action": "Approve", "data": {field: reviewed}})
 
 
+def _approve_input(reviewed: str) -> Command[Any]:
+    """An approval of the user's input as the app returns it: the edited object."""
+    return _approve(json.dumps({"User prompt": reviewed}), "ReviewedInputs")
+
+
+def _input(text: str) -> str:
+    """The text an LLM input check of the user's message evaluates."""
+    return json.dumps({"User prompt": text})
+
+
 def _texts(messages: list[BaseMessage]) -> list[str]:
     return [str(m.content) for m in messages]
 
@@ -115,7 +130,7 @@ class TestChecks:
             )
             await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
 
-        assert checked == ["mail a@b.com", "answer 1"]
+        assert checked == [_input("mail a@b.com"), "answer 1"]
         assert model.calls == 1
 
     async def test_an_output_escalation_resumes_on_the_same_answer(self) -> None:
@@ -165,9 +180,7 @@ class TestChecks:
             )
             assert model.calls == 0
             assert first["__interrupt__"]
-            resumed = await agent.ainvoke(
-                _approve("mail [redacted]", "ReviewedInputs"), config
-            )
+            resumed = await agent.ainvoke(_approve_input("mail [redacted]"), config)
 
         assert model.calls == 1
         assert _texts(resumed["messages"]) == ["mail [redacted]", "answer 1"]
@@ -236,7 +249,7 @@ class TestChecks:
         ):
             await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]}, config)
             output_review = await agent.ainvoke(
-                _approve("mail [redacted]", "ReviewedInputs"), config
+                _approve_input("mail [redacted]"), config
             )
             assert output_review["__interrupt__"]
             done = await agent.ainvoke(
@@ -272,7 +285,7 @@ class TestHookNames:
             )
             await agent.ainvoke({"messages": [HumanMessage("mail a@b.com")]})
 
-        assert checked == ["mail a@b.com", "answer 1"]
+        assert checked == [_input("mail a@b.com"), "answer 1"]
 
 
 @wrap_model_call
@@ -306,7 +319,7 @@ class TestInputEdits:
             return_value=_FAILED,
         ):
             await agent.ainvoke({"messages": [HumanMessage("meet Tuesday")]}, config)
-            await agent.ainvoke(_approve("meet Wednesday", "ReviewedInputs"), config)
+            await agent.ainvoke(_approve_input("meet Wednesday"), config)
 
         saved = (await agent.aget_state(config)).values["messages"]
         assert _texts(saved) == ["meet Wednesday", "answer 1"]
@@ -384,7 +397,7 @@ class TestOutputActionResume:
                 _approve("reviewed answer", "ReviewedOutputs"), config
             )
 
-        assert checked == ["hi", "answer 1"]
+        assert checked == [_input("hi"), "answer 1"]
         assert model.calls == 1
         assert _texts(done["messages"]) == ["hi", "reviewed answer"]
 
@@ -569,8 +582,10 @@ class TestOutputActionPlacement:
 class TestCopiesAndTrims:
     async def test_a_new_turns_check_clears_an_earlier_turns_action(self) -> None:
         # A model cache can answer a repeated prompt with the same message id,
-        # so the id alone can't tell a rejected answer from the new one.
-        hook = model_hook(_pii(GuardrailExecutionStage.POST, _escalate()))
+        # so the id alone can't tell a rejected answer from the new one. (An
+        # action that pauses is checked in a node of its own, which always
+        # writes its verdict.)
+        hook = model_hook(_pii(GuardrailExecutionStage.POST, BlockAction()))
         earlier = {
             "message_id": "cached",
             "payload": "answer",
@@ -578,7 +593,10 @@ class TestCopiesAndTrims:
             "result": _FAILED.model_dump(mode="json"),
         }
         messages = [HumanMessage("a day")]
-        state = {"messages": messages, _base._OUTPUT_ACTIONS_KEY: {hook.name: earlier}}
+        state = {
+            "messages": messages,
+            _verdicts._OUTPUT_ACTIONS_KEY: {hook.name: earlier},
+        }
 
         async def handler(request: Any) -> Any:
             return ModelResponse(result=[AIMessage("answer", id="cached")])
@@ -592,7 +610,9 @@ class TestCopiesAndTrims:
                 model_request(messages, state), handler
             )
 
-        assert result.command.update == {_base._OUTPUT_ACTIONS_KEY: {hook.name: None}}
+        assert result.command.update == {
+            _verdicts._OUTPUT_ACTIONS_KEY: {hook.name: None}
+        }
 
     async def test_an_outer_check_waits_behind_a_copy_of_the_reply(self) -> None:
         @wrap_model_call
@@ -681,7 +701,7 @@ class TestCopiesAndTrims:
             first = await agent.ainvoke(
                 {"messages": [HumanMessage("meet Tuesday")]}, config
             )
-            await agent.ainvoke(_approve("meet Wednesday", "ReviewedInputs"), config)
+            await agent.ainvoke(_approve_input("meet Wednesday"), config)
 
         # The review runs on the saved message, before the copy is made.
         [pending] = first["__interrupt__"]
@@ -728,7 +748,7 @@ class TestInputChecks:
         ):
             first = await agent.ainvoke({"messages": [HumanMessage("hi")]}, config)
             assert first["__interrupt__"]
-            done = await agent.ainvoke(_approve("hello", "ReviewedInputs"), config)
+            done = await agent.ainvoke(_approve_input("hello"), config)
 
         assert len(logged) == 1
         assert model.calls == 1

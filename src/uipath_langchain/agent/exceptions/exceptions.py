@@ -67,10 +67,14 @@ class AgentRuntimeErrorCode(str, Enum):
         "CONTEXT_GROUNDING_INDEX_INGESTION_IN_PROGRESS"
     )
     ESCALATION_APP_NOT_FOUND = "ESCALATION_APP_NOT_FOUND"
+    A2A_NO_COMPATIBLE_INTERFACE = "A2A_NO_COMPATIBLE_INTERFACE"
+    STORAGE_BUCKET_NOT_FOUND = "STORAGE_BUCKET_NOT_FOUND"
     ONTOLOGY_INVALID_REFERENCE = "ONTOLOGY_INVALID_REFERENCE"
     ONTOLOGY_NOT_DEPLOYED = "ONTOLOGY_NOT_DEPLOYED"
     ONTOLOGY_SERVICE_UNAVAILABLE = "ONTOLOGY_SERVICE_UNAVAILABLE"
     ONTOLOGY_GROUNDING_UNAVAILABLE = "ONTOLOGY_GROUNDING_UNAVAILABLE"
+    ONTOLOGY_OPERATION_OUTCOME_UNKNOWN = "ONTOLOGY_OPERATION_OUTCOME_UNKNOWN"
+    ONTOLOGY_OPERATION_CHANGED = "ONTOLOGY_OPERATION_CHANGED"
 
 
 class AgentStartupErrorCode(str, Enum):
@@ -207,5 +211,15 @@ def max_iterations_error(max_iterations: int) -> AgentRuntimeError:
         code=AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS,
         title=f"Maximum iterations of '{max_iterations}' reached.",
         detail="Verify the agent's trajectory or consider increasing the max iterations in the agent's settings.",
+        category=UiPathErrorCategory.USER,
+    )
+
+
+def llm_raised_error(message: str, details: str) -> AgentRuntimeError:
+    """The termination error raised when the model calls the raise_error tool."""
+    return AgentRuntimeError(
+        code=AgentRuntimeErrorCode.TERMINATION_LLM_RAISED_ERROR,
+        title=message,
+        detail=details,
         category=UiPathErrorCategory.USER,
     )

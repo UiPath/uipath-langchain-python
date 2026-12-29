@@ -1,4 +1,4 @@
-"""Tests for the ontology tool (datafabric_tool/ontology/ontology_tool.py).
+"""Tests for the ontology tool (ontology/ontology_tool.py).
 
 Covers the factory (reads ``ontology_set[0].id`` → handler), the lazy build
 (flag gate, deployed check, grounding by source, service prompt, ``execute_sql``
@@ -19,14 +19,15 @@ from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.agent import tools as agent_tools
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
-from uipath_langchain.agent.tools.datafabric_tool.ontology import (
+from uipath_langchain.agent.tools.context_tool import create_context_tool
+from uipath_langchain.agent.tools.ontology import (
     ontology_subgraph as _sg,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_service_sql import (
+from uipath_langchain.agent.tools.ontology.ontology_service_sql import (
     OntologyServiceQueryExecutor,
     create_service_execute_sql_tool,
 )
-from uipath_langchain.agent.tools.datafabric_tool.ontology.ontology_tool import (
+from uipath_langchain.agent.tools.ontology.ontology_tool import (
     DataFabricOntologyQueryHandler,
     create_datafabric_ontology_tool,
     create_ontology_tool,
@@ -201,6 +202,25 @@ def test_factory_without_an_id_fails_on_first_use(monkeypatch):
 
 
 # --- coded-agent factory ----------------------------------------------------
+
+
+def test_low_code_context_passes_the_agent_prompt_to_the_ontology_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(FeatureFlags, "is_flag_enabled", lambda *a, **k: True)
+    monkeypatch.setattr(
+        "uipath_langchain.agent.tools.context_tool._extract_system_prompt",
+        lambda agent: "Low-code system prompt.",
+    )
+
+    tool = create_context_tool(
+        _resource([{"id": "onto-1", "name": "nxorders", "folderId": "f-1"}]),
+        MagicMock(),
+    )
+
+    handler = tool.coroutine.__self__  # type: ignore[union-attr]
+    assert isinstance(handler, DataFabricOntologyQueryHandler)
+    assert handler._base_system_prompt == "Low-code system prompt."
 
 
 def _coded_tool(ontology_id: str = ONTOLOGY_ID):
@@ -379,15 +399,25 @@ async def test_executor_returns_records_from_dict_rows():
     ]
 
 
-@pytest.mark.parametrize("page", [50, 200])
-async def test_executor_flags_a_full_page_as_possibly_incomplete(page):
-    rows = [{"id": i} for i in range(page)]
-    client = _FakeOntologyClient(sql_result=_SqlResult(["id"], rows, page))
+async def test_executor_flags_a_full_default_page_as_possibly_incomplete():
+    rows = [{"id": i} for i in range(50)]
+    client = _FakeOntologyClient(sql_result=_SqlResult(["id"], rows, 50))
     out = await OntologyServiceQueryExecutor(client, "onto-1", "Orders")(
         "SELECT id FROM SalesOrder"
     )
     assert out["may_have_more"] is True
-    assert "OFFSET" in out["note"]
+    # the note agrees with the prompt: a larger LIMIT, not pages
+    assert "LIMIT large enough" in out["note"]
+    assert "OFFSET" not in out["note"]
+
+
+async def test_executor_leaves_a_result_the_size_of_its_limit_unflagged():
+    rows = [{"id": i} for i in range(200)]
+    client = _FakeOntologyClient(sql_result=_SqlResult(["id"], rows, 200))
+    out = await OntologyServiceQueryExecutor(client, "onto-1", "Orders")(
+        "SELECT id FROM SalesOrder LIMIT 200"
+    )
+    assert "may_have_more" not in out
 
 
 async def test_executor_leaves_a_short_page_unflagged():
@@ -477,3 +507,13 @@ def test_format_terminal_all_empty_returns_fallback():
         [ToolMessage(content="", tool_call_id="1")]
     )
     assert out == "Unable to generate an answer from the available data."
+
+
+def test_tool_inputs_speak_of_the_ontology_not_of_data_fabric() -> None:
+    client = _FakeOntologyClient()
+    inner = create_service_execute_sql_tool(client, "onto-1", "Orders")
+
+    for tool in (_coded_tool(), inner):
+        text = str(tool.args).lower()
+        assert "ontology" in text
+        assert "data fabric" not in text

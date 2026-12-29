@@ -21,10 +21,16 @@ from uipath.core.chat import (
     UiPathInlineValue,
 )
 
+from uipath_langchain.agent.contracts.tool_call_streaming import (
+    DISABLE_TOOL_CALL_STREAMING_METADATA_KEY,
+)
 from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
 
 # Helper timestamp string for tests
 TEST_TIMESTAMP = "2025-01-15T10:30:00Z"
+
+# Stream metadata of a model marked by without_tool_call_streaming
+_MARKED = {DISABLE_TOOL_CALL_STREAMING_METADATA_KEY: True}
 
 
 def create_mock_storage():
@@ -447,6 +453,117 @@ class TestMapMessages:
         assert tool_msg.tool_call_id == "call-123"
         assert tool_msg.content == '{"results": ["item1", "item2"]}'
         assert tool_msg.status == "success"
+
+    @pytest.mark.parametrize(
+        "raw_name,expected_name",
+        [
+            ("search database", "search_database"),
+            ("Slack.Notifier", "SlackNotifier"),
+            ("検索", "unknown_tool"),
+            ("!!!", "unknown_tool"),
+        ],
+    )
+    def test_map_messages_sanitizes_replayed_tool_call_names(
+        self, raw_name: str, expected_name: str
+    ) -> None:
+        """Should normalize replayed tool call names and keep the tool call id."""
+        mapper = UiPathChatMessagesMapper("test-runtime", None)
+        from uipath.core.chat import (
+            UiPathConversationToolCall,
+            UiPathConversationToolCallResult,
+        )
+
+        uipath_msg = UiPathConversationMessage(
+            message_id="msg-1",
+            role="assistant",
+            created_at=TEST_TIMESTAMP,
+            updated_at=TEST_TIMESTAMP,
+            content_parts=[],
+            tool_calls=[
+                UiPathConversationToolCall(
+                    tool_call_id="call-123",
+                    name=raw_name,
+                    input={},
+                    result=UiPathConversationToolCallResult(
+                        output={"ok": True},
+                        is_error=False,
+                    ),
+                    timestamp=TEST_TIMESTAMP,
+                    created_at=TEST_TIMESTAMP,
+                    updated_at=TEST_TIMESTAMP,
+                )
+            ],
+            interrupts=[],
+        )
+
+        result = mapper.map_messages([uipath_msg])
+
+        assert result[0].tool_calls[0]["name"] == expected_name
+        assert result[1].tool_call_id == "call-123"
+
+    def test_map_messages_keeps_registered_tool_call_names(self) -> None:
+        """Should keep a replayed tool call name that matches a registered tool."""
+        from uipath.core.chat import UiPathConversationToolCall
+
+        mapper = UiPathChatMessagesMapper("test-runtime", None)
+        mapper.registered_tool_names = frozenset({"github.search"})
+        uipath_msg = UiPathConversationMessage(
+            message_id="msg-1",
+            role="assistant",
+            created_at=TEST_TIMESTAMP,
+            updated_at=TEST_TIMESTAMP,
+            content_parts=[],
+            tool_calls=[
+                UiPathConversationToolCall(
+                    tool_call_id=f"call-{index}",
+                    name=name,
+                    input={},
+                    timestamp=TEST_TIMESTAMP,
+                    created_at=TEST_TIMESTAMP,
+                    updated_at=TEST_TIMESTAMP,
+                )
+                for index, name in enumerate(["github.search", "Slack.Notifier"])
+            ],
+            interrupts=[],
+        )
+
+        result = mapper.map_messages([uipath_msg])
+
+        assert [call["name"] for call in result[0].tool_calls] == [
+            "github.search",
+            "SlackNotifier",
+        ]
+
+    def test_map_messages_does_not_replay_unknown_name_as_registered_tool(
+        self,
+    ) -> None:
+        """Should not replay an unknown name under the name of a registered tool."""
+        from uipath.core.chat import UiPathConversationToolCall
+
+        mapper = UiPathChatMessagesMapper("test-runtime", None)
+        mapper.registered_tool_names = frozenset({"get_weather"})
+        uipath_msg = UiPathConversationMessage(
+            message_id="msg-1",
+            role="assistant",
+            created_at=TEST_TIMESTAMP,
+            updated_at=TEST_TIMESTAMP,
+            content_parts=[],
+            tool_calls=[
+                UiPathConversationToolCall(
+                    tool_call_id="call-1",
+                    name="get weather",
+                    input={},
+                    timestamp=TEST_TIMESTAMP,
+                    created_at=TEST_TIMESTAMP,
+                    updated_at=TEST_TIMESTAMP,
+                )
+            ],
+            interrupts=[],
+        )
+
+        result = mapper.map_messages([uipath_msg])
+
+        assert result[0].tool_calls[0]["name"] == "unknown_tool"
 
     def test_map_messages_includes_tool_calls_with_error_results(self):
         """Should create ToolMessage with error status for failed tool calls."""
@@ -1457,6 +1574,58 @@ class TestMapEvent:
         assert tool_event.tool_call.tool_call_id == "tool-1"
         assert tool_event.tool_call.start is not None
         assert tool_event.tool_call.start.tool_name == "test_tool"
+
+    @pytest.mark.asyncio
+    async def test_map_event_hides_the_tool_calls_of_a_marked_stream(self) -> None:
+        """The text streams and the message ends; the dropped tool call never starts."""
+        storage = create_mock_storage()
+        storage.get_value.return_value = {}
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+        call = AIMessageChunk(
+            content="",
+            id="msg-123",
+            tool_call_chunks=[
+                {"name": "search", "args": '{"q": "x"}', "id": "tool-1", "index": 0}
+            ],
+        )
+        last = AIMessageChunk(content="", id="msg-123")
+        object.__setattr__(last, "chunk_position", "last")
+
+        events = []
+        for chunk in (
+            AIMessageChunk(content="Let me check.", id="msg-123"),
+            call,
+            last,
+        ):
+            events.extend(await mapper.map_event(chunk, _MARKED) or [])
+
+        assert not any(event.tool_call for event in events)
+        assert events[-1].end is not None
+        text = "".join(
+            event.content_part.chunk.data or ""
+            for event in events
+            if event.content_part and event.content_part.chunk
+        )
+        assert text == "Let me check."
+        storage.set_value.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_map_event_hides_the_tool_calls_of_a_marked_message(self) -> None:
+        """The same for a model that does not stream: the full message arrives once."""
+        storage = create_mock_storage()
+        mapper = UiPathChatMessagesMapper("test-runtime", storage)
+        message = AIMessage(
+            content="Let me check.",
+            id="msg-123",
+            tool_calls=[{"id": "tool-1", "name": "search", "args": {"q": "x"}}],
+        )
+
+        events = await mapper.map_event(message, _MARKED)
+
+        assert events
+        assert not any(event.tool_call for event in events)
+        assert events[-1].end is not None
+        storage.set_value.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_map_event_handles_tool_message(self):

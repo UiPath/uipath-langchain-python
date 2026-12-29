@@ -70,6 +70,7 @@ from uipath_langchain.agent.tools.schema_editing import parse_jsonpath_segments
 from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
+from uipath_langchain.agent.tools.tool_node import RETURN_FILE_ERRORS_TO_MODEL
 from uipath_langchain.agent.tools.utils import (
     config_without_streaming,
     sanitize_tool_name,
@@ -524,6 +525,7 @@ def create_analyze_file_tool(
         metadata={
             "tool_type": resource.type.lower(),
             "display_name": tool_name,
+            RETURN_FILE_ERRORS_TO_MODEL: True,
             "args_schema": input_model,
             "output_schema": output_model,
         },
@@ -605,6 +607,7 @@ async def resolve_attachments_to_file_infos(
             name=blob_info.name,
             mime_type=mime_type,
             attachment_id=str(attachment_id),
+            headers=blob_info.headers,
         )
         file_infos.append(file_info)
 
@@ -677,9 +680,10 @@ async def add_files_to_message(
         pdf_only_documents: The model accepts base64 documents only as PDF, so
             other files are sent as text documents (see
             :func:`build_file_content_blocks_for`).
-        content_typing: Type a file declared with no useful type by its
-            content. Off after PII masking, which typed it by declared type and
-            name (see :func:`build_file_content_blocks_for`).
+        content_typing: Type a file declared with no useful type, or an image
+            declared as another image type, by its content. Off after PII
+            masking, which typed it by declared type and name (see
+            :func:`build_file_content_blocks_for`).
 
     Returns:
         New message of the same type with file content blocks appended. An image

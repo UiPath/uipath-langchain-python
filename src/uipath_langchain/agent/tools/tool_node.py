@@ -27,9 +27,12 @@ from uipath_langchain.agent.react.utils import (
 )
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
+    LOCAL_ROBOT_CAPABLE,
     REQUIRE_CONVERSATIONAL_CONFIRMATION,
     request_conversational_tool_confirmation,
 )
+
+RETURN_FILE_ERRORS_TO_MODEL = "return_file_errors_to_model"
 
 # the type safety can be improved with generics
 ToolWrapperReturnType = dict[str, Any] | Command[Any] | None
@@ -218,10 +221,19 @@ class UiPathToolNode(RunnableCallable):
         return model_type.model_validate(state, from_attributes=True)
 
 
+_ToolErrorMessage = Callable[[Exception], str | None]
+
+
 def _get_tool_error_result(
-    e: Exception, state: AgentGraphState, tool_name: str
+    e: Exception,
+    state: AgentGraphState,
+    tool_name: str,
+    error_message: _ToolErrorMessage | None = None,
 ) -> OutputType | None:
     """Build an error ToolMessage for the current tool call, or return None to re-raise."""
+    content = error_message(e) if error_message else str(e)
+    if content is None:
+        return None
     latest_ai_message = find_latest_ai_message(state.messages)
     if latest_ai_message is None:
         return None
@@ -235,7 +247,7 @@ def _get_tool_error_result(
     return {
         "messages": [
             ToolMessage(
-                content=str(e),
+                content=content,
                 name=call["name"],
                 tool_call_id=call["id"],
                 status="error",
@@ -246,10 +258,14 @@ def _get_tool_error_result(
 
 def wrap_tools_with_error_handling(
     tool_nodes: Mapping[str, RunnableCallable],
+    error_message: _ToolErrorMessage | None = None,
 ) -> dict[str, RunnableCallable]:
-    """Wrap tool nodes to catch errors and return them as ToolMessages, rather than failing the entire graph execution."""
+    """Wrap tool nodes to catch errors and return them as ToolMessages, rather than failing the entire graph execution.
+
+    error_message maps an error to the ToolMessage content, or to None to let the error fail the graph.
+    """
     return {
-        tool_name: _wrap_tool_error_handling(tool_node, tool_name)
+        tool_name: _wrap_tool_error_handling(tool_node, tool_name, error_message)
         for tool_name, tool_node in tool_nodes.items()
     }
 
@@ -257,6 +273,7 @@ def wrap_tools_with_error_handling(
 def _wrap_tool_error_handling(
     tool_node: RunnableCallable,
     tool_name: str,
+    error_message: _ToolErrorMessage | None = None,
 ) -> RunnableCallable:
     """Wrap a tool node to catch errors and return them as ToolMessages, rather than failing the entire graph execution.
 
@@ -271,7 +288,7 @@ def _wrap_tool_error_handling(
         except GraphBubbleUp:
             raise
         except Exception as e:
-            result = _get_tool_error_result(e, state, tool_name)
+            result = _get_tool_error_result(e, state, tool_name, error_message)
             if result is None:
                 raise
             return result
@@ -282,12 +299,21 @@ def _wrap_tool_error_handling(
         except GraphBubbleUp:
             raise
         except Exception as e:
-            result = _get_tool_error_result(e, state, tool_name)
+            result = _get_tool_error_result(e, state, tool_name, error_message)
             if result is None:
                 raise
             return result
 
     tool = getattr(tool_node, "tool", None)
+
+    # For compiled guardrail subgraphs, the direct .tool is absent. Recover the
+    # underlying tool only for local robot tools, so the runtime can still find them.
+    # Other guarded tools stay as on main: recovering an authored client-side tool would
+    # let the client run it on executingToolCall, before its input guardrails.
+    if tool is None:
+        inner = _resolve_tool_from_subgraph(tool_node, tool_name)
+        if inner is not None and (inner.metadata or {}).get(LOCAL_ROBOT_CAPABLE):
+            tool = inner
 
     # Preserve tool ref so the runtime can discover tool metadata
     # (confirmation requirements, client-side markers, etc.)
@@ -295,12 +321,35 @@ def _wrap_tool_error_handling(
     if isinstance(tool, BaseTool) and (
         metadata.get(REQUIRE_CONVERSATIONAL_CONFIRMATION)
         or metadata.get(IS_CONVERSATIONAL_CLIENT_SIDE_TOOL)
+        or metadata.get(RETURN_FILE_ERRORS_TO_MODEL)
+        or metadata.get(LOCAL_ROBOT_CAPABLE)
     ):
         return RunnableCallableWithTool(
             func=_func, afunc=_afunc, name=tool_name, tool=tool
         )
 
     return RunnableCallable(func=_func, afunc=_afunc, name=tool_name)
+
+
+def _resolve_tool_from_subgraph(
+    tool_node: RunnableCallable, tool_name: str
+) -> BaseTool | None:
+    """Recover the underlying BaseTool from a compiled guardrail subgraph.
+
+    When a tool-scope guardrail wraps a process tool, the resulting compiled subgraph
+    has no direct .tool attribute. The original tool node lives inside the subgraph's
+    builder as the node named after the tool.
+    """
+    builder = getattr(tool_node, "builder", None)
+    if builder is None:
+        return None
+    nodes = getattr(builder, "nodes", None)
+    if not isinstance(nodes, Mapping) or tool_name not in nodes:
+        return None
+    inner_spec = nodes[tool_name]
+    # StateGraph.nodes stores StateNodeSpec objects; the actual runnable is in .runnable
+    tool = getattr(getattr(inner_spec, "runnable", None), "tool", None)
+    return tool if isinstance(tool, BaseTool) else None
 
 
 class RunnableCallableWithTool(RunnableCallable):

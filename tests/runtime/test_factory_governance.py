@@ -15,6 +15,7 @@ from uipath.runtime import UiPathRuntimeContext
 from uipath_langchain.chat.chat_model_factory import _TraceContextHeadersCallback
 from uipath_langchain.governance import GovernanceCallbackHandler
 from uipath_langchain.runtime.factory import UiPathLangGraphRuntimeFactory
+from uipath_langchain.runtime.trace_root import RunRootSpanCallback
 
 
 class _State(TypedDict):
@@ -24,7 +25,7 @@ class _State(TypedDict):
 def _governance_handlers(runtime: Any) -> list[GovernanceCallbackHandler]:
     return [
         cb
-        for cb in runtime.delegate.callbacks
+        for cb in runtime.delegate.delegate.callbacks
         if isinstance(cb, GovernanceCallbackHandler)
     ]
 
@@ -69,10 +70,14 @@ class TestEvaluatorWiring:
             runtime_id="rt-1",
             entrypoint="ep",
         )
-        # The resumable runtime wraps the langgraph runtime as ``delegate``.
-        callbacks = runtime.delegate.callbacks  # type: ignore[attr-defined]
-        assert len(callbacks) == 1
-        assert isinstance(callbacks[0], _TraceContextHeadersCallback)
+        # The review task runtime wraps the resumable one, which wraps the langgraph
+        # runtime: each as ``delegate``.
+        callbacks = runtime.delegate.delegate.callbacks  # type: ignore[attr-defined]
+        assert [type(cb) for cb in callbacks] == [
+            _TraceContextHeadersCallback,
+            RunRootSpanCallback,
+        ]
+        assert _governance_handlers(runtime) == []
         await factory.dispose()
 
     async def test_evaluator_attaches_governance_handler(
@@ -87,7 +92,7 @@ class TestEvaluatorWiring:
             entrypoint="ep",
             evaluator=evaluator,
         )
-        callbacks = runtime.delegate.callbacks  # type: ignore[attr-defined]
+        callbacks = runtime.delegate.delegate.callbacks  # type: ignore[attr-defined]
         assert any(isinstance(cb, _TraceContextHeadersCallback) for cb in callbacks)
         handlers = _governance_handlers(runtime)
         assert len(handlers) == 1

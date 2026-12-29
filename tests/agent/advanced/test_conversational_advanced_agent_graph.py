@@ -7,6 +7,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from deepagents import SubAgent
 from deepagents.backends import FilesystemBackend
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.language_models import BaseChatModel
@@ -102,6 +103,23 @@ def _runtime_prompt_middleware(
     return found[0] if found else None
 
 
+def test_subagents_reach_the_inner_agent() -> None:
+    worker: SubAgent = {"name": "worker", "description": "works"}
+    with patch(
+        "uipath_langchain.agent.advanced.agent.create_advanced_agent",
+        return_value=MagicMock(),
+    ) as inner:
+        create_conversational_advanced_agent_graph(
+            model=_mock_model(),
+            tools=[],
+            system_prompt="sys",
+            backend=None,
+            input_schema=_Input,
+            subagents=[worker],
+        )
+        assert inner.call_args.kwargs["subagents"] == [worker]
+
+
 def test_callable_system_prompt_enables_runtime_middleware() -> None:
     with patch(
         "uipath_langchain.agent.advanced.agent._create_deep_agent",
@@ -120,6 +138,27 @@ def test_callable_system_prompt_enables_runtime_middleware() -> None:
     middleware = _runtime_prompt_middleware(call_kwargs["middleware"])
     assert middleware is not None
     assert middleware.state_key == "uipath__system_prompt"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_map_provider_errors_reaches_the_conversational_agent(enabled: bool) -> None:
+    from uipath_langchain.agent.advanced.agent import _ProviderErrorMiddleware
+
+    with patch(
+        "uipath_langchain.agent.advanced.agent._create_deep_agent",
+        return_value=MagicMock(),
+    ) as create_deep_agent:
+        create_conversational_advanced_agent_graph(
+            model=_mock_model(),
+            tools=[],
+            system_prompt="sys",
+            backend=None,
+            input_schema=_Input,
+            map_provider_errors=enabled,
+        )
+
+    middleware = create_deep_agent.call_args.kwargs["middleware"]
+    assert any(isinstance(m, _ProviderErrorMiddleware) for m in middleware) is enabled
 
 
 def test_static_system_prompt_skips_runtime_middleware() -> None:

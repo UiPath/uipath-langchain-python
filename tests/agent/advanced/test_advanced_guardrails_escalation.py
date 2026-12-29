@@ -1,10 +1,12 @@
 """Escalate on an advanced agent, main agent and subagent."""
 
 import asyncio
+import json
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import BaseTool, StructuredTool
@@ -17,6 +19,8 @@ from uipath.core.guardrails import (
     GuardrailValidationResultType,
 )
 from uipath.platform.action_center.tasks import TaskRecipientType
+from uipath.platform.guardrails import GuardrailAttachment
+from uipath.platform.guardrails.decorators import GuardrailExecutionStage
 
 from uipath_langchain.agent.advanced import (
     build_advanced_agent_guardrails,
@@ -30,11 +34,17 @@ from uipath_langchain.agent.advanced.guardrails._escalate import (
     AgentJsonEscalateAction,
     _resolve_without_io,
 )
+from uipath_langchain.agent.advanced.job_attachments_middleware import (
+    JOB_ATTACHMENTS_STATE_KEY,
+)
 from uipath_langchain.agent.advanced.utils import create_state_with_input
 from uipath_langchain.agent.exceptions import AgentRuntimeError
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
 )
+
+from ..attachments.fake_orchestrator import patch_orchestrator
+from .test_job_attachments_middleware import CHILD_ID, _reader
 
 _FLAG = "FLAG"
 
@@ -97,7 +107,11 @@ def _escalate_action(
     }
 
 
-def _pii(scopes: list[str], action: dict[str, Any] | None = None) -> Any:
+def _pii(
+    scopes: list[str],
+    action: dict[str, Any] | None = None,
+    detection_scope: str | None = None,
+) -> Any:
     selector: dict[str, Any] = {"scopes": scopes}
     if "Tool" in scopes:
         selector["matchNames"] = ["lookup", "other"]
@@ -119,6 +133,17 @@ def _pii(scopes: list[str], action: dict[str, Any] | None = None) -> Any:
                     "id": "entityThresholds",
                     "value": {"Email": 0.5},
                 },
+                *(
+                    [
+                        {
+                            "$parameterType": "enum",
+                            "id": "detectionScope",
+                            "value": detection_scope,
+                        }
+                    ]
+                    if detection_scope
+                    else []
+                ),
             ],
         }
     )
@@ -170,7 +195,10 @@ class _Run:
     """One agent thread: start it, then resume it."""
 
     def __init__(
-        self, script: list[AIMessage], middleware: tuple[list[Any], list[Any]]
+        self,
+        script: list[AIMessage],
+        middleware: tuple[list[Any], list[Any]],
+        tools: list[BaseTool] | None = None,
     ) -> None:
         self.calls: dict[str, list[str]] = {}
         self.model = _CountingModel(
@@ -179,7 +207,7 @@ class _Run:
         self.model.seen = []
         self.graph = create_advanced_agent(
             model=self.model,
-            tools=_tools(self.calls),
+            tools=tools or _tools(self.calls),
             middleware=middleware[0],
             subagent_middleware=middleware[1],
         )
@@ -293,16 +321,24 @@ def test_subagent_tool_escalation_rejected_ends_the_run() -> None:
     assert run.calls == {}
 
 
-def test_two_parallel_escalations_resume_together() -> None:
+def test_two_parallel_tool_call_escalations_are_reviewed_in_turn() -> None:
+    # The arguments are checked after the model and reviewed in one node, one
+    # call after the other, before either tool runs.
     run = _Run(
         [_ai(_call("lookup", f"a {_FLAG}", "c1"), _call("other", f"b {_FLAG}", "c2"))],
         _escalate(["Tool"], subagents=False),
     )
     run.start()
-    pending = run.interrupts()
-    assert len(pending) == 2
+    first = run.interrupts()
+    assert len(first) == 1
 
-    final = run.resume({i.id: _APPROVE for i in pending})
+    run.resume({first[0].id: _APPROVE})
+    second = run.interrupts()
+    assert len(second) == 1
+    assert second[0].id != first[0].id
+    assert run.calls == {}
+
+    final = run.resume({second[0].id: _APPROVE})
 
     assert final["messages"][-1].content == "done"
     assert run.calls == {"lookup": [f"a {_FLAG}"], "other": [f"b {_FLAG}"]}
@@ -316,6 +352,8 @@ def test_reject_without_a_reason_still_ends_the_run(scope: str) -> None:
     with pytest.raises(AgentRuntimeError) as exc:
         run.resume({"action": "Reject", "data": {}})
     assert exc.value.error_info.code.endswith("TERMINATION_GUARDRAIL_VIOLATION")
+    assert "No reason provided." in exc.value.error_info.detail
+    assert "flagged" not in exc.value.error_info.detail
 
 
 def test_a_passing_check_keeps_later_slots_aligned_on_resume(
@@ -595,6 +633,51 @@ def test_escalation_task_carries_the_mapped_app_and_recipient() -> None:
     assert task.recipient.value == "reviewer@example.com"
 
 
+_CV = GuardrailAttachment(
+    id="7f2c1e44-0b3a-4a1e-9d55-2f9a1c3b8e10",
+    file_name="cv.pdf",
+    mime_type="application/pdf",
+)
+
+
+@pytest.fixture
+def sent_cv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin,
+        "_attachments_for",
+        lambda self, **kwargs: [_CV],
+    )
+
+
+@pytest.mark.usefixtures("sent_cv")
+@pytest.mark.parametrize(
+    ("scopes", "script", "edited"),
+    [
+        (["Agent"], [], "mail someone"),
+        (["Tool"], [_ai(_call("lookup", f"mail {_FLAG}", "c1"))], {"query": "x"}),
+    ],
+    ids=["agent", "tool"],
+)
+def test_escalation_task_lists_the_files_and_unwraps_the_edit(
+    scopes: list[str], script: list[AIMessage], edited: Any
+) -> None:
+    run = _Run(script, _escalate(scopes, subagents=False))
+    run.start(user=f"mail {_FLAG}")
+    task = run.interrupts()[0].value
+
+    inputs = json.loads(task.data["Inputs"])
+    assert inputs["Files"] == {"cv.pdf": ""}
+    assert task.data["ToolInputs"] == task.data["Inputs"]
+
+    reviewed = json.dumps({**inputs, "Input": edited})
+    run.resume({"action": "Approve", "data": {"ReviewedInputs": reviewed}})
+
+    if scopes == ["Tool"]:
+        assert run.calls == {"lookup": ["x"]}
+    else:
+        assert run.model.seen[0] == "mail someone"
+
+
 def _named(name: str, action: dict[str, Any]) -> Any:
     guardrail = _pii(["Tool"], action)
     guardrail.name = name
@@ -718,19 +801,32 @@ def test_unresolvable_recipient_ends_a_deferred_tool_output_escalation(
 
 
 def _edit(text: str) -> dict[str, Any]:
+    """An approval with an edit, JSON-encoded as the app sends it back."""
+    edited = json.dumps(text)
     return {
         "action": "Approve",
-        "data": {"ReviewedOutputs": text, "ReviewedInputs": text},
+        "data": {"ReviewedOutputs": edited, "ReviewedInputs": edited},
     }
 
 
-def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
+def _edit_object(edited: dict[str, Any]) -> dict[str, Any]:
+    """An approval with an edit of an object, JSON-encoded as the app sends it back."""
+    return {
+        "action": "Approve",
+        "data": {
+            "ReviewedOutputs": json.dumps(edited),
+            "ReviewedInputs": json.dumps(edited),
+        },
+    }
+
+
+def _llm_and_tool_run(scopes: list[list[str]]) -> _LeakRun:
     run = _LeakRun([_ai(_call("lookup", "x", "c1"))])
     run.graph = create_advanced_agent(
         model=run.model,
         tools=_leak_tools(run.calls),
         middleware=build_advanced_agent_guardrails(
-            [_pii(["Llm"]), _pii(["Tool"])],  # LLM first in agent.json
+            [_pii(scope) for scope in scopes],
             [
                 StructuredTool.from_function(
                     func=lambda query: "", name="lookup", description="x"
@@ -739,6 +835,23 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
         ).main,
     )
     run.graph.checkpointer = InMemorySaver()
+    return run
+
+
+def test_an_llm_input_check_listed_first_reviews_a_held_tool_output() -> None:
+    run = _llm_and_tool_run([["Llm"], ["Tool"]])
+    result = run.start()
+    first = result["__interrupt__"][0].value.data
+
+    assert first["ExecutionStage"] == "PreExecution"  # the model's input, first
+    assert json.loads(first["Inputs"]) == {"lookup": f"lookup saw the {_FLAG} value"}
+    result = run.resume(_edit_object({"lookup": "redacted"}))
+    assert "__interrupt__" not in result  # the Tool guardrail checked the edit again
+    assert run.model.seen[-1] == "redacted"
+
+
+def test_a_tool_output_listed_first_is_reviewed_before_the_model_input_check() -> None:
+    run = _llm_and_tool_run([["Tool"], ["Llm"]])
     result = run.start()
     first = result["__interrupt__"][0].value.data
 
@@ -746,6 +859,7 @@ def test_tool_output_is_reviewed_before_model_input_checks_read_it() -> None:
     assert first["Component"] == "lookup"
     result = run.resume(_edit("redacted"))
     assert "__interrupt__" not in result  # the model input check read the edit
+    assert run.model.seen[-1] == "redacted"
 
 
 def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
@@ -755,6 +869,75 @@ def test_edit_to_the_agents_input_is_what_the_model_reads() -> None:
     run.resume(_edit("mail redacted"))
 
     assert run.model.seen[0] == "mail redacted"
+
+
+def test_an_edit_of_parallel_tool_results_goes_to_each() -> None:
+    run = _llm_and_tool_run([["Llm"]])
+    run.model.messages = iter(
+        [
+            _ai(_call("lookup", "x", "c1"), _call("other", "y", "c2")),
+            *[AIMessage(content="done")] * 5,
+        ]
+    )
+    result = run.start()
+    shown = json.loads(result["__interrupt__"][0].value.data["Inputs"])
+
+    assert shown == {
+        "lookup": f"lookup saw the {_FLAG} value",
+        "other": f"other saw the {_FLAG} value",
+    }
+    result = run.resume(
+        _edit_object({"lookup": "lookup saw a value", "other": "other saw a value"})
+    )
+
+    assert "__interrupt__" not in result
+    assert run.model.seen[-1] == "other saw a value"
+    assert not any(_FLAG in str(m.content) for m in result["messages"])
+
+
+def _structured_run() -> _Run:
+    final = AIMessage(
+        content="",
+        tool_calls=[{"name": "answer", "args": {"reply": f"mail {_FLAG}"}, "id": "a1"}],
+    )
+    run = _Run([final], _escalate(["Llm"], subagents=False))
+    run.graph = create_advanced_agent(
+        model=run.model,
+        middleware=_escalate(["Llm"], subagents=False)[0],
+        response_format=ToolStrategy(
+            {
+                "title": "answer",
+                "type": "object",
+                "properties": {"reply": {"type": "string"}},
+            }
+        ),
+    )
+    run.graph.checkpointer = InMemorySaver()
+    return run
+
+
+def test_an_edit_of_the_structured_answer_is_the_agents_output() -> None:
+    run = _structured_run()
+    result = run.start()
+    shown = result["__interrupt__"][0].value.data["Outputs"]
+
+    assert json.loads(shown) == {"answer": {"reply": f"mail {_FLAG}"}}
+    result = run.resume(_edit_object({"answer": {"reply": "mail redacted"}}))
+
+    assert "__interrupt__" not in result
+    assert result["structured_response"] == {"reply": "mail redacted"}
+    assert not any(_FLAG in str(m.content) for m in result["messages"])
+
+
+def test_an_edit_of_the_structured_answer_that_breaks_it_ends_the_run() -> None:
+    run = _structured_run()
+    run.start()
+    edit = _edit("mail redacted")
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        run.resume(edit)
+
+    assert "doesn't map back" in str(raised.value.error_info.detail)
 
 
 def test_a_blocked_message_stays_blocked_when_another_follows() -> None:
@@ -870,3 +1053,325 @@ def test_parallel_subagents_with_an_argument_recipient_finish() -> None:
 
     assert final["messages"][-1].content == "done"
     assert final[AGENT_INPUT_STATE_KEY] == _REVIEWER_INPUT[AGENT_INPUT_STATE_KEY]
+
+
+def _fails_once(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    stage: str,
+    always: frozenset[str] = frozenset(),
+) -> list[tuple[str, str, str]]:
+    """Fake service: ``name``'s first check at ``stage`` fails, ``always``' checks
+    always fail, and any other passes.
+
+    A check evaluated again on resume would pass and let the run through.
+    """
+    from uipath.platform.guardrails.decorators import GuardrailExecutionStage
+
+    wanted = GuardrailExecutionStage(stage)
+    seen: list[tuple[str, str, str]] = []
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        at = getattr(enforcement, "stage", None)
+        at_value = at.value if at is not None else ""
+        failed = self._name in always or (
+            self._name == name
+            and at == wanted
+            and not any(n == name and s == at_value for n, s, _ in seen)
+        )
+        seen.append((self._name, at_value, str(input_data)))
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+    return seen
+
+
+@pytest.mark.parametrize("subagent", [False, True], ids=["main", "subagent"])
+def test_a_tool_result_review_does_not_run_the_tool_again(
+    monkeypatch: pytest.MonkeyPatch, subagent: bool
+) -> None:
+    seen = _fails_once(monkeypatch, "pii", "post")
+    script = [_ai(_call("lookup", "a", "c1"))]
+    run = _Run(
+        [_task("look it up"), *script] if subagent else script,
+        _escalate(["Tool"], subagents=subagent),
+    )
+    run.start()
+    assert len(run.interrupts()) == 1
+    assert run.calls == {"lookup": ["a"]}
+
+    final = run.resume(_APPROVE)
+
+    assert final["messages"][-1].content == "done"
+    assert run.calls == {"lookup": ["a"]}
+    outputs = [text for name, stage, text in seen if stage == "post"]
+    assert outputs.count(outputs[0]) == 1
+
+
+@pytest.mark.parametrize(
+    ("scope", "stage", "script"),
+    [
+        ("Agent", "pre", []),
+        ("Llm", "pre", []),
+        ("Llm", "post", [_ai(_call("lookup", "a", "c1"))]),
+        ("Tool", "pre", [_ai(_call("lookup", "a", "c1"))]),
+        ("Tool", "post", [_ai(_call("lookup", "a", "c1"))]),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+def test_a_reject_is_read_though_the_check_would_pass_on_resume(
+    monkeypatch: pytest.MonkeyPatch, scope: str, stage: str, script: list[AIMessage]
+) -> None:
+    seen = _fails_once(monkeypatch, "pii", stage)
+    run = _Run(script, _escalate([scope], subagents=False))
+    run.start()
+    assert len(run.interrupts()) == 1
+    checks = len(seen)
+
+    with pytest.raises(AgentRuntimeError) as exc:
+        run.resume(_REJECT)
+
+    assert exc.value.error_info.code.endswith("TERMINATION_GUARDRAIL_VIOLATION")
+    assert len(seen) == checks
+    # The LLM output check reviews the tool call itself, so a Reject stops the tool.
+    ran = scope == "Tool" and stage == "post"
+    assert run.calls.get("lookup", []) == (["a"] if ran else [])
+
+
+def test_a_log_listed_after_an_escalation_leaves_its_review_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Log also flags the answer: it used to make the escalation check it again.
+    seen = _fails_once(monkeypatch, "escalator", "post", always=frozenset({"logger"}))
+    escalator, logger_ = (
+        _pii(["Llm"]),
+        _pii(["Llm"], {"$actionType": "log", "severityLevel": "Warning"}),
+    )
+    escalator.name, logger_.name = "escalator", "logger"
+    middleware = build_advanced_agent_guardrails(
+        [escalator, logger_],
+        [
+            StructuredTool.from_function(
+                func=lambda query: "", name="lookup", description="x"
+            )
+        ],
+    ).main
+    run = _Run([AIMessage(content="an answer")], (middleware, []))
+    run.start()
+    assert len(run.interrupts()) == 1
+
+    with pytest.raises(AgentRuntimeError):
+        run.resume(_REJECT)
+
+    assert [n for n, s, _ in seen if s == "post"].count("escalator") == 1
+
+
+class _PromptModel(_CountingModel):
+    """Scripted model that records the whole last message of every call."""
+
+    prompts: list[str] = []
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
+        self.prompts.append(str(messages[-1].content))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def test_an_edit_of_a_forks_task_reaches_the_fork_after_a_resume() -> None:
+    middleware = _escalate(["Llm"], subagents=True)
+    run = _Run([], middleware)
+    run.model = _PromptModel(
+        messages=iter(
+            [
+                _ai(
+                    {
+                        "name": "task",
+                        "args": {
+                            "description": f"check {_FLAG}",
+                            "subagent_type": "reviewer",
+                        },
+                        "id": "task_1",
+                    }
+                ),
+                *[AIMessage(content="done")] * 10,
+            ]
+        )
+    )
+    run.model.prompts = []
+    saver = InMemorySaver()
+
+    def graph() -> Any:
+        """A new graph on the same checkpoints, as a resumed job builds."""
+        built = create_advanced_agent(
+            model=run.model,
+            tools=_tools(run.calls),
+            middleware=middleware[0],
+            subagent_middleware=middleware[1],
+            subagents=cast(
+                Any,
+                [
+                    {
+                        "name": "reviewer",
+                        "description": "reviews",
+                        "mode": "fork",
+                        "system_prompt": "Act as a reviewer.",
+                    }
+                ],
+            ),
+        )
+        built.checkpointer = saver
+        return built
+
+    run.graph = graph()
+    run.start()
+    run.resume(_APPROVE)  # the main agent's call to the fork, as it wrote it
+    (review,) = run.interrupts()
+    shown = json.loads(review.value.data["Inputs"])
+    run.graph = graph()
+    run.resume(_edit_object({"User prompt": "check redacted"}))
+
+    assert shown == {"User prompt": f"check {_FLAG}"}
+    fork_prompt = run.model.prompts[1]
+    assert fork_prompt.endswith("Act as a reviewer.\n\ncheck redacted")
+    assert "prior conversation" in fork_prompt
+
+
+_CV_ID = "11111111-1111-1111-1111-111111111111"
+_HELD_CV: dict[str, Any] = {
+    JOB_ATTACHMENTS_STATE_KEY: {
+        _CV_ID: {"ID": _CV_ID, "FullName": "cv.pdf", "MimeType": "application/pdf"}
+    }
+}
+
+
+@pytest.fixture
+def flags_every_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake service: fails any check it is given a file with, and reads that file."""
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if ids
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if ids else "",
+            inspected_attachment_ids=ids,
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+
+
+def _llm_files_escalate() -> tuple[list[Any], list[Any]]:
+    converted = build_advanced_agent_guardrails(
+        [_pii(["Llm"], detection_scope="Files")]
+    )
+    return converted.main, converted.subagents
+
+
+def _files_listed(run: _Run, side: str = "Inputs") -> list[str]:
+    (task,) = run.interrupts()
+    return list(json.loads(task.value.data[side])["Files"])
+
+
+@pytest.mark.usefixtures("flags_every_file")
+def test_a_subagent_does_not_escalate_again_a_file_its_parent_approved() -> None:
+    run = _Run([_task("read the CV")], _llm_files_escalate())
+
+    run.start(**_HELD_CV)
+    assert _files_listed(run) == ["cv.pdf"]
+    final = run.resume(_APPROVE)
+
+    assert "__interrupt__" not in final
+    assert final["messages"][-1].content == "done"
+
+
+@pytest.mark.usefixtures("flags_every_file")
+def test_a_resumed_subagent_still_skips_the_files_its_parent_sent() -> None:
+    """The subagent's answer names the CV and is reviewed; once resumed, its next
+    input check doesn't send the CV again."""
+    read = _ai(
+        {"name": "read_document", "args": {"document": {"ID": _CV_ID}}, "id": "r1"}
+    )
+    run = _Run(
+        [_task("read the CV"), read],
+        _llm_files_escalate(),
+        tools=[_reader([])],
+    )
+
+    run.start(**_HELD_CV)
+    run.resume(_APPROVE)
+    assert _files_listed(run, "Outputs") == ["cv.pdf"]
+    final = run.resume(_APPROVE)
+
+    assert "__interrupt__" not in final
+    assert final["messages"][-1].content == "done"
+
+
+def test_a_file_a_subagent_escalated_on_is_not_sent_again_after_the_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The subagent hands back its record when it ends, the resumed run included,
+    so its parent's next check raises no second task for the same file."""
+    patch_orchestrator(monkeypatch, existing={CHILD_ID: "rpa.md"})
+    sent: list[list[str]] = []
+
+    def evaluate(
+        self: BuiltInGuardrailMiddlewareMixin,
+        input_data: Any,
+        attachments: Any = None,
+        *,
+        enforcement: Any = None,
+    ) -> GuardrailValidationResult:
+        ids = [a.id for a in attachments or []]
+        if enforcement.stage == GuardrailExecutionStage.PRE:
+            sent.append(ids)
+        failed = CHILD_ID in ids
+        return GuardrailValidationResult(
+            result=GuardrailValidationResultType.VALIDATION_FAILED
+            if failed
+            else GuardrailValidationResultType.PASSED,
+            reason="flagged" if failed else "",
+            inspected_attachment_ids=ids,
+        )
+
+    monkeypatch.setattr(
+        BuiltInGuardrailMiddlewareMixin, "_evaluate_guardrail", evaluate
+    )
+    converted = build_advanced_agent_guardrails(
+        [_pii(["Llm"], detection_scope="Files")], []
+    )
+    read = _ai(
+        {"name": "read_document", "args": {"document": {"ID": CHILD_ID}}, "id": "r1"}
+    )
+    run = _Run(
+        [_task("read the file"), read, AIMessage(content="read")],
+        (converted.main, converted.subagents),
+        tools=[_reader([])],
+    )
+
+    run.start()
+    assert len(run.interrupts()) == 1
+    run.resume(_APPROVE)
+
+    assert run.interrupts() == []
+    assert sent == [[], [], [CHILD_ID], []]
