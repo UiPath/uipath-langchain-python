@@ -23,6 +23,7 @@ class FailAndRetryAction(GuardrailAction):
 
     Args:
         max_failed_attempts: The failed attempt, per tool and run, that ends the run.
+            A successful call starts the count again.
         display_names: What the model is told the tools are called, by tool name.
     """
 
@@ -110,19 +111,21 @@ def _told_to_model(
 def _current_attempt(messages: Sequence[AnyMessage], tool_name: str) -> int:
     """The number of the failed attempt the latest answer of the model makes.
 
-    All calls to the tool in one answer are one attempt.
+    All calls to the tool in one answer are one attempt. An answer where the tool
+    worked, and no call to it was blocked, starts the count again.
     """
-    failed_answers = 0
-    counted = False
+    failed_attempts = 0
+    blocked = worked = False
     for message in messages:
         if isinstance(message, AIMessage):
-            counted = False
-        elif (
-            isinstance(message, ToolMessage)
-            and message.name == tool_name
-            and message.response_metadata.get(GUARDRAIL_FAILED_ATTEMPT)
-            and not counted
-        ):
-            failed_answers += 1
-            counted = True
-    return failed_answers if counted else failed_answers + 1
+            if blocked:
+                failed_attempts += 1
+            elif worked:
+                failed_attempts = 0
+            blocked = worked = False
+        elif isinstance(message, ToolMessage) and message.name == tool_name:
+            if message.response_metadata.get(GUARDRAIL_FAILED_ATTEMPT):
+                blocked = True
+            elif message.status != "error":
+                worked = True
+    return failed_attempts + 1

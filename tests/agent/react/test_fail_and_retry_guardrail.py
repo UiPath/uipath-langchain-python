@@ -77,6 +77,8 @@ class _Tools:
 
         def send_email(body: str) -> str:
             self.ran.append(f"email {body}")
+            if body == "crash":
+                raise ValueError("the mail server is down")
             return sent
 
         def lookup(body: str) -> str:
@@ -273,6 +275,60 @@ async def test_attempts_are_counted_for_each_tool(
         TOLD,
         "Lookup blocked by an input guardrail: PII (email)",
     ]
+
+
+async def test_a_successful_call_starts_counting_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    graph, model = _graph(
+        _Tools(), _calls(BAD), _calls(GOOD), _calls(BAD), action=FailAndRetryAction(2)
+    )
+
+    await graph.ainvoke(_input())
+
+    assert _told(model) == [TOLD, "sent", TOLD]
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        pytest.param([[BAD], [("Lookup", "x")], [BAD]], id="another tool worked"),
+        pytest.param([[GOOD, BAD], [BAD, GOOD]], id="one of two calls was blocked"),
+    ],
+)
+async def test_the_count_goes_on(
+    monkeypatch: pytest.MonkeyPatch, answers: list[list[tuple[str, str]]]
+) -> None:
+    _serve(monkeypatch)
+    graph, _ = _graph(
+        _Tools(),
+        *[_calls(*answer) for answer in answers],
+        action=FailAndRetryAction(2),
+    )
+
+    with pytest.raises(AgentRuntimeError) as raised:
+        await graph.ainvoke(_input())
+
+    assert _is_violation(raised.value)
+
+
+async def test_the_count_goes_on_when_the_tool_itself_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    graph, model = _graph(
+        _Tools(),
+        _calls(BAD),
+        _calls(("Send_Email", "crash")),
+        _calls(BAD),
+        action=FailAndRetryAction(2),
+        chat=True,
+    )
+
+    await graph.ainvoke(_input(chat=True))
+
+    assert "2 failed attempts to call Send Email" in _told(model)[-1]
 
 
 async def test_attempts_survive_a_pause(monkeypatch: pytest.MonkeyPatch) -> None:
