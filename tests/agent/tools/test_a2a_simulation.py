@@ -28,9 +28,11 @@ from uipath.eval._helpers.evaluators_helpers import (
     extract_tool_calls,
     extract_tool_calls_outputs,
 )
+from uipath.eval.evaluators import ToolCallCountEvaluator
 from uipath.eval.mocks import UiPathMockRuntime
 from uipath.eval.mocks._mocker import UiPathMockResponseGenerationError
 from uipath.eval.mocks._types import MockingContext, MockitoMockingStrategy
+from uipath.eval.models import WorkloadExecution
 
 from uipath_langchain.agent.react.types import AgentGraphState
 from uipath_langchain.agent.tools.a2a import (
@@ -260,6 +262,30 @@ async def test_the_call_of_a_canvas_tool_has_its_id(
 
     (called,) = extract_tool_calls(spans.get_finished_spans())
     assert called.id == "node-1"
+
+
+@pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
+@pytest.mark.parametrize("key", ["node-1", "Travel_Agent"])
+async def test_criteria_name_the_call_of_a_canvas_tool_by_id_or_name(
+    spans: InMemorySpanExporter, create: Any, key: str
+) -> None:
+    tool, _ = create()
+    tool.metadata["tool_id"] = "node-1"
+    await _simulated(lambda: _call_in_graph(tool), reply="Booked.")
+
+    evaluator = ToolCallCountEvaluator.model_validate(
+        {"id": "count", "evaluatorConfig": {"name": "count"}}
+    )
+    result = await evaluator.validate_and_evaluate_criteria(
+        WorkloadExecution(
+            agent_input={},
+            workload_trace=spans.get_finished_spans(),
+            workload_output={},
+        ),
+        {"toolCallsCount": {key: ("==", 1)}},
+    )
+
+    assert result.score == 1.0
 
 
 @pytest.mark.parametrize("create", [_remote_tool, _conversational_tool])
