@@ -8,7 +8,7 @@ import sys
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from uipath_langchain.agent.exceptions import AgentStartupError
 from uipath_langchain.agent.react._legacy_converter import (
@@ -72,3 +72,56 @@ class TestLegacyCreateModel:
             if isinstance(v, type) and issubclass(v, BaseModel) and v is not model
         ]
         assert any(hasattr(c, "__uipath_marker_name__") for c in classes)
+
+    @pytest.mark.parametrize("keyword", ["$defs", "definitions"])
+    @pytest.mark.parametrize("shape", ["ref", "array", "nullable"])
+    def test_same_definition_name_at_the_top_level_keeps_each_schema(
+        self, shape: str, keyword: str
+    ) -> None:
+        """Connector tools all call their output "root" (AE-3890)."""
+        ref = {"$ref": f"#/{keyword}/root"}
+        shapes: dict[str, dict[str, Any]] = {
+            "ref": ref,
+            "array": {"type": "array", "items": ref},
+            "nullable": {"anyOf": [ref, {"type": "null"}]},
+        }
+        fields = ["materialGroup", "price", "vendor"]
+
+        models = [
+            create_model(
+                {
+                    **shapes[shape],
+                    keyword: {
+                        "root": {
+                            "type": "object",
+                            "properties": {field: {"type": "string"}},
+                            "required": [field],
+                        }
+                    },
+                },
+                f"{MODULE_NAME}_{shape}_{keyword.strip('$')}_{field}",
+            )
+            for field in fields
+        ]
+
+        for field, model in zip(fields, models, strict=True):
+            definitions = TypeAdapter(model).json_schema()["$defs"].values()
+            assert [list(d["properties"]) for d in definitions] == [[field]]
+            row = {field: "x"}
+            value: Any = [row] if shape == "array" else row
+            assert model.model_validate(value).model_dump() == value
+
+    def test_top_level_array_keeps_its_limits(self) -> None:
+        model = create_model(
+            {
+                "type": "array",
+                "maxItems": 1,
+                "items": {"$ref": "#/$defs/root"},
+                "$defs": {
+                    "root": {"type": "object", "properties": {"a": {"type": "string"}}}
+                },
+            },
+            f"{MODULE_NAME}_limits",
+        )
+        with pytest.raises(ValidationError):
+            model.model_validate([{"a": "1"}, {"a": "2"}])

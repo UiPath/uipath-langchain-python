@@ -22,7 +22,8 @@ from types import ModuleType
 from typing import Any, Type, cast
 
 from jsonschema_pydantic_converter import transform_with_modules
-from pydantic import BaseModel, PydanticUndefinedAnnotation
+from pydantic import BaseModel, PydanticUndefinedAnnotation, RootModel
+from pydantic import create_model as create_pydantic_model
 
 from uipath_langchain.agent.exceptions import AgentStartupError, AgentStartupErrorCode
 
@@ -40,6 +41,36 @@ def _create_dynamic_module(module_name: str) -> ModuleType:
     return pseudo_module
 
 
+def _transform(schema: dict[str, Any]) -> tuple[Type[BaseModel], dict[str, Any]]:
+    """Run the converter, giving a schema that is not an object its own class.
+
+    For those the converter returns ``RootModel[ForwardRef("__Name")]``, a class
+    pydantic caches by the definition's name. Two schemas that both name their
+    definition ``root``, as connector tools do, would share the first one's class.
+    Converting the schema as a field resolves its references without that cache.
+    """
+    model, namespace = transform_with_modules(schema)
+    if not issubclass(model, RootModel):
+        return model, namespace
+
+    definitions = {k: schema[k] for k in ("$defs", "definitions") if k in schema}
+    holder, namespace = transform_with_modules(
+        {
+            **definitions,
+            "type": "object",
+            "properties": {
+                "value": {k: v for k, v in schema.items() if k not in definitions}
+            },
+            "required": ["value"],
+        }
+    )
+    root_type = holder.model_fields["value"].rebuild_annotation()
+    own_model = create_pydantic_model(
+        model.__name__, __base__=RootModel, root=(root_type, ...)
+    )
+    return own_model, namespace
+
+
 def create_model(
     schema: dict[str, Any],
     module_name: str,
@@ -50,7 +81,7 @@ def create_model(
         AgentStartupError: If the schema contains a type that cannot be resolved.
     """
     try:
-        model, namespace = transform_with_modules(schema)
+        model, namespace = _transform(schema)
     except PydanticUndefinedAnnotation as e:
         # Strip the __ prefix the converter adds to forward references
         # so the user sees the original type name from their JSON schema.
