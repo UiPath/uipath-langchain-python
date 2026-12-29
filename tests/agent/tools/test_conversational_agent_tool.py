@@ -446,6 +446,7 @@ def test_conversational_config_creates_tool_from_resource_labels() -> None:
         "resource_name": "Support Agent",
         "process_name": "My Conversational Agent",
         "suspends_run": True,
+        "resource_id": "conv-id",
     }
     assert not hasattr(resource, "slug")
     assert isinstance(clients[0], ConversationalAgentA2aClient)

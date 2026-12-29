@@ -8,7 +8,8 @@ a ``UiPathError`` carrying a semantic ``error_code`` (handled by
 upstream handling can categorise without provider-specific logic. A request the
 LLM gateway's centralized (AI Trust Layer) guardrails blocked is recognised
 first, by the gateway's error code or its fixed rejection message
-(``centralized_guardrail_error``).
+(``centralized_guardrail_error``). ``raise_for_llm_call_error`` applies all of
+this to any exception an LLM call raised.
 """
 
 import re
@@ -17,7 +18,7 @@ from typing import NoReturn
 
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.llm_client.utils.exceptions import as_uipath_error
-from uipath.runtime.errors import UiPathErrorCategory
+from uipath.runtime.errors import UiPathBaseRuntimeError, UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
@@ -127,8 +128,25 @@ _NOT_FOUND_SIGNATURES: tuple[_ResponseSignature, ...] = (
     ),
 )
 
+_GATEWAY_ERROR_CODE_HEADER = "X-UiPath-LlmGateway-ErrorCode"
+
+_HOSTED_SPEND_CAP_ERROR_CODE = "4000"
+_HOSTED_SPEND_CAP_TITLE = "Allowance for UiPath-hosted models used up"
+_HOSTED_SPEND_CAP_DETAIL = (
+    "This organization has used its allowance for UiPath-hosted models. To continue, "
+    "use your own model (BYOM), upgrade your plan or contact sales."
+)
+# The gateway's whole message. Every part is fixed text or a date, so a message that
+# matches it is safe to show as it is.
+_HOSTED_SPEND_CAP_TEMPLATE = re.compile(
+    r"This organization has used (?:today's|this month's|its) allowance for "
+    r"UiPath-hosted models\. "
+    r"(?:It resets on [0-9]{4}-[0-9]{2}-[0-9]{2}(?: [0-9]{2}:[0-9]{2})? UTC\. )?"
+    r"To continue(?: now)?, use your own model \(BYOM\), upgrade your plan or "
+    r"contact sales\."
+)
+
 _GUARDRAIL_BLOCK_ERROR_CODE = "3040"
-_GUARDRAIL_BLOCK_ERROR_CODE_HEADER = "X-UiPath-LlmGateway-ErrorCode"
 _GUARDRAIL_BLOCK_DETAIL = (
     "Execution was blocked by your organization's AI Trust Layer policy."
 )
@@ -193,22 +211,11 @@ def centralized_guardrail_error(error: BaseException) -> AgentRuntimeError | Non
 
 def _guardrail_block_detail_for(error: UiPathAPIError) -> str | None:
     """The detail of a centralized block, or ``None`` when ``error`` is not one."""
-    body = error.body if isinstance(error.body, dict) else {}
-    envelope = body.get("error")
-    envelope_code = _error_code_text(
-        envelope.get("code") if isinstance(envelope, dict) else None
-    )
-    codes = [
-        _error_code_text(body.get("ErrorCode")),
-        _error_code_text(
-            error.response.headers.get(_GUARDRAIL_BLOCK_ERROR_CODE_HEADER)
-        ),
-        # The Vertex AI shape carries the HTTP status as its code.
-        None if envelope_code == str(error.status_code) else envelope_code,
-    ]
+    codes = _gateway_error_codes(error)
     if _GUARDRAIL_BLOCK_ERROR_CODE in codes:
         return _guardrail_block_detail(error.body)
-    if any(codes) or (isinstance(envelope, dict) and envelope.get("type") is not None):
+    envelope = error.body.get("error") if isinstance(error.body, dict) else None
+    if codes or (isinstance(envelope, dict) and envelope.get("type") is not None):
         return None
     # Stopgap until the gateway sends the code in the passthrough body (AL-760).
     for message in _gateway_messages(error.body):
@@ -225,6 +232,22 @@ def _guardrail_block_detail_for(error: UiPathAPIError) -> str | None:
         if match["details"]:
             return _GUARDRAIL_BLOCK_DETAIL
     return None
+
+
+def _gateway_error_codes(error: UiPathAPIError) -> set[str]:
+    """The error codes the response names, in its header or in its body."""
+    body = error.body if isinstance(error.body, dict) else {}
+    envelope = body.get("error")
+    envelope_code = _error_code_text(
+        envelope.get("code") if isinstance(envelope, dict) else None
+    )
+    codes = (
+        _error_code_text(body.get("ErrorCode")),
+        _error_code_text(error.response.headers.get(_GATEWAY_ERROR_CODE_HEADER)),
+        # The Vertex AI shape carries the HTTP status as its code.
+        None if envelope_code == str(error.status_code) else envelope_code,
+    )
+    return {code for code in codes if code is not None}
 
 
 def _error_code_text(code: object) -> str | None:
@@ -252,10 +275,13 @@ def _gateway_messages(body: object) -> list[str]:
     if not isinstance(body, dict):
         return []
     error = body.get("error")
+    detail = body.get("detail")
     candidates = (
         body.get("Message"),
         body.get("message"),
         error.get("message") if isinstance(error, dict) else error,
+        # The classifier tool's TypeSafe calls put the message under "detail".
+        detail.get("message") if isinstance(detail, dict) else None,
     )
     return [message for message in candidates if isinstance(message, str)]
 
@@ -499,6 +525,27 @@ def _forbidden_verdict(body: object) -> _Verdict:
     )
 
 
+def _hosted_spend_cap_detail(error: UiPathAPIError) -> str | None:
+    """The detail of a spent hosted-model allowance, or ``None`` for any other error.
+
+    The LLM gateway answers 403 with error code 4000 once an organization has used
+    its daily or monthly allowance for UiPath-hosted models. As for a guardrail
+    block, the code does not always reach the client, so a 403 that names no code
+    is recognised by the gateway's whole message. That message says when the
+    allowance resets, so it is shown as written; one that does not match the
+    template is not quoted.
+    """
+    if error.status_code != 403:
+        return None
+    codes = _gateway_error_codes(error)
+    if codes and _HOSTED_SPEND_CAP_ERROR_CODE not in codes:
+        return None
+    for message in _gateway_messages(error.body):
+        if _HOSTED_SPEND_CAP_TEMPLATE.fullmatch(message):
+            return message
+    return _HOSTED_SPEND_CAP_DETAIL if codes else None
+
+
 def _status_verdict(status_code: int, body: object) -> _Verdict:
     """The verdict this mapping decides for a status, before the gateway's detail.
 
@@ -559,12 +606,39 @@ def _classify(status_code: int, body: object) -> _Verdict:
     return code, category, title, _gateway_detail(body) or own_detail
 
 
+def raise_for_llm_call_error(error: Exception) -> None:
+    """Raise the structured agent error for a failed LLM call, when there is one.
+
+    Applies the mapping of :func:`raise_for_provider_http_error` and
+    :func:`raise_for_llm_client_error` to any exception an LLM call raised:
+    a normalized ``UiPathAPIError``, another ``UiPathError``, or a raw provider
+    SDK error that :func:`as_uipath_error` normalizes. An error that is already a
+    structured runtime error is left as it is.
+
+    Args:
+        error: The exception the LLM call raised.
+
+    Returns:
+        ``None`` when the error has no mapping; the caller re-raises it.
+    """
+    if isinstance(error, UiPathBaseRuntimeError):
+        return
+    if isinstance(error, UiPathAPIError):
+        raise_for_provider_http_error(error)
+    elif isinstance(error, UiPathError):
+        raise_for_llm_client_error(error)
+        return
+    if isinstance(uipath_error := as_uipath_error(error), UiPathAPIError):
+        raise_for_provider_http_error(uipath_error)
+
+
 def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
     """Convert a normalized ``UiPathAPIError`` into a structured ``AgentRuntimeError``.
 
     Reads the HTTP status code and ``error.body``, and re-raises as an
     ``AgentRuntimeError`` chained on the original. A centralized guardrail block
-    is recognised first (:func:`centralized_guardrail_error`). When
+    is recognised first (:func:`centralized_guardrail_error`), then a spent
+    allowance for UiPath-hosted models (:func:`_hosted_spend_cap_detail`). When
     ``_classify`` names no detail, the error's own message -- the HTTP reason
     phrase -- is all that is left.
     """
@@ -572,6 +646,15 @@ def raise_for_provider_http_error(error: UiPathAPIError) -> NoReturn:
         raise blocked from error
 
     status_code = error.status_code
+    if (spend_cap_detail := _hosted_spend_cap_detail(error)) is not None:
+        raise AgentRuntimeError(
+            code=AgentRuntimeErrorCode.LLM_PROVIDER_FORBIDDEN,
+            title=_HOSTED_SPEND_CAP_TITLE,
+            detail=spend_cap_detail,
+            category=UiPathErrorCategory.DEPLOYMENT,
+            status=status_code,
+        ) from error
+
     code, category, title, detail = _classify(status_code, error.body)
 
     raise AgentRuntimeError(

@@ -2,10 +2,14 @@
 
 import copy
 import re
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
+from pydantic import TypeAdapter, ValidationError
 from uipath.agent.models.agent import (
     AgentIntegrationToolParameter,
     AgentIntegrationToolResourceConfig,
@@ -13,6 +17,7 @@ from uipath.agent.models.agent import (
     AgentToolArgumentProperties,
     AgentToolStaticArgumentProperties,
 )
+from uipath.core.tracing.span_utils import UiPathSpanUtils
 from uipath.eval.mocks import mockable
 from uipath.platform import UiPath
 from uipath.platform.connections import ActivityMetadata, ActivityParameterLocationInfo
@@ -31,11 +36,21 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_output_model,
 )
 
-from .schema_editing import handle_enum
+from .schema_editing import (
+    SchemaNavigationError,
+    _navigate_schema_inlining_refs,
+    _resolve_definition,
+    handle_enum,
+)
 from .structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
 from .utils import sanitize_dict_for_serialization, sanitize_tool_name
+
+_ACTIVITY_PATH = re.compile(r"/elements_/v3/element/instances/[^/]+(?:/|$)")
+_DECIMAL_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
+_MAX_SAFE_INTEGER = 2**53 - 1
+_STRING_MATRIX = TypeAdapter(list[list[str]])
 
 _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory]] = {
     (400, None): (
@@ -47,6 +62,100 @@ _INTEGRATION_ERRORS: dict[tuple[int, str | None], tuple[str, UiPathErrorCategory
         UiPathErrorCategory.USER,
     ),
 }
+
+
+def _field_declares_type(schema: dict[str, Any], name: str, expected: str) -> bool:
+    """Check the input field before trusting the connector's parameter type."""
+    try:
+        field = _navigate_schema_inlining_refs(
+            schema, _param_name_to_segments(name), preserve_ref_description=True
+        )
+    except SchemaNavigationError:
+        return False
+
+    def matches(node: dict[str, Any], seen: frozenset[str] = frozenset()) -> bool:
+        declared = node.get("type")
+        if isinstance(declared, list):
+            return expected in declared
+        if declared is not None:
+            return declared == expected
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            # Union branches may point at a definition; follow it once.
+            if ref in seen:
+                return False
+            try:
+                target = _resolve_definition(schema, ref)
+            except ValueError:
+                return False
+            return matches(target, seen | {ref})
+        return any(
+            matches(branch, seen)
+            for keyword in ("anyOf", "oneOf")
+            for branch in node.get(keyword, [])
+            if isinstance(branch, dict)
+        )
+
+    return matches(field)
+
+
+def _coerce_static_matrix(
+    parameter: AgentIntegrationToolParameter, text: str
+) -> AgentIntegrationToolParameter:
+    # Flow stores the entire matrix as JSON text under the string cell's name.
+    if not parameter.name.endswith("[*][*]") or "[*][*][*]" in parameter.name:
+        return parameter
+    try:
+        rows = _STRING_MATRIX.validate_json(text, strict=True)
+    except ValidationError:
+        return parameter
+    return parameter.model_copy(update={"value": rows})
+
+
+def _coerce_static_parameter(
+    parameter: AgentIntegrationToolParameter, schema: dict[str, Any]
+) -> AgentIntegrationToolParameter:
+    """Restore fixed scalar and matrix values stored as text by Flow."""
+    if parameter.field_variant != "static" or not isinstance(parameter.value, str):
+        return parameter
+
+    parameter_type = parameter.type.lower()
+    if not _field_declares_type(schema, parameter.name, parameter_type):
+        return parameter
+
+    text = parameter.value.strip()
+    if parameter_type == "string":
+        return _coerce_static_matrix(parameter, text)
+
+    if parameter_type == "boolean":
+        text = text.casefold()
+        if text in ("true", "false"):
+            return parameter.model_copy(update={"value": text == "true"})
+        return parameter
+
+    if parameter_type not in ("integer", "number") or not _DECIMAL_TEXT.fullmatch(text):
+        return parameter
+
+    try:
+        decimal = Decimal(text)
+    except InvalidOperation:
+        return parameter
+
+    if (
+        -_MAX_SAFE_INTEGER <= decimal <= _MAX_SAFE_INTEGER
+        and decimal == decimal.to_integral_value()
+    ):
+        return parameter.model_copy(update={"value": int(decimal)})
+
+    if parameter_type != "number":
+        return parameter
+
+    number = float(decimal)
+    # Preserve text that would round or underflow when serialized as a number.
+    if isfinite(number) and Decimal(str(number)) == decimal:
+        return parameter.model_copy(update={"value": number})
+
+    return parameter
 
 
 def convert_integration_parameters_to_argument_properties(
@@ -103,21 +212,23 @@ _TEMPLATE_PATTERN = re.compile(r"^\{\{(.+?)\}\}$")
 def _param_name_to_segments(param_name: str) -> list[str]:
     """Parse an Integration Service dot-notation parameter name into path segments.
 
-    Splits by '.' and expands '[*]' suffixes into a separate '*' wildcard segment.
+    Splits by '.' and expands each '[*]' suffix into a separate '*' segment.
 
     Examples:
         "channel"                             -> ["channel"]
         "attachment.title"                    -> ["attachment", "title"]
+        "values[*][*]"                        -> ["values", "*", "*"]
         "attachments[*].actions[*].confirm.text"
             -> ["attachments", "*", "actions", "*", "confirm", "text"]
     """
     segments: list[str] = []
     for part in param_name.split("."):
-        if part.endswith("[*]"):
-            segments.append(part[:-3])
-            segments.append("*")
-        else:
-            segments.append(part)
+        dimensions = 0
+        while part.endswith("[*]"):
+            part = part[:-3]
+            dimensions += 1
+        segments.append(part)
+        segments.extend(["*"] * dimensions)
     return segments
 
 
@@ -152,27 +263,31 @@ def _is_param_name_to_jsonpath(param_name: str) -> str:
 def strip_enums_from_schema(
     schema: dict[str, Any],
     parameters: list[AgentIntegrationToolParameter],
+    *,
+    in_place: bool = False,
 ) -> dict[str, Any]:
     """Remove enum constraints from fields in the schema that were configured with static args.
 
     We strip them so that the tool's args_schema does not enforce them at
     validation time; we add our own enum constraints only visible to the LLM.
 
-    The function deep-copies the schema so the original is never mutated.
-
     Args:
         schema: A JSON-schema-style dictionary (the tool's inputSchema).
         parameters: List of integration tool parameters from resource.properties.
+        in_place: Update a private working schema instead of making another copy.
 
     Returns:
-        A cleaned copy of the schema with enum constraints removed
-        from configured fields.
+        The schema with enum constraints removed from configured fields.
     """
-    schema = copy.deepcopy(schema)
+    if not in_place:
+        schema = copy.deepcopy(schema)
 
     for param in parameters:
         segments = _param_name_to_segments(param.name)
-        handle_enum(schema, segments)
+        if param.field_variant == "static":
+            handle_enum(schema, segments, fixed_value=param.value)
+        else:
+            handle_enum(schema, segments)
 
     return schema
 
@@ -294,6 +409,39 @@ def convert_to_activity_metadata(
     )
 
 
+def _raise_for_integration_error(e: EnrichedException, tool_name: str) -> None:
+    info = e.error_info
+    if (
+        info
+        and info.message
+        and info.message.strip()
+        and (
+            e.status_code in (400, 404)
+            or (e.status_code == 422 and info.error_code == "INVALID_DATA")
+        )
+        and _ACTIVITY_PATH.search(urlsplit(e.url).path)
+    ):
+        span = UiPathSpanUtils.get_external_current_span()
+        if span is not None:
+            span.set_attributes(
+                {
+                    "uipath.integration.error.tool_name": tool_name,
+                    "uipath.integration.error.http_status": e.status_code,
+                }
+            )
+        raise ToolException(
+            f"Integration service returned an error for tool "
+            f"'{tool_name}': {info.message}"
+        ) from e
+
+    raise_for_enriched(
+        e,
+        _INTEGRATION_ERRORS,
+        title=f"Failed to execute tool '{tool_name}'",
+        tool=tool_name,
+    )
+
+
 def create_integration_tool(
     resource: AgentIntegrationToolResourceConfig,
 ) -> StructuredTool:
@@ -321,10 +469,14 @@ def create_integration_tool(
 
     activity_metadata = convert_to_activity_metadata(resource)
 
-    cleaned_input_schema = strip_enums_from_schema(
-        resource.input_schema, resource.properties.parameters
-    )
-    input_model = create_model(cleaned_input_schema)
+    # Schema navigation inlines references, so work on a copy of the resource schema.
+    input_schema = copy.deepcopy(resource.input_schema)
+    parameters = [
+        _coerce_static_parameter(parameter, input_schema)
+        for parameter in resource.properties.parameters
+    ]
+    strip_enums_from_schema(input_schema, parameters, in_place=True)
+    input_model = create_model(input_schema)
     # note: IS tools output schemas were recently added and are most likely not present in all resources
     output_model: Any = (
         create_output_model(
@@ -335,7 +487,7 @@ def create_integration_tool(
     )
 
     argument_properties = convert_integration_parameters_to_argument_properties(
-        resource.properties.parameters
+        parameters
     )
 
     sdk = UiPath()
@@ -347,7 +499,7 @@ def create_integration_tool(
         output_schema=output_model.model_json_schema(),
         example_calls=resource.properties.example_calls,
     )
-    async def integration_tool_fn(**kwargs: Any):
+    async def integration_tool_fn(**kwargs: Any) -> Any:
         try:
             result = await sdk.connections.invoke_activity_async(
                 activity_metadata=activity_metadata,
@@ -355,12 +507,7 @@ def create_integration_tool(
                 activity_input=sanitize_dict_for_serialization(kwargs),
             )
         except EnrichedException as e:
-            raise_for_enriched(
-                e,
-                _INTEGRATION_ERRORS,
-                title=f"Failed to execute tool '{resource.name}'",
-                tool=resource.name,
-            )
+            _raise_for_integration_error(e, resource.name)
             raise
         except httpx.TimeoutException as e:
             raise AgentRuntimeError(
@@ -382,6 +529,7 @@ def create_integration_tool(
         description=resource.description,
         args_schema=input_model,
         coroutine=integration_tool_fn,
+        handle_tool_error=True,
         output_type=output_model,
         metadata={
             "tool_type": "integration",

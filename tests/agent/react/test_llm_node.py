@@ -1,5 +1,6 @@
 """Tests for LLM node tool call filtering functionality."""
 
+import asyncio
 import json
 from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
@@ -21,22 +22,33 @@ from langchain_core.messages.content import create_text_block, create_tool_call
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import AzureChatOpenAI
 from pydantic import BaseModel
-from uipath.agent.react import END_EXECUTION_TOOL, RAISE_ERROR_TOOL
+from uipath.agent.models.agent import AgentToolArgumentArgumentProperties
+from uipath.agent.react import (
+    END_EXECUTION_TOOL,
+    RAISE_ERROR_TOOL,
+    SET_CONVERSATIONAL_OUTPUT_TOOL,
+    get_forced_answer_prompt,
+)
 from uipath.llm_client import UiPathAPIError, UiPathError, UiPathLLMErrorCode
 from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.contracts.tool_call_streaming import streams_tool_calls
 from uipath_langchain.agent.exceptions.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
 )
 from uipath_langchain.agent.react.llm_node import (
     AutoToolChoiceLLMNode,
+    ConfigurableToolChoiceLLMNode,
     ConversationalLLMNode,
     ForcedToolChoiceLLMNode,
     create_llm_node,
 )
 from uipath_langchain.agent.react.tools import create_flow_control_tools
-from uipath_langchain.agent.react.types import AgentGraphState
+from uipath_langchain.agent.react.types import AgentGraphState, InnerAgentGraphState
+from uipath_langchain.agent.tools.structured_tool_with_argument_properties import (
+    StructuredToolWithArgumentProperties,
+)
 from uipath_langchain.chat.exceptions import ChatModelError
 
 
@@ -177,8 +189,8 @@ class TestLLMNodeToolCallFiltering:
         assert response_message.tool_calls[0]["name"] == END_EXECUTION_TOOL.name
 
     @pytest.mark.asyncio
-    async def test_parallel_flow_control_calls_filtered(self):
-        """Flow control calls in parallel should be filtered by LLM node."""
+    async def test_mixed_end_execution_reply_preserves_original_message(self):
+        """The router defers end_execution with the original history intact."""
         # Mock response with parallel calls including flow control
         mock_response = AIMessage(
             content_blocks=[
@@ -203,19 +215,7 @@ class TestLLMNodeToolCallFiltering:
         # Execute node
         result = await llm_node(self.test_state)
 
-        # Verify flow control call was filtered out
-        response_message = result["messages"][0]
-        assert len(response_message.tool_calls) == 1
-        assert response_message.tool_calls[0]["name"] == "regular_tool"
-
-        # Verify content blocks were also updated
-        tool_call_blocks = [
-            block
-            for block in response_message.content_blocks
-            if block["type"] == "tool_call"
-        ]
-        assert len(tool_call_blocks) == 1
-        assert tool_call_blocks[0]["name"] == "regular_tool"
+        assert result["messages"][0] is mock_response
 
     @pytest.mark.asyncio
     async def test_no_flow_control_calls_unchanged(self):
@@ -247,8 +247,8 @@ class TestLLMNodeToolCallFiltering:
         assert response_message.tool_calls[1]["name"] == "another_tool"
 
     @pytest.mark.asyncio
-    async def test_multiple_flow_control_calls_all_filtered(self):
-        """Multiple flow control calls in parallel should all be filtered."""
+    async def test_conversational_node_filters_mixed_control_calls(self):
+        """Conversational agents still filter control calls from mixed replies."""
         # Mock response with regular and multiple flow control calls
         mock_response = AIMessage(
             content_blocks=[
@@ -270,7 +270,9 @@ class TestLLMNodeToolCallFiltering:
         self.mock_model.ainvoke = AsyncMock(return_value=mock_response)
 
         # Create LLM node
-        llm_node = create_llm_node(self.mock_model, [self.regular_tool])
+        llm_node = create_llm_node(
+            self.mock_model, [self.regular_tool], is_conversational=True
+        )
 
         # Execute node
         result = await llm_node(self.test_state)
@@ -367,6 +369,64 @@ class TestLLMNodeToolCallFiltering:
         assert len(response_message.tool_calls) == 1
         assert response_message.tool_calls[0]["name"] == RAISE_ERROR_TOOL.name
         assert response_message.tool_calls[0]["args"]["message"] == "first error"
+
+    @pytest.mark.asyncio
+    async def test_unadvertised_flow_control_call_is_dropped_next_to_end_execution(
+        self,
+    ) -> None:
+        """A flow control call the model was not given is dropped, not routed."""
+        mock_response = AIMessage(
+            content_blocks=[
+                create_tool_call(
+                    name=SET_CONVERSATIONAL_OUTPUT_TOOL.name, args={}, id="call_1"
+                ),
+                create_tool_call(name=END_EXECUTION_TOOL.name, args={}, id="call_2"),
+            ],
+            tool_calls=[
+                {
+                    "name": SET_CONVERSATIONAL_OUTPUT_TOOL.name,
+                    "args": {},
+                    "id": "call_1",
+                },
+                {"name": END_EXECUTION_TOOL.name, "args": {}, "id": "call_2"},
+            ],
+        )
+        self.mock_model.ainvoke = AsyncMock(return_value=mock_response)
+
+        llm_node = create_llm_node(
+            self.mock_model, [self.regular_tool, *create_flow_control_tools(None)]
+        )
+
+        result = await llm_node(self.test_state)
+
+        response_message = result["messages"][0]
+        assert [c["name"] for c in response_message.tool_calls] == [
+            END_EXECUTION_TOOL.name
+        ]
+        tool_call_blocks = [
+            b for b in response_message.content_blocks if b["type"] == "tool_call"
+        ]
+        assert [b["name"] for b in tool_call_blocks] == [END_EXECUTION_TOOL.name]
+
+    @pytest.mark.asyncio
+    async def test_lone_unadvertised_flow_control_calls_are_kept(self) -> None:
+        """Unadvertised flow control calls are kept when nothing else remains."""
+        mock_response = AIMessage(
+            content="",
+            tool_calls=[
+                {"name": SET_CONVERSATIONAL_OUTPUT_TOOL.name, "args": {}, "id": "c1"},
+                {"name": SET_CONVERSATIONAL_OUTPUT_TOOL.name, "args": {}, "id": "c2"},
+            ],
+        )
+        self.mock_model.ainvoke = AsyncMock(return_value=mock_response)
+
+        llm_node = create_llm_node(
+            self.mock_model, [self.regular_tool, *create_flow_control_tools(None)]
+        )
+
+        result = await llm_node(self.test_state)
+
+        assert [c["id"] for c in result["messages"][0].tool_calls] == ["c1", "c2"]
 
 
 class TestLLMNodeProviderErrorHandling:
@@ -1093,7 +1153,7 @@ class TestFinishWithoutForcingCanRaiseError:
 
 
 class TestConversationalLLMNode:
-    """Conversational agents bind the configured tool_choice and are never forced."""
+    """Conversational agents pick their own tool_choice and are never forced."""
 
     @staticmethod
     def _model() -> Any:
@@ -1116,7 +1176,8 @@ class TestConversationalLLMNode:
         ]
 
     @pytest.mark.asyncio
-    async def test_binds_the_configured_tool_choice(self) -> None:
+    async def test_never_forces_a_tool_call(self) -> None:
+        """Forcing would stop the agent answering in text, so config is ignored."""
         for tool_choice in ("auto", "any"):
             model = self._model()
             node = create_llm_node(
@@ -1125,7 +1186,282 @@ class TestConversationalLLMNode:
 
             await node(AgentGraphState(messages=[HumanMessage("hi")]))
 
-            assert model.bind_tools.call_args.kwargs["tool_choice"] == tool_choice
+            assert model.bind_tools.call_args.kwargs["tool_choice"] == "auto"
+
+
+class TestConversationalMaxIterations:
+    """A spent conversational turn answers the user instead of failing the run."""
+
+    @staticmethod
+    def _model(*replies: AIMessage) -> Any:
+        """A model that returns ``replies`` in order, then repeats the last."""
+        model: Any = _StubChatAnthropic.model_construct(model="claude-opus-5-5")
+        model.bind_tools = Mock(return_value=model)
+        sent: list[list[Any]] = []
+
+        async def ainvoke(messages: Any) -> AIMessage:
+            sent.append(list(messages))
+            return replies[min(len(sent) - 1, len(replies) - 1)]
+
+        model.ainvoke = AsyncMock(side_effect=ainvoke)
+        model.sent = sent
+        return model
+
+    @staticmethod
+    def _tools() -> list[BaseTool]:
+        return [
+            StructuredTool(
+                name="search",
+                description="search",
+                args_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+                func=lambda **_: None,
+            )
+        ]
+
+    @staticmethod
+    def _calling(text: str = "") -> AIMessage:
+        return AIMessage(
+            content=text,
+            tool_calls=[create_tool_call(name="search", args={"q": "x"}, id="c1")],
+        )
+
+    @classmethod
+    def _node(cls, model: Any, limit: int, **kwargs: Any) -> Any:
+        return create_llm_node(
+            model,
+            cls._tools(),
+            is_conversational=True,
+            llm_messages_limit=limit,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _spent(limit: int) -> AgentGraphState:
+        """State whose turn has already used every allowed call on tool calls."""
+        turn: list[Any] = []
+        for index in range(limit):
+            turn.append(
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        create_tool_call(name="search", args={}, id=f"c{index}")
+                    ],
+                )
+            )
+            turn.append(ToolMessage(content="ok", tool_call_id=f"c{index}"))
+        return AgentGraphState(
+            messages=[HumanMessage("hi"), *turn],
+            inner_state=InnerAgentGraphState(initial_message_count=1),
+        )
+
+    @pytest.mark.asyncio
+    async def test_answers_instead_of_raising(self) -> None:
+        model = self._model(AIMessage(content="Here is where I got to."))
+        node = self._node(model, 3)
+
+        result = await node(self._spent(3))
+
+        [reply] = result["messages"]
+        assert reply.text == "Here is where I got to."
+        assert not reply.tool_calls
+
+    @pytest.mark.asyncio
+    async def test_the_answer_call_suppresses_tool_calling(self) -> None:
+        """Via the payload handler: a bare "none" reaches Anthropic as a tool name."""
+        model = self._model(AIMessage(content="done"))
+
+        await self._node(model, 3)(self._spent(3))
+
+        assert model.bind_tools.call_args.kwargs["tool_choice"] == {"type": "none"}
+
+    @pytest.mark.asyncio
+    async def test_the_answer_call_does_not_stream_tool_calls(self) -> None:
+        """A tool call on the answer is dropped, so the chat must never see it start.
+
+        Earlier calls of the turn keep announcing theirs.
+        """
+        bound: list[Any] = []
+
+        class RecordsTheCalledModel(_StubChatAnthropic):
+            def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+                bound.append(self.metadata)
+                return self
+
+        model: Any = RecordsTheCalledModel.model_construct(model="claude-opus-5-5")
+        model.ainvoke = AsyncMock(
+            side_effect=[self._calling(), AIMessage(content="done")]
+        )
+        node = self._node(model, 1)
+        state = AgentGraphState(
+            messages=[HumanMessage("hi")],
+            inner_state=InnerAgentGraphState(initial_message_count=1),
+        )
+
+        state.messages.extend((await node(state))["messages"])
+        state.messages.append(ToolMessage(content="ok", tool_call_id="c1"))
+        await node(state)
+
+        work, answer = bound
+        assert streams_tool_calls(work)
+        assert not streams_tool_calls(answer)
+        assert streams_tool_calls(model.metadata)
+
+    @pytest.mark.asyncio
+    async def test_the_answer_call_keeps_the_tools_bound(self) -> None:
+        """Dropping them would change the cached prefix and hide what it could do."""
+        model = self._model(AIMessage(content="done"))
+
+        await self._node(model, 3)(self._spent(3))
+
+        bound = model.bind_tools.call_args.args[0]
+        assert [tool.name for tool in bound] == ["search"]
+
+    @pytest.mark.asyncio
+    async def test_the_answer_call_binds_the_pinned_tool_schemas(self) -> None:
+        """The pinned schemas every other call of the turn binds, not the raw ones."""
+
+        class Input(BaseModel):
+            hostName: str
+
+        class State(AgentGraphState):
+            hostName: str
+
+        tool = StructuredToolWithArgumentProperties(
+            name="connect",
+            description="Connect to a host",
+            args_schema={"type": "object", "properties": {"host": {"type": "string"}}},
+            func=lambda host="": host,
+            output_type=None,
+            argument_properties={
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    argument_path="hostName", is_sensitive=False
+                )
+            },
+        )
+        model = self._model(AIMessage(content="done"))
+        node = create_llm_node(
+            model,
+            [tool],
+            is_conversational=True,
+            llm_messages_limit=1,
+            input_schema=Input,
+        )
+        state = State(
+            hostName="h1",
+            messages=[
+                HumanMessage("hi"),
+                AIMessage(
+                    content="",
+                    tool_calls=[create_tool_call(name="connect", args={}, id="c0")],
+                ),
+                ToolMessage(content="ok", tool_call_id="c0"),
+            ],
+            inner_state=InnerAgentGraphState(initial_message_count=1),
+        )
+
+        await node(state)
+
+        [bound] = model.bind_tools.call_args.args[0]
+        assert bound is not tool
+        assert bound.args != tool.args
+
+    @pytest.mark.asyncio
+    async def test_the_instruction_is_sent_but_not_persisted(self) -> None:
+        """terminate_node emits the exchange, so the instruction must not be in it."""
+        model = self._model(AIMessage(content="done"))
+        state = self._spent(3)
+        before = list(state.messages)
+
+        result = await self._node(model, 3)(state)
+
+        instruction = get_forced_answer_prompt()
+        assert model.sent[-1][-1].text == instruction
+        assert model.sent[-1][:-1] == before
+        assert all(instruction not in message.text for message in result["messages"])
+        assert state.messages == before
+
+    @pytest.mark.asyncio
+    async def test_the_answer_is_an_extra_uncounted_call(self) -> None:
+        """A limit of N buys N tool-capable calls, then the answer."""
+        model = self._model(self._calling(), AIMessage(content="done"))
+        node = self._node(model, 2)
+        state = AgentGraphState(
+            messages=[HumanMessage("hi")],
+            inner_state=InnerAgentGraphState(initial_message_count=1),
+        )
+
+        for _ in range(2):
+            state.messages.extend((await node(state))["messages"])
+            state.messages.append(ToolMessage(content="ok", tool_call_id="c1"))
+        answer = (await node(state))["messages"]
+
+        assert len(model.sent) == 3
+        assert not answer[0].tool_calls
+
+    @pytest.mark.asyncio
+    async def test_a_limit_of_one_answers_after_its_only_call(self) -> None:
+        model = self._model(AIMessage(content="done"))
+
+        result = await self._node(model, 1)(self._spent(1))
+
+        assert result["messages"][0].text == "done"
+
+    @pytest.mark.asyncio
+    async def test_tool_calls_on_the_answer_are_dropped(self) -> None:
+        """Converse cannot enforce tool_choice none, so the strip is the net."""
+        model = self._model(self._calling("Here is where I got to."))
+
+        result = await self._node(model, 3)(self._spent(3))
+
+        assert not result["messages"][0].tool_calls
+        assert result["messages"][0].text == "Here is where I got to."
+
+    @pytest.mark.asyncio
+    async def test_an_answer_with_nothing_left_still_ends_the_turn(self) -> None:
+        """A tool-call-only answer is stripped to nothing, and the turn still ends."""
+        model = self._model(self._calling())
+
+        result = await self._node(model, 3)(self._spent(3))
+
+        assert not result["messages"][0].tool_calls
+        assert not result["messages"][0].text.strip()
+
+    @pytest.mark.asyncio
+    async def test_a_resumed_turn_does_not_answer_twice(self) -> None:
+        """The answer is persisted, so re-entry lands past the limit, not on it."""
+        model = self._model(AIMessage(content="second"))
+        state = self._spent(3)
+        state.messages.append(AIMessage(content="already answered"))
+
+        with pytest.raises(AgentRuntimeError):
+            await self._node(model, 3)(state)
+
+        assert model.sent == []
+
+    @pytest.mark.asyncio
+    async def test_autonomous_agents_still_raise(self) -> None:
+        model = self._model(AIMessage(content="done"))
+        node = create_llm_node(
+            model,
+            create_flow_control_tools(_Output),
+            llm_messages_limit=3,
+        )
+
+        with pytest.raises(AgentRuntimeError):
+            await node(self._spent(3))
+
+        assert model.sent == []
+
+    @pytest.mark.asyncio
+    async def test_tool_less_autonomous_agents_still_raise(self) -> None:
+        """The no-tools node shares everything but the answer."""
+        model = self._model(AIMessage(content="done"))
+        node = create_llm_node(model, [], llm_messages_limit=3)
+
+        with pytest.raises(AgentRuntimeError):
+            await node(self._spent(3))
+
+        assert model.sent == []
 
 
 class TestCreateLlmNode:
@@ -1157,9 +1493,12 @@ class TestCreateLlmNode:
             )
             assert isinstance(node, ConversationalLLMNode), model_details
 
-    def test_agents_without_tools_get_the_conversational_node(self) -> None:
+    def test_agents_without_tools_get_the_configurable_node(self) -> None:
+        """Nothing to force, and no user to answer: not the conversational node."""
         model = _StubChatAnthropic.model_construct(model="claude-opus-4-6")
-        assert isinstance(create_llm_node(model, []), ConversationalLLMNode)
+        node = create_llm_node(model, [])
+        assert isinstance(node, ConfigurableToolChoiceLLMNode)
+        assert not isinstance(node, ConversationalLLMNode)
 
 
 def _converse_reply(content: dict[str, Any], stop_reason: str) -> dict[str, Any]:
@@ -1320,3 +1659,70 @@ class TestBedrockPromptCaching:
         turn, finish = client.converse.call_args_list
         assert _cache_point_count(turn.kwargs) == 3
         assert _cache_point_count(finish.kwargs) == 0
+
+
+class TestLLMNodeArgumentBindings:
+    """The llm node applies the bindings of the run that made the model call."""
+
+    @pytest.mark.asyncio
+    async def test_interleaved_runs_keep_their_own_values(self) -> None:
+        class Input(BaseModel):
+            hostName: str
+
+        class State(AgentGraphState):
+            hostName: str
+
+        tool = StructuredToolWithArgumentProperties(
+            name="connect",
+            description="Connect to a host",
+            args_schema={"type": "object", "properties": {"host": {"type": "string"}}},
+            func=lambda host="": host,
+            output_type=None,
+            argument_properties={
+                "$['host']": AgentToolArgumentArgumentProperties(
+                    argument_path="hostName", is_sensitive=False
+                )
+            },
+        )
+        model: Any = _StubAzureChatOpenAI.model_construct()
+        model.bind_tools = Mock(return_value=model)
+        model.bind = Mock(return_value=model)
+        first_called, release_first = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def ainvoke(*args: Any, **kwargs: Any) -> AIMessage:
+            nonlocal calls
+            calls += 1
+            call_id = f"c{calls}"
+            if calls == 1:
+                first_called.set()
+                await release_first.wait()
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "connect",
+                        "args": {"host": "from-model"},
+                        "id": call_id,
+                        "type": "tool_call",
+                    }
+                ],
+            )
+
+        model.ainvoke = ainvoke
+        node = create_llm_node(model, [tool], input_schema=Input)
+
+        first = asyncio.create_task(
+            node(State(messages=[HumanMessage(content="a")], hostName="a.example.com"))
+        )
+        await first_called.wait()
+        second = await node(
+            State(messages=[HumanMessage(content="b")], hostName="b.example.com")
+        )
+        release_first.set()
+
+        def host(result: dict[str, list[AIMessage]]) -> Any:
+            return result["messages"][0].tool_calls[0]["args"]["host"]
+
+        assert host(await first) == "a.example.com"
+        assert host(second) == "b.example.com"

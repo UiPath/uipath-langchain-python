@@ -33,10 +33,12 @@ def spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
     provider.shutdown()
 
 
-async def _call_weather(action: GuardrailAction, city: str) -> None:
+async def _call_weather(
+    action: GuardrailAction, city: str, rules: list[Any] | None = None
+) -> None:
     rule = UiPathDeterministicGuardrailMiddleware(
         tools=["get_weather"],
-        rules=[lambda args: args.get("city") == "London"],
+        rules=rules or [lambda args: args.get("city") == "London"],
         action=action,
         stage=GuardrailExecutionStage.PRE,
         name="London Rule",
@@ -99,3 +101,28 @@ async def test_a_blocking_rule_marks_its_action_as_failed(
 
     assert _named(spans, "Block").status.status_code == StatusCode.ERROR
     assert _named(spans, "London Rule").status.status_code == StatusCode.OK
+
+
+def _raising(args: dict[str, Any]) -> bool:
+    raise ValueError("broken rule")
+
+
+@pytest.mark.parametrize(
+    ("city", "rules", "level"),
+    [
+        ("Paris", None, "Trace"),
+        ("London", None, "Warning"),
+        ("London", [_raising], "Error"),
+    ],
+    ids=["passed", "violation", "could-not-evaluate"],
+)
+async def test_an_evaluation_is_listed_at_the_level_of_its_result(
+    spans: InMemorySpanExporter, city: str, rules: list[Any] | None, level: str
+) -> None:
+    await _call_weather(LogAction(), city, rules)
+
+    assert _attributes(_named(spans, "London Rule"))["verbosityLevel"] == level
+    actions = [s for s in spans.get_finished_spans() if s.name == "Log"]
+    assert [_attributes(s)["verbosityLevel"] for s in actions] == (
+        [] if level == "Trace" else [level]
+    )

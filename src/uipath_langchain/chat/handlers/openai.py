@@ -1,14 +1,14 @@
 """OpenAI payload handler."""
 
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any
 
 from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
 from uipath.runtime.errors import UiPathErrorCategory
 
 from ..exceptions import ChatModelError, ChatModelErrorCode
-from .base import ModelPayloadHandler
+from .base import ModelPayloadHandler, ToolChoice
 
 # --- Chat Completions API constants ---
 
@@ -66,7 +66,7 @@ class OpenAIPayloadHandler(ModelPayloadHandler):
     def get_tool_binding_kwargs(
         self,
         tools: Sequence[BaseTool],
-        tool_choice: Literal["auto", "any"],
+        tool_choice: ToolChoice,
         parallel_tool_calls: bool | None = None,
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:

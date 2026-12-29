@@ -18,13 +18,17 @@ resuming by interrupt id (``Command(resume={interrupt_id: value})``), as the
 UiPath runtime does: a plain ``Command(resume=value)`` re-runs the woken poll
 once more before saving it. Step bodies never raise for the
 same reason: a failure is saved as a payload and raised after the step returns.
+
+The client is opened inside the send step, and the endpoint it reached is saved
+with the send (``A2aConnection``). On resume the polls reopen the client at that
+endpoint, so they neither look it up again nor switch to another binding.
 """
 
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import a2a.utils.errors as a2a_errors
 import httpx
@@ -47,6 +51,7 @@ from uipath_langchain._utils.durable_interrupt import (
     SkipInterruptValue,
     durable_interrupt,
 )
+from uipath_langchain.agent.exceptions import AgentRuntimeError
 
 logger = getLogger(__name__)
 
@@ -107,6 +112,31 @@ class A2aCallOutcome:
 
     reply: Task | Message
     timed_out: bool = False
+
+
+@runtime_checkable
+class A2aConnection(Protocol):
+    """Opens the client that a long-running call sends with and polls with."""
+
+    async def get(self, endpoint: dict[str, Any] | None = None) -> Client:
+        """Use the send's saved endpoint when resuming a task."""
+        ...
+
+    @property
+    def endpoint(self) -> dict[str, Any] | None:
+        """Where the open client sends, as JSON, or ``None`` when nothing is saved."""
+        ...
+
+
+async def _get_client(
+    source: Client | A2aConnection, endpoint: dict[str, Any] | None = None
+) -> Client:
+    """Conversational tools already have a client. Remote tools open one per run."""
+    if isinstance(source, A2aConnection):
+        return (
+            await source.get(endpoint) if endpoint is not None else await source.get()
+        )
+    return source
 
 
 class A2aTaskLostError(a2a_errors.A2AError):
@@ -191,6 +221,12 @@ def _is_transient(error: Exception) -> bool:
     """
     if isinstance(error, (A2AClientTimeoutError, a2a_errors.InternalError)):
         return True
+    if isinstance(error, AgentRuntimeError):
+        # Older checkpoints have to rediscover the card on a timer wake-up.
+        status = error.error_info.status
+        if status is not None:
+            return status >= 500 or status in (408, 429)
+        return isinstance(error.__cause__, httpx.RequestError)
     if type(error) is not A2AClientError:
         return False
     cause = error.__cause__
@@ -322,7 +358,7 @@ async def _wait_inline(
 
 
 async def send_and_wait(
-    client: Client,
+    client: Client | A2aConnection,
     message: Message,
     settings: A2aPollSettings | None = None,
 ) -> A2aCallOutcome:
@@ -335,8 +371,9 @@ async def send_and_wait(
     Raises:
         A2aTaskLostError: A poll no longer found the task. The agent did
             receive the message.
-        A2AError: The send failed, or a poll failed in a way a retry would not
-            fix (a protocol error, 401/403, a reply that does not parse...).
+        A2AError: Opening the client or the send failed, or a poll failed in a
+            way a retry would not fix (a protocol error, 401/403, a reply that
+            does not parse...).
             Network errors, timeouts, 5xx, 408 and 429 are retried on the next
             wake-up. The a2a subclass (``TaskNotFoundError``,
             ``InvalidRequestError``...) is kept across replays.
@@ -353,7 +390,8 @@ async def send_and_wait(
         )
         not_before: datetime | None = None
         try:
-            reply = await _send_nonblocking(client, message)
+            active = await _get_client(client)
+            reply = await _send_nonblocking(active, message)
             _log_reply("A2A send returned", reply, started_at)
             if isinstance(reply, Task):
                 # A conversation restored from chat history is continued by its
@@ -361,13 +399,21 @@ async def send_and_wait(
                 if message.task_id or message.context_id:
                     not_before = _status_time(reply)
                 check = _TurnCheck(not_before, started_at + _PREVIOUS_TURN_WINDOW)
-                reply = await _wait_inline(client, reply, settings, check)
+                reply = await _wait_inline(active, reply, settings, check)
         except Exception as e:
             logger.warning("A2A send step failed", exc_info=True)
             return _Saved(_error_payload(e))
         payload = _reply_payload(reply, started_at=started_at)
         if not_before is not None:
             payload["not_before"] = not_before.isoformat()
+        if (
+            isinstance(client, A2aConnection)
+            and isinstance(reply, Task)
+            and is_waiting(reply)
+        ):
+            endpoint = client.endpoint
+            if endpoint is not None:
+                payload["endpoint"] = endpoint
         return _Saved(payload)
 
     sent = _read_payload(await send())
@@ -379,6 +425,7 @@ async def send_and_wait(
     if not _can_suspend():
         return A2aCallOutcome(reply, timed_out=True)
 
+    endpoint = sent.get("endpoint")
     task_id = reply.id
     started_at = datetime.fromisoformat(sent["started_at"])
     deadline = started_at + settings.max_wait
@@ -391,7 +438,9 @@ async def send_and_wait(
     async def poll(index: int) -> _Saved | WaitUntil:
         now = _utcnow()
         try:
-            task: Task | None = await client.get_task(GetTaskRequest(id=task_id))
+            # Only a live poll needs a client. Replayed steps reuse their saved result.
+            active = await _get_client(client, endpoint)
+            task: Task | None = await active.get_task(GetTaskRequest(id=task_id))
         except Exception as e:
             permanent = _permanent_poll_error(task_id, e)
             if permanent is not None:

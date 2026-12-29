@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Command
 from openinference.instrumentation.langchain import (
     LangChainInstrumentor,
     get_ancestor_spans,
@@ -37,10 +38,12 @@ from opentelemetry.trace import (
 )
 from uipath.core.guardrails import (
     GuardrailScope,
+    GuardrailValidationErrorType,
     GuardrailValidationResult,
     GuardrailValidationResultType,
 )
 from uipath.core.tracing.span_utils import UiPathSpanUtils
+from uipath.platform.action_center.tasks import Task
 from uipath.platform.guardrails.decorators import BlockAction, LogAction
 
 from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
@@ -55,16 +58,33 @@ from uipath_langchain.guardrails.middlewares import (
     _grouping,
 )
 from uipath_langchain.guardrails.middlewares._grouping import (
+    checked_container_context,
+    checking_container,
     close_deferred_guardrail_containers,
     close_guardrail_container_under,
     enable_guardrail_grouping,
     guardrail_stage,
+    in_checked_container,
     is_exported,
+    raise_container_verbosity,
     register_guardrail_parent_resolver,
 )
+from uipath_langchain.guardrails.middlewares._review_spans import (
+    REVIEW_TASK,
+    review_task_spans,
+)
+from uipath_langchain.guardrails.middlewares._spans import current_span_context
 from uipath_langchain.guardrails.models import PIIDetectionEntity
+from uipath_langchain.guardrails.tracing import (
+    GuardrailReview,
+    GuardrailReviewOutcome,
+    guardrail_container_under,
+    hold_guardrail_container_under,
+    last_guardrail_check_end_under,
+)
 
 from ._llm_hooks import model_hook, model_request
+from ._reviews import tracking_reviews
 
 _FAILED = GuardrailValidationResult(
     result=GuardrailValidationResultType.VALIDATION_FAILED, reason="found"
@@ -147,6 +167,10 @@ def _children(spans: list[ReadableSpan], parent: ReadableSpan) -> list[str]:
         for s in spans
         if s.parent is not None and s.parent.span_id == parent.context.span_id
     ]
+
+
+def _level(span: ReadableSpan) -> Any:
+    return (span.attributes or {}).get("verbosityLevel")
 
 
 def _pii(**kwargs: Any) -> UiPathPIIDetectionMiddleware:
@@ -595,6 +619,176 @@ class TestModel:
         assert container.end_time == tools_start
 
 
+class TestVerbosity:
+    """A container is listed at the level of the worst check in it."""
+
+    _UNEVALUATED = _FAILED.model_copy(
+        update={"error_type": GuardrailValidationErrorType.PROVIDER_ERROR}
+    )
+    _NO_ENTITLEMENT = GuardrailValidationResult(
+        result=GuardrailValidationResultType.ENTITLEMENTS_MISSING, reason="no"
+    )
+
+    @staticmethod
+    async def _agent_checks(
+        graph: _Graph, *results: Any, action: Any = None
+    ) -> list[ReadableSpan]:
+        for index, result in enumerate(results):
+            pii = _agent_pii(name=f"PII {index}", action=action or LogAction())
+            hook = _hook(pii, "_before_agent")
+            outcome = (
+                {"side_effect": result}
+                if isinstance(result, BaseException)
+                else {"return_value": result}
+            )
+            with (
+                patch.object(pii, "_evaluate_guardrail", **outcome),
+                graph.node(f"{hook.name}.before_agent"),
+            ):
+                await hook.abefore_agent(_STATE, MagicMock())
+        return graph.finish()
+
+    async def test_passed_checks_keep_the_container_at_trace(
+        self, graph: _Graph
+    ) -> None:
+        spans = await self._agent_checks(graph, _PASSED, _PASSED)
+
+        [container] = _named(spans, "Agent input guardrail check")
+        assert _level(container) == "Trace"
+
+    async def test_a_violation_lists_the_container_and_its_action_at_warning(
+        self, graph: _Graph
+    ) -> None:
+        spans = await self._agent_checks(graph, _FAILED, _PASSED)
+
+        [container] = _named(spans, "Agent input guardrail check")
+        [log] = _named(spans, "Log")
+        assert _level(container) == "Warning"
+        assert _level(log) == "Warning"
+
+    async def test_a_check_that_could_not_evaluate_lists_them_at_error(
+        self, graph: _Graph
+    ) -> None:
+        spans = await self._agent_checks(graph, self._UNEVALUATED, _FAILED)
+
+        [container] = _named(spans, "Agent input guardrail check")
+        first, second = _named(spans, "Log")
+        assert _level(container) == "Error"
+        assert [_level(first), _level(second)] == ["Error", "Warning"]
+
+    async def test_a_block_lists_the_container_at_warning(self, graph: _Graph) -> None:
+        with pytest.raises(AgentRuntimeError):
+            await self._agent_checks(graph, _FAILED, action=BlockAction())
+        spans = graph.finish()
+
+        [container] = _named(spans, "Agent input guardrail check")
+        [block] = _named(spans, "Block")
+        assert container.status.status_code == StatusCode.ERROR
+        assert _level(container) == "Warning"
+        assert _level(block) == "Warning"
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [RuntimeError("down"), _NO_ENTITLEMENT],
+        ids=["raises", "no-verdict"],
+    )
+    async def test_a_check_that_stops_the_run_lists_the_container_at_error(
+        self, graph: _Graph, outcome: Any
+    ) -> None:
+        with pytest.raises(Exception):  # noqa: B017
+            await self._agent_checks(graph, outcome)
+        spans = graph.finish()
+
+        [container] = _named(spans, "Agent input guardrail check")
+        assert _level(container) == "Error"
+
+    @pytest.mark.parametrize(
+        ("result", "level"),
+        [(_FAILED, "Warning"), (_UNEVALUATED, "Error")],
+        ids=["violation", "could-not-evaluate"],
+    )
+    def test_a_review_is_listed_at_the_level_of_its_check(
+        self, graph: _Graph, result: GuardrailValidationResult, level: str
+    ) -> None:
+        pii = _agent_pii()
+        scope, stage = GuardrailScope.AGENT, GuardrailExecutionStage.PRE
+
+        with graph.node("pii_before_agent_action"):
+            review = pii._review_of(result, scope, stage, current_span_context(), {})
+            review_task_spans.decided(review, GuardrailReviewOutcome(approved=True))
+        spans = graph.finish()
+
+        [task] = _named(spans, REVIEW_TASK)
+        assert _level(task) == level
+
+    def test_an_output_check_without_a_verdict_fails_its_container(
+        self, graph: _Graph
+    ) -> None:
+        pii = _pii()
+
+        with (
+            patch.object(pii, "_evaluate_guardrail", return_value=self._NO_ENTITLEMENT),
+            pytest.raises(AgentRuntimeError),
+            graph.node("model"),
+        ):
+            pii._failed_output_check(AIMessage("mail a@b.com"), None)
+        spans = graph.finish()
+
+        [container] = _named(spans, "LLM output guardrail check")
+        assert container.status.status_code == StatusCode.ERROR
+        assert _level(container) == "Error"
+
+    def test_a_container_that_ended_during_its_check_keeps_its_level(
+        self, graph: _Graph, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _pii()
+        with caplog.at_level("WARNING"), graph.node("tools") as tools:
+            with guardrail_stage(GuardrailScope.TOOL, GuardrailExecutionStage.PRE):
+                with graph.node("get_weather", parent=tools):
+                    pass
+                raise_container_verbosity(_FAILED)
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool input guardrail check")
+        assert _level(container) == "Trace"
+        assert not [r for r in caplog.records if "ended span" in r.getMessage()]
+
+    async def test_llm_checks_list_their_containers_at_warning(
+        self, graph: _Graph
+    ) -> None:
+        pii = _pii()
+
+        with (
+            patch.object(pii, "_evaluate_guardrail", return_value=_FAILED),
+            graph.node("model") as model,
+        ):
+            await model_hook(pii).awrap_model_call(
+                model_request(), TestModel._model_run(graph, model)
+            )
+        spans = graph.finish()
+
+        [before] = _named(spans, "LLM input guardrail check")
+        [after] = _named(spans, "LLM output guardrail check")
+        assert [_level(before), _level(after)] == ["Warning", "Warning"]
+
+    async def test_a_rule_lists_its_evaluation_and_container_by_its_result(
+        self, graph: _Graph
+    ) -> None:
+        rule = _rule(GuardrailExecutionStage.PRE)
+        [wrapper] = list(rule)
+
+        async def run(request: ToolCallRequest) -> ToolMessage:
+            return ToolMessage(content="sunny", tool_call_id="tc1")
+
+        with graph.node("tools"):
+            await wrapper.awrap_tool_call(_tool_request(), run)
+        spans = graph.finish()
+
+        [container] = _named(spans, "Tool input guardrail check")
+        [evaluation] = _named(spans, "Rule")
+        assert [_level(container), _level(evaluation)] == ["Warning", "Warning"]
+
+
 class TestTools:
     async def _call_tool(
         self, graph: _Graph, stage: GuardrailExecutionStage
@@ -999,7 +1193,7 @@ class TestRealAgent:
 
         self._assert_well_formed(spans)
         assert len(_named(spans, "LLM input guardrail check")) == 2
-        assert len(_named(spans, "LLM output guardrail check")) == 1
+        assert len(_named(spans, "LLM output guardrail check")) == 2
         assert len(_named(spans, "Tool input guardrail check")) == 2
         assert len(_named(spans, "Tool output guardrail check")) == 2
         for container in _named(spans, "LLM input guardrail check"):
@@ -1058,7 +1252,7 @@ class TestRealAgent:
             *_named(spans, "LLM input guardrail check"),
             *_named(spans, "LLM output guardrail check"),
         ]
-        assert len(containers) == 3
+        assert len(containers) == 4
         for container in containers:
             assert container.parent is not None
             assert by_id[container.parent.span_id].name == "model"
@@ -1188,10 +1382,314 @@ class TestRealAgent:
             for c in _named(spans, "LLM output guardrail check")
             if c.parent is not None
         ]
-        # Both checks share the model's container; the escalation they lead to
-        # runs in the hidden node after the model, its container beside it.
-        assert sorted(parents) == ["LangGraph", "model"]
+        # An action that pauses has its output checked in a hidden node of its
+        # own after the model: both checks share one container beside it. The
+        # review's span stays open while it waits.
+        assert parents == ["LangGraph"]
+        assert not _named(spans, "Escalate")
+        assert not _named(spans, REVIEW_TASK)
+
+    @staticmethod
+    async def _escalate_then_approve(
+        exporter: InMemorySpanExporter,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+    ) -> list[ReadableSpan]:
+        guard = list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[scope],
+                action=EscalateAction(app_name="app", app_folder_path="folder"),
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+                tools=[get_weather] if scope == GuardrailScope.TOOL else None,
+                stage=stage,
+            )
+        )
+        model = _ToolCallingModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        "",
+                        tool_calls=[
+                            {
+                                "id": "t1",
+                                "name": "get_weather",
+                                "args": {"city": "a@b.com"},
+                            }
+                        ],
+                    ),
+                    AIMessage("ok a@b.com"),
+                ]
+            )
+        )
+        agent = create_agent(
+            model, tools=[get_weather], middleware=guard, checkpointer=InMemorySaver()
+        )
+        config: Any = {"configurable": {"thread_id": f"{scope.value}-{stage.value}"}}
+        verdicts = iter([_FAILED])
+
+        def first_fails(*args: Any, **kwargs: Any) -> GuardrailValidationResult:
+            return next(verdicts, _PASSED)
+
+        with (
+            patch.object(
+                escalate_module,
+                "UiPathConfig",
+                MagicMock(tenant_name=None, base_url=None),
+            ),
+            patch.object(
+                _base.BuiltInGuardrailMiddlewareMixin,
+                "_evaluate_guardrail",
+                first_fails,
+            ),
+        ):
+            first = await agent.ainvoke({"messages": [HumanMessage("a@b.com")]}, config)
+            (pending,) = first["__interrupt__"]
+            await agent.ainvoke(
+                Command(resume={pending.id: Task(action="Approve", data={})}), config
+            )
+
+        return list(exporter.get_finished_spans())
+
+    @pytest.mark.parametrize(
+        ("scope", "stage", "container"),
+        [
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.PRE,
+                "Agent input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+                "LLM input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+                "LLM output guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                "Tool input guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                "Tool output guardrail check",
+            ),
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.POST,
+                "Agent output guardrail check",
+            ),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    async def test_a_decided_escalation_sits_in_its_checks_container(
+        self,
+        exporter: InMemorySpanExporter,
+        instrumented: None,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        container: str,
+    ) -> None:
+        # The span is completed once the reviewer decides, in the resumed run,
+        # but in the container the check ran in before the pause.
+        spans = await self._escalate_then_approve(exporter, scope, stage)
+
+        assert _named(spans, "Escalate") == []
+        (escalation,) = _named(spans, REVIEW_TASK)
+        # A later model call checks its own input in a container of its own.
+        checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == checked_in.context.span_id
+        assert _level(escalation) == "Warning"
+        assert _level(checked_in) == "Warning"
         assert not [s for s in spans if "checkpointed" in s.name]
+
+    @pytest.mark.parametrize(
+        ("scope", "stage", "container"),
+        [
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.PRE,
+                "Agent input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.PRE,
+                "LLM input guardrail check",
+            ),
+            (
+                GuardrailScope.LLM,
+                GuardrailExecutionStage.POST,
+                "LLM output guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                "Tool input guardrail check",
+            ),
+            (
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.POST,
+                "Tool output guardrail check",
+            ),
+            (
+                GuardrailScope.AGENT,
+                GuardrailExecutionStage.POST,
+                "Agent output guardrail check",
+            ),
+        ],
+        ids=lambda value: getattr(value, "value", None),
+    )
+    async def test_a_review_waits_in_its_checks_container(
+        self,
+        exporter: InMemorySpanExporter,
+        instrumented: None,
+        scope: GuardrailScope,
+        stage: GuardrailExecutionStage,
+        container: str,
+    ) -> None:
+        with tracking_reviews() as reviews:
+            spans = await self._escalate_then_approve(exporter, scope, stage)
+
+        checked_in = min(_named(spans, container), key=lambda s: s.start_time or 0)
+        (review,) = reviews.pauses
+        assert review.parent is not None
+        assert review.parent.span_id == checked_in.context.span_id
+        assert [outcome.approved for _, outcome in reviews.decisions] == [True]
+        assert _named(spans, "Escalate") == []
+        assert _named(spans, REVIEW_TASK) == []
+
+    async def test_an_escalation_resumed_under_a_deeper_span_stays_in_its_container(
+        self, exporter: InMemorySpanExporter, instrumented: None
+    ) -> None:
+        # A runtime can resume the graph under its own root, below a restored
+        # span (the evaluation runtime does), so a deeper span is current.
+        guard = list(
+            UiPathPIIDetectionMiddleware(
+                name="pii",
+                scopes=[GuardrailScope.AGENT],
+                action=EscalateAction(app_name="app", app_folder_path="folder"),
+                entities=[PIIDetectionEntity(PIIDetectionEntityType.EMAIL)],
+            )
+        )
+        agent = create_agent(
+            _ToolCallingModel(messages=iter([AIMessage("ok")])),
+            middleware=guard,
+            checkpointer=InMemorySaver(),
+        )
+        config: Any = {"configurable": {"thread_id": "deeper"}}
+        tracer = exporter.provider.get_tracer("runtime")  # type: ignore[attr-defined]
+        restored = NonRecordingSpan(
+            SpanContext(
+                trace_id=0x1,
+                span_id=0x2,
+                is_remote=True,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+            )
+        )
+        verdicts = iter([_FAILED])
+
+        async def run(payload: Any) -> Any:
+            with (
+                trace.use_span(restored, end_on_exit=False),
+                tracer.start_as_current_span("root"),
+            ):
+                return await agent.ainvoke(payload, config)
+
+        with (
+            patch.object(
+                escalate_module,
+                "UiPathConfig",
+                MagicMock(tenant_name=None, base_url=None),
+            ),
+            patch.object(
+                _base.BuiltInGuardrailMiddlewareMixin,
+                "_evaluate_guardrail",
+                lambda *args, **kwargs: next(verdicts, _PASSED),
+            ),
+        ):
+            first = await run({"messages": [HumanMessage("a@b.com")]})
+            (pending,) = first["__interrupt__"]
+            await run(Command(resume={pending.id: Task(action="Approve", data={})}))
+
+        spans = list(exporter.get_finished_spans())
+        (escalation,) = _named(spans, REVIEW_TASK)
+        checked_in = min(
+            _named(spans, "Agent input guardrail check"),
+            key=lambda s: s.start_time or 0,
+        )
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == checked_in.context.span_id
+
+
+class TestCheckedContainer:
+    """An action that runs after a pause writes its review where its check ran."""
+
+    _AGENT_PRE = (GuardrailScope.AGENT, GuardrailExecutionStage.PRE)
+
+    @pytest.fixture(autouse=True)
+    def _grouping_on(self, graph: _Graph) -> None:
+        _grouping.guardrails_in_use()
+
+    def _check(self, graph: _Graph) -> dict[str, str] | None:
+        with graph.node("pii_before_agent"), guardrail_stage(*self._AGENT_PRE):
+            return checking_container()
+
+    def _act(self, graph: _Graph, saved: Any) -> None:
+        with (
+            graph.node("pii_before_agent_action"),
+            in_checked_container(saved),
+            guardrail_stage(*self._AGENT_PRE),
+        ):
+            context = checked_container_context() or current_span_context()
+            parent = trace.get_current_span(context).get_span_context()
+            review = GuardrailReview("pii", *self._AGENT_PRE, None, parent)
+            review_task_spans.decided(review, GuardrailReviewOutcome(approved=True))
+
+    def test_an_action_records_in_the_saved_container_and_opens_none(
+        self, graph: _Graph
+    ) -> None:
+        saved = self._check(graph)
+        self._act(graph, saved)
+        spans = graph.finish()
+
+        (container,) = _named(spans, "Agent input guardrail check")
+        (escalation,) = _named(spans, REVIEW_TASK)
+        assert saved == {
+            "trace_id": format(container.context.trace_id, "032x"),
+            "span_id": format(container.context.span_id, "016x"),
+        }
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == container.context.span_id
+
+    @pytest.mark.parametrize(
+        "saved",
+        [None, {}, {"trace_id": "zz", "span_id": "01"}, {"trace_id": "0" * 32}],
+        ids=["none", "empty", "not-hex", "no-span"],
+    )
+    def test_an_action_without_a_usable_saved_container_opens_its_own(
+        self, graph: _Graph, saved: Any
+    ) -> None:
+        self._check(graph)
+        self._act(graph, saved)
+        spans = graph.finish()
+
+        first, second = sorted(
+            _named(spans, "Agent input guardrail check"),
+            key=lambda s: s.start_time or 0,
+        )
+        (escalation,) = _named(spans, REVIEW_TASK)
+        assert escalation.parent is not None
+        assert escalation.parent.span_id == second.context.span_id
+
+    def test_a_check_outside_a_container_saves_none(self, graph: _Graph) -> None:
+        with graph.node("plain"):
+            assert checking_container() is None
 
 
 class TestParentResolver:
@@ -1232,6 +1730,69 @@ class TestParentResolver:
             (GuardrailScope.TOOL, GuardrailExecutionStage.PRE, "lookup", "call-1")
         ]
         assert _grouping._state.containers == {}
+
+    async def test_a_held_container_stays_open_until_its_runtime_ends_it(
+        self, graph: _Graph
+    ) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        register_guardrail_parent_resolver(lambda *_: call)
+        with graph.node("tools"):
+            with guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                component="lookup",
+                call_id="call-1",
+            ):
+                pass
+        open_container = guardrail_container_under(call)
+
+        held = hold_guardrail_container_under(call)
+        call.end()
+        _grouping._state.closer.shutdown()  # type: ignore[union-attr]
+
+        assert held is not None and held is open_container
+        assert held.is_recording()
+        assert guardrail_container_under(call) is None
+        assert hold_guardrail_container_under(call) is None
+        held.end()
+        [container] = _named(graph.finish(), "Tool input guardrail check")
+        assert container.end_time == held.end_time  # type: ignore[attr-defined]
+
+    async def test_last_check_end_under_a_tool_call(self, graph: _Graph) -> None:
+        _pii()
+        call = graph._tracer.start_span(
+            "Tool call", context=trace.set_span_in_context(graph.span)
+        )
+        register_guardrail_parent_resolver(lambda *_: call)
+
+        def check() -> Any:
+            return guardrail_stage(
+                GuardrailScope.TOOL,
+                GuardrailExecutionStage.PRE,
+                component="lookup",
+                call_id="call-1",
+            )
+
+        assert last_guardrail_check_end_under(call) is None
+        with graph.node("tools"):
+            with check():
+                assert last_guardrail_check_end_under(call) is None
+            first = last_guardrail_check_end_under(call)
+            between = time.time_ns()
+            with check():
+                pass
+            second = last_guardrail_check_end_under(call)
+            close_guardrail_container_under(call)
+        call.end()
+        spans = graph.finish()
+
+        assert len(_named(spans, "Tool input guardrail check")) == 1
+        assert first is not None and second is not None
+        assert first <= between <= second
+        assert last_guardrail_check_end_under(call) is None
 
     async def test_no_resolved_span_keeps_the_default_place(
         self, graph: _Graph

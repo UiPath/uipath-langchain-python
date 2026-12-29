@@ -6,10 +6,12 @@ from typing import Any, AsyncGenerator
 from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.errors import EmptyInputError, GraphRecursionError, InvalidUpdateError
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.pregel import Pregel
 from langgraph.types import Command, Interrupt, StateSnapshot
 from uipath.runtime import (
     UiPathBreakpointResult,
@@ -33,15 +35,41 @@ from uipath.runtime.events import (
 from uipath.runtime.schema import UiPathRuntimeSchema
 
 from uipath_langchain.agent.contracts.client_side_tools import ClientSideToolInfo
+from uipath_langchain.agent.tools.local_robot import exchange_local_robot_processes
 from uipath_langchain.chat.hitl import (
     IS_CONVERSATIONAL_CLIENT_SIDE_TOOL,
     get_confirmation_schema,
 )
+from uipath_langchain.runtime.conversational import ConversationalLocalRobot
 from uipath_langchain.runtime.errors import LangGraphErrorCode, LangGraphRuntimeError
 from uipath_langchain.runtime.messages import UiPathChatMessagesMapper
 from uipath_langchain.runtime.schema import get_entrypoints_schema, get_graph_schema
 
 from ._serialize import serialize_output
+
+
+def _without_guardrail_state(value: Any) -> Any:
+    """``value`` without the state guardrails keep: it holds unreviewed results."""
+    from uipath_langchain.guardrails.middlewares._grouping import (
+        GUARDRAIL_STATE_KEY,
+    )
+
+    if isinstance(value, dict) and GUARDRAIL_STATE_KEY in value:
+        return {key: item for key, item in value.items() if key != GUARDRAIL_STATE_KEY}
+    return value
+
+
+def _with_last_answer(values: Any) -> Any:
+    """The state ``values`` with only the last answer in their messages.
+
+    The shape of a run's output: the model's node outputs the message it added.
+    """
+    messages = values.get("messages") if isinstance(values, dict) else None
+    if not isinstance(messages, list):
+        return values
+    answer = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+    return values if answer is None else {**values, "messages": [answer]}
+
 
 # Guarded import: ReferenceContext was added to uipath.tracing in a later release.
 # Older installed packages lack it; the noop shim keeps the runtime loadable while
@@ -114,6 +142,12 @@ class UiPathLangGraphRuntime:
         self.chat = UiPathChatMessagesMapper(self.runtime_id, storage)
         self.chat.tools_requiring_confirmation = self._get_tool_confirmation_info()
         self.chat.client_side_tools = self._get_client_side_tools()
+        self._local_robot = ConversationalLocalRobot.create(
+            self._iter_graph_tools(), self.chat
+        )
+        self.chat.registered_tool_names = frozenset(
+            tool.name for tool in self._iter_graph_tools(include_subgraphs=True)
+        )
         self._middleware_node_names: set[str] = self._detect_middleware_nodes()
 
     def _push_reference_context(self) -> "contextvars.Token[Any]":
@@ -160,6 +194,7 @@ class UiPathLangGraphRuntime:
     ) -> UiPathRuntimeResult:
         """Execute the graph with the provided input and configuration."""
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
@@ -177,8 +212,12 @@ class UiPathLangGraphRuntime:
             return result
 
         except Exception as e:
-            raise self.create_runtime_error(e) from e
+            error = self.create_runtime_error(e)
+            if error is e:
+                raise
+            raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def stream(
@@ -215,9 +254,18 @@ class UiPathLangGraphRuntime:
             LangGraphRuntimeError: If execution fails
         """
         ref_ctx_token = self._push_reference_context()
+        local_robot_token = exchange_local_robot_processes.set(None)
         try:
             graph_input = await self._get_graph_input(input, options)
             graph_config = self._get_graph_config()
+
+            # Start the server call for each local call the client couldn't run, before the
+            # resumed tool emits anything, so the client sees startToolCall before its result.
+            if self._local_robot and isinstance(graph_input, Command):
+                async for event in self._local_robot.server_fallback_start_events(
+                    graph_input.resume, lambda: self._get_graph_state(graph_config)
+                ):
+                    yield event
 
             # Track final chunk for result creation
             final_chunk: dict[Any, Any] | None = None
@@ -237,9 +285,9 @@ class UiPathLangGraphRuntime:
                     if isinstance(data, tuple) and not self._is_inside_tool_call(
                         namespace
                     ):
-                        message, _ = data
+                        message, metadata = data
                         try:
-                            events = await self.chat.map_event(message)
+                            events = await self.chat.map_event(message, metadata)
                         except Exception as e:
                             logger.warning(f"Error mapping message event: {e}")
                             events = None
@@ -256,17 +304,19 @@ class UiPathLangGraphRuntime:
                         filtered_data = {
                             node_name: agent_data
                             for node_name, agent_data in data.items()
-                            if not self._is_middleware_node(node_name)
+                            if self._is_output_update(node_name, agent_data)
                         }
                         if filtered_data:
-                            final_chunk = filtered_data
+                            final_chunk = self._over_output(final_chunk, filtered_data)
 
                         # Emit state update event for each node
                         for node_name, agent_data in data.items():
                             if node_name in ("__metadata__",):
                                 continue
                             state_event = UiPathRuntimeStateEvent(
-                                payload=serialize_output(agent_data)
+                                payload=serialize_output(
+                                    _without_guardrail_state(agent_data)
+                                )
                                 if isinstance(agent_data, dict)
                                 else {},
                                 node_name=node_name,
@@ -292,8 +342,14 @@ class UiPathLangGraphRuntime:
                             phase = None
 
                         if phase is not None:
+                            task = {
+                                key: _without_guardrail_state(value)
+                                if key in ("input", "result")
+                                else value
+                                for key, value in data.items()
+                            }
                             state_event = UiPathRuntimeStateEvent(
-                                payload=serialize_output(data),
+                                payload=serialize_output(task),
                                 node_name=task_name,
                                 qualified_node_name=self._build_node_name(
                                     namespace,
@@ -304,17 +360,40 @@ class UiPathLangGraphRuntime:
                             yield state_event
 
             # Extract output from final chunk
-            graph_output = self._extract_graph_result(final_chunk)
+            if final_chunk is None:
+                # Only middleware nodes ran, e.g. a resumed guardrail review.
+                values = await self._final_values(graph_config)
+                graph_output = self._extract_graph_result(
+                    _with_last_answer(_without_guardrail_state(values))
+                )
+            else:
+                graph_output = self._extract_graph_result(
+                    {
+                        node: _without_guardrail_state(update)
+                        for node, update in final_chunk.items()
+                    }
+                )
 
             # Get final state and create result
             result = await self._create_runtime_result(graph_config, graph_output)
+
+            # When the graph suspends for a local robot interrupt, emit executingToolCall so the client
+            # knows to run Robot.js. This fires after guardrails (the interrupt is inside the tool execution),
+            # unlike the mapper's executingToolCall which fires before guardrails for non-confirmed tools.
+            if self._local_robot and result.status == UiPathRuntimeStatus.SUSPENDED:
+                for event in await self._local_robot.executing_events(result):
+                    yield event
 
             # Yield the final result as last event
             yield result
 
         except Exception as e:
-            raise self.create_runtime_error(e) from e
+            error = self.create_runtime_error(e)
+            if error is e:
+                raise
+            raise error from e
         finally:
+            exchange_local_robot_processes.reset(local_robot_token)
             ReferenceContextAccessor.reset(ref_ctx_token)
 
     async def get_schema(self) -> UiPathRuntimeSchema:
@@ -332,8 +411,11 @@ class UiPathLangGraphRuntime:
 
     # This can be overriden by subclasses working with custom exception hierarchies
     def create_runtime_error(self, e: Exception) -> UiPathBaseRuntimeError:
-        """Handle execution errors and create appropriate LangGraphRuntimeError."""
-        if isinstance(e, LangGraphRuntimeError):
+        """Return a UiPath runtime error unchanged.
+
+        Any other exception is wrapped in a LangGraphRuntimeError.
+        """
+        if isinstance(e, UiPathBaseRuntimeError):
             return e
 
         detail = f"Error: {str(e)}"
@@ -401,7 +483,11 @@ class UiPathLangGraphRuntime:
             if messages and isinstance(messages, list):
                 graph_input["messages"] = self.chat.map_messages(messages)
         if options and options.resume:
+            if self._local_robot:
+                await self._local_robot.prepare(graph_input, resuming=True)
             return Command(resume=graph_input)
+        if self._local_robot:
+            await self._local_robot.prepare(graph_input, resuming=False)
         return graph_input
 
     async def _get_graph_state(
@@ -413,6 +499,16 @@ class UiPathLangGraphRuntime:
             return await self.graph.aget_state(graph_config)
         except Exception:
             return None
+
+    async def _final_values(self, graph_config: Any) -> dict[str, Any] | None:
+        """The graph's state values after the run, or ``None`` if it keeps none."""
+        try:
+            snapshot = await self.graph.aget_state(graph_config)
+        except Exception:
+            logger.debug("Could not read the graph's final state", exc_info=True)
+            return None
+        values = getattr(snapshot, "values", None)
+        return dict(values) if isinstance(values, dict) and values else None
 
     def _extract_graph_result(self, final_chunk: Any) -> Any:
         """
@@ -553,7 +649,8 @@ class UiPathLangGraphRuntime:
         return UiPathBreakpointResult(
             breakpoint_node=breakpoint_node,
             breakpoint_type=breakpoint_type,
-            current_state=serialize_output(graph_state.values) or {},
+            current_state=serialize_output(_without_guardrail_state(graph_state.values))
+            or {},
             next_nodes=next_nodes,
         )
 
@@ -583,11 +680,19 @@ class UiPathLangGraphRuntime:
 
         return middleware_nodes
 
-    def _iter_graph_tools(self) -> Iterator[BaseTool]:
+    def _iter_graph_tools(
+        self,
+        graph: Pregel[Any, Any, Any, Any] | None = None,
+        include_subgraphs: bool = False,
+    ) -> Iterator[BaseTool]:
         """Yield all BaseTool instances from compiled graph nodes."""
-        for node_spec in self.graph.nodes.values():
+        for node_spec in (graph or self.graph).nodes.values():
             bound = getattr(node_spec, "bound", None)
             if bound is None:
+                continue
+
+            if include_subgraphs and isinstance(bound, Pregel):
+                yield from self._iter_graph_tools(bound, include_subgraphs=True)
                 continue
 
             tool = getattr(bound, "tool", None)
@@ -628,6 +733,43 @@ class UiPathLangGraphRuntime:
                     "output_schema": metadata.get("output_schema"),
                 }
         return tools
+
+    def _is_output_update(self, node_name: str, update: Any) -> bool:
+        """Whether a node's update is the run's output so far.
+
+        A middleware node's is not. A guardrail node's is when it changes an
+        output channel, as an edit or a released tool result does; not when it
+        only keeps its verdicts.
+        """
+        from uipath_langchain.guardrails.middlewares._grouping import (
+            is_guardrail_node,
+        )
+
+        if is_guardrail_node(node_name):
+            channels = self.graph.output_channels
+            names = [channels] if isinstance(channels, str) else list(channels)
+            return isinstance(update, dict) and any(name in update for name in names)
+        return not self._is_middleware_node(node_name)
+
+    def _over_output(
+        self, output: dict[Any, Any] | None, updates: dict[Any, Any]
+    ) -> dict[Any, Any]:
+        """The output so far once ``updates`` apply.
+
+        A node's update replaces the output. A guardrail node changes only the
+        channels it writes, as an edit of the answer does, so the others stay.
+        """
+        from uipath_langchain.guardrails.middlewares._grouping import (
+            is_guardrail_node,
+        )
+
+        if output is None or len(output) != 1 or len(updates) != 1:
+            return updates
+        ((name, update),) = updates.items()
+        (previous,) = output.values()
+        if not (is_guardrail_node(name) and isinstance(previous, dict)):
+            return updates
+        return {name: {**previous, **update}}
 
     def _is_middleware_node(self, node_name: str) -> bool:
         """Check if a node name represents a middleware node."""

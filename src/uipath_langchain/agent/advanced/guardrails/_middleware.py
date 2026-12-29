@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import BaseModel
 from uipath.core.guardrails import DeterministicGuardrail
@@ -22,14 +23,27 @@ from uipath.platform.guardrails.decorators import (
 )
 
 from uipath_langchain.agent.guardrails.types import ExecutionStage
+from uipath_langchain.agent.messages.guardrail_payloads import ForkTask, Payload
 from uipath_langchain.agent.react.guardrails.guardrails_subgraph import (
     _VALIDATOR_ALLOWED_STAGES,
 )
+from uipath_langchain.agent.tools.internal_tools.create_file_tool import (
+    CreateFileTool,
+)
+from uipath_langchain.agent.tools.internal_tools.workspace_path import (
+    checking_workspace_reads,
+)
+from uipath_langchain.agent.tools.utils import sanitize_tool_name
 from uipath_langchain.guardrails.middlewares._base import (
     BuiltInGuardrailMiddlewareMixin,
     _get_tool_message_content,
 )
 
+from ._create_file import (
+    create_file_args_after_review,
+    create_file_payload,
+    unchecked_rest,
+)
 from ._escalate import _publish_agent_input
 from ._filter import tool_output_is_object
 
@@ -45,6 +59,8 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         scopes: The scopes to hook, a subset of the guardrail's own.
         hook_name: Prefix of the hook names, unique within one agent.
         tool_names: The tools Tool scope checks; the selector's names if omitted.
+        create_files: The agent's Create File tools that read ``filePath`` from
+            a workspace, by name: a check of such a call reads the file's text.
     """
 
     def __init__(
@@ -54,8 +70,11 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         scopes: Sequence[GuardrailScope],
         hook_name: str,
         tool_names: Sequence[str] | None = None,
+        *,
+        create_files: Mapping[str, CreateFileTool] | None = None,
     ) -> None:
         """Build the hooks for ``scopes``."""
+        self._create_files = create_files or {}
         self._guardrail = guardrail
         self._name = guardrail.name
         self.action = action
@@ -95,6 +114,41 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
             tool_result=tool_result,
         )
 
+    async def _run_tool_guardrail(
+        self, request: ToolCallRequest, handler: Any
+    ) -> ToolMessage | Command[Any]:
+        with checking_workspace_reads(str(request.tool_call.get("id"))):
+            return await super()._run_tool_guardrail(request, handler)
+
+    async def _tool_input_payload(
+        self, tool_call: Mapping[str, Any], args: str | dict[str, Any]
+    ) -> str | dict[str, Any]:
+        return await create_file_payload(
+            self._create_files,
+            self._guardrail,
+            self._name,
+            tool_call,
+            args,
+        )
+
+    def _tool_args_after_review(
+        self,
+        tool_call: Mapping[str, Any],
+        args: str | dict[str, Any],
+        payload: str | dict[str, Any],
+        modified: str | dict[str, Any] | None,
+    ) -> str | dict[str, Any] | None:
+        tool = self._create_files.get(sanitize_tool_name(tool_call.get("name", "")))
+
+        def rest(file_path: str, shown: str) -> str:
+            if tool is None or tool.workspace is None:
+                return ""
+            return unchecked_rest(tool.workspace.cwd, file_path, shown)
+
+        return create_file_args_after_review(
+            args, payload, modified, reviewed=self._pauses, rest=rest
+        )
+
     def _extract_tool_output_data(
         self, result: ToolMessage | Command[Any]
     ) -> dict[str, Any]:
@@ -112,25 +166,27 @@ class AgentJsonGuardrailMiddleware(BuiltInGuardrailMiddlewareMixin):
         messages: list[BaseMessage],
         scope: GuardrailScope | None = None,
         stage: GuardrailExecutionStage | None = None,
-        input_text: str | None = None,
+        input_text: Payload | None = None,
         attachments: list[GuardrailAttachment] | None = None,
         *,
         beside_node: bool = False,
-    ) -> None:
+        fork_task: ForkTask | None = None,
+    ) -> list[GuardrailAttachment] | None:
         """Check messages; Agent input only on the first pass of a run."""
         if (
             scope == GuardrailScope.AGENT
             and stage == GuardrailExecutionStage.PRE
             and any(isinstance(m, AIMessage) for m in messages)
         ):
-            return
-        super()._check_messages(
+            return None
+        return super()._check_messages(
             messages,
             scope=scope,
             stage=stage,
             input_text=input_text,
             attachments=attachments,
             beside_node=beside_node,
+            fork_task=fork_task,
         )
 
     def _check_agent_output(self, state: Mapping[str, Any]) -> dict[str, Any] | None:

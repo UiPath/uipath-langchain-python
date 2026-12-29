@@ -1,3 +1,4 @@
+from copy import copy
 from typing import Any
 
 from langchain_core.callbacks import (
@@ -6,9 +7,15 @@ from langchain_core.callbacks import (
 )
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
-from langchain_core.tools.base import ArgsSchema, _get_runnable_config_param
+from langchain_core.tools.base import (
+    ArgsSchema,
+    _get_runnable_config_param,
+    _is_injected_arg_type,
+    _patch_json_schema_cache,
+    get_all_basemodel_annotations,
+)
 from langchain_core.utils._signature import _signature_parameters
-from langchain_core.utils.pydantic import get_fields
+from langchain_core.utils.pydantic import _create_subset_model_v2, get_fields
 from pydantic import BaseModel, ValidationError
 from uipath.runtime.errors import UiPathErrorCategory
 
@@ -28,10 +35,8 @@ class BaseUiPathStructuredTool(StructuredTool):
        payload key literally named 'self'. DO NOT CHANGE — bytecode-pin tests
        catch upstream drift and require re-syncing when LangChain changes.
 
-    2. Intentional divergence: _parse_input, tool_call_schema. These work around
-       LangChain's handling of field aliases whose names shadow inherited
-       BaseModel members (schema, copy, validate, dict, json). See PC-4332 and
-       the docstrings on those methods.
+    2. Intentional divergence: _parse_input, tool_call_schema. These preserve
+       user-facing argument names through schema generation and validation.
     """
 
     def _run(
@@ -151,47 +156,66 @@ class BaseUiPathStructuredTool(StructuredTool):
 
     @property
     def tool_call_schema(self) -> ArgsSchema:
-        """Return the LLM-facing schema with reserved-name aliases preserved.
+        """Return the LLM-facing schema with the original argument names."""
+        if (memo := self._tool_call_schema_memo) is not None:
+            return memo
 
-        Unlike _run/_arun, this property intentionally diverges from upstream.
+        if isinstance(self.args_schema, dict):
+            return super().tool_call_schema
+        source = self.get_input_schema()
+        if not issubclass(source, BaseModel):
+            return super().tool_call_schema
+        if not source.__pydantic_complete__:
+            source.model_rebuild()
 
-        Upstream BaseTool.tool_call_schema rebuilds a subset Pydantic model via
-        _create_subset_model_v2, which constructs a fresh FieldInfoV2 for each
-        field copying only description/default/metadata -- aliases and the source
-        model's ConfigDict (serialize_by_alias, populate_by_name) are dropped.
-        For fields produced by jsonschema-pydantic-converter (schema_ aliased to
-        'schema'), that causes the LLM to see and emit the Python-safe name
-        (schema_) instead of the user-facing property ('schema').
-        """
-        # Upstream builds a fresh subset class per property access (no caching
-        # in BaseTool.tool_call_schema), so mutating field info and config here
-        # is local to this call. If upstream ever adds caching this override
-        # must be revisited to avoid cross-instance state leakage.
-        subset = super().tool_call_schema
-        source = self.args_schema
-        if not (
-            isinstance(subset, type)
-            and issubclass(subset, BaseModel)
-            and isinstance(source, type)
-            and issubclass(source, BaseModel)
-        ):
-            return subset
+        annotations = get_all_basemodel_annotations(source)
+        fields = [
+            name
+            for name, annotation in annotations.items()
+            if not _is_injected_arg_type(annotation)
+        ]
+        # A Pydantic signature can omit literal JSON keys and validation aliases.
+        # Rebuild their annotations so the injected-argument filter also sees metadata.
+        omitted = {
+            name: field
+            for name, field in source.model_fields.items()
+            if name not in annotations
+            and not source.__pydantic_custom_init__
+            and not _is_injected_arg_type(field.rebuild_annotation())
+        }
+        fields.extend(omitted)
+        aliased = {
+            name: field
+            for name in fields
+            if (field := source.model_fields[name]).alias not in (None, name)
+        }
+        if not omitted and not aliased:
+            return super().tool_call_schema
 
-        changed = False
-        for name, subset_field in subset.model_fields.items():
-            source_field = source.model_fields.get(name)
-            if source_field is None or not source_field.alias:
-                continue
-            if source_field.alias == name:
-                continue
+        if omitted:
+            # Default factories can read fields that precede them in the source model.
+            selected = set(fields)
+            fields = [name for name in source.model_fields if name in selected]
+
+        subset = _create_subset_model_v2(
+            self.name, source, fields, fn_description=self.description
+        )
+        for name, source_field in omitted.items():
+            subset.model_fields[name] = copy(source_field)
+        for name, source_field in aliased.items():
+            subset_field = subset.model_fields[name]
             subset_field.alias = source_field.alias
             subset_field.validation_alias = source_field.validation_alias
             subset_field.serialization_alias = source_field.serialization_alias
-            changed = True
 
-        if changed:
+        if aliased or any(
+            field.validation_alias is not None or field.serialization_alias is not None
+            for field in omitted.values()
+        ):
             subset.model_config["serialize_by_alias"] = True
             subset.model_config["populate_by_name"] = True
-            subset.model_rebuild(force=True)
+        subset.model_rebuild(force=True)
 
+        _patch_json_schema_cache(subset)
+        self._tool_call_schema_memo = subset
         return subset

@@ -1,25 +1,7 @@
 import pytest
 from pydantic import ValidationError
-from uipath_langchain_client.clients.bedrock.chat_models import (
-    UiPathChatBedrockConverse as _UpstreamBedrockConverse,
-)
-from uipath_langchain_client.clients.normalized.chat_models import (
-    UiPathChat as _UpstreamUiPathChat,
-)
 
-from uipath_langchain.chat import (
-    UiPathAzureChatOpenAI,
-    UiPathChat,
-    UiPathChatAnthropic,
-    UiPathChatAnthropicBedrock,
-    UiPathChatAnthropicVertex,
-    UiPathChatBedrock,
-    UiPathChatBedrockConverse,
-    UiPathChatFireworks,
-    UiPathChatGoogleGenerativeAI,
-    UiPathChatOpenAI,
-    UiPathChatVertex,
-)
+import uipath_langchain.chat as chat
 
 _DEFAULT_OPENAI = "gpt-4.1-mini-2025-04-14"
 _DEFAULT_BEDROCK = "anthropic.claude-haiku-4-5-20251001-v1:0"
@@ -33,7 +15,7 @@ _FAKE_JWT = (
 
 
 @pytest.fixture(autouse=True)
-def _platform_env(monkeypatch):
+def _platform_env(monkeypatch, empty_llm_discovery):
     monkeypatch.setenv("UIPATH_ACCESS_TOKEN", _FAKE_JWT)
     monkeypatch.setenv("UIPATH_URL", "https://example.com/org/tenant/orchestrator_/")
     monkeypatch.setenv("UIPATH_TENANT_ID", "tenant")
@@ -42,18 +24,23 @@ def _platform_env(monkeypatch):
 
 
 _CASES = [
-    (UiPathChat, _DEFAULT_OPENAI),
-    (UiPathAzureChatOpenAI, _DEFAULT_OPENAI),
-    (UiPathChatOpenAI, _DEFAULT_OPENAI),
-    (UiPathChatGoogleGenerativeAI, _DEFAULT_VERTEX),
-    (UiPathChatVertex, _DEFAULT_VERTEX),
-    (UiPathChatBedrock, _DEFAULT_BEDROCK),
-    (UiPathChatBedrockConverse, _DEFAULT_BEDROCK),
-    (UiPathChatAnthropicBedrock, _DEFAULT_BEDROCK),
+    ("UiPathChat", _DEFAULT_OPENAI),
+    ("UiPathAzureChatOpenAI", _DEFAULT_OPENAI),
+    ("UiPathChatOpenAI", _DEFAULT_OPENAI),
+    ("UiPathChatGoogleGenerativeAI", _DEFAULT_VERTEX),
+    ("UiPathChatVertex", _DEFAULT_VERTEX),
+    ("UiPathChatBedrock", _DEFAULT_BEDROCK),
+    ("UiPathChatBedrockConverse", _DEFAULT_BEDROCK),
+    ("UiPathChatAnthropicBedrock", _DEFAULT_BEDROCK),
 ]
 
 
-@pytest.mark.parametrize("cls, expected", _CASES)
+@pytest.fixture
+def cls(name: str) -> type:
+    return getattr(chat, name)
+
+
+@pytest.mark.parametrize("name, expected", _CASES)
 class TestInstantiationWithoutModelKwarg:
     def test_no_args_uses_default(self, cls, expected):
         llm = cls()
@@ -65,67 +52,75 @@ class TestInstantiationWithoutModelKwarg:
 
 
 def test_uipath_chat_no_args():
-    llm = UiPathChat()
+    llm = chat.UiPathChat()
     assert llm.model_name == _DEFAULT_OPENAI
 
 
 def test_uipath_chat_bedrock_no_args():
-    llm = UiPathChatBedrock()
+    llm = chat.UiPathChatBedrock()
     assert llm.model_name == _DEFAULT_BEDROCK
 
 
 def test_uipath_chat_bedrock_converse_no_args():
-    llm = UiPathChatBedrockConverse()
+    llm = chat.UiPathChatBedrockConverse()
     assert llm.model_name == _DEFAULT_BEDROCK
 
 
 def test_uipath_chat_vertex_no_args():
-    llm = UiPathChatVertex()
+    llm = chat.UiPathChatVertex()
     assert llm.model_name == _DEFAULT_VERTEX
 
 
 class TestUipathModelNameEnvVarOverride:
     def test_env_var_overrides_openai_default(self, monkeypatch):
         monkeypatch.setenv("UIPATH_MODEL_NAME", "custom-override")
-        llm = UiPathChat()
+        llm = chat.UiPathChat()
         assert llm.model_name == "custom-override"
 
     def test_env_var_overrides_bedrock_default(self, monkeypatch):
         monkeypatch.setenv("UIPATH_MODEL_NAME", "custom-override")
-        llm = UiPathChatBedrock()
+        llm = chat.UiPathChatBedrock()
         assert llm.model_name == "custom-override"
 
     def test_env_var_overrides_bedrock_converse_default(self, monkeypatch):
         monkeypatch.setenv("UIPATH_MODEL_NAME", "custom-override")
-        llm = UiPathChatBedrockConverse()
+        llm = chat.UiPathChatBedrockConverse()
         assert llm.model_name == "custom-override"
 
     def test_env_var_overrides_vertex_default(self, monkeypatch):
         monkeypatch.setenv("UIPATH_MODEL_NAME", "custom-override")
-        llm = UiPathChatGoogleGenerativeAI()
+        llm = chat.UiPathChatGoogleGenerativeAI()
         assert llm.model_name == "custom-override"
 
 
 class TestExportsWithoutDefaults:
     def test_anthropic_raises_without_model(self):
         with pytest.raises(ValidationError, match="model"):
-            UiPathChatAnthropic()
+            chat.UiPathChatAnthropic()
 
     def test_anthropic_vertex_raises_without_model(self):
         with pytest.raises(ValidationError, match="model"):
-            UiPathChatAnthropicVertex()
+            chat.UiPathChatAnthropicVertex()
 
     def test_fireworks_raises_without_model(self):
         with pytest.raises(ValidationError, match="model"):
-            UiPathChatFireworks()
+            chat.UiPathChatFireworks()
 
 
 class TestReExportedClassIdentity:
     def test_uipath_chat_is_subclass_of_upstream(self):
-        assert issubclass(UiPathChat, _UpstreamUiPathChat)
+        from uipath_langchain_client.clients.normalized.chat_models import (
+            UiPathChat as _UpstreamUiPathChat,
+        )
+
+        assert issubclass(chat.UiPathChat, _UpstreamUiPathChat)
 
     def test_uipath_chat_vertex_alias_matches_google(self):
-        assert UiPathChatVertex is UiPathChatGoogleGenerativeAI
+        assert chat.UiPathChatVertex is chat.UiPathChatGoogleGenerativeAI
 
     def test_bedrock_converse_is_subclass_of_upstream(self):
-        assert issubclass(UiPathChatBedrockConverse, _UpstreamBedrockConverse)
+        from uipath_langchain_client.clients.bedrock.chat_models import (
+            UiPathChatBedrockConverse as _UpstreamBedrockConverse,
+        )
+
+        assert issubclass(chat.UiPathChatBedrockConverse, _UpstreamBedrockConverse)

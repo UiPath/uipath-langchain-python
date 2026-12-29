@@ -16,6 +16,7 @@ from uipath.agent.models.agent import (
     BaseAgentResourceConfig,
     LowCodeAgentDefinition,
 )
+from uipath.core.feature_flags import FeatureFlags
 
 from uipath_langchain.chat.hitl import REQUIRE_CONVERSATIONAL_CONFIRMATION
 
@@ -27,8 +28,13 @@ from .integration_tool import create_integration_tool
 from .internal_tools import create_internal_tool
 from .ixp_escalation_tool import create_ixp_escalation_tool
 from .process_tool import create_process_tool
+from .utils import stamp_resource_id
 
 logger = getLogger(__name__)
+
+# Gates the tools that run an ontology's operations. Separate from the query tool's
+# flag: agents that query an ontology today must not gain tools that write.
+ONTOLOGY_OPERATION_TOOLS_FF = "OntologyOperationToolsEnabled"
 
 
 def _is_user_token() -> bool:
@@ -78,6 +84,7 @@ async def create_tools_from_resources(
             resource, llm, agent=agent, run_as_me=run_as_me
         )
         if tool is not None:
+            stamp_resource_id(tool if isinstance(tool, list) else [tool], resource)
             if isinstance(tool, list):
                 tools.extend(tool)
             else:
@@ -102,10 +109,30 @@ async def _build_tool_for_resource(
     run_as_me: bool = False,
 ) -> BaseTool | list[BaseTool] | None:
     if isinstance(resource, AgentProcessToolResourceConfig):
-        return create_process_tool(resource, run_as_me=run_as_me)
+        return create_process_tool(
+            resource,
+            run_as_me=run_as_me,
+            is_conversational=bool(agent and agent.is_conversational),
+        )
 
     elif isinstance(resource, AgentContextResourceConfig):
-        return create_context_tool(resource, llm=llm, agent=agent)
+        tool = create_context_tool(resource, llm=llm, agent=agent)
+        if resource.is_datafabric_ontology and FeatureFlags.is_flag_enabled(
+            ONTOLOGY_OPERATION_TOOLS_FF, default=False
+        ):
+            from .ontology.ontology_operations import (
+                create_ontology_operation_tools,
+            )
+
+            operations = await create_ontology_operation_tools(resource)
+            if tool and operations:
+                # Both can answer a read, and the model picks by what the tools say.
+                tool.description += (
+                    " Use it only when none of the tools that run this ontology's "
+                    "operations fits the request."
+                )
+            return [tool, *operations] if tool else operations
+        return tool
 
     elif isinstance(resource, AgentEscalationResourceConfig):
         return create_escalation_tool(resource, agent=agent)

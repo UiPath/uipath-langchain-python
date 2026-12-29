@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
@@ -213,7 +213,7 @@ class TestBuiltInChecks:
 
         with patch.object(middleware, "_get_uipath", return_value=uipath):
             middleware._check_messages(
-                [HumanMessage(content="a@b.com")],
+                [AIMessage(content="a@b.com")],
                 scope=GuardrailScope.LLM,
                 stage=_POST,
             )

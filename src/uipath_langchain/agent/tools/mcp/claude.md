@@ -570,6 +570,116 @@ Rules to keep when changing it:
   `AgentRuntimeError(STATE_ERROR)`. The limit is the decorator's, shared by every
   tool built on it, and is documented on `call_mcp_tool`.
 
+#### A Remote server's task: suspending through a watch
+
+A Remote MCP server's upstream can run tasks of its own. There is no
+Orchestrator job behind one, so AgentHub annotates it with an `Api` trigger
+(`resumeTrigger.triggerType == "Api"`, no `jobKey`) and the run suspends on an
+**API trigger** that AgentHub fires. Opt-in: `EnableMcpTasksApiSuspension`
+(default `false`), and only when the run is itself a job (`own_job()`: a GUID
+`UIPATH_JOB_KEY` and `UIPATH_FOLDER_KEY`). `tasks_capability()` lists `Api` only
+then, so a server never holds a reply for a caller that would not suspend.
+
+The flow, after `submit`, for a task whose handle carries the `Api` annotation
+(`task_watch_terms`), is a bounded loop of rounds, each two durable steps
+(`look`, then `sleep_on_watch`):
+
+1. The first round polls for the polling time, as `park` does.
+2. `TaskCall.watch(handle, job_key=…, folder_key=…)` sends one `tasks/get` whose
+   `params._meta["com.uipath/task"].watch` names the run's own job. It answers
+   the task's result (ended), a `TaskWatch(watch_id, expires_in)` (still
+   working, and AgentHub is now watching it), `None` (still working, and the
+   server started no watch), or `WATCH_UNAVAILABLE` (the ask itself failed in
+   a way a later one may not).
+3. `look` always saves what it found (`finished`, `unwatched`, `retry`, or
+   `watch` with the id and how long to stay suspended). On a `watch`,
+   `sleep_on_watch` returns a **list** of two interrupt values, which the
+   runtime turns into sibling triggers: `WaitUntil(now + seconds)` and
+   `{"com.uipath/task": {"watchId": …}}` (an API trigger; the server delivers
+   only to a trigger whose request carries the watch id). The first to fire
+   resumes. On a `retry`, `sleep_before_asking_again` suspends on a timer alone
+   for `WATCH_RETRY_SECONDS`.
+4. After a resume the next round asks again: the result, or a new watch.
+
+Rules to keep:
+
+- **What the wake delivers is not read.** `sleep_on_watch`'s return value is
+  the API trigger's payload, which is a caller's. It must never go through
+  `_read_payload`: a payload shaped like a saved `finished` step would become
+  the tool's result with no `tasks/get` behind it. That is why the look and the
+  suspend are separate steps.
+- **The lifetime is bounded here.** `expiresInMs` is the server's word.
+  `task_watch` and `_wait_on_watch` cap it at `MAX_WATCH_SECONDS` (a day), so a
+  reply can neither overflow the timer nor park the run for years.
+
+- **The timer comes first in the list.** The runtime resumes from the first
+  sibling trigger whose read answers, in creation order. Reading the timer is
+  local and always answers. Reading an API trigger nobody delivered to is an
+  error from Orchestrator, which fails the resume: exactly when the timer is
+  the one that fired.
+- **A failed ask is not a refusal.** `WATCH_UNAVAILABLE` (a network error, a
+  timeout, a server error on the ask) makes the round sleep on a timer and ask
+  again. Only `None`, the server answering without a watch, ends watching for
+  the call. Treating the two alike would have one blip send a thirty-minute
+  task to `collect`, which gives up at the poll budget.
+- **But failures in a row are counted.** `MAX_WATCH_ASK_FAILURES` of them and
+  the task is polled instead. A server that refuses this one request every time
+  would otherwise keep the run suspending and resuming for the whole budget --
+  three quarters of an hour -- before anything said so. The poll loop gives up
+  after the same number (`MAX_POLL_FAILURES`), so the two paths match. Any
+  answer at all clears the count.
+- **A wake that is not this call's own costs it no round.** The runtime resumes
+  a run by reading every interrupt's triggers, and a timer read is local and
+  always answers, so when a job resumes for any reason every call suspended on
+  a watch wakes with it. `look` therefore saves, in the step, whether it ran
+  before the suspend it is waking from was due (`due_at`, with
+  `EARLY_WAKE_SLACK_SECONDS` of slack), and only a wake at or after that time
+  spends one of `MAX_WATCHES_PER_CALL`. Charged instead, several long tasks in
+  one step would spend each other's rounds and fall back to polling early.
+  Saved in the step and not read from the clock in the loop, because a replay
+  would otherwise count different rounds than the run it replays.
+  `MAX_WATCH_LOOP_TURNS` caps the turns regardless, so uncounted wakes cannot
+  spin the loop forever.
+- **The budget is checked after the wake is classified, never before.** Tested
+  on the way into a turn, it fires on the first wake once the last watch is
+  armed -- a sibling's resume included -- and sends a task with a watch still
+  running to the foreground poller. `look` therefore takes the budget state
+  (`spent`) and applies it *after* classifying the wake, answering `unwatched`
+  only when the last charged suspend is actually due. Inside the step and not
+  in the loop, so that the call does not spend an ask on a watch it is about
+  to abandon.
+- **`due_at` is read as optional.** Steps checkpointed before the field existed
+  carry neither it nor `early` (`_saved_due_at`). A missing deadline is
+  unknown, not "already due": the wake is charged, which is what those runs did
+  when they were suspended. Indexing it raised `KeyError` on the way back into
+  a run suspended under an earlier build.
+- **The timer never outlasts the task.** `TaskCall.retention_ends_at(handle)`
+  (optional) is `createdAt` + `ttlMs`. `_safe_suspend_seconds` sets the timer no
+  later than `RETENTION_HEADROOM_SECONDS` before it, so that a watch which fails
+  to deliver does not wake the run to a task the server has dropped. With less
+  than `MIN_WATCH_SUSPEND_SECONDS` to spare the task is polled instead.
+- **The timer is not optional.** A watch runs on credentials AgentHub captured
+  from this run's own request and ends when they would (`expires_in`). The
+  delivery can also fail. The timer is what guarantees the run wakes.
+- **The resume value is never read.** Server payload or timer, the next round
+  reads the task with `tasks/get`.
+- **`None` means poll.** No watch (a server with guardrails, a relay, a job the
+  caller cannot see) leaves the task to `collect`, exactly as without the
+  feature. So does `MAX_WATCHES_PER_CALL` rounds, and the flag being switched
+  off while suspended.
+- **`watch` and `watch_terms` are optional on a `TaskCall`.** `_SessionTaskCall`
+  has them. So does `_ServiceTaskCall`, through `McpService.watch_task_async`,
+  which UiPath/uipath-python#2032 adds to `uipath-platform`: without it, it does not
+  declare `Api`, reports no watch terms, and `call_mcp_tool` polls a Remote
+  server's task. The check is `hasattr`, so the floor need not move.
+- **Never in a conversational run.** Its runtime (`UiPathChatRuntime`) holds
+  an API trigger open as a tool call waiting on the user and does not suspend
+  the job, so no delivery or timer would reach it. `own_job()` answers `None`
+  for a run whose config names a conversation (`is_conversational_run`), which
+  keeps `Api` out of the declaration and the watch loop out of the call.
+- **Not in a debug run.** That runtime treats an API trigger as a prompt for a
+  person too. Nothing here detects it; the flag is the guard.
+
 `TaskCall` is the seam between the flow and the client that carries the call.
 `_SessionTaskCall` (`mcp_tool.py`) drives `McpClient`; `_ServiceTaskCall`
 (`mcp_service_call.py`) drives the platform SDK's stateless `McpService` for
@@ -662,6 +772,7 @@ MCP connections for tool invocations with **two distinct initialization phases**
 │  + submit_tool_call(name, arguments) -> result | task handle│
 │  + resolve_task(name, handle, budget_seconds, poll_first)   │
 │  + peek_task(name, handle) -> CallToolResult | None         │
+│  + watch_task(name, handle, job_key, folder_key)            │
 │  + dispose() -> None  # UiPathDisposableProtocol            │
 │  + get_session_id() -> str | None                           │
 │  + is_client_initialized: bool (property)                   │

@@ -4,10 +4,11 @@ import ast
 import json
 import sys
 import types
-from typing import Any, ForwardRef, Union, get_args, get_origin
+from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
 from pydantic import BaseModel, RootModel
+from typing_extensions import TypeAliasType
 
 
 def get_json_paths_by_type(model: type[BaseModel], type_name: str) -> list[str]:
@@ -44,10 +45,15 @@ def get_json_paths_by_type(model: type[BaseModel], type_name: str) -> list[str]:
     """
 
     def _recursive_search(
-        current_model: type[BaseModel], current_path: str
+        current_model: type[BaseModel],
+        current_path: str,
+        ancestors: frozenset[type[BaseModel]] = frozenset(),
     ) -> list[str]:
         """Recursively search for fields of the target type."""
-        json_paths = []
+        json_paths: list[str] = []
+        if current_model in ancestors:
+            return json_paths
+        ancestors = ancestors | {current_model}
 
         target_type = _get_target_type(current_model, type_name)
         matches_type = _create_type_matcher(type_name, target_type)
@@ -61,7 +67,7 @@ def get_json_paths_by_type(model: type[BaseModel], type_name: str) -> list[str]:
             else:
                 field_path = f"$.{json_key}"
 
-            annotation = _unwrap_optional(annotation)
+            annotation = _unwrap_optional(_strip_wrappers(annotation))
             origin = get_origin(annotation)
 
             if matches_type(annotation):
@@ -75,12 +81,12 @@ def get_json_paths_by_type(model: type[BaseModel], type_name: str) -> list[str]:
                     json_paths.append(inner_path)
                     continue
                 if _is_pydantic_model(inner_type):
-                    nested_paths = _recursive_search(inner_type, inner_path)
+                    nested_paths = _recursive_search(inner_type, inner_path, ancestors)
                     json_paths.extend(nested_paths)
                     continue
 
             if _is_pydantic_model(annotation):
-                nested_paths = _recursive_search(annotation, field_path)
+                nested_paths = _recursive_search(annotation, field_path, ancestors)
                 json_paths.extend(nested_paths)
 
         return json_paths
@@ -196,6 +202,24 @@ def _unwrap_optional(annotation: Any) -> Any:
     return annotation
 
 
+def _strip_wrappers(annotation: Any) -> Any:
+    """Strip Annotated, type alias and single-type Optional layers, keeping real unions."""
+    while True:
+        origin = get_origin(annotation)
+        if origin is Annotated:
+            annotation = get_args(annotation)[0]
+            continue
+        if isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
+            continue
+        if origin is Union or origin is types.UnionType:
+            non_none_args = [a for a in get_args(annotation) if a is not type(None)]
+            if len(non_none_args) == 1 and not _is_root_model(non_none_args[0]):
+                annotation = non_none_args[0]
+                continue
+        return annotation
+
+
 def _unwrap_lists(annotation: Any) -> tuple[Any, str]:
     """Unwrap nested list types, returning (inner_type, jsonpath_suffix).
 
@@ -203,11 +227,12 @@ def _unwrap_lists(annotation: Any) -> tuple[Any, str]:
     to JSONPath:  list[list[X]] → (X, "[*][*]").
     """
     suffix = ""
+    annotation = _strip_wrappers(annotation)
     while get_origin(annotation) is list:
         args = get_args(annotation)
         if not args:
             break
-        annotation = args[0]
+        annotation = _strip_wrappers(args[0])
         suffix += "[*]"
     return annotation, suffix
 
@@ -221,6 +246,10 @@ def _is_pydantic_model(annotation: Any) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, BaseModel)
 
 
+def _is_root_model(annotation: Any) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, RootModel)
+
+
 def _coerce_field(key: str, value: Any, schema: type[BaseModel] | None) -> Any:
     """Coerce a single field value, skipping str-typed fields when schema is available."""
     if schema is None:
@@ -230,7 +259,7 @@ def _coerce_field(key: str, value: Any, schema: type[BaseModel] | None) -> Any:
     if field_info is None:
         return coerce_json_strings(value)
 
-    annotation = _unwrap_optional(field_info.annotation)
+    annotation = _unwrap_optional(_strip_wrappers(field_info.annotation))
 
     if annotation is str:
         return value
@@ -240,9 +269,8 @@ def _coerce_field(key: str, value: Any, schema: type[BaseModel] | None) -> Any:
 
     if get_origin(annotation) is list:
         item_args = get_args(annotation)
-        item_schema = None
-        if item_args and _is_pydantic_model(item_args[0]):
-            item_schema = item_args[0]
+        item_type = _strip_wrappers(item_args[0]) if item_args else None
+        item_schema = item_type if _is_pydantic_model(item_type) else None
         if isinstance(value, list):
             return [coerce_json_strings(item, item_schema) for item in value]
 

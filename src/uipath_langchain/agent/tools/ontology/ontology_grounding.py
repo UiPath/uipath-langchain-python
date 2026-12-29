@@ -23,7 +23,7 @@ from typing import Any, Mapping, Protocol
 
 from uipath.runtime.errors import UiPathErrorCategory
 
-from ....exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from .ontology_service_client import (
     OntologyDetailsLike,
     OntologyServiceClient,
