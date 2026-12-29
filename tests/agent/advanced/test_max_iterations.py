@@ -16,6 +16,7 @@ from langchain.agents.middleware.types import (
     ModelResponse,
     PrivateStateAttr,
 )
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
@@ -26,9 +27,11 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables import RunnableConfig, ensure_config
+from langchain_core.runnables.config import set_config_context
 from langchain_core.tools import BaseTool, tool
 from langgraph.channels.binop import BinaryOperatorAggregate
+from langgraph.checkpoint.base import CheckpointTuple
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command, interrupt
@@ -41,11 +44,15 @@ from uipath.agent.react import (
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.advanced.agent import (
+    _NO_REPORT,
+    _NOT_STARTED_REPORT,
+    _SUBAGENT_CALLS_KEY,
     _SUBAGENT_ITERATIONS_KEY,
     _ConversationalSubagentIterationsMiddleware,
     _forced_answer_request,
     _IterationBudget,
     _MaxIterationsMiddleware,
+    _PayloadHandlerMiddleware,
     _SubagentIterationsMiddleware,
     _with_subagent_spend,
     create_advanced_agent,
@@ -56,9 +63,15 @@ from uipath_langchain.agent.advanced.built_in_tools import (
     ResolvedBuiltInTools,
     resolve_built_in_tools,
 )
+from uipath_langchain.agent.advanced.code_interpreter import (
+    EVAL_TOOL_NAME,
+    build_code_interpreter_middleware,
+)
+from uipath_langchain.agent.advanced.guardrails._sandbox import SandboxGuardrailLatch
 from uipath_langchain.agent.contracts.tool_call_streaming import streams_tool_calls
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
+    AgentRuntimeErrorCode,
     llm_raised_error,
     max_iterations_error,
 )
@@ -1021,8 +1034,9 @@ def test_a_refused_subagent_call_becomes_its_report() -> None:
             ]
         )
 
+    request = _subagent_request().override(state=cast(Any, {_SUBAGENT_CALLS_KEY: 1}))
     with patch.object(middleware, "_spend", side_effect=max_iterations_error(2)):
-        response = middleware.wrap_model_call(_subagent_request(), handler)
+        response = middleware.wrap_model_call(request, handler)
 
     [report] = sent
     assert report.messages[-1].text == get_subagent_forced_answer_prompt()
@@ -1032,6 +1046,47 @@ def test_a_refused_subagent_call_becomes_its_report() -> None:
     assert reply.text == "Checked A; B is left."
     assert not reply.tool_calls
     assert response.command is None
+
+
+@pytest.mark.parametrize(
+    "report", [_ping_call(1), AIMessage("")], ids=["tool_call", "empty"]
+)
+def test_a_subagent_report_without_text_returns_fixed_text(report: AIMessage) -> None:
+    budget = _IterationBudget(2)
+    middleware = _ConversationalSubagentIterationsMiddleware(budget)
+    request = _subagent_request().override(state=cast(Any, {_SUBAGENT_CALLS_KEY: 1}))
+
+    def report_text() -> str:
+        with budget.task_call(1):
+            response = middleware.wrap_model_call(
+                request,
+                lambda sent: _PayloadHandlerMiddleware().wrap_model_call(
+                    sent, lambda _: ModelResponse(result=[report])
+                ),
+            )
+        [reply] = response.model_response.result
+        return reply.text
+
+    with set_config_context(_TURN) as context:
+        assert context.run(report_text) == _NO_REPORT
+
+
+def test_a_rejected_subagent_report_still_fails() -> None:
+    middleware = _ConversationalSubagentIterationsMiddleware(_IterationBudget(2))
+    request = _subagent_request().override(state=cast(Any, {_SUBAGENT_CALLS_KEY: 1}))
+    rejected = AgentRuntimeError(
+        code=AgentRuntimeErrorCode.LLM_INVALID_RESPONSE,
+        title="The report was rejected.",
+        detail="detail",
+    )
+
+    with (
+        patch.object(middleware, "_spend", side_effect=max_iterations_error(2)),
+        pytest.raises(AgentRuntimeError) as error,
+    ):
+        middleware.wrap_model_call(request, MagicMock(side_effect=rejected))
+
+    assert error.value is rejected
 
 
 def test_other_subagent_errors_are_not_turned_into_reports() -> None:
@@ -1083,3 +1138,378 @@ def test_gemini_rides_in_model_settings_rather_than_tool_choice() -> None:
     assert answer.model_settings["tool_config"] == {
         "function_calling_config": {"mode": "NONE"}
     }
+
+
+# ---------------------------------------------------------------------------
+# Subagent dispatch and iteration spend
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def quickjs() -> None:
+    pytest.importorskip("langchain_quickjs", reason="needs the code-interpreter extra")
+
+
+@pytest.fixture
+def interpreter(quickjs: None) -> list[AgentMiddleware[Any, Any]]:
+    return build_code_interpreter_middleware([ping])
+
+
+_EVAL_FAN_OUT = """
+await Promise.all([1, 2].map(() =>
+    task({description: "loop", subagentType: "general-purpose"})
+))
+"""
+_FINAL_ANSWER = "Finished delegating."
+_SUBAGENT_REPORT = "Checked the first vendor. The second remains."
+
+
+def _eval_call(code: str) -> AIMessage:
+    return AIMessage(
+        "",
+        tool_calls=[
+            {"name": EVAL_TOOL_NAME, "args": {"code": code}, "id": "eval-call"}
+        ],
+    )
+
+
+class _BudgetDelegationModel(_ToolCallingFakeModel):
+    """Records the task and tool choice for each actual provider call."""
+
+    delegation: AIMessage
+    calls: list[tuple[str, str | None]] = []
+    tool_messages: list[ToolMessage] = []
+    report_ids: list[str | None] = []
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self.bind(tool_choice=kwargs.get("tool_choice"))
+
+    def _generate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        assert len(self.calls) < _RUNAWAY_CALL_COUNT, (
+            "the budget never stopped delegation"
+        )
+        instruction = next(m for m in messages if isinstance(m, HumanMessage))
+        task = instruction.text
+        tool_choice = kwargs.get("tool_choice")
+        self.calls.append((task, tool_choice))
+        if task == "delegate":
+            self.tool_messages[:] = [m for m in messages if isinstance(m, ToolMessage)]
+            reply = AIMessage(_FINAL_ANSWER) if self.tool_messages else self.delegation
+        elif tool_choice == "none":
+            self.report_ids.append(instruction.id)
+            reply = AIMessage(_SUBAGENT_REPORT)
+        elif task == "quick":
+            reply = AIMessage("Task finished.")
+        else:
+            reply = _ping_call(len(self.calls))
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "with_latch", [False, True], ids=["without_latch", "with_latch"]
+)
+async def test_eval_fan_out_shares_the_conversational_budget(
+    interpreter: list[AgentMiddleware[Any, Any]], with_latch: bool
+) -> None:
+    middleware = [SandboxGuardrailLatch(), *interpreter] if with_latch else interpreter
+    model = _BudgetDelegationModel(
+        messages=iter([]), delegation=_eval_call(_EVAL_FAN_OUT)
+    )
+    graph = _conversational_graph(model, 3, middleware, subagents=_GENERAL_PURPOSE)
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert sum(task == "delegate" for task, _ in model.calls) == 2
+    assert sum(task == "loop" and choice != "none" for task, choice in model.calls) == 2
+    assert len(model.report_ids) == len(set(model.report_ids)) <= 2
+    assert _FINAL_ANSWER in str(result["uipath__agent_response_messages"])
+
+
+@pytest.mark.asyncio
+async def test_autonomous_budget_raises_even_when_eval_catches_rejection(
+    interpreter: list[AgentMiddleware[Any, Any]],
+) -> None:
+    model = _BudgetDelegationModel(
+        messages=iter([]),
+        delegation=_eval_call(f'try {{ {_EVAL_FAN_OUT} }} catch (e) {{}} "ok"'),
+    )
+    graph = create_advanced_agent(
+        model, tools=[ping], max_iterations=3, middleware=interpreter
+    )
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
+    assert [task for task, _ in model.calls] == ["delegate", "loop", "loop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "on_refusal", ["", ".catch(() => {})"], ids=["uncaught", "caught"]
+)
+async def test_eval_budget_refusal_preempts_a_structured_answer(
+    interpreter: list[AgentMiddleware[Any, Any]], on_refusal: str
+) -> None:
+    quick = 'task({description: "quick", subagentType: "general-purpose"})'
+    delegation = _eval_call(f'await {quick}; await {quick}{on_refusal}; "ok"')
+    delegation.tool_calls.append(
+        {
+            "name": _Output.__name__,
+            "args": {"result": _FINAL_ANSWER},
+            "id": "answer-call",
+        }
+    )
+    model = _BudgetDelegationModel(messages=iter([]), delegation=delegation)
+    graph = create_advanced_agent(
+        model,
+        tools=[ping],
+        response_format=ToolStrategy(_Output),
+        max_iterations=2,
+        middleware=interpreter,
+    )
+
+    with pytest.raises(AgentRuntimeError) as error:
+        await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert error.value.error_info.code == "AGENT_RUNTIME.TERMINATION_MAX_ITERATIONS"
+    assert [task for task, _ in model.calls] == ["delegate", "quick"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "refused"),
+    [
+        pytest.param(
+            """
+            const quick = {description: "quick", subagentType: "general-purpose"};
+            const responseSchema = {type: "object", properties: {}};
+            const reports = [];
+            for (const options of [{}, {}, {}, {responseSchema}]) {
+                reports.push(await task({...quick, ...options}));
+            }
+            reports.join("|")
+            """,
+            2,
+            id="sequential",
+        ),
+        pytest.param(
+            """
+            const reports = await Promise.all([...Array(40)].map(() =>
+                task({description: "quick", subagentType: "general-purpose"})
+            ));
+            reports.join("|")
+            """,
+            38,
+            id="wider_than_the_interpreter_concurrency",
+        ),
+    ],
+)
+async def test_eval_keeps_finished_results_when_later_dispatches_are_refused(
+    interpreter: list[AgentMiddleware[Any, Any]], code: str, refused: int
+) -> None:
+    model = _BudgetDelegationModel(messages=iter([]), delegation=_eval_call(code))
+    graph = _conversational_graph(model, 3, interpreter, subagents=_GENERAL_PURPOSE)
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    [eval_result] = model.tool_messages
+    assert eval_result.name == EVAL_TOOL_NAME
+    assert eval_result.text.count("Task finished.") == 2
+    assert eval_result.text.count(_NOT_STARTED_REPORT) == refused
+    assert Counter(task for task, _ in model.calls) == {"delegate": 2, "quick": 2}
+    assert _FINAL_ANSWER in str(result["uipath__agent_response_messages"])
+
+
+@pytest.mark.asyncio
+async def test_eval_records_each_completed_dispatch_when_javascript_throws(
+    interpreter: list[AgentMiddleware[Any, Any]],
+) -> None:
+    code = f'{_EVAL_FAN_OUT}; throw new Error("after both tasks");'
+    model = _TaskScriptModel(
+        messages=iter([]),
+        scripts={
+            "delegate": [_eval_call(code), AIMessage(_FINAL_ANSWER)],
+            "loop": [AIMessage("Task finished.")],
+        },
+    )
+    spend = _RecordSpend()
+    graph = create_advanced_agent(
+        model, tools=[ping], max_iterations=10, middleware=[spend, *interpreter]
+    )
+
+    await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert Counter(model.calls) == {"delegate": 2, "loop": 2}
+    assert spend.totals[1:] == [2]
+
+
+@pytest.mark.asyncio
+async def test_a_pending_eval_write_is_counted_once_when_a_sibling_opens(
+    interpreter: list[AgentMiddleware[Any, Any]],
+) -> None:
+    holder_open = asyncio.Event()
+    eval_saved = asyncio.Event()
+    late_started = asyncio.Event()
+    held, late = _delegate("hold", "late").tool_calls
+    (eval_call,) = _eval_call(_EVAL_FAN_OUT).tool_calls
+
+    class StaggeredSaver(InMemorySaver):
+        async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+            metadata = ensure_config().get("metadata", {})
+            path = metadata.get("langgraph_path", ())
+            # The third tool call must read the eval's already persisted pending write.
+            if metadata.get("langgraph_node") == "tools" and path[1:2] == (2,):
+                await eval_saved.wait()
+            return await super().aget_tuple(config)
+
+        async def aput_writes(
+            self,
+            config: RunnableConfig,
+            writes: Sequence[tuple[str, Any]],
+            task_id: str,
+            task_path: str = "",
+        ) -> None:
+            await super().aput_writes(config, writes, task_id, task_path)
+            if any(
+                isinstance(message, ToolMessage)
+                and message.tool_call_id == eval_call["id"]
+                for channel, messages in writes
+                if channel == "messages"
+                for message in messages
+            ):
+                eval_saved.set()
+
+    class HoldSiblingOpen(AgentMiddleware[AgentState[Any], Any]):
+        async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+            task = request.messages[-1].text
+            if task == "hold":
+                holder_open.set()
+                await late_started.wait()
+            elif task == "loop":
+                await holder_open.wait()
+            elif task == "late":
+                late_started.set()
+            return await handler(request)
+
+    model = _TaskScriptModel(
+        messages=iter([]),
+        scripts={
+            "delegate": [
+                AIMessage("", tool_calls=[held, eval_call, late]),
+                AIMessage(_FINAL_ANSWER),
+            ],
+            "hold": [AIMessage("Holder finished.")],
+            "loop": [AIMessage("Eval worker finished.")],
+            "late": [AIMessage("Late task finished.")],
+        },
+    )
+    spend = _RecordSpend()
+    graph = create_advanced_agent(
+        model,
+        tools=[ping],
+        max_iterations=6,
+        middleware=[spend, *interpreter],
+        subagent_middleware=[HoldSiblingOpen()],
+    )
+    graph.checkpointer = StaggeredSaver()
+
+    async with asyncio.timeout(30):
+        result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert spend.totals[1:] == [4]
+    assert result["messages"][-1].text == _FINAL_ANSWER
+
+
+@pytest.mark.asyncio
+async def test_a_schema_subagent_reports_in_text_with_tool_calling_off(
+    interpreter: list[AgentMiddleware[Any, Any]],
+) -> None:
+    code = """
+    await Promise.allSettled([task({
+        description: "loop",
+        subagentType: "general-purpose",
+        responseSchema: {
+            type: "object",
+            properties: {topic: {type: "string"}},
+            required: ["topic"]
+        }
+    })])
+    """
+    model = _BudgetDelegationModel(messages=iter([]), delegation=_eval_call(code))
+    graph = _conversational_graph(model, 2, interpreter, subagents=_GENERAL_PURPOSE)
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    [work_choice, report_choice] = [
+        choice for task, choice in model.calls if task == "loop"
+    ]
+    assert work_choice != "none"
+    assert report_choice == "none"
+    [eval_result] = model.tool_messages
+    assert eval_result.name == EVAL_TOOL_NAME
+    assert _SUBAGENT_REPORT in eval_result.text
+    assert _FINAL_ANSWER in str(result["uipath__agent_response_messages"])
+
+
+class _EmptyReportModel(_BudgetDelegationModel):
+    """Answers a capped subagent's report call with an empty message."""
+
+    def _generate(
+        self, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        reports = len(self.report_ids)
+        result = super()._generate(messages, *args, **kwargs)
+        if len(self.report_ids) == reports:
+            return result
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(""))])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_eval", [False, True], ids=["direct", "eval"])
+async def test_an_empty_subagent_report_returns_fixed_text(
+    from_eval: bool, request: pytest.FixtureRequest
+) -> None:
+    middleware = request.getfixturevalue("interpreter") if from_eval else []
+    delegation = (
+        _eval_call(_EVAL_FAN_OUT) if from_eval else _delegate("first", "second")
+    )
+    model = _EmptyReportModel(messages=iter([]), delegation=delegation)
+    graph = _conversational_graph(model, 2, middleware, subagents=_GENERAL_PURPOSE)
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert len(model.report_ids) == 1
+    reports = "".join(message.text for message in model.tool_messages)
+    assert reports.count(_NO_REPORT) == 1
+    assert reports.count(_NOT_STARTED_REPORT) == 1
+    assert _FINAL_ANSWER in str(result["uipath__agent_response_messages"])
+
+
+@pytest.mark.asyncio
+async def test_direct_tasks_refused_before_their_first_call_do_not_report() -> None:
+    tasks = ("first", "second", "third", "fourth", "fifth")
+    model = _BudgetDelegationModel(messages=iter([]), delegation=_delegate(*tasks))
+    graph = _conversational_graph(model, 3, subagents=_GENERAL_PURPOSE)
+
+    result = await graph.ainvoke({"messages": [HumanMessage("delegate")]}, _TURN)
+
+    assert len(model.calls) == 6
+    assert sum(task == "delegate" for task, _ in model.calls) == 2
+    worked = {
+        task for task, choice in model.calls if task in tasks and choice != "none"
+    }
+    assert len(worked) == 2
+    assert Counter(
+        task for task, choice in model.calls if task in tasks and choice == "none"
+    ) == Counter(worked)
+
+    reports = {message.tool_call_id: message.text for message in model.tool_messages}
+    assert reports == {
+        task: _SUBAGENT_REPORT if task in worked else _NOT_STARTED_REPORT
+        for task in tasks
+    }
+    assert _FINAL_ANSWER in str(result["uipath__agent_response_messages"])

@@ -4,9 +4,10 @@ import dataclasses
 import operator
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Annotated, Any, Literal, NotRequired, cast
 from uuid import uuid4
 
@@ -108,6 +109,7 @@ from .built_in_tools import (
     BuiltInToolFilterMiddleware,
     ResolvedBuiltInTools,
 )
+from .code_interpreter import EVAL_TOOL_NAME
 from .fork_task_middleware import ForkTaskMiddleware
 from .guardrails._escalate import AGENT_INPUT_STATE_KEY, AgentInputStateMiddleware
 from .job_attachments_middleware import (
@@ -214,11 +216,29 @@ _SUBAGENT_ITERATIONS_KEY = "uipath__subagent_iterations"
 _ITERATION_BUDGET_MIDDLEWARE_NAME = "UiPathIterationBudgetMiddleware"
 _SUBAGENT_CALLS_KEY = "uipath__subagent_model_calls"
 _TASK_TOOL_NAME = "task"
+_NOT_STARTED_REPORT = (
+    "This subagent was not started: the maximum number of iterations was reached."
+)
+_NO_REPORT = (
+    "This subagent stopped without a report: the maximum number of iterations was "
+    "reached."
+)
+_EMPTY_ANSWER_TITLE = "The model returned an empty response."
+_SUBAGENT_STARTING_TOOLS = frozenset({_TASK_TOOL_NAME, EVAL_TOOL_NAME})
 
 
 @dataclass
 class _TaskCall:
+    """Model calls of one subagent, or of all the subagents one ``eval`` started."""
+
+    step: "_Step"
     calls: int = 0
+    dispatched: list["_TaskCall"] = field(default_factory=list)
+    refusal: AgentRuntimeError | None = None
+
+    @property
+    def total(self) -> int:
+        return self.calls + sum(call.calls for call in self.dispatched)
 
 
 @dataclass
@@ -226,6 +246,10 @@ class _Step:
     spent: int
     tasks: dict[str, _TaskCall] = field(default_factory=dict)
     open: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.spent + sum(task.total for task in self.tasks.values())
 
 
 @dataclass(frozen=True)
@@ -277,7 +301,7 @@ def _finished_siblings(
 
 
 class _IterationBudget:
-    """Subagent model calls of the task calls in a step, shared by siblings.
+    """Subagent model calls of the task and eval calls in a step, shared by siblings.
 
     Siblings that already finished are read from the pending writes of the
     main agent's checkpoint when a task call opens.
@@ -287,7 +311,7 @@ class _IterationBudget:
         self.max_iterations = max_iterations
         self._running: dict[tuple[Any, str | None], _Step] = {}
         self._lock = threading.Lock()
-        self._current: ContextVar[tuple[_Step, _TaskCall] | None] = ContextVar(
+        self._current: ContextVar[_TaskCall | None] = ContextVar(
             "uipath_iteration_budget_task", default=None
         )
 
@@ -325,38 +349,90 @@ class _IterationBudget:
         with self._lock:
             step = self._running.setdefault(scope.step_key, _Step(spent))
             for key, calls in finished.items():
-                sibling = step.tasks.setdefault(key, _TaskCall())
-                sibling.calls = max(sibling.calls, calls)
-            task = step.tasks.setdefault(scope.task_key, _TaskCall())
+                step.tasks.setdefault(key, _TaskCall(step, calls))
+            task = step.tasks.setdefault(scope.task_key, _TaskCall(step))
             step.open += 1
-        token = self._current.set((step, task))
         try:
-            yield task
+            with self._charging(task):
+                yield task
         finally:
-            self._current.reset(token)
             with self._lock:
                 step.open -= 1
                 if not step.open:
                     del self._running[scope.step_key]
+
+    @contextmanager
+    def _charging(self, task: _TaskCall) -> Iterator[None]:
+        token = self._current.set(task)
+        try:
+            yield
+        finally:
+            self._current.reset(token)
+
+    def dispatch(self, eval_call: _TaskCall) -> AbstractContextManager[None]:
+        """Admit one subagent started from ``eval``, refused once the budget is spent."""
+        subagent = _TaskCall(eval_call.step)
+        with self._lock:
+            self.check(eval_call.step.total)
+            eval_call.dispatched.append(subagent)
+        return self._charging(subagent)
 
     def record_subagent_calls(self, calls: int) -> None:
         current = self._current.get()
         if current is None:
             return
         with self._lock:
-            current[1].calls = max(current[1].calls, calls)
+            current.calls = max(current.calls, calls)
 
     def spend_subagent(self, calls: int) -> int:
         """Charge one subagent model call and return the subagent's new count."""
         current = self._current.get()
         if current is None:
             return calls + 1
-        step, task = current
         with self._lock:
-            task.calls = max(task.calls, calls)
-            self.check(step.spent + sum(t.calls for t in step.tasks.values()))
-            task.calls += 1
-            return task.calls
+            current.calls = max(current.calls, calls)
+            self.check(current.step.total)
+            current.calls += 1
+            return current.calls
+
+
+_Dispatch = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+
+
+class _BudgetedTask(BaseTool):
+    """The ``task`` tool as ``task()`` in ``eval`` calls it, charged per subagent."""
+
+    inner: BaseTool
+    dispatch: _Dispatch
+
+    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        return await self.dispatch(
+            partial(self.inner.arun, tool_input, *args, **kwargs)
+        )
+
+    def _run(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("The code interpreter calls task() through arun.")
+
+
+def _with_budgeted_task(
+    request: ToolCallRequest, dispatch: _Dispatch
+) -> ToolCallRequest:
+    """The same ``eval`` call, with ``dispatch`` running each subagent its code starts."""
+    tools = [
+        _BudgetedTask(
+            name=tool.name,
+            description=tool.description,
+            args_schema=tool.args_schema,
+            inner=tool,
+            dispatch=dispatch,
+        )
+        if tool.name == _TASK_TOOL_NAME
+        else tool
+        for tool in request.runtime.tools
+    ]
+    return dataclasses.replace(
+        request, runtime=dataclasses.replace(request.runtime, tools=tools)
+    )
 
 
 def _with_subagent_spend(result: ToolMessage | Command[Any], spent: int) -> Any:
@@ -415,6 +491,31 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         )
         return produced + (state.get(_SUBAGENT_ITERATIONS_KEY) or 0)
 
+    def _budgeted(self, request: ToolCallRequest, call: _TaskCall) -> ToolCallRequest:
+        if request.tool_call["name"] != EVAL_TOOL_NAME:
+            return request
+        return _with_budgeted_task(request, partial(self._dispatch, call))
+
+    async def _dispatch(
+        self, call: _TaskCall, start: Callable[[], Awaitable[Any]]
+    ) -> Any:
+        """Run one subagent started from ``eval``, keeping a refusal its code may catch."""
+        try:
+            with self.budget.dispatch(call):
+                return await start()
+        except AgentRuntimeError as error:
+            if _is_max_iterations(error):
+                call.refusal = error
+            raise
+
+    def _result(
+        self, result: ToolMessage | Command[Any], call: _TaskCall
+    ) -> ToolMessage | Command[Any]:
+        """The tool result with its spend. A refusal the ``eval`` code caught still ends the run."""
+        if call.refusal is not None:
+            raise call.refusal
+        return _with_subagent_spend(result, call.total)
+
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
@@ -436,22 +537,22 @@ class _MaxIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
     ) -> ToolMessage | Command[Any]:
-        if request.tool_call["name"] != _TASK_TOOL_NAME:
+        if request.tool_call["name"] not in _SUBAGENT_STARTING_TOOLS:
             return handler(request)
         with self.budget.task_call(self._spent(request.state)) as task:
-            result = handler(request)
-        return _with_subagent_spend(result, task.calls)
+            result = handler(self._budgeted(request, task))
+        return self._result(result, task)
 
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        if request.tool_call["name"] != _TASK_TOOL_NAME:
+        if request.tool_call["name"] not in _SUBAGENT_STARTING_TOOLS:
             return await handler(request)
         async with self.budget.atask_call(self._spent(request.state)) as task:
-            result = await handler(request)
-        return _with_subagent_spend(result, task.calls)
+            result = await handler(self._budgeted(request, task))
+        return self._result(result, task)
 
 
 def _forced_answer_request(
@@ -479,6 +580,13 @@ def _forced_answer_request(
     return request.override(**overrides)
 
 
+def _report_request(request: ModelRequest[Any]) -> ModelRequest[Any]:
+    """The subagent's last call: a text report, also when it has a response format."""
+    return _forced_answer_request(
+        request, with_subagent_answer_request(request.messages)
+    ).override(response_format=None)
+
+
 def _without_tool_calls(response: ModelResponse[Any]) -> ModelResponse[Any]:
     """The reply with any potential tool calls dropped, so a spent turn cannot loop.
 
@@ -499,8 +607,27 @@ def _is_max_iterations(error: AgentRuntimeError) -> bool:
     )
 
 
+def _is_empty_answer(error: AgentRuntimeError) -> bool:
+    """Other failures share the code, so the title has to match too."""
+    return (
+        error.error_info.code.endswith(AgentRuntimeErrorCode.LLM_INVALID_RESPONSE.value)
+        and error.error_info.title == _EMPTY_ANSWER_TITLE
+    )
+
+
 class _ConversationalMaxIterationsMiddleware(_MaxIterationsMiddleware):
     """When reaching max-iterations, answer with a non-tool-calling response instead of raising an error."""
+
+    async def _dispatch(
+        self, call: _TaskCall, start: Callable[[], Awaitable[Any]]
+    ) -> Any:
+        """Run one subagent started from ``eval``, or return a fixed text if refused."""
+        try:
+            charging = self.budget.dispatch(call)
+        except AgentRuntimeError:
+            return _NOT_STARTED_REPORT
+        with charging:
+            return await start()
 
     def wrap_model_call(
         self,
@@ -616,7 +743,23 @@ class _SubagentIterationsMiddleware(AgentMiddleware[AgentState[Any], Any]):
 
 
 class _ConversationalSubagentIterationsMiddleware(_SubagentIterationsMiddleware):
-    """Turn a refused subagent call into one uncounted call for its report."""
+    """Turn a refused subagent call into one uncounted call for its report.
+
+    A subagent refused before its first call has nothing to report: it answers a
+    fixed text, without a model call. So does one whose report has no text.
+    """
+
+    @staticmethod
+    def _fixed_report(text: str) -> ExtendedModelResponse[Any]:
+        return ExtendedModelResponse(
+            model_response=ModelResponse(result=[AIMessage(text)])
+        )
+
+    def _report(self, response: ModelResponse[Any]) -> ExtendedModelResponse[Any]:
+        report = _without_tool_calls(response)
+        if not any(message.text.strip() for message in report.result):
+            return self._fixed_report(_NO_REPORT)
+        return ExtendedModelResponse(model_response=report)
 
     def wrap_model_call(
         self,
@@ -628,12 +771,15 @@ class _ConversationalSubagentIterationsMiddleware(_SubagentIterationsMiddleware)
         except AgentRuntimeError as error:
             if not _is_max_iterations(error):
                 raise
-        report = handler(
-            _forced_answer_request(
-                request, with_subagent_answer_request(request.messages)
-            )
-        )
-        return ExtendedModelResponse(model_response=_without_tool_calls(report))
+        if not request.state.get(_SUBAGENT_CALLS_KEY):
+            return self._fixed_report(_NOT_STARTED_REPORT)
+        try:
+            response = handler(_report_request(request))
+        except AgentRuntimeError as error:
+            if not _is_empty_answer(error):
+                raise
+            return self._fixed_report(_NO_REPORT)
+        return self._report(response)
 
     async def awrap_model_call(
         self,
@@ -645,12 +791,15 @@ class _ConversationalSubagentIterationsMiddleware(_SubagentIterationsMiddleware)
         except AgentRuntimeError as error:
             if not _is_max_iterations(error):
                 raise
-        report = await handler(
-            _forced_answer_request(
-                request, with_subagent_answer_request(request.messages)
-            )
-        )
-        return ExtendedModelResponse(model_response=_without_tool_calls(report))
+        if not request.state.get(_SUBAGENT_CALLS_KEY):
+            return self._fixed_report(_NOT_STARTED_REPORT)
+        try:
+            response = await handler(_report_request(request))
+        except AgentRuntimeError as error:
+            if not _is_empty_answer(error):
+                raise
+            return self._fixed_report(_NO_REPORT)
+        return self._report(response)
 
 
 @dataclass(frozen=True)
@@ -959,7 +1108,7 @@ class _PayloadHandlerMiddleware(AgentMiddleware[AgentState[Any], Any]):
             return
         raise AgentRuntimeError(
             code=AgentRuntimeErrorCode.LLM_INVALID_RESPONSE,
-            title="The model returned an empty response.",
+            title=_EMPTY_ANSWER_TITLE,
             detail=(
                 "The model produced neither text nor a tool call, which ends the "
                 "agent loop with nothing to report. If you are using a BYOM "
@@ -1243,7 +1392,8 @@ def create_advanced_agent(
     ``None`` or empty disables it (mirroring ``_create_deep_agent``'s contract).
 
     ``max_iterations`` caps the model calls of a turn, declarative subagent calls
-    included, checked before each model call the loop makes. The main agent counts
+    included, also those started with ``task()`` in ``eval``, checked before each
+    model call the loop makes. The main agent counts
     the AI messages its turn keeps in its history, and a subagent charges each AI
     message a model call returns. A retry whose message a later retry replaces is
     not counted (``_PayloadHandlerMiddleware``'s nudge replaces
@@ -1252,8 +1402,9 @@ def create_advanced_agent(
     ``initial_message_count_key`` names the state field holding the message count
     at the start of the turn, for agents whose input carries earlier turns.
     ``force_answer_on_max_iterations`` makes a spent turn answer instead of failing:
-    the main agent, and any subagent still working, get one more uncounted call
-    with tool calling off.
+    the main agent, and any subagent that already made a call, get one more
+    uncounted call with tool calling off. A subagent refused before its first call
+    answers a fixed text instead.
 
     ``unforced_tool_choice`` adds ``ToolChoiceMiddleware``, which sends the main
     agent's structured-output calls unforced on models that reject a forced tool
