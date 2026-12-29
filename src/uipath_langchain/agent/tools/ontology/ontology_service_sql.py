@@ -21,7 +21,7 @@ from typing import Any
 from langchain_core.tools import BaseTool
 
 from ..datafabric_query_tool import DataFabricQueryTool
-from ..datafabric_tool.models import DataFabricExecuteSqlInput
+from .models import OntologyExecuteSqlInput
 from .ontology_service_client import OntologyServiceClient
 
 # The service's default page: what a statement with no LIMIT returns. A result of
@@ -109,7 +109,7 @@ def create_service_execute_sql_tool(
             "ontology definition in the system message; the runtime maps them to "
             "the data. Retry with a corrected statement when the runtime rejects one."
         ),
-        args_schema=DataFabricExecuteSqlInput,
+        args_schema=OntologyExecuteSqlInput,
         coroutine=OntologyServiceQueryExecutor(client, ontology_id, label),
         metadata={"tool_type": "ontology_service_sql"},
     )

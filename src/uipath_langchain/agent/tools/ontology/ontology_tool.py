@@ -15,9 +15,8 @@ The model writes SQL over business objects and properties; the service applies t
 mapping to the data. Nothing here reads Data Fabric directly, and the ontology id
 comes only from the agent definition, never from the model.
 
-This package shares nothing with the entity-set context tool
-(``datafabric_tool``/``datafabric_subgraph``) except the ``BASE_SYSTEM_PROMPT``
-agent-config key, so both tools read the outer prompt from the same place.
+This package uses nothing from the entity-set context tool (``datafabric_tool``).
+Both check their SQL with the shared ``DataFabricQueryTool``.
 """
 
 import asyncio
@@ -30,9 +29,9 @@ from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 from uipath.agent.models.agent import AgentContextResourceConfig
 
+from .._simulated_query import answer_query, join_descriptions
 from ..base_uipath_structured_tool import BaseUiPathStructuredTool
-from ..datafabric_tool.datafabric_tool import BASE_SYSTEM_PROMPT
-from ..datafabric_tool.models import DataFabricQueryInput
+from .models import OntologyQueryInput
 from .ontology_grounding import read_ontology_source, select_grounding_source
 from .ontology_service_client import (
     ensure_deployed,
@@ -68,12 +67,16 @@ class DataFabricOntologyQueryHandler:
         resource_description: str = "",
         base_system_prompt: str = "",
         requires_feature_flag: bool = True,
+        simulation_name: str = "query_datafabric_ontology",
+        simulation_description: str = "",
     ) -> None:
         self._ontology_id = ontology_id
         self._llm = llm
         self._resource_description = resource_description
         self._base_system_prompt = base_system_prompt
         self._requires_feature_flag = requires_feature_flag
+        self._simulation_name = simulation_name
+        self._simulation_description = simulation_description
         self._compiled: CompiledStateGraph[Any] | None = None
         self._init_lock = asyncio.Lock()
 
@@ -151,7 +154,15 @@ class DataFabricOntologyQueryHandler:
 
     async def __call__(self, user_query: str) -> str:
         logger.debug("query_datafabric_ontology called with: %s", user_query)
+        return await answer_query(
+            self._simulation_name,
+            self._simulation_description,
+            user_query,
+            OntologyQueryInput,
+            self._run_query,
+        )
 
+    async def _run_query(self, user_query: str) -> str:
         compiled_graph = await self._ensure_graph()
         result_state = await compiled_graph.ainvoke(
             {"messages": [HumanMessage(content=user_query)]}
@@ -205,7 +216,7 @@ def create_datafabric_ontology_tool(
     resource: AgentContextResourceConfig,
     llm: BaseChatModel,
     tool_name: str = "query_datafabric_ontology",
-    agent_config: dict[str, str] | None = None,
+    base_system_prompt: str = "",
 ) -> BaseTool:
     """Create the ontology tool from a ``datafabricontology`` context.
 
@@ -218,10 +229,8 @@ def create_datafabric_ontology_tool(
         resource: The ontology context resource configuration.
         llm: The language model for the inner SQL generation loop.
         tool_name: Tool name surfaced to the outer agent.
-        agent_config: Optional dict; key ``base_system_prompt`` carries the outer
-            agent's system prompt.
+        base_system_prompt: The outer agent's system prompt.
     """
-    config = agent_config or {}
     items = list(resource.ontology_set or [])
     first = next(iter(items), None)
     if first is not None and len(items) > 1:
@@ -232,23 +241,21 @@ def create_datafabric_ontology_tool(
             first.name,
         )
     ontology_name = (first.name if first else None) or resource.name
+    description = (
+        f"Query the business data described by the ontology '{ontology_name}' "
+        "with natural language. Describe the data you need; the tool grounds on "
+        "the ontology's business objects and relationships, translates your "
+        "request to SQL, runs it on the Ontology service, and returns the rows."
+    )
     handler = DataFabricOntologyQueryHandler(
         ontology_id=getattr(first, "id", None) if first else None,
         llm=llm,
         resource_description=resource.description or "",
-        base_system_prompt=config.get(BASE_SYSTEM_PROMPT, ""),
+        base_system_prompt=base_system_prompt,
+        simulation_name=resource.name,
+        simulation_description=join_descriptions(description, resource.description),
     )
-
-    return _build_ontology_tool(
-        handler,
-        name=tool_name,
-        description=(
-            f"Query the business data described by the ontology '{ontology_name}' "
-            "with natural language. Describe the data you need; the tool grounds on "
-            "the ontology's business objects and relationships, translates your "
-            "request to SQL, runs it on the Ontology service, and returns the rows."
-        ),
-    )
+    return _build_ontology_tool(handler, name=tool_name, description=description)
 
 
 def create_ontology_tool(
@@ -283,6 +290,8 @@ def create_ontology_tool(
         resource_description=description,
         base_system_prompt=base_system_prompt,
         requires_feature_flag=False,
+        simulation_name=name,
+        simulation_description=description,
     )
     return _build_ontology_tool(handler, name=name, description=description)
 
@@ -294,7 +303,7 @@ def _build_ontology_tool(
     return BaseUiPathStructuredTool(
         name=name,
         description=description,
-        args_schema=DataFabricQueryInput,
+        args_schema=OntologyQueryInput,
         # The bound method, not the handler: LangGraph's ToolNode reads the type
         # hints of the coroutine and refuses a callable object.
         coroutine=handler.__call__,
