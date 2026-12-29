@@ -1,6 +1,6 @@
 [project]
 name = "uipath-langchain"
-version = "0.22.67"
+version = "0.22.68"
 description = "Python SDK that enables developers to build and deploy LangGraph agents to the UiPath Cloud Platform"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
@@ -99,7 +99,7 @@ dev = [
     "pytest-asyncio>=1.0.0",
     "pytest-xdist>=3.6.0",
     "pre-commit>=4.5.1",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "virtualenv>=20.36.1",
     "numpy>=1.24.0",
     "pytest_httpx>=0.35.0",

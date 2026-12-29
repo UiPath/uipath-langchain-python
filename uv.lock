@@ -1317,11 +1317,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.11"
+version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/bf/9d/7ec738e68764703d07eb4da4b43aabf0ae6f969f34cb3792a88af400abc5/filelock-4.2.11.tar.gz", hash = "sha256:0cb84119fb8dce17898e1f69c974d5019daa59c4d7656be390a5fa59ccced912", size = 680235, upload-time = "2026-11-17T06:35:26.056Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1", size = 742199, upload-time = "2026-11-22T02:15:03.187Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ed/50/efc158a54b0046104b546f24b28ca1bf25b72969adb960032252a1687a96/filelock-4.2.11-py3-none-any.whl", hash = "sha256:020e229e4bb9d410fc799c07ddf45fa217cba970278f40b30751d94f309b69e2", size = 222003, upload-time = "2026-11-17T06:35:24.668Z" },
+    { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979", size = 244553, upload-time = "2026-11-22T02:15:01.667Z" },
 ]
 
 [[package]]
@@ -5159,9 +5159,9 @@ dependencies = [
     { name = "uipath-platform" },
     { name = "uipath-runtime" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5e/03/cc50a512577c690733765638c57ef8987238297214bb48e49b6dc9cd81e3/uipath-2.17.30.tar.gz", hash = "sha256:7a9d5a050fced4404718054f1272187d772c35e1595b6f22f0926874ea849de3", size = 4828698, upload-time = "2026-12-28T13:01:24.743266Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/03/cc50a512577c690733765638c57ef8987238297214bb48e49b6dc9cd81e3/uipath-2.17.30.tar.gz", hash = "sha256:7a9d5a050fced4404718054f1272187d772c35e1595b6f22f0926874ea849de3", size = 4828698, upload-time = "2026-12-28T13:01:24.743Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bd/0f/62e2af9b67d89aee1169925ff2c45b19ed7f86a637607743893cc79764ea/uipath-2.17.30-py3-none-any.whl", hash = "sha256:7db613a004d981c6bf2c6d427d96034c9b137861cb89422e89e5f43b7182b77a", size = 552856, upload-time = "2026-12-28T13:01:22.389095Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/0f/62e2af9b67d89aee1169925ff2c45b19ed7f86a637607743893cc79764ea/uipath-2.17.30-py3-none-any.whl", hash = "sha256:7db613a004d981c6bf2c6d427d96034c9b137861cb89422e89e5f43b7182b77a", size = 552856, upload-time = "2026-12-28T13:01:22.389Z" },
 ]
 
 [[package]]
@@ -5189,7 +5189,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.67"
+version = "0.22.68"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -5309,7 +5309,7 @@ provides-extras = ["anthropic", "vertex", "bedrock", "fireworks", "code-interpre
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "filelock", specifier = ">=4.2.1" },
+    { name = "filelock", specifier = ">=4.3.0" },
     { name = "mypy", specifier = ">=1.14.1" },
     { name = "numpy", specifier = ">=1.24.0" },
     { name = "packaging", specifier = ">=24.0" },
