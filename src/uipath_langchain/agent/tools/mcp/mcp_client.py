@@ -51,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+# Far above any real listing; only bounds a server that never stops paginating.
+_MAX_LIST_TOOLS_PAGES = 1000
+
 
 def _normalize_timeout(
     timeout: httpx.Timeout | httpx2.Timeout | float | None,
@@ -69,16 +72,27 @@ def _normalize_timeout(
 
 
 async def _list_all_tools(session: ClientSession) -> ListToolsResult:
-    """Follow ``next_cursor`` so that the result holds the tools of every page."""
+    """Follow ``next_cursor`` so that the result holds the tools of every page.
+
+    The cursors come from the server, so a repeated cursor or more than
+    ``_MAX_LIST_TOOLS_PAGES`` pages raises instead of looping.
+    """
     tools: list[Tool] = []
+    seen: set[str] = set()
     cursor: str | None = None
-    while True:
+    for _ in range(_MAX_LIST_TOOLS_PAGES):
         params = PaginatedRequestParams(cursor=cursor) if cursor is not None else None
         page = await session.list_tools(params=params)
         tools.extend(page.tools)
         cursor = page.next_cursor
         if not cursor:
             return page.model_copy(update={"tools": tools})
+        if cursor in seen:
+            raise RuntimeError("MCP server repeated a tools/list cursor")
+        seen.add(cursor)
+    raise RuntimeError(
+        f"MCP server returned more than {_MAX_LIST_TOOLS_PAGES} pages of tools"
+    )
 
 
 class SessionInfoFactory:
