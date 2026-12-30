@@ -47,27 +47,17 @@ def _transform(schema: dict[str, Any]) -> tuple[Type[BaseModel], dict[str, Any]]
     For those the converter returns ``RootModel[ForwardRef("__Name")]``, a class
     pydantic caches by the definition's name. Two schemas that both name their
     definition ``root``, as connector tools do, would share the first one's class.
-    Converting the schema as a field resolves its references without that cache.
+    Building the class here, from the same type, avoids that cache.
     """
     model, namespace = transform_with_modules(schema)
     if not issubclass(model, RootModel):
         return model, namespace
 
-    definitions = {k: schema[k] for k in ("$defs", "definitions") if k in schema}
-    holder, namespace = transform_with_modules(
-        {
-            **definitions,
-            "type": "object",
-            "properties": {
-                "value": {k: v for k, v in schema.items() if k not in definitions}
-            },
-            "required": ["value"],
-        }
-    )
-    root_type = holder.model_fields["value"].rebuild_annotation()
+    root_type = cast(Any, model).__pydantic_generic_metadata__["args"][0]
     own_model = create_pydantic_model(
         model.__name__, __base__=RootModel, root=(root_type, ...)
     )
+    own_model.model_rebuild(force=True, _types_namespace=namespace)
     return own_model, namespace
 
 

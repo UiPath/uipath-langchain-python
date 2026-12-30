@@ -10,6 +10,9 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from uipath_langchain.agent.attachments.job_attachments import (
+    get_job_attachment_paths,
+)
 from uipath_langchain.agent.exceptions import AgentStartupError
 from uipath_langchain.agent.react._legacy_converter import (
     _create_dynamic_module,
@@ -125,3 +128,33 @@ class TestLegacyCreateModel:
         )
         with pytest.raises(ValidationError):
             model.model_validate([{"a": "1"}, {"a": "2"}])
+
+    def test_top_level_const_and_not_stay_in_the_json_schema(self) -> None:
+        schemas: list[dict[str, Any]] = [{"const": 5}, {"not": {"type": "string"}}]
+        for i, schema in enumerate(schemas):
+            model = create_model(schema, f"{MODULE_NAME}_keyword_{i}")
+            assert schema.items() <= TypeAdapter(model).json_schema().items()
+
+    def test_files_are_found_when_an_earlier_tool_uses_the_same_name(self) -> None:
+        def output_schema(properties: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "type": "array",
+                "items": {"$ref": "#/definitions/item"},
+                "definitions": {
+                    "item": {"type": "object", "properties": properties},
+                    "job-attachment": {
+                        "type": "object",
+                        "properties": {"ID": {"type": "string"}},
+                    },
+                },
+            }
+
+        create_model(
+            output_schema({"name": {"type": "string"}}), f"{MODULE_NAME}_no_file"
+        )
+        with_file = create_model(
+            output_schema({"file": {"$ref": "#/definitions/job-attachment"}}),
+            f"{MODULE_NAME}_file",
+        )
+
+        assert get_job_attachment_paths(with_file) == ["$[*].file"]
