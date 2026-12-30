@@ -9,7 +9,7 @@ dependencies = [
     "uipath-core>=0.6.2, <0.7.0",
     "uipath-platform>=0.3.53, <0.4.0",
     "uipath-runtime>=0.13.11, <0.14.0",
-    "uipath-llm-client>=1.24.3, <1.25.0",
+    "uipath-llm-client>=1.24.5, <1.25.0",
     "langgraph>=1.2.14, <2.0.0",
     "langchain-core>=1.7.5, <2.0.0",
     "langgraph-checkpoint-sqlite>=3.1.2, <4.0.0",
@@ -31,12 +31,15 @@ dependencies = [
     # Not imported here: comes through deepagents, whose wcmatch>=11.0 lets an upgrade keep
     # an installed vulnerable release. >=13.0 fixes CVE-2026-141598.
     "wcmatch>=13.0",
+    # Not imported here: comes through other packages, whose ranges let an upgrade keep an
+    # installed vulnerable release. >=50.0.0 fixes CVE-2026-69247, -69248 and -69249.
+    "cryptography>=50.0.0",
     "pillow>=13.0.0, <14.0.0",
     # Unused here since the ontology tool moved to the Ontology service. Kept because some
     # agents import rdflib without declaring it and get it through this package.
     "rdflib>=7.0.0, <8.0.0",
     "a2a-sdk>=1.1.2,<2.0.0",
-    "uipath-langchain-client[openai]>=1.24.3, <1.25.0",
+    "uipath-langchain-client[openai]>=1.24.5, <1.25.0",
 ]
 
 classifiers = [
@@ -53,17 +56,17 @@ maintainers = [
 
 [project.optional-dependencies]
 anthropic = [
-    "uipath-langchain-client[anthropic]>=1.24.3, <1.25.0",
+    "uipath-langchain-client[anthropic]>=1.24.5, <1.25.0",
 ]
 vertex = [
-    "uipath-langchain-client[google]>=1.24.3, <1.25.0",
+    "uipath-langchain-client[google]>=1.24.5, <1.25.0",
 ]
 bedrock = [
-    "uipath-langchain-client[bedrock]>=1.24.3, <1.25.0",
+    "uipath-langchain-client[bedrock]>=1.24.5, <1.25.0",
     "boto3-stubs>=1.41.4",
 ]
 fireworks = [
-    "uipath-langchain-client[fireworks]>=1.24.3, <1.25.0",
+    "uipath-langchain-client[fireworks]>=1.24.5, <1.25.0",
 ]
 code-interpreter = [
     "langchain-quickjs>=0.4.0, <0.5.0",
@@ -72,7 +75,7 @@ video = [
     "deepagents[video]>=0.7.22, <0.8.0",
 ]
 all = [
-    "uipath-langchain-client[all]>=1.24.3, <1.25.0",
+    "uipath-langchain-client[all]>=1.24.5, <1.25.0",
     # Not imported here: comes through langchain-litellm, whose litellm>=1.77.2 lets an upgrade
     # keep an installed vulnerable release. >=1.114.1 is outside the affected ranges of
     # CVE-2026-156181, -154864, -145671 and -145675.
