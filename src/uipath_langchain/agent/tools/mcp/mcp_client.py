@@ -17,7 +17,9 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolResult,
     ListToolsResult,
+    PaginatedRequestParams,
     Result,
+    Tool,
 )
 from uipath._utils._ssl_context import get_httpx_client_kwargs
 from uipath.runtime.base import UiPathDisposableProtocol
@@ -64,6 +66,19 @@ def _normalize_timeout(
             pool=timeout.pool,
         )
     return timeout
+
+
+async def _list_all_tools(session: ClientSession) -> ListToolsResult:
+    """Follow ``next_cursor`` so that the result holds the tools of every page."""
+    tools: list[Tool] = []
+    cursor: str | None = None
+    while True:
+        params = PaginatedRequestParams(cursor=cursor) if cursor is not None else None
+        page = await session.list_tools(params=params)
+        tools.extend(page.tools)
+        cursor = page.next_cursor
+        if not cursor:
+            return page.model_copy(update={"tools": tools})
 
 
 class SessionInfoFactory:
@@ -548,10 +563,7 @@ class McpClient(UiPathDisposableProtocol):
         async with self._tools_lock:
             if not force_refresh and self._tools_cache is not None:
                 return self._tools_cache
-            result = await self._execute_with_retry(
-                lambda session: session.list_tools(),
-                "list_tools",
-            )
+            result = await self._execute_with_retry(_list_all_tools, "list_tools")
             self._tools_cache = result
             return result
 
