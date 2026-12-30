@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, AsyncGenerator
@@ -434,6 +435,29 @@ def _dump_block(item: Any) -> Any:
     return item.model_dump(by_alias=True, mode="json", exclude_none=True)
 
 
+def _content_blocks_schema(structured_schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Describe what a call hands the agent, for simulating the tool.
+
+    The server's own output schema describes ``structuredContent``, which a call
+    does not return. A server repeats that value as JSON in a text block, so the
+    schema goes into the description of the text.
+    """
+    text = {"type": "string"}
+    if structured_schema:
+        text["description"] = (
+            f"JSON that fits this schema: {json.dumps(structured_schema)}"
+        )
+    return {
+        "type": "array",
+        "items": {
+            "type": "object",
+            # Only the type is required: image, audio and resource blocks have no text.
+            "properties": {"type": {"type": "string"}, "text": text},
+            "required": ["type"],
+        },
+    }
+
+
 class _SessionTaskCall:
     """One tool call over the managed MCP session, for the suspend flow.
 
@@ -536,17 +560,11 @@ def build_mcp_tool(
     refresh_schema_before_call: bool = False,
     tool_holder: dict[str, BaseTool] | None = None,
 ) -> Any:
-    output_schema: Any
-    if mcp_tool.output_schema:
-        output_schema = mcp_tool.output_schema
-    else:
-        output_schema = {"type": "object", "properties": {}}
-
     @mockable(
         name=mcp_tool.name,
         description=mcp_tool.description,
         input_schema=mcp_tool.input_schema,
-        output_schema=output_schema,
+        output_schema=_content_blocks_schema(mcp_tool.output_schema),
     )
     async def tool_fn(**kwargs: Any) -> Any:
         """Execute an MCP tool call through the managed client session.
