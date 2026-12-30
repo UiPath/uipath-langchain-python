@@ -11,6 +11,7 @@ from uipath.agent.models.agent import (
     AgentClientSideToolResourceConfig,
     AgentIntegrationToolResourceConfig,
     AgentMcpResourceConfig,
+    AgentProcessToolResourceConfig,
 )
 from uipath.eval.mocks import UiPathMockRuntime
 from uipath.eval.mocks import _simulate_component_mocker as mocker
@@ -23,6 +24,7 @@ from uipath_langchain.agent.tools.client_side_tool import (
 )
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.agent.tools.mcp import create_mcp_tools
+from uipath_langchain.agent.tools.process_tool import create_process_tool
 
 NAME = "lookup"
 INPUT_SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}}}
@@ -215,6 +217,40 @@ async def test_connector_tool_keeps_its_declared_output(
     simulator: FakeSimulator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _simulate(_connector_tool(PRICE_SCHEMA, monkeypatch), {"price": 7719})
+
+    assert simulator.output_schema["type"] == "object"
+    assert list(simulator.output_schema["properties"]) == ["price"]
+
+
+def _process_tool(output_schema: dict[str, Any], tool_type: str) -> BaseTool:
+    return create_process_tool(
+        AgentProcessToolResourceConfig.model_validate(
+            {
+                "$resourceType": "tool",
+                "type": tool_type,
+                "name": NAME,
+                "description": "",
+                "inputSchema": INPUT_SCHEMA,
+                "outputSchema": output_schema,
+                "properties": {"processName": NAME, "folderPath": "/Shared"},
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("tool_type", ["Process", "Agent"])
+@pytest.mark.parametrize("value", ["The job failed.", [{"id": 1}], {"id": 1}])
+async def test_process_tool_with_an_empty_schema_takes_any_simulated_value(
+    simulator: FakeSimulator, tool_type: str, value: Any
+) -> None:
+    result = await _simulate(_process_tool(EMPTY_SCHEMA, tool_type), value)
+
+    content = result.content
+    assert (content if isinstance(value, str) else json.loads(content)) == value
+
+
+async def test_process_tool_keeps_its_declared_output(simulator: FakeSimulator) -> None:
+    await _simulate(_process_tool(PRICE_SCHEMA, "Process"), {"price": 7719})
 
     assert simulator.output_schema["type"] == "object"
     assert list(simulator.output_schema["properties"]) == ["price"]

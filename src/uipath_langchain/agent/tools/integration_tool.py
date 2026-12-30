@@ -46,9 +46,9 @@ from .structured_tool_with_argument_properties import (
     StructuredToolWithArgumentProperties,
 )
 from .utils import (
-    ANY_OUTPUT_SCHEMA,
     sanitize_dict_for_serialization,
     sanitize_tool_name,
+    simulated_output_schema,
 )
 
 _ACTIVITY_PATH = re.compile(r"/elements_/v3/element/instances/[^/]+(?:/|$)")
@@ -489,12 +489,6 @@ def create_integration_tool(
         if resource.output_schema
         else create_model({"type": "object", "properties": {}})
     )
-    output_schema = output_model.model_json_schema()
-    if (
-        not output_schema.get("properties")
-        and output_schema.get("additionalProperties") is True
-    ):
-        output_schema = ANY_OUTPUT_SCHEMA
 
     argument_properties = convert_integration_parameters_to_argument_properties(
         parameters
@@ -506,7 +500,7 @@ def create_integration_tool(
         name=resource.name,
         description=resource.description,
         input_schema=input_model.model_json_schema(),
-        output_schema=output_schema,
+        output_schema=simulated_output_schema(output_model),
         example_calls=resource.properties.example_calls,
     )
     async def integration_tool_fn(**kwargs: Any) -> Any:

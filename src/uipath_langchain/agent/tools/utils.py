@@ -8,6 +8,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.constants import TAG_NOSTREAM
+from pydantic import BaseModel
 from uipath.agent.models.agent import TaskTitle, TextBuilderTaskTitle
 from uipath.agent.utils.text_tokens import build_string_from_tokens
 
@@ -26,6 +27,21 @@ ANY_OUTPUT_SCHEMA: dict[str, Any] = {
         {"type": "string"},
     ]
 }
+
+
+def simulated_output_schema(output_model: type[BaseModel]) -> dict[str, Any]:
+    """Return the output schema to simulate a tool with.
+
+    Args:
+        output_model: The model of the tool's declared output.
+
+    Returns:
+        The model's schema, or ``ANY_OUTPUT_SCHEMA`` when it describes nothing.
+    """
+    schema = output_model.model_json_schema()
+    if not schema.get("properties") and schema.get("additionalProperties") is True:
+        return ANY_OUTPUT_SCHEMA
+    return schema
 
 
 def stamp_resource_id(tools: Iterable[BaseTool], resource: Any) -> None:
