@@ -1,3 +1,4 @@
+import pytest
 from uipath.runtime.errors import UiPathErrorCategory
 
 from uipath_langchain.agent.exceptions import (
@@ -5,6 +6,7 @@ from uipath_langchain.agent.exceptions import (
     AgentRuntimeErrorCode,
     AgentStartupError,
     AgentStartupErrorCode,
+    is_guardrail_error,
 )
 
 
@@ -115,3 +117,21 @@ class TestAgentStartupError:
             should_wrap=False,
         )
         assert err.error_info.detail == "raw only"
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION, True),
+        (AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR, True),
+        (AgentRuntimeErrorCode.TERMINATION_ESCALATION_REJECTED, False),
+        (AgentRuntimeErrorCode.TERMINATION_MAX_ITERATIONS, False),
+    ],
+)
+def test_only_the_guardrail_codes_are_guardrail_errors(
+    code: AgentRuntimeErrorCode, expected: bool
+) -> None:
+    error = AgentRuntimeError(code=code, title="t", detail="d")
+
+    assert is_guardrail_error(error) is expected
+    assert not is_guardrail_error(RuntimeError("other"))

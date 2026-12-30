@@ -27,12 +27,21 @@ FLOW_CONTROL_TOOLS = [
 
 class InnerAgentGraphState(BaseModel):
     job_attachments: Annotated[dict[str, Attachment], merge_dicts] = {}
+    left_out_files: Annotated[dict[str, bool], merge_dicts] = {}
     guardrail_files_sent: Annotated[dict[str, list[str]], merge_files_sent] = {}
     initial_message_count: int | None = None
     tools_storage: Annotated[dict[Hashable, Any], merge_dicts] = {}
     memory_injection: str = ""
     conversational_output: dict[str, Any] | None = None
     output_file_retries: int = 0
+
+
+class ToolConfirmation(BaseModel):
+    """The user's answer about a tool call, given before the tool's node runs."""
+
+    tool_call_id: str
+    approved: bool
+    edited: bool
 
 
 class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
@@ -49,6 +58,7 @@ class InnerAgentGuardrailsGraphState(InnerAgentGraphState):
     agent_result: Optional[dict[str, Any]] = None
     hitl_task_info: Optional[Any] = {}
     escalation_review_data: Optional[dict[str, Any]] = None
+    tool_confirmation: Optional[ToolConfirmation] = None
 
 
 class AgentGraphState(BaseModel):
@@ -143,6 +153,17 @@ class AgentGraphConfig(BaseModel):
     )
     is_conversational: bool = Field(
         default=False, description="If set, creates a graph for conversational agents"
+    )
+    conversational_guardrails: bool = Field(
+        default=False,
+        description=(
+            "With is_conversational, guardrails guard a chat: agent-scope checks "
+            "read the user's message and the reply, and a tool error meant to end "
+            "the run ends the exchange instead of going back to the model. The "
+            "Escalate action isn't supported: its review can't read or edit a reply. "
+            "Turn it on together with the runtime's chat_guardrails: without that, "
+            "the chat can already have what a check blocks."
+        ),
     )
     tool_choice: Literal["auto", "any"] = Field(
         default="auto",

@@ -15,7 +15,12 @@ from uipath_langchain.agent.react.utils import (
     find_latest_ai_message,
 )
 
-from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ...exceptions import (
+    AgentRuntimeError,
+    AgentRuntimeErrorCode,
+    is_guardrail_error,
+)
+from ...exceptions.guardrail_block import GuardrailBlock, set_guardrail_block
 from ...messages.message_utils import replace_tool_calls
 from ...react.types import AgentGuardrailsGraphState
 from .base_action import GuardrailAction, GuardrailActionNode
@@ -84,24 +89,37 @@ class FilterAction(GuardrailAction):
         async def _node(
             _state: AgentGuardrailsGraphState,
         ) -> dict[str, Any] | Command[Any]:
-            if scope == GuardrailScope.TOOL:
-                result = _filter_tool_fields(
-                    _state,
-                    self.fields,
-                    execution_stage,
-                    guarded_component_name,
-                )
-                # Update metadata with filter results
-                metadata["updated_data"]["input"] = result.updated_input
-                metadata["updated_data"]["output"] = result.updated_output
-                return result.command
+            try:
+                if scope == GuardrailScope.TOOL:
+                    result = _filter_tool_fields(
+                        _state,
+                        self.fields,
+                        execution_stage,
+                        guarded_component_name,
+                    )
+                    # Update metadata with filter results
+                    metadata["updated_data"]["input"] = result.updated_input
+                    metadata["updated_data"]["output"] = result.updated_output
+                    return result.command
 
-            raise AgentRuntimeError(
-                code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
-                title="Guardrail filter action not supported",
-                detail=f"FilterAction is not supported for scope [{scope.name}] at this time.",
-                category=UiPathErrorCategory.SYSTEM,
-            )
+                raise AgentRuntimeError(
+                    code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_ERROR,
+                    title="Guardrail filter action not supported",
+                    detail=f"FilterAction is not supported for scope [{scope.name}] at this time.",
+                    category=UiPathErrorCategory.SYSTEM,
+                )
+            except AgentRuntimeError as error:
+                if is_guardrail_error(error):
+                    set_guardrail_block(
+                        error,
+                        GuardrailBlock(
+                            scope=scope,
+                            output=execution_stage == ExecutionStage.POST_EXECUTION,
+                            component=guarded_component_name,
+                            unchecked=True,
+                        ),
+                    )
+                raise
 
         _node.__metadata__ = metadata  # type: ignore[attr-defined]
 

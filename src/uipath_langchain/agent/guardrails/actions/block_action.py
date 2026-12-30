@@ -11,7 +11,9 @@ from uipath_langchain.agent.guardrails.types import ExecutionStage
 
 from ...attachments.escalation_files import printable_file_name
 from ...exceptions import AgentRuntimeError, AgentRuntimeErrorCode
+from ...exceptions.guardrail_block import GuardrailBlock, set_guardrail_block
 from ...react.types import AgentGuardrailsGraphState
+from ..block_detail import block_detail
 from .base_action import GuardrailAction, GuardrailActionNode
 
 
@@ -55,12 +57,28 @@ class BlockAction(GuardrailAction):
         node_name = re.sub(r"\W+", "_", raw_node_name.lower()).strip("_")
 
         async def _node(_state: AgentGuardrailsGraphState):
-            raise AgentRuntimeError(
+            error = AgentRuntimeError(
                 code=AgentRuntimeErrorCode.TERMINATION_GUARDRAIL_VIOLATION,
                 title="Guardrail violation",
                 detail=f"Execution was blocked by guardrail [{guardrail.name}], with reason: {self.reason}{_flagged_files_note(_state)}",
                 category=UiPathErrorCategory.USER,
             )
+            unchecked = _state.inner_state.guardrail_validation_error_type is not None
+            set_guardrail_block(
+                error,
+                GuardrailBlock(
+                    scope=scope,
+                    output=execution_stage == ExecutionStage.POST_EXECUTION,
+                    component=guarded_component_name,
+                    detail=None
+                    if unchecked
+                    else block_detail(
+                        guardrail, _state.inner_state.guardrail_validation_details
+                    ),
+                    unchecked=unchecked,
+                ),
+            )
+            raise error
 
         _node.__metadata__ = {  # type: ignore[attr-defined]
             "reason": self.reason,
