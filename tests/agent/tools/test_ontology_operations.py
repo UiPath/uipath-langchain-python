@@ -347,13 +347,25 @@ async def test_a_chat_agent_tells_the_model_about_an_unknown_outcome(
 
 
 @pytest.mark.parametrize("is_conversational", [True, False])
-@pytest.mark.parametrize("status", [400, 404, 422])
+@pytest.mark.parametrize(
+    ("status", "problem"),
+    [
+        (400, "unknown-parameter"),
+        (404, "record-not-found"),
+        (422, "script-failed"),
+    ],
+)
 async def test_the_model_is_told_about_a_refusal_and_goes_on(
-    client: MagicMock, status: int, is_conversational: bool
+    client: MagicMock, status: int, problem: str, is_conversational: bool
 ) -> None:
     client.invoke_operation_async.side_effect = _http_error(
         status,
-        {"title": "x", "status": status, "detail": "Case {42} is already on hold"},
+        {
+            "type": f"/problems/{problem}",
+            "title": "x",
+            "status": status,
+            "detail": "Case {42} is already on hold",
+        },
     )
     # A chat agent ends with text, an autonomous one with a tool call.
     model = _model_that_calls(
@@ -369,12 +381,31 @@ async def test_the_model_is_told_about_a_refusal_and_goes_on(
     assert "Case {42} is already on hold" in answer.content
 
 
-@pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
+@pytest.mark.parametrize(
+    ("status", "problem"),
+    [
+        (401, "token-expired"),
+        (403, "forbidden"),
+        # Deleted while the agent runs: the agent is out of date, the call is not wrong.
+        (404, "operation-not-found"),
+        (404, "ontology-not-found"),
+        (404, "route-not-found"),
+        (429, "too-many-scripts"),
+        (500, "internal-error"),
+        (503, "scripts-busy"),
+    ],
+)
 async def test_any_other_failure_stops_an_autonomous_agent(
-    client: MagicMock, status: int
+    client: MagicMock, status: int, problem: str
 ) -> None:
     client.invoke_operation_async.side_effect = _http_error(
-        status, {"title": "x", "status": status, "detail": "Not {now}"}
+        status,
+        {
+            "type": f"/problems/{problem}",
+            "title": "x",
+            "status": status,
+            "detail": "Not {now}",
+        },
     )
     model = _model_that_calls(READ_TOOL)
     graph = await _agent(model, is_conversational=False)
