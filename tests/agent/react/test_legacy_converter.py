@@ -8,8 +8,11 @@ import sys
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from uipath_langchain.agent.attachments.job_attachments import (
+    get_job_attachment_paths,
+)
 from uipath_langchain.agent.exceptions import AgentStartupError
 from uipath_langchain.agent.react._legacy_converter import (
     _create_dynamic_module,
@@ -72,3 +75,86 @@ class TestLegacyCreateModel:
             if isinstance(v, type) and issubclass(v, BaseModel) and v is not model
         ]
         assert any(hasattr(c, "__uipath_marker_name__") for c in classes)
+
+    @pytest.mark.parametrize("keyword", ["$defs", "definitions"])
+    @pytest.mark.parametrize("shape", ["ref", "array", "nullable"])
+    def test_same_definition_name_at_the_top_level_keeps_each_schema(
+        self, shape: str, keyword: str
+    ) -> None:
+        """Connector tools all call their output "root" (AE-3890)."""
+        ref = {"$ref": f"#/{keyword}/root"}
+        shapes: dict[str, dict[str, Any]] = {
+            "ref": ref,
+            "array": {"type": "array", "items": ref},
+            "nullable": {"anyOf": [ref, {"type": "null"}]},
+        }
+        fields = ["materialGroup", "price", "vendor"]
+
+        models = [
+            create_model(
+                {
+                    **shapes[shape],
+                    keyword: {
+                        "root": {
+                            "type": "object",
+                            "properties": {field: {"type": "string"}},
+                            "required": [field],
+                        }
+                    },
+                },
+                f"{MODULE_NAME}_{shape}_{keyword.strip('$')}_{field}",
+            )
+            for field in fields
+        ]
+
+        for field, model in zip(fields, models, strict=True):
+            definitions = TypeAdapter(model).json_schema()["$defs"].values()
+            assert [list(d["properties"]) for d in definitions] == [[field]]
+            row = {field: "x"}
+            value: Any = [row] if shape == "array" else row
+            assert model.model_validate(value).model_dump() == value
+
+    def test_top_level_array_keeps_its_limits(self) -> None:
+        model = create_model(
+            {
+                "type": "array",
+                "maxItems": 1,
+                "items": {"$ref": "#/$defs/root"},
+                "$defs": {
+                    "root": {"type": "object", "properties": {"a": {"type": "string"}}}
+                },
+            },
+            f"{MODULE_NAME}_limits",
+        )
+        with pytest.raises(ValidationError):
+            model.model_validate([{"a": "1"}, {"a": "2"}])
+
+    def test_top_level_const_and_not_stay_in_the_json_schema(self) -> None:
+        schemas: list[dict[str, Any]] = [{"const": 5}, {"not": {"type": "string"}}]
+        for i, schema in enumerate(schemas):
+            model = create_model(schema, f"{MODULE_NAME}_keyword_{i}")
+            assert schema.items() <= TypeAdapter(model).json_schema().items()
+
+    def test_files_are_found_when_an_earlier_tool_uses_the_same_name(self) -> None:
+        def output_schema(properties: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "type": "array",
+                "items": {"$ref": "#/definitions/item"},
+                "definitions": {
+                    "item": {"type": "object", "properties": properties},
+                    "job-attachment": {
+                        "type": "object",
+                        "properties": {"ID": {"type": "string"}},
+                    },
+                },
+            }
+
+        create_model(
+            output_schema({"name": {"type": "string"}}), f"{MODULE_NAME}_no_file"
+        )
+        with_file = create_model(
+            output_schema({"file": {"$ref": "#/definitions/job-attachment"}}),
+            f"{MODULE_NAME}_file",
+        )
+
+        assert get_job_attachment_paths(with_file) == ["$[*].file"]
