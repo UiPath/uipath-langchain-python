@@ -20,11 +20,15 @@ RESOURCE_ID_METADATA_KEY = "resource_id"
 
 # For simulating a tool that declares no output: a real call can return any of these.
 # Not an object schema, for which the simulator turns text and lists into {}.
+# No null: the simulator reads it as a missing value.
+_NON_LIST_SCHEMAS = [
+    {"type": name} for name in ("object", "string", "number", "boolean")
+]
 ANY_OUTPUT_SCHEMA: dict[str, Any] = {
     "anyOf": [
-        {"type": "object"},
-        {"type": "array", "items": {"type": "object"}},
-        {"type": "string"},
+        *_NON_LIST_SCHEMAS,
+        # Gemini rejects a list without typed items.
+        {"type": "array", "items": {"anyOf": _NON_LIST_SCHEMAS}},
     ]
 }
 

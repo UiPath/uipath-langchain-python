@@ -451,8 +451,9 @@ def _content_blocks_schema(structured_schema: dict[str, Any] | None) -> dict[str
         "type": "array",
         "items": {
             "type": "object",
-            "properties": {"type": {"type": "string", "enum": ["text"]}, "text": text},
-            "required": ["type", "text"],
+            # Only the type is required: image, audio and resource blocks have no text.
+            "properties": {"type": {"type": "string"}, "text": text},
+            "required": ["type"],
         },
     }
 

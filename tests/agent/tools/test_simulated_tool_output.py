@@ -4,6 +4,7 @@ import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import jsonschema
 import pytest
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
@@ -25,6 +26,7 @@ from uipath_langchain.agent.tools.client_side_tool import (
 from uipath_langchain.agent.tools.integration_tool import create_integration_tool
 from uipath_langchain.agent.tools.mcp import create_mcp_tools
 from uipath_langchain.agent.tools.process_tool import create_process_tool
+from uipath_langchain.agent.tools.utils import ANY_OUTPUT_SCHEMA
 
 NAME = "lookup"
 INPUT_SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}}}
@@ -169,7 +171,7 @@ async def test_mcp_tool_declares_content_blocks_that_carry_the_server_schema(
 ) -> None:
     await _simulate(await _mcp_tool(PRICE_SCHEMA), CONTENT_BLOCKS)
 
-    assert simulator.output_schema["type"] == "array"
+    jsonschema.validate(CONTENT_BLOCKS, simulator.output_schema)
     text = simulator.output_schema["items"]["properties"]["text"]
     assert json.dumps(PRICE_SCHEMA) in text["description"]
 
@@ -254,3 +256,8 @@ async def test_process_tool_keeps_its_declared_output(simulator: FakeSimulator) 
 
     assert simulator.output_schema["type"] == "object"
     assert list(simulator.output_schema["properties"]) == ["price"]
+
+
+@pytest.mark.parametrize("value", ["a", 1, 1.5, True, {"a": 1}, [], [1, "a", {}]])
+def test_any_output_schema_fits_json_values(value: Any) -> None:
+    jsonschema.validate(value, ANY_OUTPUT_SCHEMA)
