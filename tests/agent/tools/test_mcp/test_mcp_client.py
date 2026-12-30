@@ -1,8 +1,9 @@
 """Tests for the MCP 2 Streamable HTTP client integration."""
 
 import asyncio
+import itertools
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,7 +12,13 @@ import httpx
 import httpx2
 import pytest
 from mcp.shared.exceptions import MCPError
-from mcp.types import CONNECTION_CLOSED, INVALID_REQUEST, METHOD_NOT_FOUND
+from mcp.types import (
+    CONNECTION_CLOSED,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    ListToolsResult,
+    Tool,
+)
 from uipath.agent.models.agent import AgentMcpResourceConfig, AgentMcpTool
 
 from uipath_langchain.agent.tools.mcp import McpClient, SessionInfo, SessionInfoFactory
@@ -582,6 +589,64 @@ async def test_repeated_session_headers_do_not_repeat_external_persistence(
         await client.call_tool("test_tool", {"query": "second"})
 
         assert session_info.persisted_values == ["session-1"]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_collects_every_page(
+    mcp_resource_config: AgentMcpResourceConfig,
+) -> None:
+    """A paginated listing is followed to the end before it is cached."""
+    session = MagicMock()
+    session.list_tools = AsyncMock(
+        side_effect=[
+            ListToolsResult(
+                tools=[Tool(name="first", inputSchema={"type": "object"})],
+                nextCursor="page-2",
+            ),
+            ListToolsResult(
+                tools=[Tool(name="second", inputSchema={"type": "object"})]
+            ),
+        ]
+    )
+    client = McpClient(config=mcp_resource_config)
+
+    with patch.object(client, "_ensure_session", AsyncMock(return_value=session)):
+        listed = await client.list_tools()
+        cached = await client.list_tools()
+
+    assert [tool.name for tool in listed.tools] == ["first", "second"]
+    assert listed.next_cursor is None
+    assert cached is listed
+    assert session.list_tools.await_count == 2
+    assert session.list_tools.await_args_list[1].kwargs["params"].cursor == "page-2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cursors", "message", "requests"),
+    [
+        (itertools.repeat("same"), "repeated", 2),
+        (map(str, itertools.count()), "more than 1000 pages", 1000),
+    ],
+)
+async def test_list_tools_stops_when_pagination_never_ends(
+    mcp_resource_config: AgentMcpResourceConfig,
+    cursors: Iterator[str],
+    message: str,
+    requests: int,
+) -> None:
+    """A server that keeps sending cursors cannot hold the client in a loop."""
+    session = MagicMock()
+    session.list_tools = AsyncMock(
+        side_effect=(ListToolsResult(tools=[], nextCursor=cursor) for cursor in cursors)
+    )
+    client = McpClient(config=mcp_resource_config)
+
+    with patch.object(client, "_ensure_session", AsyncMock(return_value=session)):
+        with pytest.raises(RuntimeError, match=message):
+            await client.list_tools()
+
+    assert session.list_tools.await_count == requests
 
 
 @pytest.mark.asyncio
