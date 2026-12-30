@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
 
 import httpx
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.eval.mocks import mockable
 from uipath.platform.errors import EnrichedException
@@ -51,6 +51,10 @@ _MIN_RESOURCE_LENGTH = 8
 
 # No answer came back, or it could not be read (a JSON error is a ``ValueError``).
 _NO_USABLE_ANSWER = (httpx.HTTPError, ValueError)
+
+# The service said no and saved nothing, so the model can act on the reason, as it does
+# when a connector rejects a call in ``integration_tool``.
+_REFUSED = (400, 404, 422)
 
 
 async def create_ontology_operation_tools(
@@ -244,6 +248,10 @@ def _operation_tool(
                 should_wrap=False,
             ) from e
         except EnrichedException as e:
+            if e.status_code in _REFUSED:
+                raise ToolException(
+                    f"Operation '{operation.name}' was refused: {_server_message(e)}"
+                ) from e
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.HTTP_ERROR,
                 title=f"Operation '{operation.name}' failed",
@@ -283,6 +291,8 @@ def _tool(
         description=description,
         args_schema=input_schema,
         coroutine=coroutine,
+        # A ``ToolException`` goes to the model; every other error still ends the run.
+        handle_tool_error=True,
         metadata={
             "tool_type": "ontology_operation",
             # A guardrail names the operation as its author wrote it.
