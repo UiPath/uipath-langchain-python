@@ -92,13 +92,17 @@ class _Output(BaseModel):
     pass
 
 
-def _model_that_calls(tool: str) -> MagicMock:
-    """A model that calls the tool once, then ends."""
+def _model_that_calls(tool: str, *, ends_with: str | None = None) -> MagicMock:
+    """A model that calls the tool once, then ends, by a tool call if one is named."""
     model = MagicMock()
     model.bind_tools.return_value = model
     call = {"name": tool, "args": {"case_id": "42"}, "id": "c1"}
+    end = [{"name": ends_with, "args": {}, "id": "c2"}] if ends_with else []
     model.ainvoke = AsyncMock(
-        side_effect=[AIMessage(content="", tool_calls=[call]), AIMessage(content="ok")]
+        side_effect=[
+            AIMessage(content="", tool_calls=[call]),
+            AIMessage(content="ok", tool_calls=end),
+        ]
     )
     return model
 
@@ -342,28 +346,74 @@ async def test_a_chat_agent_tells_the_model_about_an_unknown_outcome(
     assert client.invoke_operation_async.await_count == 1
 
 
-async def test_a_chat_agent_tells_the_model_about_a_refusal(client: MagicMock) -> None:
+@pytest.mark.parametrize("is_conversational", [True, False])
+@pytest.mark.parametrize(
+    ("status", "problem"),
+    [
+        (400, "unknown-parameter"),
+        (404, "record-not-found"),
+        (422, "script-failed"),
+    ],
+)
+async def test_the_model_is_told_about_a_refusal_and_goes_on(
+    client: MagicMock, status: int, problem: str, is_conversational: bool
+) -> None:
     client.invoke_operation_async.side_effect = _http_error(
-        422, {"title": "x", "status": 422, "detail": "Case 42 is already on hold"}
+        status,
+        {
+            "type": f"/problems/{problem}",
+            "title": "x",
+            "status": status,
+            "detail": "Case {42} is already on hold",
+        },
     )
-    model = _model_that_calls(WRITE_TOOL)
-    graph = await _agent(model, is_conversational=True)
+    # A chat agent ends with text, an autonomous one with a tool call.
+    model = _model_that_calls(
+        WRITE_TOOL, ends_with=None if is_conversational else "end_execution"
+    )
+    graph = await _agent(model, is_conversational=is_conversational)
 
     await graph.ainvoke({})
 
     answer = model.ainvoke.await_args_list[1].args[0][-1]
-    assert answer.status == "error"
-    assert "Case 42 is already on hold" in answer.content
+    assert (answer.status, answer.tool_call_id) == ("error", "c1")
+    assert "holdCase" in answer.content
+    assert "Case {42} is already on hold" in answer.content
 
 
-async def test_a_refusal_carries_the_services_reason(client: MagicMock) -> None:
+@pytest.mark.parametrize(
+    ("status", "problem"),
+    [
+        (401, "token-expired"),
+        (403, "forbidden"),
+        # Deleted while the agent runs: the agent is out of date, the call is not wrong.
+        (404, "operation-not-found"),
+        (404, "ontology-not-found"),
+        (404, "route-not-found"),
+        (429, "too-many-scripts"),
+        (500, "internal-error"),
+        (503, "scripts-busy"),
+    ],
+)
+async def test_any_other_failure_stops_an_autonomous_agent(
+    client: MagicMock, status: int, problem: str
+) -> None:
     client.invoke_operation_async.side_effect = _http_error(
-        422, {"title": "x", "status": 422, "detail": "Case {42} is already on hold"}
+        status,
+        {
+            "type": f"/problems/{problem}",
+            "title": "x",
+            "status": status,
+            "detail": "Not {now}",
+        },
     )
-    tools = await create_ontology_operation_tools(_resource())
+    model = _model_that_calls(READ_TOOL)
+    graph = await _agent(model, is_conversational=False)
 
-    with pytest.raises(AgentRuntimeError, match=r"Case \{42\} is already on hold"):
-        await tools[1].ainvoke({"case_id": "42"})
+    with pytest.raises(AgentRuntimeError, match=r"Not \{now\}"):
+        await graph.ainvoke({})
+
+    model.ainvoke.assert_awaited_once()
 
 
 async def test_unreadable_operations_stop_the_agent(client: MagicMock) -> None:

@@ -8,6 +8,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_core.tools import BaseTool
 from langgraph.constants import TAG_NOSTREAM
+from pydantic import BaseModel
 from uipath.agent.models.agent import TaskTitle, TextBuilderTaskTitle
 from uipath.agent.utils.text_tokens import build_string_from_tokens
 
@@ -16,6 +17,35 @@ SOLUTION_LOCAL_FOLDER_PLACEHOLDERS = frozenset({"solution_folder", ".", ""})
 
 
 RESOURCE_ID_METADATA_KEY = "resource_id"
+
+# For simulating a tool that declares no output: a real call can return any of these.
+# Not an object schema, for which the simulator turns text and lists into {}.
+# No null: the simulator reads it as a missing value.
+_NON_LIST_SCHEMAS = [
+    {"type": name} for name in ("object", "string", "number", "boolean")
+]
+ANY_OUTPUT_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        *_NON_LIST_SCHEMAS,
+        # Gemini rejects a list without typed items.
+        {"type": "array", "items": {"anyOf": _NON_LIST_SCHEMAS}},
+    ]
+}
+
+
+def simulated_output_schema(output_model: type[BaseModel]) -> dict[str, Any]:
+    """Return the output schema to simulate a tool with.
+
+    Args:
+        output_model: The model of the tool's declared output.
+
+    Returns:
+        The model's schema, or ``ANY_OUTPUT_SCHEMA`` when it describes nothing.
+    """
+    schema = output_model.model_json_schema()
+    if not schema.get("properties") and schema.get("additionalProperties") is True:
+        return ANY_OUTPUT_SCHEMA
+    return schema
 
 
 def stamp_resource_id(tools: Iterable[BaseTool], resource: Any) -> None:

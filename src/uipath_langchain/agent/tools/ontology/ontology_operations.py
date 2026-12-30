@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
 
 import httpx
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from uipath.agent.models.agent import AgentContextResourceConfig
 from uipath.eval.mocks import mockable
 from uipath.platform.errors import EnrichedException
@@ -51,6 +51,10 @@ _MIN_RESOURCE_LENGTH = 8
 
 # No answer came back, or it could not be read (a JSON error is a ``ValueError``).
 _NO_USABLE_ANSWER = (httpx.HTTPError, ValueError)
+
+# How the service names a missing record. Its other 404s, such as a deleted operation,
+# mean that the agent is out of date, which the model cannot put right.
+_RECORD_NOT_FOUND = "/problems/record-not-found"
 
 
 async def create_ontology_operation_tools(
@@ -244,6 +248,10 @@ def _operation_tool(
                 should_wrap=False,
             ) from e
         except EnrichedException as e:
+            if _is_refusal(e):
+                raise ToolException(
+                    f"Operation '{operation.name}' was refused: {_server_message(e)}"
+                ) from e
             raise AgentRuntimeError(
                 code=AgentRuntimeErrorCode.HTTP_ERROR,
                 title=f"Operation '{operation.name}' failed",
@@ -283,6 +291,8 @@ def _tool(
         description=description,
         args_schema=input_schema,
         coroutine=coroutine,
+        # A ``ToolException`` goes to the model; every other error still ends the run.
+        handle_tool_error=True,
         metadata={
             "tool_type": "ontology_operation",
             # A guardrail names the operation as its author wrote it.
@@ -305,6 +315,20 @@ def _description(operation: OntologyOperation) -> str:
 def _no_answer_message(error: Exception) -> str:
     # Some of these errors have no text of their own, so name the type.
     return f"No usable answer came from the Ontology service ({type(error).__name__})."
+
+
+def _is_refusal(error: EnrichedException) -> bool:
+    """Whether the service said no to this call, and saved nothing.
+
+    The model can act on the reason, as when a connector rejects a call in
+    ``integration_tool``.
+    """
+    info = error.error_info
+    return error.status_code in (400, 422) or (
+        error.status_code == 404
+        and info is not None
+        and info.error_code == _RECORD_NOT_FOUND
+    )
 
 
 def _server_message(error: EnrichedException) -> str:

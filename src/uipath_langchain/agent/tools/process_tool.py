@@ -36,7 +36,7 @@ from .local_robot import (
     read_local_robot_result,
     with_local_robot_execution,
 )
-from .utils import sanitize_tool_name
+from .utils import sanitize_tool_name, simulated_output_schema
 
 _START_JOBS_404_TEMPLATES: dict[str, str] = {
     "AssociatedProcessNotFound": "Could not find process for tool '{tool}'. Please check if the process is deployed in the configured folder.",
@@ -111,7 +111,7 @@ def create_process_tool(
             name=resource.name,
             description=resource.description,
             input_schema=input_model.model_json_schema(),
-            output_schema=output_model.model_json_schema(),
+            output_schema=simulated_output_schema(output_model),
             example_calls=resource.properties.example_calls,
             passes_child_simulations=calls_agent,
         )
