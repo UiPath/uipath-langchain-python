@@ -17,6 +17,16 @@ SOLUTION_LOCAL_FOLDER_PLACEHOLDERS = frozenset({"solution_folder", ".", ""})
 
 RESOURCE_ID_METADATA_KEY = "resource_id"
 
+# For simulating a tool that declares no output: a real call can return any of these.
+# Not an object schema, for which the simulator turns text and lists into {}.
+ANY_OUTPUT_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        {"type": "object"},
+        {"type": "array", "items": {"type": "object"}},
+        {"type": "string"},
+    ]
+}
+
 
 def stamp_resource_id(tools: Iterable[BaseTool], resource: Any) -> None:
     """Record the agent.json resource each tool was built from.

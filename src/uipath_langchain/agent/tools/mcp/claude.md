@@ -1274,6 +1274,15 @@ Rules when touching serialization:
    resulting keys.
 3. Include at least one non-text block in any serialization test.
 
+## Simulating a tool: declare the content blocks, not the server's schema
+
+`@mockable` gets `_content_blocks_schema(...)`, never `mcp_tool.output_schema`. The
+server's schema describes `structuredContent`; a real call returns the content
+blocks (`_normalize_tool_result`), and the simulator turns a list into `{}` when
+the declared output is an object. The server's schema is kept in the description
+of the block's `text`, for the LLM strategy. Tests:
+`tests/agent/tools/test_simulated_tool_output.py`.
+
 ## Guidelines for Changes
 
 ### Updating streamable_http.py

@@ -21,7 +21,7 @@ from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
 )
 from uipath_langchain.chat.hitl import IS_CONVERSATIONAL_CLIENT_SIDE_TOOL
 
-from .utils import sanitize_tool_name
+from .utils import ANY_OUTPUT_SCHEMA, sanitize_tool_name
 
 # When set, only tools in this set are available for the current exchange.
 # None means all client-side tools are available (default for CAS/web UI).
@@ -84,10 +84,10 @@ def create_client_side_tool(
             name=resource.name,
             description=resource.description,
             input_schema=input_model.model_json_schema(),
-            output_schema=(resource.output_schema or {}),
+            output_schema=resource.output_schema or ANY_OUTPUT_SCHEMA,
             example_calls=getattr(resource.properties, "example_calls", None),
         )
-        async def execute_tool() -> dict[str, Any]:
+        async def execute_tool() -> Any:
             """Execute client-side tool, pausing for client response."""
 
             @durable_interrupt
@@ -98,10 +98,11 @@ def create_client_side_tool(
                     "input": kwargs,
                 }
 
-            result = await wait_for_client_execution()
-            return result if isinstance(result, dict) else {"output": result}
+            return await wait_for_client_execution()
 
         result = await execute_tool()
+        if not isinstance(result, dict):
+            result = {"output": result}
 
         # The chat bridge returns the endToolCall fields by name (is_error), not by alias.
         is_error = result.get("is_error", result.get("isError", False))
