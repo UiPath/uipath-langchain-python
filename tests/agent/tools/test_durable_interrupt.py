@@ -1,20 +1,25 @@
 """Tests for the durable_interrupt decorator."""
 
+import operator
 from collections.abc import Generator
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.runnables.config import RunnableConfig
 from langgraph._internal._constants import CONFIG_KEY_SCRATCHPAD
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import START, StateGraph
-from langgraph.types import Command
+from langgraph.types import Command, Send
+from uipath.platform.common import WaitJob
+from uipath.platform.orchestrator.job import Job
 
 from uipath_langchain._utils.durable_interrupt import (
+    SkipInterruptValue,
     _durable_state,
     durable_interrupt,
-    is_resuming,
+    is_replaying,
 )
 
 
@@ -522,9 +527,9 @@ class _ValuesState(TypedDict):
     values: list[Any]
 
 
-class TestIsResuming:
-    def test_false_outside_a_graph(self) -> None:
-        assert is_resuming() is False
+class TestIsReplaying:
+    async def test_false_outside_a_graph(self) -> None:
+        assert await is_replaying() is False
 
     async def test_follows_each_interrupt_without_advancing(self) -> None:
         """Asking does not move the index, and the second interrupt is still fresh."""
@@ -535,8 +540,8 @@ class TestIsResuming:
             seen.append(run)
             values: list[Any] = []
             for _ in range(2):
-                run.append(is_resuming())
-                assert is_resuming() is run[-1]
+                run.append(await is_replaying())
+                assert await is_replaying() is run[-1]
 
                 @durable_interrupt
                 async def ask() -> str:
@@ -549,7 +554,7 @@ class TestIsResuming:
         builder.add_node("node", node)
         builder.add_edge(START, "node")
         graph = builder.compile(checkpointer=MemorySaver())
-        config: RunnableConfig = {"configurable": {"thread_id": "is-resuming"}}
+        config: RunnableConfig = {"configurable": {"thread_id": "is-replaying"}}
 
         final = await graph.ainvoke({"values": []}, config)
         for answer in ("a", "b"):
@@ -558,3 +563,155 @@ class TestIsResuming:
 
         assert seen == [[False], [True, False], [True, True]]
         assert final["values"] == ["a", "b"]
+
+
+class _CallOutput(TypedDict, total=False):
+    values: Annotated[list[Any], operator.add]
+
+
+class _CallState(_CallOutput, total=False):
+    call: str
+
+
+class _Ready(SkipInterruptValue):
+    @property
+    def resume_value(self) -> str:
+        return "ready"
+
+
+class TestReplayWhileWaiting:
+    """A node that still waits is replayed when another one gets its answer."""
+
+    @pytest.fixture(params=["node", "subgraph"])
+    def started(self, request: pytest.FixtureRequest) -> list[str]:
+        self.in_subgraph = request.param == "subgraph"
+        return []
+
+    def _graph(
+        self,
+        started: list[str],
+        checkpointer: Any,
+        questions: int = 1,
+        skip_first: bool = False,
+        fails_once: str | None = None,
+    ) -> Any:
+        async def work(state: _CallState) -> _CallState:
+            call = state["call"]
+            answers: list[Any] = []
+
+            @durable_interrupt
+            async def prepare() -> _Ready:
+                started.append(f"{call}-ready")
+                return _Ready()
+
+            if skip_first:
+                answers.append(await prepare())
+
+            @durable_interrupt
+            async def start(key: str) -> WaitJob:
+                started.append(key)
+                if key == fails_once and started.count(key) == 1:
+                    raise RuntimeError("could not start")
+                return WaitJob(job=Job(id=1, key=key, folder_key="f"))
+
+            for question in range(questions):
+                answers.append(await start(f"{call}{question}"))
+            return {"values": [(call, *answers)]}
+
+        target: Any = work
+        if self.in_subgraph:
+            inner = StateGraph(_CallState, output_schema=_CallOutput)
+            inner.add_node("work", work)
+            inner.add_edge(START, "work")
+            target = inner.compile()
+        builder = StateGraph(_CallState)
+        builder.add_node("call", target)
+        builder.add_conditional_edges(
+            START, lambda _: [Send("call", {"call": "a"}), Send("call", {"call": "b"})]
+        )
+        return builder.compile(checkpointer=checkpointer)
+
+    async def test_body_runs_once_per_call(self, started: list[str]) -> None:
+        config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+        async with AsyncSqliteSaver.from_conn_string(":memory:") as checkpointer:
+            graph = self._graph(started, checkpointer)
+            state = await graph.ainvoke({"values": []}, config)
+            first, second = state["__interrupt__"]
+
+            state = await graph.ainvoke(Command(resume={second.id: "B"}), config)
+            [waiting] = state["__interrupt__"]
+            assert waiting == first
+            assert isinstance(waiting.value, WaitJob)
+
+            final = await graph.ainvoke(Command(resume={first.id: "A"}), config)
+
+        assert sorted(started) == ["a0", "b0"]
+        assert sorted(map(tuple, final["values"])) == [("a", "A"), ("b", "B")]
+
+    async def test_later_interrupt_of_an_answered_node_still_starts(
+        self, started: list[str]
+    ) -> None:
+        """Only the call that is waiting is skipped, not the one after it."""
+        config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+        graph = self._graph(started, MemorySaver(), questions=2)
+        state = await graph.ainvoke({"values": []}, config)
+        for _ in range(4):
+            waiting = state["__interrupt__"][0]
+            state = await graph.ainvoke(
+                Command(resume={waiting.id: waiting.value.job.key}), config
+            )
+
+        assert sorted(started) == ["a0", "a1", "b0", "b1"]
+        assert sorted(map(tuple, state["values"])) == [
+            ("a", "a0", "a1"),
+            ("b", "b0", "b1"),
+        ]
+
+    async def test_step_that_skipped_its_interrupt_counts(
+        self, started: list[str]
+    ) -> None:
+        """The open interrupt is found at its own call, after a skipped one."""
+        config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+        async with AsyncSqliteSaver.from_conn_string(":memory:") as checkpointer:
+            graph = self._graph(started, checkpointer, skip_first=True)
+            state = await graph.ainvoke({"values": []}, config)
+            first, second = state["__interrupt__"]
+
+            state = await graph.ainvoke(Command(resume={second.id: "B"}), config)
+            assert state["__interrupt__"] == [first]
+
+            final = await graph.ainvoke(Command(resume={first.id: "A"}), config)
+
+        assert sorted(started) == ["a-ready", "a0", "b-ready", "b0"]
+        assert sorted(map(tuple, final["values"])) == [
+            ("a", "ready", "A"),
+            ("b", "ready", "B"),
+        ]
+
+    async def test_step_that_failed_to_start_is_started_again(
+        self, started: list[str]
+    ) -> None:
+        """The answered interrupt before it stays saved, and is not raised again."""
+        config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+        async with AsyncSqliteSaver.from_conn_string(":memory:") as checkpointer:
+            graph = self._graph(started, checkpointer, questions=2, fails_once="a1")
+            state = await graph.ainvoke({"values": []}, config)
+            first = next(i for i in state["__interrupt__"] if i.value.job.key == "a0")
+            with pytest.raises(RuntimeError, match="could not start"):
+                await graph.ainvoke(Command(resume={first.id: "a0"}), config)
+
+            state = await graph.ainvoke(None, config)
+            assert sorted(i.value.job.key for i in state["__interrupt__"]) == [
+                "a1",
+                "b0",
+            ]
+            while waiting := state.get("__interrupt__"):
+                state = await graph.ainvoke(
+                    Command(resume={waiting[0].id: waiting[0].value.job.key}), config
+                )
+
+        assert sorted(started) == ["a0", "a1", "a1", "b0", "b1"]
+        assert sorted(map(tuple, state["values"])) == [
+            ("a", "a0", "a1"),
+            ("b", "b0", "b1"),
+        ]

@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from uipath.platform import UiPath
 from uipath.platform.errors import EnrichedException
 from uipath.platform.memory import (
+    FieldMatching,
     FieldSettings,
     MemorySearchRequest,
     SearchField,
@@ -187,13 +188,29 @@ async def recall_memory_injection(
                     search_arguments.pop(field, None)
 
     fields = _build_search_fields(
-        search_arguments, field_weights=memory_config.field_weights or None
+        search_arguments,
+        field_weights=memory_config.field_weights or None,
+        field_thresholds=memory_config.field_thresholds,
     )
     if not fields:
         logger.debug(
             "Memory recall: no search fields after filtering (inputs=%s, weights=%s)",
             list(input_arguments.keys()),
             memory_config.field_weights,
+        )
+        return ""
+
+    # An empty field is not searched on, so "And" can't check it.
+    searched = {field.key_path[-1] for field in fields}
+    unchecked = [
+        name
+        for name in memory_config.field_weights
+        if memory_config.field_thresholds.get(name, 0.0) >= 1.0 and name not in searched
+    ]
+    if unchecked and memory_config.field_matching == FieldMatching.And:
+        logger.info(
+            "Memory recall skipped: these fields need the same value but are empty: %s",
+            unchecked,
         )
         return ""
 
@@ -600,6 +617,7 @@ def _build_search_fields(
     input_arguments: dict[str, Any],
     field_weights: dict[str, float] | None = None,
     field_type: str = "agent-input",
+    field_thresholds: dict[str, float] | None = None,
 ) -> list[SearchField]:
     """Convert agent input arguments to SearchField objects.
 
@@ -617,7 +635,10 @@ def _build_search_fields(
             continue
         settings = FieldSettings()
         if field_weights and name in field_weights:
-            settings = FieldSettings(weight=field_weights[name])
+            settings = FieldSettings(
+                weight=field_weights[name],
+                threshold=(field_thresholds or {}).get(name),
+            )
         fields.append(
             SearchField(key_path=[field_type, name], value=value_str, settings=settings)
         )

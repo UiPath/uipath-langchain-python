@@ -1093,6 +1093,67 @@ class TestBuildSearchFields:
         assert fields[0].value == '{"answer": true}'
         assert fields[0].settings.weight == 0.25
 
+    def test_field_threshold_reaches_the_search_request(self) -> None:
+        memory = {
+            "isEnabled": True,
+            "threshold": 0.8,
+            "searchMode": "hybrid",
+            "fieldMatching": "and",
+            "fieldSettings": [
+                {"id": "1", "name": "question", "weight": 1},
+                {"id": "2", "name": "policyNumber", "weight": 1, "threshold": 1},
+            ],
+        }
+
+        request = EscalationMemoryRetriever(
+            "space-123", memory_settings=EscalationMemorySettings.model_validate(memory)
+        )._build_search_request(
+            {"question": "Who is the holder?", "policyNumber": "48213377"}
+        )
+
+        payload = request.model_dump(mode="json", by_alias=True, exclude_none=True)
+        assert payload["settings"]["threshold"] == 0.8
+        assert payload["settings"]["fieldMatching"] == "And"
+        assert [field["settings"] for field in payload["fields"]] == [
+            {"weight": 1.0},
+            {"weight": 1.0, "threshold": 1.0},
+        ]
+
+    @pytest.mark.parametrize("arguments", [{}, {"policyNumber": None}])
+    @pytest.mark.parametrize(
+        ("field_matching", "threshold", "searches"),
+        [("and", 1, False), ("and", 0.9, True), ("and", None, True), ("or", 1, True)],
+    )
+    @patch("uipath_langchain.agent.tools.escalation_memory.UiPath")
+    async def test_empty_argument_that_must_be_the_same_skips_the_search(
+        self,
+        mock_uipath_cls: MagicMock,
+        field_matching: str,
+        threshold: float | None,
+        searches: bool,
+        arguments: dict[str, Any],
+    ) -> None:
+        search_async = AsyncMock(return_value={"results": []})
+        mock_uipath_cls.return_value.memory.escalation_search_async = search_async
+        settings = EscalationMemorySettings.model_validate(
+            {
+                "fieldMatching": field_matching,
+                "fieldSettings": [
+                    {"name": "question"},
+                    {"name": "policyNumber", "threshold": threshold},
+                ],
+            }
+        )
+
+        result = await _check_escalation_memory_cache(
+            "space-123",
+            {"question": "Who is the holder?", **arguments},
+            memory_settings=settings,
+        )
+
+        assert result is None
+        assert search_async.await_count == (1 if searches else 0)
+
 
 class TestIngestEscalationMemory:
     @pytest.mark.asyncio

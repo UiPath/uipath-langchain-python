@@ -122,6 +122,13 @@ class MemoryConfig(BaseModel):
             "weights between 0.0 and 1.0. At least one field must be specified."
         ),
     )
+    field_thresholds: dict[str, Annotated[float, Field(ge=0.0, le=1.0)]] = Field(
+        default_factory=dict,
+        description=(
+            "Per-field thresholds, used in place of `threshold` for these fields. "
+            "1.0 asks for the same value, such as an ID."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_field_weights(self) -> "MemoryConfig":

@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables.graph import Edge
 from langgraph.graph import StateGraph
 from opentelemetry import trace as otel_trace
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from uipath.platform.errors import EnrichedException
 from uipath.platform.memory import FieldMatching, MemorySearchResponse, SearchMode
 
@@ -96,6 +96,10 @@ class _TopicInput(BaseModel):
     topic: str = Field(default="")
 
 
+class _PolicyInput(_TopicInput):
+    policyNumber: str | None = None
+
+
 class _TopicLevelInput(BaseModel):
     """Reusable test input schema with two fields."""
 
@@ -171,6 +175,22 @@ class TestBuildSearchFields:
     def test_empty_input(self) -> None:
         assert _build_search_fields({}) == []
 
+    def test_a_field_can_have_its_own_threshold(self) -> None:
+        fields = _build_search_fields(
+            {"question": "Who is the holder?", "policyNumber": "48213377"},
+            field_weights={"question": 1.0, "policyNumber": 1.0},
+            field_thresholds={"policyNumber": 1.0},
+        )
+        assert [f.settings.threshold for f in fields] == [None, 1.0]
+
+    def test_a_field_threshold_outside_0_to_1_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            MemoryConfig(
+                memory_space_id="space-123",
+                field_weights={"topic": 1.0},
+                field_thresholds={"topic": 1.5},
+            )
+
 
 class TestMemoryRecallNode:
     @pytest.mark.asyncio
@@ -190,6 +210,39 @@ class TestMemoryRecallNode:
 
         result = await node(_make_state(topic="python"))
         assert result["inner_state"]["memory_injection"] == "\n\nBased on past runs..."
+
+    @pytest.mark.parametrize(
+        ("field_matching", "threshold", "searches"),
+        [
+            (FieldMatching.And, 1.0, False),
+            (FieldMatching.And, 0.9, True),
+            (FieldMatching.Or, 1.0, True),
+        ],
+    )
+    @patch("uipath_langchain.agent.react.memory_node.UiPath")
+    async def test_empty_field_that_must_be_the_same_skips_the_search(
+        self,
+        mock_uipath_cls: MagicMock,
+        field_matching: FieldMatching,
+        threshold: float,
+        searches: bool,
+    ) -> None:
+        search_async = AsyncMock(
+            return_value=MagicMock(results=[], system_prompt_injection="")
+        )
+        mock_uipath_cls.return_value.memory.search_async = search_async
+        config = MemoryConfig(
+            memory_space_id="space-123",
+            field_weights={"topic": 1.0, "policyNumber": 1.0},
+            field_thresholds={"policyNumber": threshold},
+            field_matching=field_matching,
+        )
+        node = create_memory_recall_node(config, input_schema=_PolicyInput)
+
+        result = await node(_make_state(topic="python"))
+
+        assert result == {}
+        assert search_async.await_count == (1 if searches else 0)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

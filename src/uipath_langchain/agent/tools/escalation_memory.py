@@ -54,6 +54,7 @@ class EscalationMemoryFieldSetting(BaseModel):
 
     name: str
     weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class EscalationMemorySettings(BaseModel):
@@ -674,7 +675,10 @@ def _build_search_fields(
             continue
         settings = FieldSettings()
         if field_settings_lookup is not None:
-            settings = FieldSettings(weight=field_settings_lookup[name].weight)
+            field_setting = field_settings_lookup[name]
+            settings = FieldSettings(
+                weight=field_setting.weight, threshold=field_setting.threshold
+            )
         fields.append(
             SearchField(
                 key_path=["escalation-input", name],
@@ -686,6 +690,20 @@ def _build_search_fields(
     if not fields:
         raise ValueError(
             "Escalation memory search requires at least one configured input field."
+        )
+
+    # An empty argument is not searched on, so "All arguments" can't check it.
+    searched = {field.key_path[-1] for field in fields}
+    unchecked = [
+        field_setting.name
+        for field_setting in field_settings or []
+        if (field_setting.threshold or 0.0) >= 1.0
+        and field_setting.name not in searched
+    ]
+    if unchecked and memory_settings.field_matching == FieldMatching.And:
+        raise ValueError(
+            "These arguments must have the same value as in memory, but are empty: "
+            + ", ".join(unchecked)
         )
     return fields
 
