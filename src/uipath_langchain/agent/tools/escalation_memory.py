@@ -54,6 +54,7 @@ class EscalationMemoryFieldSetting(BaseModel):
 
     name: str
     weight: float = Field(default=1.0, ge=0.0, le=1.0)
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class EscalationMemorySettings(BaseModel):
@@ -674,7 +675,10 @@ def _build_search_fields(
             continue
         settings = FieldSettings()
         if field_settings_lookup is not None:
-            settings = FieldSettings(weight=field_settings_lookup[name].weight)
+            field_setting = field_settings_lookup[name]
+            settings = FieldSettings(
+                weight=field_setting.weight, threshold=field_setting.threshold
+            )
         fields.append(
             SearchField(
                 key_path=["escalation-input", name],

@@ -187,7 +187,9 @@ async def recall_memory_injection(
                     search_arguments.pop(field, None)
 
     fields = _build_search_fields(
-        search_arguments, field_weights=memory_config.field_weights or None
+        search_arguments,
+        field_weights=memory_config.field_weights or None,
+        field_thresholds=memory_config.field_thresholds,
     )
     if not fields:
         logger.debug(
@@ -600,6 +602,7 @@ def _build_search_fields(
     input_arguments: dict[str, Any],
     field_weights: dict[str, float] | None = None,
     field_type: str = "agent-input",
+    field_thresholds: dict[str, float] | None = None,
 ) -> list[SearchField]:
     """Convert agent input arguments to SearchField objects.
 
@@ -617,7 +620,10 @@ def _build_search_fields(
             continue
         settings = FieldSettings()
         if field_weights and name in field_weights:
-            settings = FieldSettings(weight=field_weights[name])
+            settings = FieldSettings(
+                weight=field_weights[name],
+                threshold=(field_thresholds or {}).get(name),
+            )
         fields.append(
             SearchField(key_path=[field_type, name], value=value_str, settings=settings)
         )

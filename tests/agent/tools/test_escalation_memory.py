@@ -1093,6 +1093,32 @@ class TestBuildSearchFields:
         assert fields[0].value == '{"answer": true}'
         assert fields[0].settings.weight == 0.25
 
+    def test_field_threshold_reaches_the_search_request(self) -> None:
+        memory = {
+            "isEnabled": True,
+            "threshold": 0.8,
+            "searchMode": "hybrid",
+            "fieldMatching": "and",
+            "fieldSettings": [
+                {"id": "1", "name": "question", "weight": 1},
+                {"id": "2", "name": "policyNumber", "weight": 1, "threshold": 1},
+            ],
+        }
+
+        request = EscalationMemoryRetriever(
+            "space-123", memory_settings=EscalationMemorySettings.model_validate(memory)
+        )._build_search_request(
+            {"question": "Who is the holder?", "policyNumber": "48213377"}
+        )
+
+        payload = request.model_dump(mode="json", by_alias=True, exclude_none=True)
+        assert payload["settings"]["threshold"] == 0.8
+        assert payload["settings"]["fieldMatching"] == "And"
+        assert [field["settings"] for field in payload["fields"]] == [
+            {"weight": 1.0},
+            {"weight": 1.0, "threshold": 1.0},
+        ]
+
 
 class TestIngestEscalationMemory:
     @pytest.mark.asyncio

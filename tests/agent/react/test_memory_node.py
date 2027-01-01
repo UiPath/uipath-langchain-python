@@ -171,6 +171,14 @@ class TestBuildSearchFields:
     def test_empty_input(self) -> None:
         assert _build_search_fields({}) == []
 
+    def test_a_field_can_have_its_own_threshold(self) -> None:
+        fields = _build_search_fields(
+            {"question": "Who is the holder?", "policyNumber": "48213377"},
+            field_weights={"question": 1.0, "policyNumber": 1.0},
+            field_thresholds={"policyNumber": 1.0},
+        )
+        assert [f.settings.threshold for f in fields] == [None, 1.0]
+
 
 class TestMemoryRecallNode:
     @pytest.mark.asyncio
