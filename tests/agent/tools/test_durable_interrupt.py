@@ -1,15 +1,20 @@
 """Tests for the durable_interrupt decorator."""
 
 from collections.abc import Generator
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.runnables.config import RunnableConfig
 from langgraph._internal._constants import CONFIG_KEY_SCRATCHPAD
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command
 
 from uipath_langchain._utils.durable_interrupt import (
     _durable_state,
     durable_interrupt,
+    is_resuming,
 )
 
 
@@ -511,3 +516,45 @@ class TestWrapperTypeMatchesFunction:
             return "value"
 
         assert not asyncio.iscoroutinefunction(my_sync_fn)
+
+
+class _ValuesState(TypedDict):
+    values: list[Any]
+
+
+class TestIsResuming:
+    def test_false_outside_a_graph(self) -> None:
+        assert is_resuming() is False
+
+    async def test_follows_each_interrupt_without_advancing(self) -> None:
+        """Asking does not move the index, and the second interrupt is still fresh."""
+        seen: list[list[bool]] = []
+
+        async def node(state: _ValuesState) -> _ValuesState:
+            run: list[bool] = []
+            seen.append(run)
+            values: list[Any] = []
+            for _ in range(2):
+                run.append(is_resuming())
+                assert is_resuming() is run[-1]
+
+                @durable_interrupt
+                async def ask() -> str:
+                    return "question"
+
+                values.append(await ask())
+            return {"values": values}
+
+        builder = StateGraph(_ValuesState)
+        builder.add_node("node", node)
+        builder.add_edge(START, "node")
+        graph = builder.compile(checkpointer=MemorySaver())
+        config: RunnableConfig = {"configurable": {"thread_id": "is-resuming"}}
+
+        final = await graph.ainvoke({"values": []}, config)
+        for answer in ("a", "b"):
+            [waiting] = final["__interrupt__"]
+            final = await graph.ainvoke(Command(resume={waiting.id: answer}), config)
+
+        assert seen == [[False], [True, False], [True, True]]
+        assert final["values"] == ["a", "b"]

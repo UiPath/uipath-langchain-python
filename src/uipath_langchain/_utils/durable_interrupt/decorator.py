@@ -50,8 +50,8 @@ _durable_state: contextvars.ContextVar[tuple[int, int] | None] = contextvars.Con
 )
 
 
-def _next_durable_index() -> tuple[Any, int]:
-    """Return (scratchpad, index) for the current durable_interrupt call.
+def _peek_durable_index() -> tuple[Any, int]:
+    """Return (scratchpad, index) for the next durable_interrupt call.
 
     The index auto-resets when the scratchpad object changes, which happens
     at the start of each node execution.  This keeps our counter in sync with
@@ -71,12 +71,28 @@ def _next_durable_index() -> tuple[Any, int]:
     else:
         idx = state[1]
 
-    _durable_state.set((sp_id, idx + 1))
+    return scratchpad, idx
+
+
+def _next_durable_index() -> tuple[Any, int]:
+    """Return (scratchpad, index) for this durable_interrupt call and advance it."""
+    scratchpad, idx = _peek_durable_index()
+    _durable_state.set((id(scratchpad) if scratchpad else 0, idx + 1))
     return scratchpad, idx
 
 
 def _is_resumed(scratchpad: Any, idx: int) -> bool:
     return scratchpad is not None and scratchpad.resume and idx < len(scratchpad.resume)
+
+
+def is_resuming() -> bool:
+    """Whether the next ``@durable_interrupt`` call returns a resume value.
+
+    A node is replayed from its start on resume, so code placed before a
+    ``@durable_interrupt`` runs again. Check this first to skip work that only
+    matters before the run suspends.
+    """
+    return bool(_is_resumed(*_peek_durable_index()))
 
 
 def _inject_resume(scratchpad: Any, value: Any) -> Any:

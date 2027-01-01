@@ -674,6 +674,7 @@ class TestEscalationToolOutputSchema:
             "outcome": "approve",
             "task_id": None,
             "assigned_to": None,
+            "resolved_from_memory": True,
         }
         mock_check_memory_cache.assert_awaited_once()
         assert mock_check_memory_cache.await_args is not None

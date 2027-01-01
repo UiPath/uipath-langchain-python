@@ -4,6 +4,7 @@ from .decorator import (
     SUSPENDS_RUN,
     _durable_state,
     durable_interrupt,
+    is_resuming,
     suspends_run,
 )
 from .skip_interrupt import SkipInterruptValue
@@ -12,6 +13,7 @@ from .tool_scope import runs_in_own_tool_node, tool_node_scope
 __all__ = [
     "SUSPENDS_RUN",
     "durable_interrupt",
+    "is_resuming",
     "SkipInterruptValue",
     "_durable_state",
     "suspends_run",

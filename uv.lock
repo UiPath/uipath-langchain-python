@@ -5189,7 +5189,7 @@ wheels = [
 
 [[package]]
 name = "uipath-langchain"
-version = "0.22.73"
+version = "0.22.74"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
