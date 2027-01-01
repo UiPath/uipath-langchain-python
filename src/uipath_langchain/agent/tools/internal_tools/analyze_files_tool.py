@@ -20,6 +20,7 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables.config import RunnableConfig, var_child_runnable_config
 from langchain_core.tools import StructuredTool, ToolException
+from langchain_openai import AzureChatOpenAI, ChatOpenAI
 from opentelemetry import trace as otel_trace
 from uipath.agent.models.agent import (
     AgentInternalToolResourceConfig,
@@ -37,12 +38,19 @@ from uipath.tracing import (
     SpanAttachment,
 )
 
+from uipath_langchain._utils._attachments import (
+    ATTACHMENT_ID_EXTRA,
+    ATTACHMENT_MIME_TYPE_EXTRA,
+    ATTACHMENT_NAME_EXTRA,
+)
 from uipath_langchain.agent.attachments.job_attachments import (
     raise_for_job_attachment_error,
 )
 from uipath_langchain.agent.exceptions import (
     AgentRuntimeError,
     AgentRuntimeErrorCode,
+    AgentStartupError,
+    AgentStartupErrorCode,
 )
 from uipath_langchain.agent.exceptions.llm import (
     describe_attachment,
@@ -56,6 +64,11 @@ from uipath_langchain.agent.multimodal import (
     file_part_filename,
     is_pdf,
     normalize_mime_type,
+)
+from uipath_langchain.agent.multimodal.pdf_images import (
+    PdfRenderBudget,
+    PdfRenderingMode,
+    render_pdf_images,
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_model,
@@ -88,6 +101,8 @@ _SENT_ATTACHMENT_ID_EXTRA = "uipath_sent_attachment_id"
 _CONTENT_KEY_PREFIX = "sha256:"
 # A TIFF is sent as one image part per page; the cap keeps the trace baggage header small.
 _MAX_CONTENT_KEYED_PARTS = 10
+_ORIGINAL_DETAIL_MODELS = ("gpt-5.4", "gpt-5.6-terra")
+_PDF_MIME_TYPE = "application/pdf"
 
 ANALYZE_FILES_SYSTEM_MESSAGE = (
     "Process the provided files to complete the given task. "
@@ -193,7 +208,7 @@ def _llm_call_attachments_payload(files: list[FileInfo]) -> str | None:
             SpanAttachment(
                 id=att_id,
                 file_name=name,
-                mime_type=_sent_mime_type(file),
+                mime_type=_described_mime_type(file),
                 provider=AttachmentProvider.ORCHESTRATOR,
                 direction=AttachmentDirection.IN,
             )
@@ -206,6 +221,11 @@ def _sent_mime_type(file: FileInfo) -> str:
     return file.sent_mime_type or normalize_mime_type(file.mime_type, file.name)
 
 
+def _described_mime_type(file: FileInfo) -> str:
+    """The type ``file`` is named by in spans and errors: a rendered PDF is still a PDF."""
+    return _PDF_MIME_TYPE if file.rendered_pdf else _sent_mime_type(file)
+
+
 def _llm_call_attachment_ids(
     files: list[FileInfo], message: BaseMessage
 ) -> dict[str, str]:
@@ -214,7 +234,8 @@ def _llm_call_attachment_ids(
     A part sent with a ``filename`` is keyed by it. An image part (an image, a TIFF
     page) carries no filename, so it is keyed by ``sha256:`` and the hex digest of its
     bytes, which the guardrails service computes from the inline file it is handed;
-    only the first :data:`_MAX_CONTENT_KEYED_PARTS` are listed.
+    rendered PDF parts and the first :data:`_MAX_CONTENT_KEYED_PARTS` other image
+    parts are listed.
 
     Covers the same file versions as :func:`_llm_call_attachments_payload`, but only
     ids Orchestrator can serve: a masked copy without a re-upload id, or a file that
@@ -233,10 +254,18 @@ def _llm_call_attachment_ids(
         filename = file_part_filename(name, _sent_mime_type(file))
         if att_id and filename is not None:
             add(filename, att_id)
-    for key, att_id in _image_part_keys(message):
+    other_keys: dict[str, None] = {}
+    rendered_keys: set[str] = set()
+    for key, att_id, rendered in _image_part_keys(message):
         add(key, att_id)
+        if rendered:
+            rendered_keys.add(key)
+        else:
+            other_keys[key] = None
     linked = {key: att_id for key, att_id in ids.items() if key not in ambiguous}
-    content_keys = [key for key in linked if key.startswith(_CONTENT_KEY_PREFIX)]
+    content_keys = [
+        key for key in other_keys if key in linked and key not in rendered_keys
+    ]
     for key in content_keys[_MAX_CONTENT_KEYED_PARTS:]:
         del linked[key]
     return linked
@@ -249,20 +278,23 @@ def _sent_attachment(file: FileInfo) -> tuple[str | None, str]:
     return file.attachment_id, file.name
 
 
-def _image_part_keys(message: BaseMessage) -> Iterator[tuple[str, str]]:
+def _image_part_keys(message: BaseMessage) -> Iterator[tuple[str, str, bool]]:
     if not isinstance(message.content, list):
         return
     for part in message.content:
-        if not isinstance(part, dict) or part.get("type") != "image":
+        if not isinstance(part, dict) or part.get("type") not in {"image", "image_url"}:
             continue
         extras = part.get("extras")
-        att_id = (
-            extras.get(_SENT_ATTACHMENT_ID_EXTRA) if isinstance(extras, dict) else None
-        )
+        if not isinstance(extras, dict):
+            continue
+        att_id = extras.get(_SENT_ATTACHMENT_ID_EXTRA)
+        rendered = extras.get(ATTACHMENT_MIME_TYPE_EXTRA) == _PDF_MIME_TYPE
         data = part.get("base64")
+        if rendered and part.get("type") == "image_url":
+            data = part["image_url"]["url"].partition(",")[2]
         if att_id and isinstance(data, str):
             digest = hashlib.sha256(base64.b64decode(data)).hexdigest()
-            yield f"{_CONTENT_KEY_PREFIX}{digest}", att_id
+            yield f"{_CONTENT_KEY_PREFIX}{digest}", att_id, rendered
 
 
 def _config_with_llm_call_attachments(
@@ -388,6 +420,33 @@ def create_analyze_file_tool(
     # internal tool-call does not produce streamed conversation events.
     non_streaming_llm = llm.model_copy(update={"disable_streaming": True})
     pdf_only_documents = accepts_only_pdf_documents(llm)
+    properties = resource.properties
+    pdf_rendering_mode = getattr(properties, "pdf_rendering_mode", None)
+    if pdf_rendering_mode is None:
+        pdf_rendering_mode = (properties.model_extra or {}).get("pdfRenderingMode")
+    if pdf_rendering_mode not in (None, "native", "pages", "strips"):
+        raise AgentStartupError(
+            code=AgentStartupErrorCode.INVALID_TOOL_CONFIG,
+            title="Invalid Analyze Files PDF rendering mode",
+            detail=(
+                f"Analyze Files tool '{resource.name}' has an unknown pdfRenderingMode "
+                f"{pdf_rendering_mode!r}. Use one of: 'native', 'pages', 'strips'."
+            ),
+            category=UiPathErrorCategory.USER,
+        )
+    rendering_mode = (
+        cast(PdfRenderingMode, pdf_rendering_mode)
+        if pdf_rendering_mode in ("pages", "strips")
+        else None
+    )
+    original_detail = (
+        isinstance(llm, (AzureChatOpenAI, ChatOpenAI))
+        and llm.use_responses_api is True
+        and any(
+            llm.model_name == name or (llm.model_name or "").startswith(f"{name}-")
+            for name in _ORIGINAL_DETAIL_MODELS
+        )
+    )
 
     @mockable(
         name=resource.name,
@@ -460,6 +519,8 @@ def create_analyze_file_tool(
             files,
             pdf_only_documents=pdf_only_documents,
             content_typing=masker is None,
+            pdf_rendering_mode=rendering_mode,
+            original_detail=original_detail,
         )
 
         messages: list[AnyMessage] = [
@@ -469,29 +530,37 @@ def create_analyze_file_tool(
         config = var_child_runnable_config.get(None)
         config = config_without_streaming(config)
         config = _config_with_llm_call_attachments(config, files)
-        # Described by the type the file is sent as, not the one it was declared as.
-        sent_types = [_sent_mime_type(f) for f in files]
+        # Described by the type the file is sent as (a rendered PDF is still a PDF),
+        # not the one it was declared as.
+        described_types = [_described_mime_type(f) for f in files]
         attachment_names = [
             describe_attachment(f.name, mime_type)
-            for f, mime_type in zip(files, sent_types, strict=True)
+            for f, mime_type in zip(files, described_types, strict=True)
         ]
-        all_pdf = bool(files) and all(is_pdf(mime_type) for mime_type in sent_types)
+        # Advice follows what was sent: a PDF sent as page images was not sent as a PDF.
+        all_pdf = bool(files) and all(is_pdf(_sent_mime_type(f)) for f in files)
+        rendered_pdf = bool(files) and all(f.rendered_pdf for f in files)
         try:
             with llm_call_attachment_ids(
                 _llm_call_attachment_ids(files, human_message_with_files)
             ):
                 result = await non_streaming_llm.ainvoke(messages, config=config)
         except UiPathAPIError as exc:
-            raise_for_file_analysis_http_error(exc, attachment_names, all_pdf=all_pdf)
+            raise_for_file_analysis_http_error(
+                exc, attachment_names, all_pdf=all_pdf, rendered_pdf=rendered_pdf
+            )
         except UiPathError as exc:
-            raise_for_llm_client_error(exc, attachment_names)
+            raise_for_llm_client_error(exc, attachment_names, rendered_pdf=rendered_pdf)
             raise
         except Exception as exc:
             # legacy clients surface raw provider SDK exceptions.
             uipath_error = as_uipath_error(exc)
             if isinstance(uipath_error, UiPathAPIError):
                 raise_for_file_analysis_http_error(
-                    uipath_error, attachment_names, all_pdf=all_pdf
+                    uipath_error,
+                    attachment_names,
+                    all_pdf=all_pdf,
+                    rendered_pdf=rendered_pdf,
                 )
             raise
 
@@ -671,6 +740,8 @@ async def add_files_to_message(
     *,
     pdf_only_documents: bool = False,
     content_typing: bool = True,
+    pdf_rendering_mode: PdfRenderingMode | None = None,
+    original_detail: bool = False,
 ) -> BaseMessage:
     """Add file attachments to a message.
 
@@ -684,6 +755,8 @@ async def add_files_to_message(
             declared as another image type, by its content. Off after PII
             masking, which typed it by declared type and name (see
             :func:`build_file_content_blocks_for`).
+        pdf_rendering_mode: Optional layout for rendering PDF attachments.
+        original_detail: Request original detail for rendered OpenAI images.
 
     Returns:
         New message of the same type with file content blocks appended. An image
@@ -693,7 +766,8 @@ async def add_files_to_message(
     if not files:
         return message
 
-    file_content_blocks: list[DataContentBlock] = []
+    file_content_blocks: list[ContentBlock] = []
+    budget = PdfRenderBudget() if pdf_rendering_mode is not None else None
     for file in files:
         # Prefer the redacted URL + pii_masked_ name for LLM content when PII masking ran.
         llm_file = (
@@ -711,13 +785,45 @@ async def add_files_to_message(
             content_typing=content_typing,
         )
         file.sent_mime_type = llm_file.sent_mime_type
-        sent_id, _ = _sent_attachment(file)
+        file.rendered_pdf = False
+        sent_id, sent_name = _sent_attachment(file)
+        if (
+            budget is not None
+            and pdf_rendering_mode is not None
+            and is_pdf(_sent_mime_type(file))
+        ):
+            pdf_data = cast(str, blocks[0].get("base64"))
+            tags = {ATTACHMENT_MIME_TYPE_EXTRA: _PDF_MIME_TYPE}
+            if sent_id:
+                tags.update(
+                    {
+                        _SENT_ATTACHMENT_ID_EXTRA: sent_id,
+                        ATTACHMENT_ID_EXTRA: sent_id,
+                        ATTACHMENT_NAME_EXTRA: sent_name,
+                    }
+                )
+            file_content_blocks.extend(
+                await render_pdf_images(
+                    pdf_data,
+                    sent_name,
+                    pdf_rendering_mode,
+                    budget,
+                    tags=tags,
+                    original_detail=original_detail,
+                )
+            )
+            file.sent_mime_type = "image/jpeg"
+            file.rendered_pdf = True
+            continue
         if sent_id:
-            for block in blocks:
-                if block.get("type") == "image":
-                    extras = cast(dict[str, Any], block).setdefault("extras", {})
-                    extras[_SENT_ATTACHMENT_ID_EXTRA] = sent_id
-        file_content_blocks.extend(blocks)
-    return append_content_blocks_to_message(
-        message, cast(list[ContentBlock], file_content_blocks)
-    )
+            _tag_sent_images(blocks, sent_id)
+        file_content_blocks.extend(cast(list[ContentBlock], blocks))
+    return append_content_blocks_to_message(message, file_content_blocks)
+
+
+def _tag_sent_images(blocks: list[DataContentBlock], sent_id: str) -> None:
+    """Name, in each image part's extras, the Orchestrator attachment its bytes came from."""
+    for block in blocks:
+        if block.get("type") == "image":
+            extras = cast(dict[str, Any], block).setdefault("extras", {})
+            extras[_SENT_ATTACHMENT_ID_EXTRA] = sent_id

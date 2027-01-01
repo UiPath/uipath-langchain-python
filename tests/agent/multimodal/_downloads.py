@@ -1,5 +1,5 @@
 import base64
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock
@@ -30,3 +30,15 @@ def streamed_download(data: bytes, chunk_size: int = 7) -> MagicMock:
 
 def streamed_download_base64(base64_data: str, chunk_size: int = 7) -> MagicMock:
     return streamed_download(base64.b64decode(base64_data), chunk_size)
+
+
+def streamed_download_by_url(
+    data_for_url: Callable[[str], bytes], chunk_size: int = 7
+) -> MagicMock:
+    """Like :func:`streamed_download`, streaming ``data_for_url(url)`` for each URL."""
+
+    @asynccontextmanager
+    async def download(url: str, *args: Any, **kwargs: Any) -> AsyncIterator[_Response]:
+        yield _Response(data_for_url(url), chunk_size)
+
+    return MagicMock(side_effect=download)

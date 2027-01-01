@@ -43,3 +43,4 @@ class FileInfo:
     sent_mime_type: str | None = None
     """The type the file was sent to the model as, once it has been."""
     headers: dict[str, str] = field(default_factory=dict, repr=False)
+    rendered_pdf: bool = False
