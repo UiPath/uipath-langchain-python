@@ -16,6 +16,7 @@ from uipath.platform.common import WaitJob
 from uipath.platform.orchestrator.job import Job
 
 from uipath_langchain._utils.durable_interrupt import (
+    SkipInterruptValue,
     _durable_state,
     durable_interrupt,
     is_replaying,
@@ -572,6 +573,12 @@ class _CallState(_CallOutput, total=False):
     call: str
 
 
+class _Ready(SkipInterruptValue):
+    @property
+    def resume_value(self) -> str:
+        return "ready"
+
+
 class TestReplayWhileWaiting:
     """A node that still waits is replayed when another one gets its answer."""
 
@@ -580,10 +587,24 @@ class TestReplayWhileWaiting:
         self.in_subgraph = request.param == "subgraph"
         return []
 
-    def _graph(self, started: list[str], checkpointer: Any, questions: int = 1) -> Any:
+    def _graph(
+        self,
+        started: list[str],
+        checkpointer: Any,
+        questions: int = 1,
+        skip_first: bool = False,
+    ) -> Any:
         async def work(state: _CallState) -> _CallState:
             call = state["call"]
             answers: list[Any] = []
+
+            @durable_interrupt
+            async def prepare() -> _Ready:
+                started.append(f"{call}-ready")
+                return _Ready()
+
+            if skip_first:
+                answers.append(await prepare())
 
             @durable_interrupt
             async def start(key: str) -> WaitJob:
@@ -641,4 +662,25 @@ class TestReplayWhileWaiting:
         assert sorted(map(tuple, state["values"])) == [
             ("a", "a0", "a1"),
             ("b", "b0", "b1"),
+        ]
+
+    async def test_step_that_skipped_its_interrupt_counts(
+        self, started: list[str]
+    ) -> None:
+        """The open interrupt is found at its own call, after a skipped one."""
+        config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+        async with AsyncSqliteSaver.from_conn_string(":memory:") as checkpointer:
+            graph = self._graph(started, checkpointer, skip_first=True)
+            state = await graph.ainvoke({"values": []}, config)
+            first, second = state["__interrupt__"]
+
+            state = await graph.ainvoke(Command(resume={second.id: "B"}), config)
+            assert state["__interrupt__"] == [first]
+
+            final = await graph.ainvoke(Command(resume={first.id: "A"}), config)
+
+        assert sorted(started) == ["a-ready", "a0", "b-ready", "b0"]
+        assert sorted(map(tuple, final["values"])) == [
+            ("a", "ready", "A"),
+            ("b", "ready", "B"),
         ]
