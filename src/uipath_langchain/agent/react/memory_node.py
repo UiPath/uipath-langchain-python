@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from uipath.platform import UiPath
 from uipath.platform.errors import EnrichedException
 from uipath.platform.memory import (
+    FieldMatching,
     FieldSettings,
     MemorySearchRequest,
     SearchField,
@@ -196,6 +197,20 @@ async def recall_memory_injection(
             "Memory recall: no search fields after filtering (inputs=%s, weights=%s)",
             list(input_arguments.keys()),
             memory_config.field_weights,
+        )
+        return ""
+
+    # An empty field is not searched on, so "And" can't check it.
+    searched = {field.key_path[-1] for field in fields}
+    unchecked = [
+        name
+        for name in memory_config.field_weights
+        if memory_config.field_thresholds.get(name) == 1.0 and name not in searched
+    ]
+    if unchecked and memory_config.field_matching == FieldMatching.And:
+        logger.info(
+            "Memory recall skipped: these fields need the same value but are empty: %s",
+            unchecked,
         )
         return ""
 

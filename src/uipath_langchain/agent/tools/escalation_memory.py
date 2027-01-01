@@ -691,6 +691,19 @@ def _build_search_fields(
         raise ValueError(
             "Escalation memory search requires at least one configured input field."
         )
+
+    # An empty argument is not searched on, so "All arguments" can't check it.
+    searched = {field.key_path[-1] for field in fields}
+    unchecked = [
+        field_setting.name
+        for field_setting in field_settings or []
+        if field_setting.threshold == 1.0 and field_setting.name not in searched
+    ]
+    if unchecked and memory_settings.field_matching == FieldMatching.And:
+        raise ValueError(
+            "These arguments must have the same value as in memory, but are empty: "
+            + ", ".join(unchecked)
+        )
     return fields
 
 
