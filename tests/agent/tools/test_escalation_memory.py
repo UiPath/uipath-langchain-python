@@ -1093,6 +1093,36 @@ class TestBuildSearchFields:
         assert fields[0].value == '{"answer": true}'
         assert fields[0].settings.weight == 0.25
 
+    @pytest.mark.parametrize(
+        ("value", "same_value_text", "similar_text"),
+        [
+            (True, "True", "true"),
+            (False, "False", "false"),
+            (500.0, "500.0", "500.0"),
+            (["b", "a"], '["b", "a"]', '["b", "a"]'),
+            ({"b": 1, "a": True}, '{"b": 1, "a": true}', '{"a": true, "b": 1}'),
+            ("48213377", "48213377", "48213377"),
+        ],
+    )
+    def test_same_value_is_searched_with_the_saved_text(
+        self, value: Any, same_value_text: str, similar_text: str
+    ) -> None:
+        def search_text(threshold: float, field_threshold: float | None) -> str:
+            settings = EscalationMemorySettings.model_validate(
+                {
+                    "threshold": threshold,
+                    "fieldSettings": [
+                        {"name": "arg", "weight": 1, "threshold": field_threshold}
+                    ],
+                }
+            )
+            return _build_search_fields({"arg": value}, settings)[0].value
+
+        assert search_text(0.8, 1.0) == same_value_text
+        assert search_text(1.0, None) == same_value_text
+        assert search_text(0.8, None) == similar_text
+        assert search_text(1.0, 0.8) == similar_text
+
     def test_field_threshold_reaches_the_search_request(self) -> None:
         memory = {
             "isEnabled": True,

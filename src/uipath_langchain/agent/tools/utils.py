@@ -1,5 +1,6 @@
 """Tool-related utility functions."""
 
+import json
 import re
 from collections.abc import Collection, Iterable
 from typing import Any, cast
@@ -174,3 +175,23 @@ def resolve_task_title(
         return task_title
 
     return default_title
+
+
+def memory_saved_text(value: Any) -> str:
+    """Return the text that the memory service saves for an argument's value.
+
+    A threshold of 1 compares a search value with the saved text, so both have
+    to be written the same way: a boolean as ``True`` or ``False``, and a list
+    or an object as JSON with its keys in their original order.
+
+    Args:
+        value: The argument's value.
+
+    Returns:
+        The saved text, or ``""`` for ``None``.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (str, bool)):
+        return str(value)
+    return json.dumps(value, default=str)
