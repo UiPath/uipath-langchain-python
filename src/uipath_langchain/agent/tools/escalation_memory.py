@@ -697,7 +697,8 @@ def _build_search_fields(
     unchecked = [
         field_setting.name
         for field_setting in field_settings or []
-        if field_setting.threshold == 1.0 and field_setting.name not in searched
+        if (field_setting.threshold or 0.0) >= 1.0
+        and field_setting.name not in searched
     ]
     if unchecked and memory_settings.field_matching == FieldMatching.And:
         raise ValueError(

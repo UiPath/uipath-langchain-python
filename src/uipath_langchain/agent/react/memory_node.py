@@ -205,7 +205,7 @@ async def recall_memory_injection(
     unchecked = [
         name
         for name in memory_config.field_weights
-        if memory_config.field_thresholds.get(name) == 1.0 and name not in searched
+        if memory_config.field_thresholds.get(name, 0.0) >= 1.0 and name not in searched
     ]
     if unchecked and memory_config.field_matching == FieldMatching.And:
         logger.info(
