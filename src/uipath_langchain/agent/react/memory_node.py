@@ -615,9 +615,17 @@ async def _analyze_single_field(
     return extract_text_content(result).strip()[:_FILE_TEXT_MAX_CHARS]
 
 
+# Above this, a float can stand for more than one whole number.
+_MAX_EXACT_WHOLE_FLOAT = 2**53
+
+
 def _whole_floats_as_ints(value: Any) -> Any:
     """Undo the input model's int to float conversion; memory is saved from raw input."""
-    if isinstance(value, float) and value.is_integer():
+    if (
+        isinstance(value, float)
+        and value.is_integer()
+        and abs(value) < _MAX_EXACT_WHOLE_FLOAT
+    ):
         return int(value)
     if isinstance(value, list):
         return [_whole_floats_as_ints(item) for item in value]
