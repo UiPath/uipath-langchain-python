@@ -140,7 +140,7 @@ def _get_locked_form_fields(channel: EscalationChannel) -> set[str]:
     """Return the ids of quick form fields the reviewer can never edit.
 
     These are ``input`` fields and fields with an unconditional ``disabled`` rule
-    that no other rule can undo.
+    that no later rule can undo.
     """
     if not isinstance(channel, AgentQuickFormEscalationChannel):
         return set()
@@ -156,17 +156,16 @@ def _get_locked_form_fields(channel: EscalationChannel) -> set[str]:
 def _is_locked_form_field(field: dict[str, Any]) -> bool:
     if field.get("direction") == "input":
         return True
-    disabled_rules = [
-        (rule, effects["disabled"])
-        for rule in field.get("rules") or []
-        if isinstance(rule, dict)
-        and isinstance(effects := rule.get("effects"), dict)
-        and "disabled" in effects
-    ]
-    return any(
-        disabled is True and not rule.get("conditions")
-        for rule, disabled in disabled_rules
-    ) and not any(disabled is False for _, disabled in disabled_rules)
+    # The form applies the rules in order, and the last one that matches wins.
+    locked = False
+    for rule in field.get("rules") or []:
+        effects = rule.get("effects") if isinstance(rule, dict) else None
+        disabled = effects.get("disabled") if isinstance(effects, dict) else None
+        if disabled is False:
+            locked = False
+        elif disabled is True and not rule.get("conditions"):
+            locked = True
+    return locked
 
 
 def _build_escalation_memory_payload(

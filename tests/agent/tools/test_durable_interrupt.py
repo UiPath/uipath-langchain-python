@@ -593,6 +593,7 @@ class TestReplayWhileWaiting:
         checkpointer: Any,
         questions: int = 1,
         skip_first: bool = False,
+        fails_once: str | None = None,
     ) -> Any:
         async def work(state: _CallState) -> _CallState:
             call = state["call"]
@@ -609,6 +610,8 @@ class TestReplayWhileWaiting:
             @durable_interrupt
             async def start(key: str) -> WaitJob:
                 started.append(key)
+                if key == fails_once and started.count(key) == 1:
+                    raise RuntimeError("could not start")
                 return WaitJob(job=Job(id=1, key=key, folder_key="f"))
 
             for question in range(questions):
@@ -683,4 +686,32 @@ class TestReplayWhileWaiting:
         assert sorted(map(tuple, final["values"])) == [
             ("a", "ready", "A"),
             ("b", "ready", "B"),
+        ]
+
+    async def test_step_that_failed_to_start_is_started_again(
+        self, started: list[str]
+    ) -> None:
+        """The answered interrupt before it stays saved, and is not raised again."""
+        config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+        async with AsyncSqliteSaver.from_conn_string(":memory:") as checkpointer:
+            graph = self._graph(started, checkpointer, questions=2, fails_once="a1")
+            state = await graph.ainvoke({"values": []}, config)
+            first = next(i for i in state["__interrupt__"] if i.value.job.key == "a0")
+            with pytest.raises(RuntimeError, match="could not start"):
+                await graph.ainvoke(Command(resume={first.id: "a0"}), config)
+
+            state = await graph.ainvoke(None, config)
+            assert sorted(i.value.job.key for i in state["__interrupt__"]) == [
+                "a1",
+                "b0",
+            ]
+            while waiting := state.get("__interrupt__"):
+                state = await graph.ainvoke(
+                    Command(resume={waiting[0].id: waiting[0].value.job.key}), config
+                )
+
+        assert sorted(started) == ["a0", "a1", "a1", "b0", "b1"]
+        assert sorted(map(tuple, state["values"])) == [
+            ("a", "a0", "a1"),
+            ("b", "b0", "b1"),
         ]

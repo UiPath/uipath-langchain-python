@@ -53,7 +53,6 @@ from langgraph._internal._constants import (
     CONFIG_KEY_THREAD_ID,
     INTERRUPT,
     NS_SEP,
-    RESUME,
 )
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.config import get_config
@@ -111,6 +110,7 @@ class _CheckpointRef(NamedTuple):
     checkpointer: BaseCheckpointSaver[Any]
     config: RunnableConfig
     task_id: str
+    task_ns: str
 
 
 def _get_checkpoint_ref() -> _CheckpointRef | None:
@@ -129,7 +129,8 @@ def _get_checkpoint_ref() -> _CheckpointRef | None:
         return None
 
     # The node's namespace is the one of its graph plus a last part of its own.
-    graph_ns = conf.get(CONFIG_KEY_CHECKPOINT_NS, "").rpartition(NS_SEP)[0]
+    task_ns = conf.get(CONFIG_KEY_CHECKPOINT_NS, "")
+    graph_ns = task_ns.rpartition(NS_SEP)[0]
     checkpoint_id = (conf.get(CONFIG_KEY_CHECKPOINT_MAP) or {}).get(graph_ns)
     if not checkpoint_id:
         return None
@@ -143,30 +144,25 @@ def _get_checkpoint_ref() -> _CheckpointRef | None:
             }
         },
         task_id,
+        task_ns,
     )
 
 
 def _find_open_interrupt(
-    saved: CheckpointTuple | None, task_id: str, idx: int
+    saved: CheckpointTuple | None, task_id: str, task_ns: str, idx: int
 ) -> Interrupt | None:
-    """Return the node's unanswered interrupt if it belongs to call ``idx``.
+    """Return the node's saved interrupt if call ``idx`` raised it.
 
-    A node saves its interrupt together with the answers it already had, so the
-    number of answers is the index of the call that raised the interrupt.
+    The id tells which call that was: LangGraph builds it from the node's namespace
+    and the number of earlier answers. An answered interrupt stays saved when the
+    node fails later on, so finding one is not enough.
     """
-    writes = (
-        {
-            channel: value
-            for write_task_id, channel, value in (saved.pending_writes or [])
-            if write_task_id == task_id
-        }
-        if saved
-        else {}
-    )
-    interrupts = writes.get(INTERRUPT)
-    if not interrupts or len(writes.get(RESUME) or []) != idx:
-        return None
-    return interrupts[0]
+    slot_ns = f"{task_ns}{NS_SEP}{idx}" if idx else task_ns
+    expected_id = Interrupt.from_ns(None, slot_ns).id
+    for write_task_id, channel, interrupts in (saved and saved.pending_writes) or []:
+        if write_task_id == task_id and channel == INTERRUPT:
+            return next((i for i in interrupts if i.id == expected_id), None)
+    return None
 
 
 async def _load_open_interrupt(idx: int) -> Interrupt | None:
@@ -174,7 +170,7 @@ async def _load_open_interrupt(idx: int) -> Interrupt | None:
     if ref is None:
         return None
     return _find_open_interrupt(
-        await ref.checkpointer.aget_tuple(ref.config), ref.task_id, idx
+        await ref.checkpointer.aget_tuple(ref.config), ref.task_id, ref.task_ns, idx
     )
 
 
