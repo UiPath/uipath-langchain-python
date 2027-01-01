@@ -30,7 +30,7 @@ from uipath_langchain._utils import (
 from uipath_langchain._utils.durable_interrupt import (
     SUSPENDS_RUN,
     durable_interrupt,
-    is_resuming,
+    is_replaying,
 )
 from uipath_langchain.agent.react.jsonschema_pydantic_converter import (
     create_model,
@@ -139,7 +139,8 @@ def _resolve_escalation_action(
 def _get_locked_form_fields(channel: EscalationChannel) -> set[str]:
     """Return the ids of quick form fields the reviewer can never edit.
 
-    These are ``input`` fields and fields with an unconditional ``disabled`` rule.
+    These are ``input`` fields and fields with an unconditional ``disabled`` rule
+    that no other rule can undo.
     """
     if not isinstance(channel, AgentQuickFormEscalationChannel):
         return set()
@@ -155,12 +156,17 @@ def _get_locked_form_fields(channel: EscalationChannel) -> set[str]:
 def _is_locked_form_field(field: dict[str, Any]) -> bool:
     if field.get("direction") == "input":
         return True
-    return any(
-        isinstance(rule, dict)
-        and not rule.get("conditions")
-        and (rule.get("effects") or {}).get("disabled") is True
+    disabled_rules = [
+        (rule, effects["disabled"])
         for rule in field.get("rules") or []
-    )
+        if isinstance(rule, dict)
+        and isinstance(effects := rule.get("effects"), dict)
+        and "disabled" in effects
+    ]
+    return any(
+        disabled is True and not rule.get("conditions")
+        for rule, disabled in disabled_rules
+    ) and not any(disabled is False for _, disabled in disabled_rules)
 
 
 def _build_escalation_memory_payload(
@@ -376,9 +382,9 @@ def create_escalation_tool(
             task_title = tool.metadata.get("task_title") or task_title
 
         # --- Escalation memory: check cache before creating HITL task ---
-        # A resumed run already has the reviewer's answer: searching again would
-        # repeat the lookup and could replace that answer with a remembered one.
-        if _memory_space_id and not is_resuming():
+        # Once the task exists, the reviewer decides. Searching again would repeat
+        # the lookup and could replace their answer with a remembered one.
+        if _memory_space_id and not await is_replaying():
             cached_result = await _check_escalation_memory_cache(
                 _memory_space_id,
                 serialized_data,

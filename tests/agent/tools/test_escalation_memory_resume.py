@@ -1,8 +1,9 @@
 """Escalation memory behavior across the suspend/resume cycle of a human task."""
 
 import json
+import operator
 from collections.abc import Iterator
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,7 +11,7 @@ from langchain_core.messages import ToolCall
 from langchain_core.runnables.config import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command
+from langgraph.types import Command, Send
 from uipath.agent.models.agent import (
     AgentEscalationResourceConfig,
     AgentQuickFormEscalationChannel,
@@ -27,6 +28,11 @@ _MODULE = "uipath_langchain.agent.tools.escalation_tool"
 
 class _State(TypedDict, total=False):
     result: Any
+
+
+class _CallState(TypedDict, total=False):
+    call: ToolCall
+    results: Annotated[list[Any], operator.add]
 
 
 class _Mocks:
@@ -152,6 +158,40 @@ class TestLookupOnResume:
         assert final["result"]["output"] == {"comment": "no"}
         mocks.ingest.assert_awaited_once()
 
+    async def test_open_task_is_not_answered_from_memory_when_another_completes(
+        self, mocks: _Mocks
+    ) -> None:
+        """Completing one of two open tasks replays the other, which still waits."""
+        tool = create_escalation_tool(_resource(_field("comment", "inOut")))
+
+        async def escalate(state: _CallState) -> _CallState:
+            return {"results": [await tool.awrapper(tool, state["call"], {})]}  # type: ignore[attr-defined]
+
+        calls = [
+            ToolCall(args={"comment": ""}, id=call_id, name=tool.name)
+            for call_id in ("call-1", "call-2")
+        ]
+        builder = StateGraph(_CallState)
+        builder.add_node("escalate", escalate)
+        builder.add_conditional_edges(
+            START, lambda _: [Send("escalate", {"call": call}) for call in calls]
+        )
+        graph = builder.compile(checkpointer=MemorySaver())
+
+        state = await graph.ainvoke({"results": []}, _CONFIG)
+        first, second = state["__interrupt__"]
+        mocks.lookup.return_value = EscalationMemoryCachedResult(
+            output={"comment": "yes"}, outcome="Approve"
+        )
+        task = {"id": 1, "key": "k", "title": "Escalation", "action": "Reject"}
+        for waiting in (first, second):
+            answer = {**task, "data": {"comment": "no"}}
+            state = await graph.ainvoke(Command(resume={waiting.id: answer}), _CONFIG)
+
+        assert [result["outcome"] for result in state["results"]] == ["Reject"] * 2
+        assert mocks.create_task.await_count == 2
+        assert mocks.lookup.await_count == 2
+
 
 class TestResolvedFromMemory:
     async def test_result_says_it_came_from_memory(self, mocks: _Mocks) -> None:
@@ -180,6 +220,7 @@ _SOMETIMES_LOCKED = {
     "conditions": [{"when": "comment", "is": "x"}],
     "effects": {"disabled": True},
 }
+_UNLOCKED = {**_SOMETIMES_LOCKED, "effects": {"disabled": False}}
 
 
 class TestSavedAnswer:
@@ -189,10 +230,18 @@ class TestSavedAnswer:
             (_field("decision", "input"), False),
             (_field("decision", "inOut", rules=[_ALWAYS_LOCKED]), False),
             (_field("decision", "inOut", rules=[_SOMETIMES_LOCKED]), True),
+            (_field("decision", "inOut", rules=[_ALWAYS_LOCKED, _UNLOCKED]), True),
             (_field("decision", "inOut", rules=None), True),
             (_field("decision", "output"), True),
         ],
-        ids=["input", "always-locked", "sometimes-locked", "in-out", "output"],
+        ids=[
+            "input",
+            "always-locked",
+            "sometimes-locked",
+            "unlocked-again",
+            "in-out",
+            "output",
+        ],
     )
     async def test_only_fields_the_reviewer_could_edit_are_saved(
         self, mocks: _Mocks, decision: dict[str, Any], saved: bool

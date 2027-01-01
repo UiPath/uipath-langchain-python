@@ -25,6 +25,12 @@ The decorated function's return value is passed directly to ``interrupt()``.
 On resume, the body is skipped and ``interrupt(None)`` returns the resume
 value from the runtime.
 
+When several nodes wait at once and only some get an answer, LangGraph replays
+the others from their start.  The body is skipped there too: the interrupt saved
+in the checkpoint is raised again, so a process or task is not created twice.
+This needs an ``async`` function, because checkpoints are read asynchronously.  A
+sync function runs again in that case, so it should only build a value.
+
 Multiple ``@durable_interrupt`` calls in the same node are supported.  An
 internal per-node counter (auto-reset via scratchpad identity) keeps our
 index in sync with LangGraph's own ``interrupt_counter``.
@@ -33,11 +39,25 @@ index in sync with LangGraph's own ``interrupt_counter``.
 import asyncio
 import contextvars
 import functools
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, NamedTuple, TypeVar
 
-from langgraph._internal._constants import CONFIG_KEY_SCRATCHPAD
+from langchain_core.runnables import RunnableConfig
+from langgraph._internal._constants import (
+    CONFIG_KEY_CHECKPOINT_ID,
+    CONFIG_KEY_CHECKPOINT_MAP,
+    CONFIG_KEY_CHECKPOINT_NS,
+    CONFIG_KEY_CHECKPOINTER,
+    CONFIG_KEY_RESUMING,
+    CONFIG_KEY_SCRATCHPAD,
+    CONFIG_KEY_TASK_ID,
+    CONFIG_KEY_THREAD_ID,
+    INTERRUPT,
+    NS_SEP,
+    RESUME,
+)
+from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.config import get_config
-from langgraph.types import interrupt
+from langgraph.types import Interrupt, interrupt
 
 from .skip_interrupt import SkipInterruptValue
 
@@ -85,14 +105,91 @@ def _is_resumed(scratchpad: Any, idx: int) -> bool:
     return scratchpad is not None and scratchpad.resume and idx < len(scratchpad.resume)
 
 
-def is_resuming() -> bool:
-    """Whether the next ``@durable_interrupt`` call returns a resume value.
+class _CheckpointRef(NamedTuple):
+    """Where the running node's own writes are saved."""
 
-    A node is replayed from its start on resume, so code placed before a
-    ``@durable_interrupt`` runs again. Check this first to skip work that only
-    matters before the run suspends.
+    checkpointer: BaseCheckpointSaver[Any]
+    config: RunnableConfig
+    task_id: str
+
+
+def _get_checkpoint_ref() -> _CheckpointRef | None:
+    """Locate the running node's checkpoint, or ``None`` if it is not a replay."""
+    try:
+        conf = get_config().get("configurable") or {}
+    except RuntimeError:
+        return None
+    checkpointer = conf.get(CONFIG_KEY_CHECKPOINTER)
+    task_id = conf.get(CONFIG_KEY_TASK_ID)
+    if (
+        not conf.get(CONFIG_KEY_RESUMING)
+        or not isinstance(checkpointer, BaseCheckpointSaver)
+        or not task_id
+    ):
+        return None
+
+    # The node's namespace is the one of its graph plus a last part of its own.
+    graph_ns = conf.get(CONFIG_KEY_CHECKPOINT_NS, "").rpartition(NS_SEP)[0]
+    checkpoint_id = (conf.get(CONFIG_KEY_CHECKPOINT_MAP) or {}).get(graph_ns)
+    if not checkpoint_id:
+        return None
+    return _CheckpointRef(
+        checkpointer,
+        {
+            "configurable": {
+                CONFIG_KEY_THREAD_ID: conf.get(CONFIG_KEY_THREAD_ID),
+                CONFIG_KEY_CHECKPOINT_NS: graph_ns,
+                CONFIG_KEY_CHECKPOINT_ID: checkpoint_id,
+            }
+        },
+        task_id,
+    )
+
+
+def _find_open_interrupt(
+    saved: CheckpointTuple | None, task_id: str, idx: int
+) -> Interrupt | None:
+    """Return the node's unanswered interrupt if it belongs to call ``idx``.
+
+    A node saves its interrupt together with the answers it already had, so the
+    number of answers is the index of the call that raised the interrupt.
     """
-    return bool(_is_resumed(*_peek_durable_index()))
+    writes = (
+        {
+            channel: value
+            for write_task_id, channel, value in (saved.pending_writes or [])
+            if write_task_id == task_id
+        }
+        if saved
+        else {}
+    )
+    interrupts = writes.get(INTERRUPT)
+    if not interrupts or len(writes.get(RESUME) or []) != idx:
+        return None
+    return interrupts[0]
+
+
+async def _load_open_interrupt(idx: int) -> Interrupt | None:
+    ref = _get_checkpoint_ref()
+    if ref is None:
+        return None
+    return _find_open_interrupt(
+        await ref.checkpointer.aget_tuple(ref.config), ref.task_id, idx
+    )
+
+
+async def is_replaying() -> bool:
+    """Whether the next ``@durable_interrupt`` call skips its body.
+
+    A node is replayed from its start when it, or another node that waits at the
+    same time, gets an answer. Code placed before a ``@durable_interrupt`` then
+    runs again. Check this first to skip work that only matters before the run
+    suspends.
+    """
+    scratchpad, idx = _peek_durable_index()
+    if _is_resumed(scratchpad, idx):
+        return True
+    return await _load_open_interrupt(idx) is not None
 
 
 def _inject_resume(scratchpad: Any, value: Any) -> Any:
@@ -138,7 +235,8 @@ def durable_interrupt(fn: F) -> F:
     On first execution the body runs and its return value is passed to
     ``interrupt()`` (which raises ``GraphInterrupt``).  On resume the body
     is skipped and ``interrupt(None)`` returns the resume value from the
-    runtime.
+    runtime. If the node is replayed while its interrupt is still open, the body
+    is skipped and the same interrupt is raised again.
 
     If the body returns a ``SkipInterruptValue``, the resolved value is
     injected into the scratchpad resume list and ``interrupt(None)`` returns
@@ -159,7 +257,7 @@ def durable_interrupt(fn: F) -> F:
 
         @durable_interrupt
         def create_task_sync():
-            return client.tasks.create(...)
+            return CreateTask(...)
 
         result = create_task_sync()
     """
@@ -171,6 +269,8 @@ def durable_interrupt(fn: F) -> F:
             scratchpad, idx = _next_durable_index()
             if _is_resumed(scratchpad, idx):
                 return interrupt(None)
+            if (waiting := await _load_open_interrupt(idx)) is not None:
+                return interrupt(waiting.value)
             result = await fn(*args, **kwargs)
             if isinstance(result, SkipInterruptValue):
                 return _inject_resume(scratchpad, result.resume_value)
