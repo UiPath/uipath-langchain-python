@@ -27,7 +27,7 @@ from uipath_langchain._utils import (
     set_span_attribute,
 )
 
-from .utils import SOLUTION_LOCAL_FOLDER_PLACEHOLDERS
+from .utils import SOLUTION_LOCAL_FOLDER_PLACEHOLDERS, memory_saved_text
 
 logger = logging.getLogger(__name__)
 
@@ -679,6 +679,13 @@ def _build_search_fields(
             settings = FieldSettings(
                 weight=field_setting.weight, threshold=field_setting.threshold
             )
+        threshold = (
+            memory_settings.threshold
+            if settings.threshold is None
+            else settings.threshold
+        )
+        if threshold >= 1.0:
+            value_str = memory_saved_text(value)
         fields.append(
             SearchField(
                 key_path=["escalation-input", name],

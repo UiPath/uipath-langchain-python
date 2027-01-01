@@ -183,6 +183,57 @@ class TestBuildSearchFields:
         )
         assert [f.settings.threshold for f in fields] == [None, 1.0]
 
+    @pytest.mark.parametrize(
+        ("value", "same_value_text"),
+        [
+            (True, "True"),
+            (500.0, "500"),
+            (0.5, "0.5"),
+            (float(2**53 - 1), "9007199254740991"),
+            (float(2**53), "9007199254740992.0"),
+            (1e20, "1e+20"),
+            (["a", "b"], '["a", "b"]'),
+            ({"b": 1.0, "a": [2.0]}, '{"b": 1, "a": [2]}'),
+            ("500.0", "500.0"),
+        ],
+    )
+    def test_same_value_is_searched_with_the_saved_text(
+        self, value: Any, same_value_text: str
+    ) -> None:
+        def search_text(threshold: float, field_threshold: float | None) -> str:
+            return _build_search_fields(
+                {"arg": value},
+                field_weights={"arg": 1.0},
+                field_thresholds=(
+                    {} if field_threshold is None else {"arg": field_threshold}
+                ),
+                threshold=threshold,
+            )[0].value
+
+        assert search_text(0.0, 1.0) == same_value_text
+        assert search_text(1.0, None) == same_value_text
+        assert search_text(0.0, None) == str(value)
+        assert search_text(1.0, 0.8) == str(value)
+
+    def test_same_value_of_a_choice_is_searched_with_its_text(self) -> None:
+        choice = {"type": "string", "enum": ["high", "low"]}
+        model = create_model(
+            {
+                "type": "object",
+                "properties": {
+                    "priority": choice,
+                    "tags": {"type": "array", "items": choice},
+                },
+            }
+        )
+        arguments = model.model_validate(
+            {"priority": "high", "tags": ["low", "high"]}
+        ).model_dump()
+
+        fields = _build_search_fields(arguments, threshold=1.0)
+
+        assert [field.value for field in fields] == ["high", '["low", "high"]']
+
     def test_a_field_threshold_outside_0_to_1_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
             MemoryConfig(

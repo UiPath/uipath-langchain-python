@@ -38,6 +38,7 @@ from ..tools.internal_tools.analyze_files_tool import (
     add_files_to_message,
     resolve_attachments_to_file_infos,
 )
+from ..tools.utils import memory_saved_text
 from .job_attachments import get_job_attachment_paths
 from .types import MemoryConfig
 from .utils import extract_input_data_from_state
@@ -191,6 +192,7 @@ async def recall_memory_injection(
         search_arguments,
         field_weights=memory_config.field_weights or None,
         field_thresholds=memory_config.field_thresholds,
+        threshold=memory_config.threshold,
     )
     if not fields:
         logger.debug(
@@ -613,11 +615,31 @@ async def _analyze_single_field(
     return extract_text_content(result).strip()[:_FILE_TEXT_MAX_CHARS]
 
 
+# Above this, a float can stand for more than one whole number.
+_MAX_EXACT_WHOLE_FLOAT = 2**53
+
+
+def _whole_floats_as_ints(value: Any) -> Any:
+    """Undo the input model's int to float conversion; memory is saved from raw input."""
+    if (
+        isinstance(value, float)
+        and value.is_integer()
+        and abs(value) < _MAX_EXACT_WHOLE_FLOAT
+    ):
+        return int(value)
+    if isinstance(value, list):
+        return [_whole_floats_as_ints(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _whole_floats_as_ints(item) for key, item in value.items()}
+    return value
+
+
 def _build_search_fields(
     input_arguments: dict[str, Any],
     field_weights: dict[str, float] | None = None,
     field_type: str = "agent-input",
     field_thresholds: dict[str, float] | None = None,
+    threshold: float = 0.0,
 ) -> list[SearchField]:
     """Convert agent input arguments to SearchField objects.
 
@@ -639,6 +661,11 @@ def _build_search_fields(
                 weight=field_weights[name],
                 threshold=(field_thresholds or {}).get(name),
             )
+        field_threshold = (
+            threshold if settings.threshold is None else settings.threshold
+        )
+        if field_threshold >= 1.0:
+            value_str = memory_saved_text(_whole_floats_as_ints(value))
         fields.append(
             SearchField(key_path=[field_type, name], value=value_str, settings=settings)
         )
